@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,6 +22,16 @@ class FakeSync implements SyncCoreLike {
 
   /// When set, `link` fails with it (as the engine does).
   Object? linkError;
+
+  /// When set, `link` waits for it before answering (a slow link); a test completes it to answer late.
+  Completer<void>? linkGate;
+
+  /// Per-call link gates and failures for overlapping late-result tests, keyed from 1 by link call order.
+  final Map<int, Completer<void>> linkGatesByCall = {};
+  final Map<int, Object> linkErrorsByCall = {};
+
+  /// When set, `link_code` waits for it before answering (a busy-page regression test completes it).
+  Completer<void>? linkCodeGate;
 
   /// The code `link_code` answers (a test of the QR gives a real-sized one).
   String codeOverride = 'CACHE-7KQF-M2XD-P4WN-R7TA-H3JC-V6YB-Q5LE-W2FS-ZQ';
@@ -157,9 +169,14 @@ class FakeSync implements SyncCoreLike {
         entries.removeWhere((e) => e['id'] == args['id']);
         return {'ok': true};
       case 'link_code':
+        if (linkCodeGate != null) await linkCodeGate!.future;
         return {'code': codeOverride, 'valid_secs': 900};
       case 'link':
-        if (linkError != null) throw linkError!;
+        final call = argsOf['link']!.length;
+        final gate = linkGatesByCall[call] ?? linkGate;
+        if (gate != null) await gate.future;
+        final failure = linkErrorsByCall[call] ?? linkError;
+        if (failure != null) throw failure;
         peers.removeWhere((p) => p['id'] == 'peer1');
         // As the engine makes a link: Off, waiting for the answer.
         peers.add({

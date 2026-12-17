@@ -58,9 +58,11 @@ Every other line is a piece:
 ## Pieces
 
 Verbatim text only: whitespace is normalized, words hyphenated at a line end are made whole, ligatures are expanded and
-leader dots in tables of contents are dropped; nothing is rewritten. Pieces are whole sentences, with the last one or two
-sentences (at most 40 words) repeated at the start of the next piece of the same section. A piece never crosses a heading, and
-spans a page break only when a sentence does.
+leader dots in tables of contents are dropped. The library packer keeps every piece on one physical PDF page. It keeps heading
+paths across pages and can repeat the last one or two sentences (at most 40 words) within a page. Chunker version 3 finishes a
+word split at a page break on its starting page and writes heading-only pages as searchable text. Packs with chunker version 1
+may have pieces spanning multiple pages. When those pieces carry both labels, search shows the range. Getting a single,
+accurate page for those hits requires re-packing from the PDF or its page-separated text.
 
 ## Revision 2 (compatible)
 
@@ -195,12 +197,12 @@ made into these pages and calls the same writer.
 | `text_source` | `"layer"` (the PDF's text layer; the default when absent) or `"ocr"`. Anything else is refused. |
 | `blocks` | The page's blocks **in reading order**. A page with none has no text (the writer lists it in `ocr_pages` unless the caller says otherwise). |
 | `blocks[].text` | The text of one paragraph or heading, whitespace normalized. (`cache-build pack` normalizes it: runs of whitespace, no-break and zero-width spaces become one space, soft hyphens and control characters go.) |
-| `blocks[].kind` | `"body"` (running text), `"heading"`, or `"aside"` (a pull-quote, epigraph, caption or note: the chunker keeps it from interrupting a sentence that runs on to the next page). |
+| `blocks[].kind` | `"body"` (running text), `"heading"`, or `"aside"` (a pull-quote, epigraph, caption or note). |
 | `blocks[].level` | Heading level from 1 (outermost); 1 when a heading has none; 0 is refused. |
 | `blocks[].bullet` | Optional, `true` for a list item. |
 
-The simplest input, a phone with no layout of its own, is one `body` block per page. Passages never cross a heading, are cut at
-sentences, and are about 200 words, as for every pack (the chunker rule is `CHUNKER_VERSION`).
+The simplest input, a phone with no layout of its own, is one `body` block per page. Passages start and end on the same
+PDF page and are cut at sentences where possible. The chunker targets 200 words and keeps shorter pages searchable.
 
 `cache-build pack --pages pages.json --out <packs dir> --doc-id ID (--fake-embedder | --embed-url URL)` writes the pack. It also
 needs the file the pages came from (`--source FILE`, or `--source-blake3 HEX --source-size N --file-name NAME`) and takes the
@@ -211,12 +213,15 @@ and `--layout-version N` (only when the producer laid the pages out with a layou
 `"text_source": "ocr"` needs the OCR record (`book.ocr`); `pages_ocrd` defaults to the number of such pages.
 `cache-build pages <in.pdf> --out pages.json` writes the pages the layout step makes of a PDF (for debugging and the equality test).
 
-The Add PDF job in the core (packages/cache_ingest, API in its INGEST-API.md) makes its packs with the same writer, one `body` block per paragraph of each page's text. It records `pdfium` as the pack's extractor where `cache-build pdf` records `mupdf`; that is the only intended difference between a pack made on a phone and one made on Linux from the same PDF.
+The Add PDF job in the core (packages/cache_ingest, API in its INGEST-API.md) passes one `body` block per paragraph of each
+page's text to the same writer. It records `pdfium` as the pack's extractor. `cache-build pdf` records `mupdf` and its
+layout version.
 
 ## Layout version
 
-`layout::LAYOUT_VERSION` (2 now; 1 was the layout before the column fix) is written to every pack `cache-build pdf` makes, as
-`extractor.layout_version`, beside the extractor version (`EXTRACTOR_VERSION`) and the chunker version (`CHUNKER_VERSION`). The
+`layout::LAYOUT_VERSION` (currently 3) is written to every pack `cache-build pdf` makes, as
+`extractor.layout_version`, beside the extractor version (`EXTRACTOR_VERSION`) and the Library chunker version
+(`PAGE_BOUNDED_CHUNKER_VERSION`). The
 three together say how a pack's passages were made. **Bump it when the layout step could give different headings, paragraphs
 or reading order for the same extracted pages** (a change to `layout()` or what it calls that changes its output); do not bump it
 for a refactor, a comment or speed, or for a change to extraction or chunking, which have their own versions. A pack with a lower

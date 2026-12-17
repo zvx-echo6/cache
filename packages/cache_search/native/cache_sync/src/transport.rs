@@ -193,6 +193,10 @@ pub trait Transport: Send + Sync + 'static {
     /// Asks a linked device; the answer, and how it was reached ("direct", "relay"). If the other device's Gate closed the
     /// connection, `closed` is set to its close code (403 "not linked", 409, 503), whichever step met it.
     fn ask<'a>(&'a self, peer: &'a str, ask: Ask, closed: &'a AtomicU32) -> BoxFut<'a, Result<(Vec<u8>, String)>>;
+    /// A confirmed loss of contact, using the same transport error as the peer's route check.
+    fn is_contact_failure(&self, _error: &anyhow::Error) -> bool {
+        false
+    }
     fn probe_route<'a>(&'a self, _peer:&'a str)->BoxFut<'a,RouteProbe> {
         Box::pin(async { RouteProbe::Unknown })
     }
@@ -258,7 +262,7 @@ pub trait Transport: Send + Sync + 'static {
     /// Pairs with a short link code: finds a path to the Reticulum destination `dest_hex` (a routed path may take a while),
     /// opens a link and sends `body` to its pairing path; the answer. Over Reticulum only.
     fn pair_short(&self, _dest_hex: &str, _body: Vec<u8>) -> BoxFut<'_, Result<Vec<u8>>> {
-        Box::pin(async { Err(anyhow!(NO_REACH)) })
+        Box::pin(async { Err(crate::LinkFailure::NoReach.into()) })
     }
     /// Whether `sig` (hex) is the device key `key`'s signature over the Reticulum destination `dest` (hex). Stores nothing.
     fn verify_rns(&self, _key: &str, _dest: &str, _sig: &str) -> bool {

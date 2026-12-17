@@ -160,6 +160,8 @@ class VoiceExtra {
     this.card,
     this.covers = const [],
     this.exempt = false,
+    this.expiresAt,
+    this.hazardId,
   });
 
   final String id;
@@ -192,6 +194,10 @@ class VoiceExtra {
 
   /// Not charged against the pace budget, nor held by it (Rally: hairpins, 1s and 2s are never dropped for budget).
   final bool exempt;
+
+  /// A timed line must finish by this absolute deadline, even at a standstill.
+  final DateTime? expiresAt;
+  final String? hazardId;
 }
 
 class VoiceScheduler {
@@ -230,6 +236,8 @@ class VoiceScheduler {
   final Map<int, VoiceDisplay> _display = {};
   final List<(DateTime, Duration)> _spent = [];
   DateTime? _busyUntil;
+  VoiceExtra? _pendingExtra;
+  ({String id, DateTime at, int count})? _lastExtraAttempt;
 
   /// The lanes a spoken "then" named: by the maneuver being made (its at-turn prompt carried the tail), and by the maneuver they
   /// belong to. The banner and the car show them from the moment the tail is said.
@@ -261,6 +269,9 @@ class VoiceScheduler {
 
   /// The landmarks spoken this drive, in order (the drive summary lists them, "landmark was wrong").
   final List<VoiceNote> spoken = [];
+  final Set<String> _announcedHazards = {};
+
+  bool hazardWasAnnounced(String id) => _announcedHazards.contains(id);
 
   List<VoiceNote> get notes => _notes;
 
@@ -283,7 +294,10 @@ class VoiceScheduler {
       if (n.id.endsWith(':far') || _said.contains('extra:${n.id}') || !hazardLevelAllows(n, level)) continue;
       final at = n.atM!;
       if (at >= m - 50 && at <= m + 300) {
-        if (record) _said.add('extra:${n.id}');
+        if (record) {
+          _said.add('extra:${n.id}');
+          if (n.detail case final id?) _announcedHazards.add(id);
+        }
         return '${hazardKindWords(n.subtype).toLowerCase()} reported just past the turn';
       }
     }
@@ -340,10 +354,20 @@ class VoiceScheduler {
     _tailLanes.clear();
   }
 
+  /// The old route's queued speech was stopped. Keep the drive-wide history and budget.
+  void replaceRoute() {
+    setNotes(const []);
+    _card = null;
+    _cardUntil = null;
+    _busyUntil = null;
+    cancelPendingExtra();
+  }
+
   /// A new drive: everything forgotten.
   void reset() {
     _notes = const [];
     _said.clear();
+    _announcedHazards.clear();
     _chosen.clear();
     _display.clear();
     _tails.clear();
@@ -355,6 +379,8 @@ class VoiceScheduler {
     _cardUntil = null;
     _spent.clear();
     _busyUntil = null;
+    cancelPendingExtra();
+    _lastExtraAttempt = null;
     spoken.clear();
     dropped = 0;
     _late.clear();
@@ -491,8 +517,8 @@ class VoiceScheduler {
   /// The one extra line to say now, or null. [secondsToTurnPrompt] is how long until the next turn prompt is due at this
   /// speed (null: not coming up). At most one line per call; a late note is dropped; a note over the pace budget waits (and is
   /// dropped when it gets late); hazards (rank 2 and above) are outside the budget.
-  String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt}) {
-    if (!voiceOn) return null;
+  String? nextExtra(List<VoiceExtra> candidates, {required DateTime now, required double alongM, double? secondsToTurnPrompt, VoiceExtra? awaitPlayback}) {
+    if (!voiceOn || _pendingExtra != null) return null;
     final live = <VoiceExtra>[];
     for (final c in candidates) {
       if (_said.contains('extra:${c.id}')) continue;
@@ -516,21 +542,56 @@ class VoiceScheduler {
         if (last != null && now.difference(last) < _cooldown(key)) continue;
       }
       final d = _duration(c.text);
+      if (c.expiresAt case final deadline?) {
+        final length = spokenLength(c.text);
+        if (now.add(length).isAfter(deadline) ||
+            (secondsToTurnPrompt != null && secondsToTurnPrompt < length.inMilliseconds / 1000 + protectBefore.inSeconds)) {
+          continue;
+        }
+      }
       if (c.rank > 2 && !c.exempt && d > left) continue;
-      _said.add('extra:${c.id}');
-      for (final o in c.covers) {
-        _said.add('extra:$o');
+      if (identical(c, awaitPlayback)) {
+        final previous = _lastExtraAttempt;
+        var count = 0;
+        if (previous != null && previous.id == c.id) {
+          if (previous.count >= 3 || now.difference(previous.at) < const Duration(seconds: 20)) continue;
+          count = previous.count;
+        }
+        _lastExtraAttempt = (id: c.id, at: now, count: count + 1);
+        // Keep the extra lane busy until the speaker reports what happened. Turns can still supersede a queued offer.
+        _pendingExtra = c;
+      } else {
+        _recordExtra(c, now, d, now.add(d));
       }
-      if (key != null) _lastByKey[key] = now;
-      if (c.card != null) {
-        _card = c.card;
-        _cardUntil = now.add(kCardShown);
-      }
-      if (!c.exempt) _spend(now, d);
-      _busyUntil = now.add(d).add(resumeAfter);
       return c.text;
     }
     return null;
+  }
+
+  bool awaitingExtra(VoiceExtra extra) => identical(_pendingExtra, extra);
+
+  void cancelPendingExtra() => _pendingExtra = null;
+
+  void extraPlaybackFinished(VoiceExtra extra, DateTime now, {required bool delivered}) {
+    if (!awaitingExtra(extra)) return;
+    cancelPendingExtra();
+    if (delivered) _recordExtra(extra, now, _duration(extra.text), now);
+  }
+
+  void _recordExtra(VoiceExtra c, DateTime now, Duration duration, DateTime finished) {
+    _said.add('extra:${c.id}');
+    if (c.hazardId case final id?) _announcedHazards.add(id);
+    for (final o in c.covers) {
+      _said.add('extra:$o');
+    }
+    if (c.cooldownKey case final key?) _lastByKey[key] = now;
+    if (c.card != null) {
+      _card = c.card;
+      _cardUntil = now.add(kCardShown);
+    }
+    if (!c.exempt) _spend(now, duration);
+    final until = finished.add(resumeAfter);
+    if (_busyUntil?.isAfter(until) != true) _busyUntil = until;
   }
 
   /// The gap between lines with the same key: scenery 5 minutes (decision 4), 10 on foot.

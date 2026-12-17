@@ -21,6 +21,46 @@ data class CarStop(val name: String, val address: String?, val number: Int, val 
 
 data class CarRoute(val index: Int, val distanceM: Double, val durationS: Long, val via: String?)
 
+/** The phone's ready offer. expiresAt is Unix time in milliseconds. */
+data class CarRouteChoice(
+    val token: String,
+    val revision: Long,
+    val road: String,
+    val reason: String,
+    val deltaS: Long,
+    val kind: String,
+    val expiresAt: Long,
+    val alertTitle: String,
+    val alertSubtitle: String,
+    val acceptLabel: String,
+) {
+    companion object {
+        fun from(value: Any?): CarRouteChoice? {
+            val m = value.asMap() ?: return null
+            fun text(key: String) = (m[key] as? String)?.takeIf { it.isNotBlank() }
+            fun integer(key: String): Long? = when (val n = m[key]) {
+                is Int -> n.toLong()
+                is Long -> n
+                else -> null
+            }
+            val kind = text("kind") ?: return null
+            if (kind != "faster" && kind != "closure") return null
+            return CarRouteChoice(
+                token = text("token") ?: return null,
+                revision = integer("revision")?.takeIf { it >= 0 } ?: return null,
+                road = text("road") ?: return null,
+                reason = text("reason") ?: return null,
+                deltaS = integer("deltaS") ?: return null,
+                kind = kind,
+                expiresAt = integer("expiresAt")?.takeIf { it > 0 } ?: return null,
+                alertTitle = text("alertTitle") ?: return null,
+                alertSubtitle = text("alertSubtitle") ?: return null,
+                acceptLabel = text("acceptLabel") ?: return null,
+            )
+        }
+    }
+}
+
 data class CarTrip(
     val phase: String,
     val available: Boolean,
@@ -55,6 +95,7 @@ data class CarTrip(
     val callout: CarNote? = null,
     val hazard: CarNote? = null,
     val section: CarSection? = null,
+    val routeChoice: CarRouteChoice? = null,
 ) {
     val guiding: Boolean get() = phase == "guiding"
     val previewing: Boolean get() = phase == "previewing"
@@ -67,7 +108,7 @@ data class CarTrip(
     fun ended(): CarTrip = copy(
         phase = "browsing", routing = false, error = null, routes = emptyList(), routeIndex = 0, routeId = null, arrived = false,
         rerouting = false, step = null, then = null, currentRoad = null, remainingM = null, remainingS = null, etaMs = null,
-        climb = null, overview = null, stops = emptyList(), callout = null, hazard = null, section = null,
+        climb = null, overview = null, stops = emptyList(), callout = null, hazard = null, section = null, routeChoice = null,
     )
 
     companion object {
@@ -121,6 +162,9 @@ data class CarTrip(
                 callout = CarNote.from(m["callout"]),
                 hazard = CarNote.from(m["hazard"]),
                 section = CarSection.from(m["section"]),
+                routeChoice = if (m["phase"] == "guiding" && m["arrived"] != true && m["rerouting"] != true) {
+                    CarRouteChoice.from(m["routeChoice"])
+                } else null,
                 stops = (m["stops"] as? List<*>).orEmpty().mapIndexedNotNull { i, s ->
                     val x = s.asMap() ?: return@mapIndexedNotNull null
                     CarStop(

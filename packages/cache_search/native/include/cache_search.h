@@ -607,7 +607,7 @@ char *cs_place_delete(cs_handle *h, const char *key);
  * "private" (an entry's own, or its notebook's) is stored only: it is what sharing, sync and export leave out by default.
  * Private items are searched like the rest. "map": the notebook's entries with a place are drawn on the map (default true).
  * Photos and files: the app writes media_dir/photos/<id>.jpg (and thumbs/<id>.jpg) or media_dir/files/<id> before saving the
- * entry that names them; an entry or notebook that is deleted, or a photo or file taken out of an entry, deletes them.
+ * entry that names them. A recoverable deletion holds them in place until purge. Editing attachments out still removes them.
  *
  * A place: {"lat","lon","label"?,"key"?} (key = a saved place). occurred_at: local ISO 8601 with its offset
  * ("2026-10-25T16:12:00-06:00"); lists are by its instant, newest first.
@@ -637,14 +637,28 @@ char *cs_place_delete(cs_handle *h, const char *key);
  *   "notebook_save"   {"id"?,"template"?,"def","private"?,"map"?,"template_ref"?}   makes a notebook (no id, or a new id;
  *                                                     "template" required) or replaces its definition and switches (a
  *                                                     switch left out keeps its value); fields without fid are new
- *   "notebook_delete" {"id"}                            the notebook, its entries and their photos and files:
- *                                                     {"deleted":"<id>","entries":n}
+ *   "notebook_delete" {"id","retention_days"?,"effects"?}   {"deleted":"<id>","entries":n,"batch":batch}
  *   "entries"         {"notebook_id","limit"? (default 1000)}   {"entries":[entry...]}, drafts included
  *   "entry"           {"id"}                            entry
  *   "entry_save"      the whole entry: {"id"?,"notebook_id","occurred_at","title"?,"body"?,"values"?,"place"?,"photos"?,
  *                     "files"?,"props"?,"draft"?,"private"?}. A new entry (no id, or a new id) or a replacement (rev + 1). One that is
  *                     not a draft makes its notebook the most recently used. Returns the entry
- *   "entry_delete"    {"id"}                            {"deleted":"<id>"}
+ *   "entry_delete"    {"id","retention_days"?,"effects"?}   {"deleted":"<id>","entries":1,"batch":batch}
+ *   "place_delete"    {"id":place_key,"retention_days"?,"effects"?}   {"deleted":place_key,"entries":n,"batch":batch}
+ *   "recovery_list"   {}                                 {"batches":[batch...],"files_pending":n} newest first
+ *   "recovery_place_keys" {}                            {"keys":[place_key...]} for held saved places
+ *   "recovery_effects" {}                               {"effects":[{"id":batch_id,"action":"delete"|"restore","payload":object}...]}
+ *   "recovery_ack_effect" {"id":batch_id,"action"}         {"acknowledged":bool}, after the caller durably saves the effect
+ *   "recovery_capture_effect" {"id":batch_id,"payload"}    {"captured":bool}, save shortcuts captured after layout loads
+ *   "recovery_sync_ids" {}                              reserved IDs, held notebook definitions, and shared photos due for cleanup
+ *   "recovery_sync_entry" {"id":entry_id}                {entry,notebook,batch_id,expires_at} snapshot, or {}
+ *   "recovery_ack_shared_photo" {"id":attachment_id}     {} after an expired photo is removed from the share
+ *     "entry_save" may carry "held_sync_edit": {"id":entry_id,"batch_id","title"?,"full_content","complete_photos"} on a
+ *     new private draft. It records the draft and its recovery link in the same transaction. Its optional
+ *     "sync_extra": {"format","lines"} preserves other file properties separately from the entry body.
+ *   "recovery_restore" {"id":batch_id}                   {"restored":batch,"effects":object|null}; batch includes with_later_edit
+ *   "recovery_purge"  {"id":batch_id}                    {"purged":n,"files_pending":n}
+ *   "recovery_purge_all" / "recovery_purge_expired" {}     same result, for all held or all due
  *   "search"          {"query","notebook_id"?,"limit"? (default 50)}   {"hits":[{"entry","notebook","snippet"}]}: every word
  *                                                     must match (the last also as a prefix) in a title, text, a value with its
  *                                                     label, a place, a file name or the notebook's name; drafts are not
@@ -659,7 +673,10 @@ char *cs_place_delete(cs_handle *h, const char *key);
  *                                                     entry (name = title, notes = text, "When" = "now", default now in UTC),
  *                                                     lines and areas stay with the notebook's map layer.
  *                                                     {"notebook","places":n,"lines":n,"areas":n,"skipped":n}
- * Errors: "not_configured" without a "notebook" section, "not_found", "bad_json" (the message says what is wrong),
+ * A batch describes an entry, notebook or saved place: {"id","kind","object_id","parent_id","title","parent_title","private",
+ * "deleted_at","expires_at","entry_count","bytes"}. Timestamps are Unix ms in UTC; retention_days is 7, 30 (default) or 90.
+ * Effects are local preferences carried by the app. An unresolved restore returns "conflict" or "expired" and keeps the batch.
+ * Errors also include "not_configured" without a "notebook" section, "not_found", "bad_json" (the message says what is wrong),
  * "unsupported" for an unknown op or a notebook.sqlite made by a newer Cache, "io". */
 char *cs_notebook(cs_handle *h, const char *op, const char *args_json);
 
@@ -914,7 +931,7 @@ char *cs_live_preview(const char *request_json);
  *      route end "kind:<id>" is the nearest place of that kind to the GPS fix.
  *
  * cs_map_route: {"from"?, "to", "via"?: [...], "mode"?: "drive"|"walk"|"bike"|"offroad_foot"|"offroad_vehicle", "land_access"?: "strict"|"pragmatic"|"emergency",
- *   "alternatives"?: 0-3 (default 2)}
+ *   "alternatives"?: 0-3 (default 2), "drive_choice"?: bool (default false), "base_route_id"?: string}
  *   An end is {"id"?, "lat"?, "lon"?, "name"?} (a result's id brings the place's own category) or a string (an id, coordinates,
  *   a saved place, a place name). No "from" is the last GPS fix. The complete route, built by the same code as the navigate
  *   tool: {"ok":true,"route_id","mode","land_access","routing":"road"|"offroad","from","via","to","distance_m","duration_s",
@@ -926,8 +943,13 @@ char *cs_live_preview(const char *request_json);
  *   ALL maneuvers are returned. Indices point into the decoded geometry. Alternatives are Valhalla's, for a plain road route.
  *   A route that cannot be made is {"ok":false,"route_id","mode","from","to","errors":[{"code","message"}]} with code no_route,
  *   too_far, out_of_coverage, route_too_long, upstream_timeout or internal, or not_set_up for an off-road mode where no
- *   off-road data covers both ends. The route (and each alternative) is kept for
- *   cs_map_progress.
+ *   off-road data covers both ends. Ordinary routes and their alternatives are kept for cs_map_progress.
+ *   "drive_choice":true uses installed data and seeks alternatives only to the next via point or the destination. It
+ *   accepts "base_route_id" only in this mode. The ID names the active route in this handle. The requested via points
+ *   must match the unvisited stops in order, and the destination must match. Every choice reuses that route's later
+ *   legs. A missing or unsuitable base returns {"ok":false,"errors":[{"code":"no_choice","message":...}],...}.
+ *   Choice snapshots use no progress-store entries. Follow one by sending its full snapshot with a fresh route_id to
+ *   cs_map_progress. Keep the returned base_route_id in a multi-leg choice snapshot so its native legs can be inherited.
  *
  * cs_map_progress: {"route_id" | "route": <a route object>, "lat","lon","accuracy_m"?,"now"?,"reset"?,"off_route_m"?: 50,
  *   "off_route_fixes"?: 3,"arrive_m"?: 25}
@@ -950,6 +972,10 @@ char *cs_map_search(cs_handle *h, const char *request_json);
  * not_configured without a "places" section; bad_json for another key or a "packs" that is not a list of paths. */
 char *cs_places_refresh(cs_handle *h, const char *args_json);
 char *cs_map_route(cs_handle *h, const char *request_json);
+/* Runs a drive_choice request on a short-lived router, independently of map progress.
+ * Poll the route in the job's result. Freeing the job discards its result without waiting for the router.
+ * NULL on error, including busy until the preceding probe has released its router. */
+cs_job *cs_map_choice_start(cs_handle *h, const char *request_json);
 char *cs_map_progress(cs_handle *h, const char *request_json);
 /* cs_map_voice_notes: {"route": <a route object, as cs_map_route returns it>, "options": {"depart_epoch_s": <Unix seconds>, "travel"?:
  *   "drive"|"bike"|"walk"|"offroad_drive"|"offroad_foot", "hidden_place_ids"?: ["place:..."]}}
@@ -960,6 +986,10 @@ char *cs_map_progress(cs_handle *h, const char *request_json);
  *   "daylight", "place": {"id","name","kind_id","brand","lat","lon"}}]}. At most one turn landmark per maneuver and one
  *   arrival landmark per route; none when nothing qualifies. Free the result with cs_free_string. */
 char *cs_map_voice_notes(cs_handle *h, const char *request_json);
+
+/* cs_map_release_router: lets go of the road router and its tile cache once guidance has ended and no route is on screen; the next
+ * route opens it again (a route still running keeps its own). Answers {"released": true|false}. */
+char *cs_map_release_router(cs_handle *h);
 
 /* --- videos (PeerTube; logic in the cache_video crate) ---
  *

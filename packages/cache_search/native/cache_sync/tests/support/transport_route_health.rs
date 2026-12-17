@@ -381,9 +381,14 @@ fn f6_real_same_reticulum_case(force_test_epoch:bool,replace_link:bool)->bool{
     // Keep an actual authenticated L1 proposal in flight across L2's later acceptance.
     let delayed_l1=e.rt.block_on(client.probe_route(&peer_text));assert!(matches!(delayed_l1,crate::transport::RouteProbe::Authenticated{file_changed:true,..}));
     let delayed_ticket=e.inner.contact_ticket(&peer_text);
-    let share=crate::Share{id:"f6".into(),name:"f6".into(),path:e.inner.dir.clone()};let destination=e.inner.dir.join("payload");
+    let folder = e.inner.dir.join("files");
+    std::fs::create_dir(&folder).unwrap();
+    let destination = folder.join("payload");
     let completed_by_original_deadline=e.rt.block_on(async{
-        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
+        let _round = e.inner.round.lock().await;
+        e.inner.upsert_share("f6", "f6".into(), folder).unwrap();
+        let share = e.inner.saved.lock().unwrap().shares[0].clone();
+        e.inner.network.store(true, Ordering::Relaxed);
         // Isolate handoff from unrelated periodic probing; the explicit probe below is production MultiTransport code.
         *e.inner.route_task.lock().unwrap()=Some(e.rt.spawn(std::future::pending()));
         let inner=e.inner.clone();let source_peer=peer_text.clone();let entry=entry.clone();let mut work=tokio::spawn(async move{inner.fetch(&share,"payload",entry,false,&source_peer).await});

@@ -105,11 +105,21 @@ pub trait TileStream: Send + Sync {
 
 /// The Valhalla config for `tiles`: a folder of tiles (`mjolnir.tile_dir`) or a tiles.tar (`mjolnir.tile_extract`).
 pub fn valhalla_config(tiles: &Path) -> String {
-    if tiles.is_dir() {
+    router_config(tiles, true)
+}
+
+fn router_config(tiles: &Path, check_tile_connectivity: bool) -> String {
+    let config = if tiles.is_dir() {
         config_for_tile_dir(tiles)
     } else {
         config_for_tiles(tiles)
+    };
+    if check_tile_connectivity {
+        return config;
     }
+    let mut config: Value = serde_json::from_str(&config).expect("generated Valhalla config");
+    config["loki"]["use_connectivity"] = Value::Bool(false);
+    config.to_string()
 }
 
 /// The newest modification time of any file under `dir`.
@@ -173,16 +183,24 @@ fn region_packs(dir: &Path) -> Vec<std::path::PathBuf> {
 /// The routing engine behind both the `navigate` tool and the map's route call: the Valhalla shim and the off-road pack,
 /// opened on first use, and the one place a trip is routed ([`NavCore::navigate`]), so the assistant and the map get the
 /// same route from the same code.
+/// Opens a road router, for tests.
+#[cfg(test)]
+pub(crate) type RouterOpener = Box<dyn Fn() -> Result<Arc<dyn Valhalla>, String> + Send + Sync>;
+
 pub struct NavCore {
     cfg: NavigateCfg,
     places: PlaceSlot,
     /// The router, and the tiles it was started on (it starts again when they move).
     valhalla: Mutex<Option<(Arc<dyn Valhalla>, String)>>,
+    check_tile_connectivity: bool,
     offroad: Mutex<Option<Arc<OffroadData>>>,
     /// Elevation for the region packs (the map layer engine's elevation layer, plugged in by cache_search).
     elevation: RwLock<Option<Arc<dyn ElevationSource>>>,
     /// Tests inject a Valhalla and skip the file checks.
     injected: bool,
+    /// For tests: opens the router (instead of the shim) so openings and releases can be counted.
+    #[cfg(test)]
+    opener: Option<RouterOpener>,
     tool_routes: Mutex<std::collections::VecDeque<Value>>,
     stream: RwLock<Option<Arc<dyn TileStream>>>,
     /// A tile folder's newest file, and when that was looked up.
@@ -334,9 +352,12 @@ impl NavCore {
             cfg,
             places,
             valhalla: Mutex::new(None),
+            check_tile_connectivity: true,
             offroad: Mutex::new(None),
             elevation: RwLock::new(None),
             injected: false,
+            #[cfg(test)]
+            opener: None,
             tool_routes: Mutex::new(Default::default()),
             stream: RwLock::new(None),
             folder_age: Mutex::new(None),
@@ -345,17 +366,10 @@ impl NavCore {
 
     /// For tests: a Valhalla supplied by the caller; the file checks are skipped.
     pub fn with_valhalla(cfg: NavigateCfg, places: PlaceSlot, valhalla: Arc<dyn Valhalla>) -> NavCore {
-        NavCore {
-            cfg,
-            places,
-            valhalla: Mutex::new(Some((valhalla, String::new()))),
-            offroad: Mutex::new(None),
-            elevation: RwLock::new(None),
-            injected: true,
-            tool_routes: Mutex::new(Default::default()),
-            stream: RwLock::new(None),
-            folder_age: Mutex::new(None),
-        }
+        let mut core = Self::new(cfg, places);
+        core.valhalla = Mutex::new(Some((valhalla, String::new())));
+        core.injected = true;
+        core
     }
 
     /// Plug in (or take out) where a folder of tiles is filled from; see [`TileStream`].
@@ -417,6 +431,20 @@ impl NavCore {
         self.tiles_path().map(|t| Path::new(&t).is_dir()).unwrap_or(false)
     }
 
+    /// A probe owns its router. It can read the installed tiles, with no way to fetch more.
+    pub fn choice_router(&self) -> Self {
+        let mut cfg = self.cfg.clone();
+        if let Some(v) = &mut cfg.valhalla {
+            v.tiles = self.tiles_path().unwrap_or_default();
+        }
+        let mut core = Self::new(cfg, PlaceSlot::default());
+        // The optional short-lived actor searches the installed graph without building a connectivity map.
+        core.check_tile_connectivity = false;
+        let elevation = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone();
+        core.set_elevation(elevation);
+        core
+    }
+
     /// The desktop form: one pack and a local elevation file, both there.
     fn offroad_files(&self) -> bool {
         match &self.cfg.offroad {
@@ -434,12 +462,31 @@ impl NavCore {
         region_packs(Path::new(dir))
     }
 
+    /// For tests: the router is made by `open` each time it is (re)opened, so a test can count the openings.
+    #[cfg(test)]
+    pub(crate) fn with_router_opener(cfg: NavigateCfg, places: PlaceSlot, open: RouterOpener) -> NavCore {
+        let mut c = NavCore::new(cfg, places);
+        c.opener = Some(open);
+        c
+    }
+
     pub(crate) fn valhalla(&self) -> Result<Arc<dyn Valhalla>, ToolError> {
         let mut g = lock(&self.valhalla);
         if self.injected {
             if let Some((v, _)) = &*g {
                 return Ok(v.clone());
             }
+        }
+        #[cfg(test)]
+        if let Some(open) = &self.opener {
+            if let Some((r, _)) = &*g {
+                return Ok(r.clone());
+            }
+            let opened = Instant::now();
+            let r = open().map_err(|e| err(ToolError::NOT_SET_UP, format!("the road router could not start: {e}")))?;
+            eprintln!("Routing: road router opened in {} ms", opened.elapsed().as_millis());
+            *g = Some((r.clone(), String::new()));
+            return Ok(r);
         }
         let Some(v) = &self.cfg.valhalla else { return Err(err(ToolError::NOT_SET_UP, "no map region is installed")) };
         let tiles = self.tiles_path().ok_or_else(|| err(ToolError::NOT_SET_UP, "no map region is installed"))?;
@@ -450,11 +497,31 @@ impl NavCore {
                 return Ok(r.clone());
             }
         }
-        let config = valhalla_config(Path::new(&tiles));
+        let config = self.router_config(Path::new(&tiles));
+        let opened = Instant::now();
         let shim = ShimValhalla::load(Path::new(&v.shim), &config).map_err(|e| err(ToolError::NOT_SET_UP, format!("the road router could not start: {e}")))?;
         let shim: Arc<dyn Valhalla> = Arc::new(shim);
+        eprintln!("Routing: road router opened in {} ms", opened.elapsed().as_millis());
         *g = Some((shim.clone(), tiles));
         Ok(shim)
+    }
+
+    fn router_config(&self, tiles: &Path) -> String {
+        router_config(tiles, self.check_tile_connectivity)
+    }
+
+    /// Lets go of the road router (and so its tile cache, which otherwise stays in memory for as long as the app runs): the
+    /// next route opens it again. A route still running keeps its own handle until it ends. True when there was a router to
+    /// let go. Does nothing for a test's injected router. The app calls this when guidance has ended and no route is shown.
+    pub fn release_router(&self) -> bool {
+        if self.injected {
+            return false;
+        }
+        let released = lock(&self.valhalla).take().is_some();
+        if released {
+            eprintln!("Routing: road router released");
+        }
+        released
     }
 
     /// The off-road packs and elevation, opened on first use and again when the downloaded packs change; None while there are
@@ -770,6 +837,29 @@ impl Args {
 mod region_pack_tests {
     use super::*;
 
+    #[test]
+    fn short_lived_choice_actor_omits_extract_connectivity() {
+        let core = NavCore::new(NavigateCfg::default(), PlaceSlot::default());
+        let path = Path::new("idaho-tiles.tar");
+        let regular: Value = serde_json::from_str(&core.router_config(path)).unwrap();
+        let probe: Value = serde_json::from_str(&core.choice_router().router_config(path)).unwrap();
+        assert_eq!(regular["loki"]["use_connectivity"], true);
+        assert_eq!(probe["loki"]["use_connectivity"], false);
+        assert_eq!(probe["mjolnir"]["tile_extract"], "idaho-tiles.tar");
+    }
+
+    #[test]
+    fn short_lived_choice_actor_omits_tile_directory_connectivity() {
+        let core = NavCore::new(NavigateCfg::default(), PlaceSlot::default());
+        let path = std::env::temp_dir();
+        let regular: Value = serde_json::from_str(&core.router_config(&path)).unwrap();
+        let probe: Value = serde_json::from_str(&core.choice_router().router_config(&path)).unwrap();
+        assert_eq!(regular["loki"]["use_connectivity"], false);
+        assert_eq!(probe["loki"]["use_connectivity"], false);
+        assert_eq!(probe["mjolnir"]["tile_dir"], path.to_string_lossy().as_ref());
+        assert!(probe["mjolnir"].get("tile_extract").is_none());
+    }
+
     struct Flat;
     impl ElevationSource for Flat {
         fn read_elevation(&self, _: i64, _: i64, rows: usize, cols: usize) -> Result<Vec<f32>, cache_offroad::elevation::ElevError> {
@@ -817,5 +907,164 @@ mod region_pack_tests {
         c.set_elevation(None);
         assert!(c.offroad().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod release_router_tests {
+    use super::*;
+    use cache_offroad::valhalla::{LocateSnap, Trace, Trip, ValhallaError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    impl Valhalla for Counted {
+        fn locate(&self, _: f64, _: f64, _: &str) -> Option<LocateSnap> {
+            None
+        }
+        fn route(&self, _: (f64, f64), _: (f64, f64), _: &str) -> Result<Trip, ValhallaError> {
+            Err(ValhallaError::msg("no"))
+        }
+        fn trace_attributes(&self, _: &str) -> Result<Trace, ValhallaError> {
+            Err(ValhallaError::msg("no"))
+        }
+    }
+
+    /// (the core, routers opened so far, routers alive)
+    fn core() -> (NavCore, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let (opened, alive) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (o, a) = (opened.clone(), alive.clone());
+        let open: RouterOpener = Box::new(move || {
+            o.fetch_add(1, Ordering::SeqCst);
+            a.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(Counted(a.clone())) as Arc<dyn Valhalla>)
+        });
+        (NavCore::with_router_opener(NavigateCfg { valhalla: None, offroad: None }, Default::default(), open), opened, alive)
+    }
+
+    #[test]
+    fn release_lets_go_of_the_router_and_the_next_route_opens_a_new_one() {
+        let (c, opened, alive) = core();
+        assert!(!c.release_router(), "nothing to release before a route");
+        drop(c.valhalla().unwrap());
+        drop(c.valhalla().unwrap());
+        assert_eq!((opened.load(Ordering::SeqCst), alive.load(Ordering::SeqCst)), (1, 1), "one router is kept between routes");
+        assert!(c.release_router());
+        assert_eq!(alive.load(Ordering::SeqCst), 0, "the router is dropped, which frees its tile cache");
+        assert!(!c.release_router(), "a second release finds nothing");
+        drop(c.valhalla().unwrap());
+        assert_eq!((opened.load(Ordering::SeqCst), alive.load(Ordering::SeqCst)), (2, 1));
+    }
+
+    #[test]
+    fn a_route_still_running_keeps_its_router_through_a_release() {
+        let (c, opened, alive) = core();
+        let running = c.valhalla().unwrap();
+        assert!(c.release_router());
+        assert_eq!(alive.load(Ordering::SeqCst), 1, "the running route still has its router");
+        assert!(running.locate(0.0, 0.0, "auto").is_none());
+        let next = c.valhalla().unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 2, "a new route opens a new router");
+        drop(running);
+        assert_eq!(alive.load(Ordering::SeqCst), 1, "the old one goes when its route ends");
+        drop(next);
+    }
+
+    #[test]
+    fn releasing_the_main_router_leaves_the_probe_router_open() {
+        let (main, _, main_alive) = core();
+        let (probe_fixture, probe_opened, probe_alive) = core();
+        let mut probe = main.choice_router();
+        probe.opener = probe_fixture.opener;
+        drop(main.valhalla().unwrap());
+        let probe_router = probe.valhalla().unwrap();
+
+        assert!(main.release_router());
+        assert_eq!(main_alive.load(Ordering::SeqCst), 0);
+        assert!(Arc::ptr_eq(&probe_router, &probe.valhalla().unwrap()));
+        assert_eq!(probe_opened.load(Ordering::SeqCst), 1);
+        drop(probe_router);
+        drop(probe);
+        assert_eq!(probe_alive.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn release_during_a_route_call_keeps_the_call_alive_until_it_finishes() {
+        use std::sync::{Condvar, Mutex};
+
+        struct BlockingRoute {
+            alive: Arc<AtomicUsize>,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+        impl Drop for BlockingRoute {
+            fn drop(&mut self) {
+                self.alive.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        impl Valhalla for BlockingRoute {
+            fn locate(&self, _: f64, _: f64, _: &str) -> Option<LocateSnap> {
+                None
+            }
+            fn route(&self, _: (f64, f64), _: (f64, f64), _: &str) -> Result<Trip, ValhallaError> {
+                let (state, wake) = &*self.gate;
+                let mut state = state.lock().unwrap();
+                state.0 = true;
+                wake.notify_all();
+                while !state.1 {
+                    state = wake.wait(state).unwrap();
+                }
+                Err(ValhallaError::msg("finished"))
+            }
+            fn trace_attributes(&self, _: &str) -> Result<Trace, ValhallaError> {
+                Err(ValhallaError::msg("no"))
+            }
+        }
+
+        let alive = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let (a, g) = (alive.clone(), gate.clone());
+        let open: RouterOpener = Box::new(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::new(BlockingRoute { alive: a.clone(), gate: g.clone() }) as Arc<dyn Valhalla>)
+        });
+        let c = Arc::new(NavCore::with_router_opener(
+            NavigateCfg { valhalla: None, offroad: None },
+            Default::default(),
+            open,
+        ));
+        let route = c.valhalla().unwrap();
+        let in_call = route.clone();
+        let worker = std::thread::spawn(move || in_call.route((0.0, 0.0), (1.0, 1.0), "auto"));
+        {
+            let (state, wake) = &*gate;
+            let mut state = state.lock().unwrap();
+            while !state.0 {
+                state = wake.wait(state).unwrap();
+            }
+        }
+
+        assert!(c.release_router(), "the core drops its router slot during the active call");
+        assert_eq!(alive.load(Ordering::SeqCst), 1, "the active call's Arc keeps the router and tiles alive");
+        {
+            let (state, wake) = &*gate;
+            state.lock().unwrap().1 = true;
+            wake.notify_all();
+        }
+        assert!(worker.join().unwrap().is_err());
+        drop(route);
+        assert_eq!(alive.load(Ordering::SeqCst), 0, "the router is freed after the call drops its handle");
+    }
+
+    #[test]
+    fn an_injected_router_is_not_released() {
+        let alive = Arc::new(AtomicUsize::new(1));
+        let c = NavCore::with_valhalla(NavigateCfg { valhalla: None, offroad: None }, Default::default(), Arc::new(Counted(alive.clone())));
+        assert!(!c.release_router());
+        assert!(c.valhalla().is_ok());
+        assert_eq!(alive.load(Ordering::SeqCst), 1);
     }
 }

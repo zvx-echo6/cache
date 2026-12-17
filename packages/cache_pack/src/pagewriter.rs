@@ -17,7 +17,8 @@
 
 use crate::build_types::{first_big_heading, tidy_file_title, usable_metadata_title, BuildOptions, Progress, Report, EMBED_BATCH};
 use cache_chunk::text::{normalize_ws, word_count};
-use cache_chunk::{chunk, Element, Piece, CHUNKER_VERSION, MAX_WORDS, TARGET_WORDS};
+use cache_chunk::{chunk_with_page_boundaries, Element, Piece, MAX_WORDS, TARGET_WORDS};
+pub use cache_chunk::PAGE_BOUNDED_CHUNKER_VERSION as PACK_CHUNKER_VERSION;
 use crate::embed::Embedder;
 use crate::error::{Error, Result};
 use crate::fingerprint::{fingerprint, mean_vector};
@@ -217,7 +218,7 @@ pub fn prepare_pack(src: &PagesSource, pages: &[PageIn], opts: &BuildOptions) ->
             });
         }
     }
-    let pieces = chunk(&elements);
+    let pieces = chunk_with_page_boundaries(&elements);
     let ocr_pages: Vec<usize> = match &src.ocr_pages {
         Some(v) => v.clone(),
         None => sorted.iter().filter(|p| p.blocks.iter().all(|b| b.text.trim().is_empty())).map(|p| p.pdf_page).collect(),
@@ -305,7 +306,7 @@ pub fn finish_pack(prep: Prepared, vectors: Vec<Vec<f32>>, embedder_name: &str) 
         title,
         source: Source { blake3: hash.clone(), size: src.size, file_name: opts.file_name.clone(), https: opts.https.clone() },
         extractor: src.extractor.clone(),
-        chunker: Chunker { version: CHUNKER_VERSION, target_words: TARGET_WORDS as u32, max_words: MAX_WORDS as u32 },
+        chunker: Chunker { version: PACK_CHUNKER_VERSION, target_words: TARGET_WORDS as u32, max_words: MAX_WORDS as u32 },
         embedding: EmbeddingInfo { embedder: embedder_name.to_string(), dims },
         created_at: opts.created_at.clone(),
         page_count,

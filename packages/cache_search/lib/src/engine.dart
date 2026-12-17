@@ -212,11 +212,29 @@ class SearchEngine {
   /// cs_map_route: `{"from"?, "to", "via"?, "mode"?, "land_access"?, "alternatives"?, "avoid_highways"?, "avoid_tolls"?}` as the raw JSON object.
   Map<String, dynamic> mapRouteRaw(Map<String, dynamic> request) => _object(_ok(_map.mapRoute(_h, jsonEncode(request))));
 
+  CoreJob? mapChoiceJob(Map<String, dynamic> request) {
+    final n = native;
+    if (n is! CsMapChoiceNative) return null;
+    final j = (n as CsMapChoiceNative).mapChoiceStart(_h, jsonEncode(request));
+    if (j == -1) return null;
+    if (j == 0) throw CacheSearchException.fromJson(native.lastError(_h));
+    return CoreJob(native, j);
+  }
+
   /// cs_map_progress: `{"route_id"|"route", "lat", "lon", ...}` as the raw JSON object.
   Map<String, dynamic> mapProgressRaw(Map<String, dynamic> request) => _object(_ok(_map.mapProgress(_h, jsonEncode(request))));
 
   /// cs_map_voice_notes: `{"route": <route object>, "options": {"depart_epoch_s", "travel", "hidden_place_ids"}}` as the raw JSON object.
   Map<String, dynamic> mapVoiceNotesRaw(Map<String, dynamic> request) => _object(_ok(_map.mapVoiceNotes(_h, jsonEncode(request))));
+
+  /// cs_map_release_router: the road router and its tile cache are let go; true when there was a router. False too when this core
+  /// has no such call.
+  bool mapReleaseRouter() {
+    final n = native;
+    if (n is! CsRouterNative) return false;
+    final s = (n as CsRouterNative).mapReleaseRouter(_h);
+    return s != null && _object(s)['released'] == true;
+  }
 
   MapSearchResponse mapSearch(Map<String, dynamic> request) => MapSearchResponse.fromJson(mapSearchRaw(request));
   MapRoute mapRoute(Map<String, dynamic> request) => MapRoute.fromJson(mapRouteRaw(request));

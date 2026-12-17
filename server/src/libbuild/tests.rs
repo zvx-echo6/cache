@@ -946,30 +946,30 @@ fn schedule(svc: &BuildService, id: &str, now: Instant, wall: u64) -> Option<&'s
 
 #[test]
 fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart() {
+    const THRESHOLD: u64 = 2;
     let d = TempDir::new("large-timer");
     let (svc, _) = rig_with(&d, BuildConfig::default());
+    *lock(&svc.large_library_passages) = THRESHOLD;
     let id = new_lib(&svc, "Large");
     let other = new_lib(&svc, "Small");
     for i in 0..6 {
-        add(&svc, &id, &format!("{i}.pdf"), &book(&format!("large topic {i}"), 2, None));
+        let pages = if i == 0 { 12 } else { 2 };
+        add(&svc, &id, &format!("{i}.pdf"), &book(&format!("large topic {i}"), pages, None));
     }
     add(&svc, &other, "small.pdf", &book("small", 2, None));
     add(&svc, &other, "small-next.pdf", &book("small next", 2, None));
     assert!(matches!(svc.run_one(), Run::Ran));
-    let (first, threshold) = {
+    let first = {
         let mut st = lock(&svc.st);
         let m = st.libs.iter_mut().find(|m| m.id == id).unwrap();
-        let threshold = u64::from(m.books[0].pieces);
+        assert!(u64::from(m.books[0].pieces) >= THRESHOLD);
         // Write a controlled first-add timestamp to the same metadata file as a normal store.
         m.first_unpublished_addition = Some(1_000_000);
         let first = m.first_unpublished_addition.unwrap();
         svc.save_meta(m).unwrap();
         st.last_publish.insert(id.clone(), Instant::now() - Duration::from_secs(8 * 3600));
-        (first, threshold)
+        first
     };
-    // Exercise the large-library schedule without making the saved passage
-    // count disagree with the real pack that startup recovery verifies.
-    *lock(&svc.publish_test_threshold) = Some((id.clone(), threshold));
     let now = Instant::now();
     assert_eq!(schedule(&svc, &id, now, first), None, "an old idle interval does not count toward the checkpoint");
     assert_eq!(schedule(&svc, &id, now, first - 1), Some("interval"), "clock rollback uses the ordinary timer");
@@ -978,7 +978,7 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     // A restart resets the ordinary clock, not the saved first-add age.
     drop(svc);
     let (svc, _) = rig_with(&d, BuildConfig::default());
-    *lock(&svc.publish_test_threshold) = Some((id.clone(), threshold));
+    *lock(&svc.large_library_passages) = THRESHOLD;
     let now = Instant::now();
     assert_eq!(schedule(&svc, &id, now, first + 14_399), None);
     assert_eq!(schedule(&svc, &id, now, first + 14_400), Some("checkpoint"));
@@ -990,7 +990,7 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     let first = epoch();
     {
         let mut st = lock(&svc.st);
-        st.libs.iter_mut().find(|m| m.id == id).unwrap().first_unpublished_addition = Some(first);
+        st.libs[0].first_unpublished_addition = Some(first);
         for clock in st.last_publish.values_mut() {
             *clock = now - Duration::from_secs(600);
         }

@@ -503,6 +503,45 @@ fn fetching(e: &SyncEngine) -> Value {
 }
 
 #[test]
+fn sync_now_requests_a_new_round_while_a_completed_receipt_has_a_held_transfer() {
+    let (t, _) = held_fetch(&[], &[]);
+    let before = asked(t.b());
+    let (sent, received) = std::sync::mpsc::channel();
+    let (reply, elapsed) = std::thread::scope(|threads| {
+        let b = t.b();
+        threads.spawn(move || {
+            let started = Instant::now();
+            let reply = call(b, "sync_now", json!({}));
+            let _ = sent.send((reply, started.elapsed()));
+        });
+        // Release the held transfer even if the caller misses its deadline, so the test can report the failure.
+        let result = received.recv_timeout(Duration::from_secs(23));
+        std::fs::remove_file(t.db.join("hold-fetch-mid")).unwrap();
+        result.expect("Sync now must return while the round's file transfer remains held")
+    });
+    assert!(elapsed >= Duration::from_secs(19), "a completed receipt from the old round returned in {elapsed:?}");
+    assert_eq!(reply["round"]["complete"], false);
+    assert_eq!(reply["round"]["contacts"][peer_id(&t.db)], "pending");
+    wait("the file to finish after the hold is released", 120, || {
+        t.fb.join("video.bin").exists() && call(t.b(), "status", json!({}))["transfer"].is_null()
+    });
+    wait("the queued Sync now to contact its peer", 60, || asked(t.b()) != before);
+    close(t);
+}
+
+#[test]
+fn a_fetch_already_transferring_cannot_leave_metadata_for_a_removed_share() {
+    let (t, _) = held_fetch(&[], &[]);
+    call(t.b(), "share_remove", json!({"id": "fam"}));
+    std::fs::remove_file(t.db.join("hold-fetch-mid")).unwrap();
+    call(t.b(), "test_round", json!({}));
+    assert_eq!(call(t.b(), "test_file_tags", json!({"id": "fam"}))["count"], 0);
+    assert!(!t.db.join("index/fam.json").exists() && !t.db.join("index/fam.seen.json").exists());
+    assert!(!t.db.join("index/fam.writing.json").exists());
+    close(t);
+}
+
+#[test]
 fn the_sender_sees_the_other_device_fetching_through_the_windows_it_serves() {
     // B's summary says nothing of its fetch, so only what A serves can say it.
     let (t, _) = held_fetch(&[], &["no-summary-fetching"]);

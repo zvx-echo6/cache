@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -5,6 +7,7 @@ import 'package:qr_flutter/qr_flutter.dart';
 
 import '../../maps/ui/format.dart';
 import '../../platform.dart' as plat;
+import '../../platform/app_log.dart' show logError;
 import '../../settings/data_kinds.dart';
 import '../../groups/groups_env.dart';
 import '../../groups/groups_pages.dart';
@@ -18,21 +21,28 @@ import 'link_code_page.dart';
 import 'ways_to_connect_page.dart';
 import 'link_scan_screen.dart';
 import 'settings_link_pages.dart';
+import 'storage_page.dart' show openRecentlyDeleted;
 import 'widgets.dart';
 import 'internal_acceptance_page.dart';
-import '../../update/update_ui.dart' show updateCacheSnackAction;
+import '../../update/update_ui.dart' show updateCacheAction, updateCacheSnackAction;
 import '../../platform/device_lock.dart';
 import '../../platform/fresh_auth.dart';
 import '../../platform/owner_check.dart';
 
+/// The longest the page waits for a link to the other device (the engine's own steps add up to about a minute).
+const kSharingPageLinkWait = Duration(seconds: 75);
+
 /// Settings > Sharing and sync: this device's identity, linked devices, what it shares, and transfers.
 class SharingPage extends StatefulWidget {
-  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword});
+  const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword, this.linkTimeout = kSharingPageLinkWait});
 
   /// The owner check before an unlink (see [SharingDevicePage]); null: the groups' own, else the phone's screen lock or, in a browser,
   /// the server's sign-in password. Tests give theirs.
   final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
   final Future<FreshAuthAnswer> Function(String password)? serverPassword;
+
+  /// How long a typed, pasted or scanned code is waited on before the page says the other device did not answer.
+  final Duration linkTimeout;
 
   /// The groups this device is in (the Groups section and their screens); null where the app has none (tests).
   final GroupsEnv? groups;
@@ -110,7 +120,18 @@ class _SharingPageState extends State<SharingPage> {
   SharingState get s => widget.sharing;
   LinkInbox get _inbox => widget.inbox ?? linkInbox;
   bool _busy = false;
+  bool _syncing = false;
   bool _incomingOpen = false;
+
+  /// A code is being linked now (the page shows "Linking…" and Cancel), and why the last link failed (shown until dismissed).
+  bool _linking = false;
+  String? _linkError;
+  bool _linkNewer = false;
+  String? _linkCode;
+  int? _activeLinkAttempt;
+
+  /// Gives each link a unique id; [_activeLinkAttempt] tells whether a newer link is running.
+  int _linkAttempt = 0;
 
   /// The new-device message was on screen: it is told once, so leaving the page marks it shown.
   bool _sawNewDevice = false;
@@ -126,6 +147,7 @@ class _SharingPageState extends State<SharingPage> {
 
   @override
   void dispose() {
+    _linkAttempt++;
     _inbox.pageOpen = false;
     _inbox.take(); // a link still waiting (sharing never started) is dropped, not shown later out of the blue
     _inbox.removeListener(_incomingSoon);
@@ -205,6 +227,19 @@ class _SharingPageState extends State<SharingPage> {
         setState(() => _busy = false);
         _incomingSoon();
       }
+    }
+  }
+
+  Future<void> _syncAll() async {
+    if (_syncing) return;
+    setState(() => _syncing = true);
+    try {
+      final reply = await s.syncNowResult();
+      if (mounted) say(context, s.syncResult(reply: reply, working: 'Sync requested'));
+    } catch (e) {
+      if (mounted) say(context, '$e');
+    } finally {
+      if (mounted) setState(() => _syncing = false);
     }
   }
 
@@ -309,14 +344,185 @@ class _SharingPageState extends State<SharingPage> {
     } on BadLinkCode {
       // said below, with the same messages as before
     }
-    String? linked;
-    await _run(() async {
-      // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
-      final r = await s.link(_checked(linkCodeFrom(code)));
-      if (mounted) say(context, 'Linked with ${r.name}');
-      if (r.peer.isNotEmpty) linked = r.peer;
+    await _link(code);
+  }
+
+  /// Links [code] with a visible wait: "Linking…" and Cancel while it goes, the reason on the page if it fails. The engine's link
+  /// cannot be stopped. A late success is accepted while this page is mounted unless another link attempt is running.
+  Future<void> _link(String code) async {
+    if (_busy) return;
+    final attempt = ++_linkAttempt;
+    final peersBefore = {for (final p in s.peers) if (p['id'] is String) p['id'] as String};
+    _activeLinkAttempt = attempt;
+    setState(() {
+      _busy = true;
+      _linking = true;
+      _linkError = null;
+      _linkNewer = false;
+      _linkCode = code;
     });
-    if (linked != null) await _ask(linked!);
+    var waitExpired = false;
+    var successHandled = false;
+    Future<void> acceptSuccess(({String peer, String name}) result) async {
+      if (successHandled || !mounted || (_activeLinkAttempt != null && _activeLinkAttempt != attempt)) return;
+      successHandled = true;
+      final ownsBusy = _activeLinkAttempt == attempt;
+      setState(() {
+        if (ownsBusy) {
+          _activeLinkAttempt = null;
+          _busy = false;
+          _linking = false;
+        }
+        _linkError = null;
+        _linkNewer = false;
+      });
+      say(context, 'Linked with ${result.name}');
+      _incomingSoon();
+      if (result.peer.isNotEmpty) await _ask(result.peer);
+    }
+    Map<String, dynamic>? appearedPeer() {
+      final appeared = s.peers.where((p) => p['id'] is String && !peersBefore.contains(p['id'])).toList();
+      if (appeared.isEmpty) return null;
+      final String body;
+      try {
+        body = linkCodeFrom(code);
+      } on BadLinkCode {
+        return null;
+      }
+      try {
+        final id = decodeLinkCode(body).id;
+        if (id.isNotEmpty) return appeared.where((p) => (p['id'] as String).toLowerCase() == id.toLowerCase()).firstOrNull;
+      } on BadLinkCode {
+        return null;
+      }
+      final destination = shortLinkDestination(body);
+      if (destination == null) return null;
+      final withDestination = appeared.where((p) => p['rns_dest'] is String).toList();
+      if (withDestination.isNotEmpty) {
+        return withDestination.where((p) => (p['rns_dest'] as String).toLowerCase() == destination).firstOrNull;
+      }
+      return appeared.length == 1 ? appeared.single : null;
+    }
+    Future<void> acceptAppearedPeer() async {
+      final peer = appearedPeer();
+      final id = peer?['id'];
+      if (peer == null || id is! String) return;
+      await acceptSuccess((peer: id, name: peer['name'] as String? ?? 'the other device'));
+    }
+    void showFailure(String message, {bool newer = false}) {
+      if (!mounted || _activeLinkAttempt != attempt) return;
+      setState(() {
+        _activeLinkAttempt = null;
+        _busy = false;
+        _linking = false;
+        _linkError = message;
+        _linkNewer = newer;
+      });
+      _incomingSoon();
+    }
+    try {
+      // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
+      final linkFuture = s.link(_checked(linkCodeFrom(code)));
+      // Observe the source future too: Future.timeout stops waiting but cannot cancel the engine's link.
+      linkFuture.then<void>(
+        (result) {
+          if (waitExpired) unawaited(acceptSuccess(result));
+        },
+        onError: (Object error, StackTrace stack) {
+          if (waitExpired) logError('Sharing: device link failed after the page stopped waiting', error: error, stack: stack);
+        },
+      );
+      await acceptSuccess(await linkFuture.timeout(widget.linkTimeout));
+    } on TimeoutException {
+      waitExpired = true;
+      await acceptAppearedPeer();
+      if (_activeLinkAttempt == attempt) {
+        showFailure("The other device didn't answer. Check that it's on and connected, then try again.");
+      }
+    } catch (error, stack) {
+      logError('Sharing: device link failed', error: error, stack: stack);
+      await acceptAppearedPeer();
+      if (_activeLinkAttempt == attempt) {
+        final newer = error is CacheSearchException && error.code == kNewerCodeKind || error is BadLinkCode && error.newer;
+        showFailure(_linkFailureMessage(error), newer: newer);
+      }
+    }
+  }
+
+  String _linkFailureMessage(Object error) {
+    if (error is BadLinkCode) {
+      final message = error.message.trim();
+      return message.isEmpty ? "Couldn't link. Check the code on the other device and try again." : '${message[0].toUpperCase()}${message.substring(1)}';
+    }
+    if (error is CacheSearchException) {
+      switch (error.code) {
+        case 'link_no_reach':
+          return "Couldn't reach the other device. Check both are on and on the same network, then try again.";
+        case 'link_no_reticulum':
+          return 'Linking needs Reticulum running on both devices. Turn on a Reticulum entry point under Settings → Sharing and sync → Ways to connect on both devices, then try again.';
+        case 'link_code_used':
+          return "That link code isn't valid any more. Ask for a new one.";
+        case 'link_code_wrong':
+          return "That link code isn't right. Check it and try again.";
+        case 'link_code_not_a_code':
+          return "That isn't a Cache link code; check the code and try again.";
+        case 'link_code_older':
+          return 'This link code is from an older Cache; ask for a new one.';
+        case kNewerCodeKind:
+          return kNewerCode;
+      }
+    }
+    return "Couldn't link. Check the code on the other device and try again.";
+  }
+
+  /// Cancel while linking: stops waiting and puts the page back to normal.
+  void _cancelLink() {
+    _activeLinkAttempt = null;
+    setState(() {
+      _busy = false;
+      _linking = false;
+      _linkError = null;
+      _linkNewer = false;
+    });
+    _incomingSoon();
+  }
+
+  Widget _linkStatus() {
+    if (_linking) {
+      return Row(
+        key: const ValueKey('linking'),
+        children: [
+          const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+          const SizedBox(width: 12),
+          const Expanded(child: Text('Linking…')),
+          TextButton(key: const ValueKey('link-cancel'), onPressed: _cancelLink, child: const Text('Cancel')),
+        ],
+      );
+    }
+    final code = _linkCode;
+    final update = _linkNewer ? updateCacheAction(context) : null;
+    return Column(
+      key: const ValueKey('link-error'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(_linkError ?? ''),
+        Wrap(
+          children: [
+            if (update != null) TextButton(key: const ValueKey('link-update'), onPressed: update, child: const Text('Update Cache')),
+            if (code != null && !_linkNewer)
+              TextButton(key: const ValueKey('link-retry'), onPressed: _busy ? null : () => _enterCode(initial: code), child: const Text('Try again')),
+            TextButton(
+              key: const ValueKey('link-dismiss'),
+              onPressed: () => setState(() {
+                _linkError = null;
+                _linkNewer = false;
+              }),
+              child: const Text('Dismiss'),
+            ),
+          ],
+        ),
+      ],
+    );
   }
 
   Future<void> _rename() async {
@@ -409,6 +615,7 @@ class _SharingPageState extends State<SharingPage> {
         return SettingsPage(
           title: 'Sharing and sync',
           children: [
+            if (_linking || _linkError != null) _linkStatus(),
             if (s.newDevice) const NoteText('This is a new device: link it to your other devices again'),
             SettingsGroup(
               label: 'This device',
@@ -482,12 +689,7 @@ class _SharingPageState extends State<SharingPage> {
                   key: const ValueKey('sync-all'),
                   icon: const Icon(Icons.sync),
                   label: const Text('Sync all now'),
-                  onPressed: _busy
-                      ? null
-                      : () => _run(() async {
-                          await s.syncNow();
-                          if (context.mounted) say(context, s.syncResult(working: 'Sync requested'));
-                        }),
+                  onPressed: _busy || _syncing ? null : _syncAll,
                 ),
               ],
             ),
@@ -719,9 +921,9 @@ class _SharingKindPageState extends State<SharingKindPage> {
     }
   }
 
-  Future<void> _sync(Future<void> Function() f, String Function() done) => _run(() async {
-    await f();
-    if (mounted) say(context, done());
+  Future<void> _sync(Future<Map<String, dynamic>> Function() f, Iterable<String> shares) => _run(() async {
+    final reply = await f();
+    if (mounted) say(context, s.syncResult(reply: reply, shareIds: shares, working: 'Sync requested'));
   });
 
   @override
@@ -755,7 +957,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                       key: const ValueKey('kind-sync'),
                       icon: const Icon(Icons.sync, size: 20),
                       label: const Text('Sync all'),
-                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), () => s.syncResult(shareIds: k.shared().keys, working: 'Sync requested')),
+                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), k.shared().keys),
                     ),
                   ],
                 ),
@@ -771,7 +973,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                           on: s.itemOn(k, i.item),
                           busy: _busy,
                           onChanged: (v) => _run(() => s.setItem(k, i.item, v)),
-                          onSync: () => _sync(() => s.syncItem(i.item), () => s.syncResult(shareIds: [i.item.share], working: 'Sync requested')),
+                          onSync: () => _sync(() => s.syncItem(i.item), [i.item.share]),
                           onOpen: widget.onOpenItem?.call(context, k, i.item),
                         ),
                     ],
@@ -983,8 +1185,8 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
               onPressed: _busy
                   ? null
                   : () => _run(() async {
-                      await s.syncPeer(widget.peer);
-                      if (context.mounted) say(context, s.syncResult(peer: widget.peer, working: 'Sync requested'));
+                      final reply = await s.syncPeer(widget.peer);
+                      if (context.mounted) say(context, s.syncResult(reply: reply, peer: widget.peer, working: 'Sync requested'));
                     }),
               child: const Text('Sync now', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             ),
@@ -1021,12 +1223,7 @@ class _ActivityPage extends StatelessWidget {
         children: [
           if (entries.isEmpty) const NoteText('Nothing yet.'),
           for (final e in entries.take(30))
-            ListTile(
-              dense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-              title: Text(e['text'] as String? ?? ''),
-              trailing: Text(_ago(e['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
-            ),
+            _ActivityRow(entry: e, padding: const EdgeInsets.symmetric(horizontal: 6)),
         ],
       );
     },
@@ -1114,12 +1311,28 @@ class _Log extends StatelessWidget {
       tilePadding: const EdgeInsets.symmetric(horizontal: 6),
       children: [
         for (final e in entries.take(30))
-          ListTile(
-            dense: true,
-            title: Text(e['text'] as String? ?? ''),
-            trailing: Text(_ago(e['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
-          ),
+          _ActivityRow(entry: e),
       ],
+    );
+  }
+}
+
+class _ActivityRow extends StatelessWidget {
+  const _ActivityRow({required this.entry, this.padding});
+
+  final Map<String, dynamic> entry;
+  final EdgeInsets? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final key = entry['recently_deleted_key'] as String?;
+    final open = openRecentlyDeleted;
+    return ListTile(
+      dense: true,
+      contentPadding: padding,
+      title: Text(entry['text'] as String? ?? ''),
+      trailing: Text(_ago(entry['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
+      onTap: key == null || open == null ? null : () => open(context, key),
     );
   }
 }

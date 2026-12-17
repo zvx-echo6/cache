@@ -109,6 +109,8 @@ segment = { git = "https://github.com/qdrant/qdrant", rev = "0f8c4d791a37a494634
 uuid = "1"
 # Test-only: unpacks the published places tiles in the ignored Utah test (the same flate2 cache_regions uses).
 flate2 = "1"
+# Test-only: interrupts one side of a saved-place deletion and inspects the durable intent.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 # Test-only: the library index test's two sync engines meet through a Prns transport node standing in for rnsd; same pin and
 # features as cache_sync.

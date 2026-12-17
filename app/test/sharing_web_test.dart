@@ -311,14 +311,14 @@ void main() {
     expect(got, (peer: 'peer1', name: 'Desk'));
     expect(s.peerOf('peer1')?['name'], 'Desk');
 
-    host.sync.linkError = const CacheSearchException('sync', 'that code has run out');
+    host.sync.linkError = const CacheSearchException('link_code_used', 'that code has run out');
     Object? err;
     final g = s.link('CACHE1-OTHER').then<void>((_) {}, onError: (Object e) => err = e);
     for (var i = 0; i < 8 && err == null; i++) {
       await tester.pump(const Duration(milliseconds: 500));
     }
     await g;
-    expect(err, isA<CacheSearchException>().having((e) => e.message, 'message', contains('that code has run out')));
+    expect(err, isA<CacheSearchException>().having((e) => e.code, 'code', 'link_code_used').having((e) => e.message, 'message', contains('that code has run out')));
     s.dispose();
   });
 

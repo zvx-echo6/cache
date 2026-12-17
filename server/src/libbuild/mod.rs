@@ -528,8 +528,9 @@ pub struct BuildService {
     work_repair: Mutex<BTreeSet<String>>,
     #[cfg(test)]
     publish_available: Mutex<Option<u64>>,
+    /// Lets a small, valid pack exercise the large-library publication schedule in tests.
     #[cfg(test)]
-    publish_test_threshold: Mutex<Option<(String, u64)>>,
+    large_library_passages: Mutex<u64>,
     #[cfg(test)]
     queue_sync_fails: AtomicBool,
     #[cfg(test)]
@@ -777,7 +778,7 @@ impl BuildService {
             #[cfg(test)]
             publish_available: Mutex::new(None),
             #[cfg(test)]
-            publish_test_threshold: Mutex::new(None),
+            large_library_passages: Mutex::new(LARGE_LIBRARY_PASSAGES),
             #[cfg(test)]
             queue_sync_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -1843,10 +1844,10 @@ impl BuildService {
         }
         if st.blocked.is_none() && l.pending_deletes.is_empty() {
             if let Some(age) = l.first_unpublished_addition.and_then(|first| wall.checked_sub(first)) {
+                #[cfg(not(test))]
                 let threshold = LARGE_LIBRARY_PASSAGES;
                 #[cfg(test)]
-                let threshold = lock(&self.publish_test_threshold).as_ref()
-                    .filter(|(id, _)| id == &l.id).map_or(threshold, |(_, passages)| *passages);
+                let threshold = *lock(&self.large_library_passages);
                 if l.books.iter().map(|b| u64::from(b.pieces)).sum::<u64>() >= threshold {
                     return (age >= ADDITION_CHECKPOINT.as_secs()).then_some("checkpoint");
                 }

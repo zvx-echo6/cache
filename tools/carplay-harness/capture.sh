@@ -925,7 +925,9 @@ guide_pictures() {  # guide_pictures <label>: turn by turn after Start, along th
   ROWS_TEXT="the next turn and the one after it, and the lanes in the panel's second place near the turn"
   [ "$rows" = 1 ] && ROWS_TEXT="the next turn alone (the app leaves the panel's second row out on this screen: $(grep "car guidance: the panel's second row" "$STREAM" | tail -n 1 | sed 's/.*left out: //'))"
   wait_log "car guidance: turn shown, $rows maneuvers" 12 || GUIDE_MISSING=" [the app did not say the turn is shown with $rows maneuver(s)]"
+  wait_log 'harness steps: route choice visible: true' 8 || GUIDE_MISSING="$GUIDE_MISSING [the map never reported route choice visibility to Dart]"
   sleep 3
+  grep 'harness steps: route choice visible:' "$STREAM" | tail -n 1 | grep -q 'visible: true' || GUIDE_MISSING="$GUIDE_MISSING [route choices are hidden on the guidance map]"
   shot_ext "$label-guide"
   # How a spoken prompt may be given. The stand-in Dart side asks as the phone's voice does before each prompt: first with
   # the car side told to answer as iOS does during a call (a short prompt: the tone) and while Siri listens (none), then
@@ -1156,8 +1158,11 @@ guide_pictures() {  # guide_pictures <label>: turn by turn after Start, along th
   guide_step drive 'car guidance: arrived' "$label-guide-arrived"
   # End route, the bar's text button beside the voice switch.
   before=$(log_count 'car link: trip browsing')
+  local hidden
+  hidden=$(log_count 'harness steps: route choice visible: false')
   if at=$(tap_until 'car guidance: End route pressed' 2 $((CAR_W - 85 * CAR_S)) "$bar" $((CAR_W - 105 * CAR_S)) "$bar" $((CAR_W - 68 * CAR_S)) "$bar" $((CAR_W - 125 * CAR_S)) "$bar" $((CAR_W - 145 * CAR_S)) "$bar"); then
     wait_more 'car link: trip browsing' "$before" 8 || GUIDE_MISSING="$GUIDE_MISSING [the phone was not asked to end its guidance]"
+    wait_more 'harness steps: route choice visible: false' "$hidden" 8 || GUIDE_MISSING="$GUIDE_MISSING [the map stayed visible to route choices after End]"
     sleep 3
     shot_ext "$label-guide-ended"
     GUIDE="$GUIDE; End route (tap at pixel $at) ended it on the car and on the phone"

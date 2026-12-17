@@ -36,6 +36,7 @@ class FakeCore implements SyncCoreLike {
   String? bluetoothOpenError;
   bool bluetoothReadyOnStart = false;
   Completer<void>? bluetoothStatusGate;
+  Map<String, dynamic> syncReply = const {'ok': true};
 
   /// `groups` rows: {group, location: {state, precision}}.
   List<Map<String, dynamic>> groupRows = [];
@@ -49,6 +50,8 @@ class FakeCore implements SyncCoreLike {
     calls.add((method, args));
     if (failures.containsKey(method)) throw failures[method]!;
     switch (method) {
+      case 'sync_now':
+        return syncReply;
       case 'status':
         return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})], 'offers': <Object>[]};
       case 'share_add':
@@ -161,6 +164,26 @@ void main() {
     opened.add(c);
     return c;
   }
+
+  test('Sync now forwards its round receipt while the host status refresh is waiting', () async {
+    final h = host(poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    core.syncReply = {
+      'ok': true,
+      'round': {'complete': false, 'contacts': {'peer-1': 'failed'}, 'pending_shares': <String>[]},
+    };
+    final refresh = Completer<void>();
+    final reads = core.names('bluetooth_status').length;
+    core.bluetoothStatusGate = refresh;
+    try {
+      expect(await h.call('sync_now', {}).timeout(const Duration(seconds: 2)), core.syncReply);
+      await until(() => core.names('bluetooth_status').length > reads);
+      expect(refresh.isCompleted, isFalse);
+    } finally {
+      refresh.complete();
+    }
+  });
 
   test('Linux Bluetooth is one persisted host choice and cached status for all tabs', () async {
     final h = host(opener: bluez, poll: const Duration(hours: 1));
@@ -1065,10 +1088,10 @@ void main() {
     // and a refused link says why
     c
       ..linkGate = null
-      ..linkError = const CacheSearchException('sync', 'the other device did not answer');
+      ..linkError = const CacheSearchException('link_no_reach', 'the other device did not answer');
     await h.invoke('sharing.link_start', {'code': 'CACHE1-yyy'});
     await until(() => (h.snapshot()['link'] as Map)['state'] == 'failed');
-    expect(h.snapshot()['link'], {'state': 'failed', 'error': 'the other device did not answer'});
+    expect(h.snapshot()['link'], {'state': 'failed', 'error': 'the other device did not answer', 'kind': 'link_no_reach'});
   });
 
   test('a share that settles with other contents is reported once nothing is pending', () async {

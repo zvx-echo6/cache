@@ -136,13 +136,14 @@ fn linked_windows_use_the_stored_offer_snapshot_and_live_link_modes() {
     let root = tmp.path().join("files");
     std::fs::create_dir(&root).unwrap();
     engine.call("share_add", &json!({"id":"files", "path":root})).unwrap();
+    let share = inner.saved.lock().unwrap().shares[0].clone();
     let peer = SecretKey::generate().public().to_string();
     add_peer(inner, &peer, "Peer", false);
     let entry = file(b"linked bytes");
     let hash = &entry.hash;
     let mut idx = Index::default();
     idx.files.insert("dir/a.txt".into(), entry.clone());
-    inner.store_index("files", &idx, &Seen::default()).unwrap();
+    inner.store_index(&share, &idx, &Seen::default()).unwrap();
 
     let index = inner.index_path("files");
     let hidden = index.with_extension("hidden");
@@ -166,7 +167,7 @@ fn linked_windows_use_the_stored_offer_snapshot_and_live_link_modes() {
     assert_eq!(inner.blob_access(&peer, hash, Speed::Medium), Access::Offered);
 
     idx.files.get_mut("dir/a.txt").unwrap().deleted = true;
-    inner.store_index("files", &idx, &Seen::default()).unwrap();
+    inner.store_index(&share, &idx, &Seen::default()).unwrap();
     assert_eq!(inner.blob_access(&peer, hash, Speed::Medium), Access::Missing);
     drop(round);
     engine.close();
@@ -181,16 +182,17 @@ fn a_delete_waiting_to_be_refetched_rebuilds_a_linked_mirror_without_naming_the_
     let root = tmp.path().join("files");
     std::fs::create_dir(&root).unwrap();
     engine.call("share_add", &json!({"id":"files", "path":root})).unwrap();
+    let share = inner.saved.lock().unwrap().shares[0].clone();
     let path = "waiting-delete.txt";
     let mut idx = Index::default();
     idx.files.insert(path.into(), file(b"an offered row"));
     inner.refetch.lock().unwrap().insert("files".into(), vec![path.into()]);
-    inner.store_index("files", &idx, &Seen::default()).unwrap();
+    inner.store_index(&share, &idx, &Seen::default()).unwrap();
     let (prior, fp) = inner.offered_with("files");
     assert!(prior.files.contains_key(path), "the older peer's mirror has a live row");
 
     idx.files.get_mut(path).unwrap().deleted = true;
-    inner.store_index("files", &idx, &Seen::default()).unwrap();
+    inner.store_index(&share, &idx, &Seen::default()).unwrap();
     let (fresh, new_fp) = inner.offered_with("files");
     assert_eq!(fp, new_fp);
     assert_eq!(prior.epoch, fresh.epoch);

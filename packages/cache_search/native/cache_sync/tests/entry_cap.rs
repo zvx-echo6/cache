@@ -234,7 +234,8 @@ fn a_waiting_file_goes_by_itself_once_the_cap_is_raised() {
         std::thread::sleep(Duration::from_millis(500));
     }
     assert!(read(&t.fb.join("big.bin")).unwrap() == read(&t.fa.join("big.bin")).unwrap(), "byte for byte");
-    assert!(waiting(&t.b).is_empty(), "{:?}", waiting(&t.b));
+    // The file is visible before the fetch finishes publishing its index and clears its waiting status.
+    wait("the completed fetch to leave the waiting list", 10, || waiting(&t.b).is_empty());
     t.a.close();
     t.b.close();
 }

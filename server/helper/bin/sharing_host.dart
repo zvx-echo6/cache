@@ -641,6 +641,15 @@ class SharingHost {
   List<Map<String, dynamic>> get shares => [for (final p in (status['shares'] as List? ?? const [])) (p as Map).cast<String, dynamic>()];
   Map<String, dynamic>? shareOf(String id) => shares.where((s) => s['id'] == id).firstOrNull;
 
+  final _notebookActivity = <Map<String, dynamic>>[];
+
+  void addNotebookActivity(String text, String itemKey) {
+    _notebookActivity.insert(0, {
+      'text': text, 'at': DateTime.now().millisecondsSinceEpoch, 'recently_deleted_key': itemKey,
+    });
+    if (_notebookActivity.length > 100) _notebookActivity.removeLast();
+  }
+
   /// What the browser reads (`sharing.state`): the cached engine status, never a fresh engine call.
   ///
   /// `{enabled, running, starting, error, name, status, entries, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
@@ -654,7 +663,11 @@ class SharingHost {
         'starting': _starting,
         'error': error,
         'name': (status['name'] as String?) ?? deviceName,
-        'status': status,
+        'status': {
+          ...status,
+          if (_notebookActivity.isNotEmpty)
+            'log': [...(status['log'] as List? ?? const []), ..._notebookActivity],
+        },
         'entries': [for (final entry in _entries) {...entry}],
         'entries_error': _entriesError,
         'bluetooth_wanted': _bluetoothWanted,
@@ -882,7 +895,7 @@ class SharingHost {
   Map<String, dynamic> _link = {'state': 'idle'};
 
   /// Links with the device that showed [code] without waiting for it: returns at once, and the snapshot's `link` goes
-  /// `{state: "linking"}`, then `{state: "done", peer, name}` or `{state: "failed", error}` (until the next `link_start`).
+  /// `{state: "linking"}`, then `{state: "done", peer, name}` or `{state: "failed", error, kind?}` (until the next `link_start`).
   Future<Map<String, dynamic>> linkStart(String code) async {
     _needCore();
     if (_link['state'] == 'linking') throw const CacheSearchException('busy', 'Already linking with a device');
@@ -892,7 +905,11 @@ class SharingHost {
         final r = await _core!.call('link', {'code': code});
         _link = {'state': 'done', 'peer': r['peer'] as String? ?? '', 'name': r['name'] as String? ?? 'the other device'};
       } catch (e) {
-        _link = {'state': 'failed', 'error': e is CacheSearchException ? e.message : '$e'};
+        _link = {
+          'state': 'failed',
+          'error': e is CacheSearchException ? e.message : '$e',
+          if (e is CacheSearchException && e.code != 'sync') 'kind': e.code,
+        };
       }
       await _refresh();
     }());
@@ -908,7 +925,13 @@ class SharingHost {
   Future<Map<String, dynamic>> _engine(String method, [Map<String, Object?> args = const {}]) async {
     _needCore();
     final r = await _core!.call(method, args);
-    await _refresh();
+    if (method == 'sync_now' && r['round'] is Map) {
+      // The contact receipt is ready. Refresh the status cache without extending the bounded sync request
+      // with another series of native calls while the server is waiting for this response.
+      unawaited(_tick());
+    } else {
+      await _refresh();
+    }
     return r;
   }
 

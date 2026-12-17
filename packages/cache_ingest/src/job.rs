@@ -20,7 +20,7 @@ use crate::params::Params;
 use cache_chunk::text::join_lines;
 use cache_pack::build_types::BuildOptions;
 use cache_pack::pack::{pack_bytes, pack_file_name, OcrInfo, Tool};
-use cache_pack::pagewriter::{finish_pack, prepare_pack, BlockKind, PageBlock, PageIn, PagesSource, Prepared, TextSource};
+use cache_pack::pagewriter::{finish_pack, prepare_pack, BlockKind, PageBlock, PageIn, PagesSource, Prepared, TextSource, PACK_CHUNKER_VERSION};
 use cache_pack::points::{payload_of, point_uuid};
 use cache_shelves::library::PackFacts;
 use serde_json::{json, Value};
@@ -280,7 +280,11 @@ impl Job {
         if resumed {
             let s = state.unwrap_or(Value::Null);
             job.created_at = s["created_at"].as_str().unwrap_or("").to_string();
-            job.dims = s["dims"].as_u64().unwrap_or(0) as usize;
+            // Extracted pages and OCR can be reused when the chunker changes. The vectors
+            // are positional and must be regenerated for the new pieces.
+            if s["chunker"] == json!(PACK_CHUNKER_VERSION) {
+                job.dims = s["dims"].as_u64().unwrap_or(0) as usize;
+            }
             job.load()?;
         } else {
             // a checkpoint of another file (or none): start clean
@@ -296,7 +300,7 @@ impl Job {
 
     fn save_state(&self) -> Result<()> {
         let v = json!({"v": 2, "copy": self.copy, "size": self.size, "page_count": self.page_count, "created_at": self.created_at, "dims": self.dims,
-            "embedder": self.env.embedder.identity(), "ocr_host": self.p.opts.ocr_host});
+            "embedder": self.env.embedder.identity(), "ocr_host": self.p.opts.ocr_host, "chunker": PACK_CHUNKER_VERSION});
         write_atomic(&self.dir().join(STATE_FILE), v.to_string().as_bytes())
     }
 
@@ -356,7 +360,11 @@ impl Job {
                 f.set_len((whole * each) as u64).map_err(|e| io("truncating the vectors", e))?;
             }
         } else {
-            let _ = std::fs::remove_file(self.dir().join(VECTORS_FILE));
+            match std::fs::remove_file(self.dir().join(VECTORS_FILE)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io("discarding the old vectors", e)),
+            }
         }
         // the images of the pages still waiting
         for i in 0..self.pages.len() {

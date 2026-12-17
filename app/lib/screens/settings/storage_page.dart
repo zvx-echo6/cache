@@ -1,7 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import '../../platform/app_recording_base.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../../browse/web/device_api.dart' show DeviceException;
 import '../../desktop/desktop.dart';
 import '../../desktop/fact_table.dart';
 import '../../linux_ui.dart';
@@ -9,6 +13,8 @@ import '../../platform/app_log.dart';
 import '../../platform/app_log_io.dart' show appLogSize, shareAppLog;
 import '../../settings/app_settings.dart';
 import '../../settings/data_kinds.dart';
+import '../../settings/recently_deleted.dart';
+import '../../settings/retention.dart';
 import '../../settings/storage_usage.dart';
 import '../../theme.dart';
 import '../../platform/server_log.dart';
@@ -17,12 +23,16 @@ import '../../video/format.dart';
 import 'deps.dart';
 import 'widgets.dart';
 
+/// Opens the existing Storage page at a held item, from anywhere Sharing is shown.
+void Function(BuildContext context, String itemKey)? openRecentlyDeleted;
+
 /// Settings > Storage: what Cache uses and what is free, Clean up, the mobile-data switch for big downloads, the space always kept
 /// for the phone (information, not a setting), and one row per kind that opens a list to remove items from.
 class StoragePage extends StatefulWidget {
-  const StoragePage({super.key, required this.deps});
+  const StoragePage({super.key, required this.deps, this.itemKey});
 
   final SettingsDeps deps;
+  final String? itemKey;
 
   @override
   State<StoragePage> createState() => _StoragePageState();
@@ -31,12 +41,74 @@ class StoragePage extends StatefulWidget {
 class _StoragePageState extends State<StoragePage> {
   SettingsDeps get d => widget.deps;
   StorageUsage get u => d.hub.storage;
+  RecentlyDeleted? get _deleted => u.recentlyDeleted;
   bool _cleaning = false;
+  bool _freeing = false;
+  bool _savingRetention = false;
+  final _restoring = <String>{};
+  final _restoreErrors = <String, String>{};
+  final _failedItems = <String, RecentlyDeletedItem>{};
+  RecentlyDeletedItem? _restoredWithLaterEdit;
+  final _recoveryHeading = GlobalKey();
+  final _focusRow = GlobalKey();
+  bool _focusLoaded = false;
+  bool _focusScheduled = false;
+  bool _focusMissing = false;
+  String? _highlightedItem;
+  Timer? _highlightTimer;
 
   @override
   void initState() {
     super.initState();
     u.measure();
+    final deleted = _deleted;
+    if (deleted?.hosted == true) {
+      unawaited(d.hub.settings.reload().catchError((Object error) {
+        logError('Storage retention could not be refreshed', error: error);
+      }));
+      deleted!.resume();
+    }
+    if (widget.itemKey != null) {
+      unawaited(_loadFocus(deleted));
+    } else if (deleted?.hosted != true) {
+      deleted?.refresh();
+    }
+  }
+
+  Future<void> _loadFocus(RecentlyDeleted? deleted) async {
+    await deleted?.refresh();
+    if (mounted) setState(() => _focusLoaded = true);
+  }
+
+  void _focusRecovery(RecentlyDeleted? deleted) {
+    final key = widget.itemKey;
+    if (key == null || !_focusLoaded || _focusScheduled || deleted?.unavailable == true) return;
+    _focusScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final row = deleted != null && deleted.items.any((item) => item.key == key && item.expiresAt.isAfter(deleted.now()))
+          ? _focusRow.currentContext : null;
+      final target = row ?? _recoveryHeading.currentContext;
+      setState(() {
+        _focusMissing = row == null;
+        _highlightedItem = row == null ? null : key;
+      });
+      if (target != null) {
+        unawaited(Scrollable.ensureVisible(target, alignment: 0.18, duration: const Duration(milliseconds: 300), curve: Curves.easeOut));
+      }
+      if (row != null) {
+        _highlightTimer = Timer(const Duration(seconds: 3), () {
+          if (mounted) setState(() => _highlightedItem = null);
+        });
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _highlightTimer?.cancel();
+    if (_deleted?.hosted == true) _deleted?.pause();
+    super.dispose();
   }
 
   /// A list was opened to delete from: measure again when it closes.
@@ -51,10 +123,192 @@ class _StoragePageState extends State<StoragePage> {
       return;
     }
     setState(() => _cleaning = true);
-    final freed = await u.cleanUp();
-    if (!mounted) return;
-    setState(() => _cleaning = false);
-    say(context, freed > 0 ? 'Freed ${formatBytes(freed)}' : 'Nothing to clean up');
+    try {
+      final freed = await u.cleanUp();
+      if (!mounted) return;
+      final result = freed > 0 ? 'Freed ${formatBytes(freed)}' : 'Clean up finished';
+      say(context, u.cleanupRecoveryWarning
+          ? '$result\nSome recently deleted items could not be removed. Clean up will retry.'
+          : result);
+    } catch (error) {
+      if (mounted) {
+        say(context, error is DeviceException && error.status == 409
+            ? 'Wait for the downloads to finish, then clean up.'
+            : 'Clean up could not finish. Try again.');
+      }
+    } finally {
+      if (mounted) setState(() => _cleaning = false);
+    }
+  }
+
+  Future<void> _retention(DeletedItemRetention value) async {
+    setState(() => _savingRetention = true);
+    try {
+      await d.hub.settings.setDeletedItemRetention(value);
+    } catch (_) {
+      if (mounted) say(context, 'Could not save the retention setting.');
+    } finally {
+      if (mounted) setState(() => _savingRetention = false);
+    }
+  }
+
+  Future<void> _restore(RecentlyDeletedItem item) async {
+    setState(() {
+      _restoring.add(item.key);
+      _restoreErrors.remove(item.key);
+      _failedItems.remove(item.key);
+      _restoredWithLaterEdit = null;
+    });
+    try {
+      final laterEdit = await _deleted!.restore(item);
+      if (!mounted) return;
+      if (laterEdit) {
+        setState(() => _restoredWithLaterEdit = item);
+      }
+      unawaited(u.measure());
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _failedItems[item.key] = item;
+        _restoreErrors[item.key] = switch (e) {
+          CacheSearchException(code: 'conflict') =>
+            'A conflict prevented this item from being restored. Rename it, then restore again.',
+          CacheSearchException(code: 'expired' || 'not_found') when !item.expiresAt.isAfter(_deleted!.now()) =>
+            'That item is no longer in Recently deleted.',
+          CacheSearchException(:final message) => message,
+          _ => 'Could not restore this item. Try again.',
+        };
+      });
+    } finally {
+      if (mounted) setState(() => _restoring.remove(item.key));
+    }
+  }
+
+  Future<void> _freeSpace() async {
+    setState(() => _freeing = true);
+    try {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Free the space now?'),
+          content: const Text('This permanently deletes all recently deleted items. You will no longer be able to restore them.'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Free the space now')),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+      try {
+        await _deleted!.purge(expired: false);
+        if (mounted) setState(_failedItems.clear);
+        if (mounted && _deleted!.items.isNotEmpty) say(context, 'Some items could not be removed. Try again.');
+      } finally {
+        await u.measure();
+      }
+    } catch (_) {
+      if (mounted) say(context, 'Some items could not be removed. Try again.');
+    } finally {
+      if (mounted) setState(() => _freeing = false);
+    }
+  }
+
+  String _timeLeft(RecentlyDeletedItem item, DateTime now) {
+    final time = item.expiresAt.difference(now);
+    if (time <= Duration.zero) return 'Expired';
+    if (time.inDays >= 1) return '${time.inDays} ${time.inDays == 1 ? 'day' : 'days'} left';
+    if (time.inHours >= 1) return '${time.inHours} ${time.inHours == 1 ? 'hour' : 'hours'} left';
+    if (time.inMinutes >= 1) return '${time.inMinutes} min left';
+    return 'Less than a minute left';
+  }
+
+  String _displayTitle(RecentlyDeletedItem item) => item.title.trim().isEmpty
+      ? 'Untitled ${item.kind.toLowerCase()}'
+      : String.fromCharCodes(item.title.runes.take(100));
+
+  Widget _recoverySection(RecentlyDeleted? deleted, AppSettings settings, bool desktop) {
+    final heldItems = deleted?.items ?? const <RecentlyDeletedItem>[];
+    final now = deleted?.now() ?? DateTime.now();
+    final items = [
+      for (final item in {..._failedItems, for (final item in heldItems) item.key: item}.values)
+        if (item.key != widget.itemKey || item.expiresAt.isAfter(now)) item,
+      ?_restoredWithLaterEdit,
+    ]
+      ..sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
+    _focusRecovery(deleted);
+    final held = deleted?.heldBytes ?? 0;
+    final next = heldItems.where((item) => item.expiresAt.isAfter(now)).fold<RecentlyDeletedItem?>(null, (earliest, item) =>
+        earliest == null || item.expiresAt.isBefore(earliest.expiresAt) ? item : earliest);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        GroupLabel('Recently deleted', key: _recoveryHeading),
+        if (_focusMissing) Semantics(liveRegion: true, child: const NoteText('That item is no longer in Recently deleted.')),
+        Wrap(
+          spacing: 12, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text('${formatBytes(held)} of used space held',
+              semanticsLabel: 'About ${formatBytes(held)} held, included in space used by Cache'),
+            RowButton(label: 'Free the space now', onPressed:
+                heldItems.isEmpty || _freeing || _restoring.isNotEmpty || _cleaning ? null : _freeSpace),
+          ],
+        ),
+        if (next != null) NoteText('Next expiry · ${_timeLeft(next, now)}'),
+        const SizedBox(height: 8),
+        const Text('Keep deleted items for'),
+        SegmentedButton<DeletedItemRetention>(
+          showSelectedIcon: false,
+          segments: [
+            for (final value in DeletedItemRetention.values) ButtonSegment(value: value, label: Text('${value.days} days')),
+          ],
+          selected: {settings.deletedItemRetention},
+          onSelectionChanged: _savingRetention ? null : (selection) => _retention(selection.single),
+        ),
+        const NoteText('Applies to items deleted from now on.'),
+        if (deleted?.unavailable == true) const NoteText('Could not read recently deleted items.'),
+        if (items.isEmpty && deleted?.unavailable != true)
+          NoteText(deleted != null && !deleted.loaded ? 'Loading recently deleted items…' : 'Nothing recently deleted.'),
+        if (items.isNotEmpty)
+          SettingsGroup(rows: [
+            for (final item in items)
+              if (item.key == _restoredWithLaterEdit?.key)
+                Semantics(liveRegion: true, child: const NoteText(
+                  'Restored with the later edit from another device. The earlier version was kept as a copy.',
+                ))
+              else
+                KeyedSubtree(
+                  key: item.key == widget.itemKey ? _focusRow : null,
+                  child: SettingsRow(
+                    key: ValueKey(item.key),
+                    compact: desktop,
+                    selected: item.key == _highlightedItem,
+                    icon: switch (item.kind) {
+                      'Notebook' => Icons.book_outlined,
+                      'Saved place' => Icons.place_outlined,
+                      'Chat' => Icons.chat_bubble_outline,
+                      _ => Icons.description_outlined,
+                    },
+                    title: _displayTitle(item),
+                    statusLines: null,
+                    status: [
+                      Part([
+                        item.kind,
+                        ?item.parent,
+                        if (item.entryCount case final count?) '$count ${count == 1 ? 'entry' : 'entries'}',
+                        _timeLeft(item, now),
+                        'About ${formatBytes(item.bytes)}',
+                      ].join(' · ')),
+                      if (_restoreErrors[item.key] case final error?) Part(error),
+                    ],
+                    trailing: RowButton(
+                      label: 'Restore', semanticLabel: 'Restore ${_displayTitle(item)}',
+                      onPressed: _restoring.contains(item.key) || _freeing || _cleaning ? null : () => _restore(item),
+                    ),
+                  ),
+                ),
+          ]),
+      ],
+    );
   }
 
   /// One colour per kind for the bar; the rows carry the names, so the colour is never the only sign.
@@ -65,7 +319,7 @@ class _StoragePageState extends State<StoragePage> {
     final k = context.t;
     final s = d.hub.settings;
     return ListenableBuilder(
-      listenable: Listenable.merge([u, s]),
+      listenable: Listenable.merge([u, s, _deleted]),
       builder: (context, _) {
         final kinds = u.kinds;
         final colors = _colors(k);
@@ -79,10 +333,14 @@ class _StoragePageState extends State<StoragePage> {
                   compact: desktop,
                   icon: Icons.cleaning_services_outlined,
                   title: clean > 0 ? 'Clean up · ${formatBytes(clean)}' : 'Clean up',
-                  status: [Part(clean > 0 ? 'Unfinished downloads, damaged files and temporary files' : 'Nothing to clean up')],
+                  status: [Part([
+                    if (clean > 0) 'Unfinished downloads, damaged files and temporary files',
+                    if (u.hasDue) 'Expired recently deleted items or files awaiting removal',
+                    if (clean == 0 && !u.hasDue) 'Nothing to clean up',
+                  ].join(' · '))],
                   trailing: _cleaning
                       ? const SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5))
-                      : RowButton(label: 'Clean up', onPressed: clean > 0 ? _cleanUp : null),
+                      : RowButton(label: 'Clean up', onPressed: (clean > 0 || u.hasDue) && !_freeing && _restoring.isEmpty ? _cleanUp : null),
                 ),
                 if (!linuxUi)
                   SwitchRow(
@@ -102,6 +360,7 @@ class _StoragePageState extends State<StoragePage> {
               ];
         return SettingsPage(
           title: 'Storage',
+          eager: widget.itemKey != null,
           children: [
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -130,6 +389,7 @@ class _StoragePageState extends State<StoragePage> {
             else
               SettingsGroup(rows: rows),
             if (!linuxUi) const NoteText('Weather and alerts always update, on any connection.'),
+            _recoverySection(_deleted, s, desktop),
             // The Linux desktop shows the kinds as a table; every other window keeps the rows.
             if (isLinuxDesktop(context))
               Column(

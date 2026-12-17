@@ -508,6 +508,8 @@ class _ShellState extends State<Shell> {
     // "Free up space" in any download pop-up opens Settings > Storage.
     openStorageForSpace = (context) =>
         Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => StoragePage(deps: _settingsDeps)));
+    openRecentlyDeleted = (context, key) =>
+        Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => StoragePage(deps: _settingsDeps, itemKey: key)));
     // Is a newer build out for this phone (cached.info's release file)? iPhone: TestFlight; Android: the Play Store app.
     currentAppUpdates = _updates;
     unawaited(_updates?.check());
