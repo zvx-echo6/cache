@@ -543,6 +543,12 @@ fn apart_and_together(whole: bool) -> (Files, Files) {
         t.check("together again");
     }
     let out = (tree(&fa), tree(&fb));
+    restore_linked_hold(t.b(), "del_a.txt");
+    wait("the held file restored with this metadata mode", 90, || {
+        round(t.a());
+        round(t.b());
+        fa.join("del_a.txt").is_file()
+    });
     t.a.take().unwrap().close();
     t.b.take().unwrap().close();
     out

@@ -81,6 +81,40 @@ pub struct Publication {
     pub item_id: String,
 }
 
+impl Publication {
+    pub(crate) fn key(&self) -> String {
+        format!("{}:{}", self.publisher, self.item_id)
+    }
+}
+
+/// The member asserting the change is independent of the publication's original ID.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ChangeStamp {
+    pub at: u64,
+    pub author: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deletion {
+    pub id: String,
+    pub circle: Circle,
+    pub expires_at: u64,
+    pub target: Publication,
+}
+
+impl Deletion {
+    pub(crate) fn fits(&self, record: &Record, sender: &str, circle: Circle) -> bool {
+        let Some(change) = &record.change else { return false; };
+        let elapsed = self.expires_at.checked_sub(change.at);
+        change.author == sender && record.publication.publisher == sender
+            && record.publication.item_id == self.id && self.circle == circle
+            && data_encoding::BASE32_NOPAD.decode(self.id.as_bytes()).is_ok_and(|id| id.len() == 16)
+            && !self.target.item_id.is_empty() && self.target.item_id.len() <= 256
+            && self.target.publisher.parse::<PublicKey>().is_ok()
+            && [7, 30, 90].into_iter().any(|days| elapsed == Some(days * 86_400_000))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedFile {
     pub component: Component,
@@ -114,6 +148,10 @@ pub struct Record {
     pub publication_version: PublicationVersion,
     #[serde(default, skip_serializing_if = "zero")]
     pub item_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ChangeStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion: Option<Deletion>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub file: Option<ScopedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -125,7 +163,7 @@ pub struct Record {
 impl Record {
     pub(crate) fn upsert(publication: Publication, revision: u64, file: ScopedFile, mut dependencies: Vec<Publication>) -> Self {
         dependencies.sort();
-        Self { publication, revision, operation: RecordOperation::Upsert, publication_version: PublicationVersion::default(), item_revision: 0, file: Some(file), dependencies, inline: None }
+        Self { publication, revision, operation: RecordOperation::Upsert, publication_version: PublicationVersion::default(), item_revision: 0, change: None, deletion: None, file: Some(file), dependencies, inline: None }
     }
 
     pub(crate) fn delete(publication: Publication, revision: u64) -> Self {
@@ -133,7 +171,11 @@ impl Record {
     }
 
     pub(crate) fn marker(publication: Publication, revision: u64, operation: RecordOperation) -> Self {
-        Self { publication, revision, operation, publication_version: PublicationVersion::default(), item_revision: 0, file: None, dependencies: Vec::new(), inline: None }
+        Self { publication, revision, operation, publication_version: PublicationVersion::default(), item_revision: 0, change: None, deletion: None, file: None, dependencies: Vec::new(), inline: None }
+    }
+
+    pub(crate) fn stamp(&self) -> ChangeStamp {
+        self.change.clone().unwrap_or_else(|| ChangeStamp { at: self.item_revision, author: self.publication.publisher.clone() })
     }
 
     fn order(&self) -> (u64, &Publication, Option<Component>, Option<&str>) {

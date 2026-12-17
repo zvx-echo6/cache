@@ -89,6 +89,9 @@ fn two_devices_link_share_and_stay_the_same() {
     std::thread::sleep(Duration::from_secs(1));
     call(&b, "sync_now", json!({}));
     wait("the new file and the delete on B", 60, || fb.join("maps/new.txt").exists() && !fb.join("maps/region.bin").exists());
+    let held = common::restore_linked_hold(&b, "region.bin");
+    assert_eq!(held["bytes"], big.len());
+    wait("the held region restored on A", 90, || std::fs::read(fa.join("maps/region.bin")).is_ok_and(|bytes| bytes == big));
 
     // A delete that empties folders takes the folders too.
     std::fs::create_dir_all(fa.join("deep/er")).unwrap();
@@ -102,6 +105,8 @@ fn two_devices_link_share_and_stay_the_same() {
     std::thread::sleep(Duration::from_secs(1));
     call(&b, "sync_now", json!({}));
     wait("the emptied folders gone on B", 60, || !fb.join("deep").exists());
+    common::restore_linked_hold(&b, "leaf.txt");
+    wait("the restored folders on A", 90, || std::fs::read(fa.join("deep/er/leaf.txt")).is_ok_and(|bytes| bytes == b"leaf"));
 
     // B is stopped half way through writing a file (as when the app is killed): on the next start the half file is replaced
     // from what B already has, and never taken for an edit that would go back to A.

@@ -94,9 +94,12 @@ fn a_kind_switched_off_and_on_keeps_each_sides_changes() {
         assert_eq!(std::fs::read_to_string(d.join("x")).unwrap(), "x edited on A", "{d:?}: {n:?}");
         assert_eq!(std::fs::read_to_string(d.join("w")).unwrap(), "w edited on B", "{d:?}: {n:?}");
         assert!(d.join("a1").exists() && d.join("b1").exists(), "{d:?}: {n:?}");
-        assert!(!d.join("y").exists() && !d.join("v").exists(), "a deleted file came back in {d:?}: {n:?}");
+        assert!(!d.join("y").exists() && !d.join("v").exists(), "a deleted file came back before restore in {d:?}: {n:?}");
         assert!(n.iter().all(|f| !f.contains("conflict")), "a conflict copy in {d:?}: {n:?}");
     }
+    common::restore_linked_hold(&b, "y");
+    common::restore_linked_hold(&a, "v");
+    wait("both controlled restores sync back", 90, || fa.join("y").exists() && fb.join("v").exists());
     a.close();
     b.close();
 }
@@ -118,7 +121,7 @@ fn share_remove_without_keep_history_deletes_index_and_seen() {
 }
 
 #[test]
-fn group_off_and_frozen_delete_leave_the_other_circle_history_intact() {
+fn switching_off_one_group_keeps_the_file_and_the_other_circle_history() {
     use cache_sync::circles::{Circle, Folder, Kind, Operation, Selection};
 
     let tmp = tempfile::tempdir().unwrap();

@@ -330,8 +330,15 @@ fn scoped_views_and_windows_omit_excluded_items_and_require_the_exact_circle() {
     };
     assert_eq!(page.records.len(), 1);
     assert_eq!(page.records[0].operation, cache_sync::group_serving::RecordOperation::Delete);
-    assert_eq!(page.records[0].publication, offered.publication);
+    assert_eq!(page.records[0].publication.publisher, scoped::key(&provider).to_string());
+    assert_eq!(page.records[0].deletion.as_ref().unwrap().target, offered.publication);
     assert!(page.records[0].file.is_none());
+    let mut request_body = scoped::raw_scope(request);
+    request_body["epoch"] = json!(deleted.epoch);
+    request_body["fp"] = json!(deleted.fp);
+    request_body["view_revision"] = json!(deleted.revision);
+    let refused = scoped::raw(&outsider, peer, cache_sync::group_serving::CHANGES, request_body);
+    assert_eq!(refused["error"], "group sync refused");
 
     provider.close();
     let provider = scoped::engine(&provider_dir, "Provider", port, true, false);

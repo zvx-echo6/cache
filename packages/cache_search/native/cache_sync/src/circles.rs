@@ -21,9 +21,12 @@ use std::{
 };
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
+pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
 
+mod recovery;
 mod serving;
 mod transfer;
+pub(crate) use recovery::{AppliedDeletion, DeleteActor};
 pub(crate) use serving::ServingStamp;
 pub(crate) use transfer::{CurrentMembers, GroupTransfer, MemberStamp, PeerView, RootRetirement};
 
@@ -257,8 +260,6 @@ pub struct Item {
     directory: Option<ItemId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     group_version: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    kept_local: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seen: BTreeMap<Folder, Seen>,
 }
@@ -336,6 +337,8 @@ struct CircleState {
     serving: serving::History,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     incoming: BTreeMap<String, PeerView>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deletes: BTreeMap<String, crate::group_serving::ChangeStamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
 }
@@ -351,6 +354,7 @@ impl CircleState {
             mirrors: BTreeMap::new(),
             serving: serving::History::default(),
             incoming: BTreeMap::new(),
+            deletes: BTreeMap::new(),
             retired: false,
         }
     }
@@ -464,6 +468,10 @@ struct State {
     circles: Vec<CircleState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     retiring_roots: BTreeMap<ItemId, RootRetirement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    item_deletes: BTreeMap<ItemId, crate::group_serving::ChangeStamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    held: BTreeMap<String, recovery::HeldItem>,
 }
 
 impl State {
@@ -649,6 +657,7 @@ type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::
 
 impl Catalogue {
     pub(crate) fn open(dir: &Path, me: String) -> (Self, Option<String>) {
+        let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let private = dir.join(PRIVATE_ITEMS);
         let state_path = private.join("catalogue.json");
         let (mut state, available, note) = match load_catalogue(&private, &state_path) {
@@ -672,6 +681,11 @@ impl Catalogue {
                 state: Mutex::new(state),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
+        };
+        let note = if available {
+            catalogue.finish_interrupted_linked_holds().err().map(|error| format!("Linked recovery could not be completed: {error:#}")).or(note)
+        } else {
+            note
         };
         catalogue.recover_group_installs();
         (catalogue, note)
@@ -958,23 +972,26 @@ impl Catalogue {
     /// The legacy scans (including indexes and notebooks) must never root in a
     /// private managed directory, even if the caller uses a symlink to one.
     pub(crate) fn protect_root(&self, path: &Path) -> Result<()> {
+        let held = self.held_root();
         ensure!(
-            !path.components().any(|part| part.as_os_str() == PRIVATE_ITEMS),
-            "the private circle item store cannot be a share root"
+            !path.components().any(|part| matches!(part.as_os_str().to_str(), Some(PRIVATE_ITEMS | HELD_ITEMS))),
+            "private sync storage cannot be a share root"
         );
         // A damaged alias is unavailable as a catalogue. Its unrelated target
         // does not become private storage just because it was pointed to.
-        let private = match fs::symlink_metadata(&self.private) {
-            Ok(meta) if meta.is_dir() => fs::canonicalize(&self.private).unwrap_or_else(|_| self.private.clone()),
-            _ => return Ok(()),
-        };
+        let private = fs::symlink_metadata(&self.private).ok().filter(|meta| meta.is_dir())
+            .and_then(|_| fs::canonicalize(&self.private).ok());
+        let device = self.private.parent().and_then(|path| fs::canonicalize(path).ok());
+        let held = device.as_ref().map_or(held, |device| device.join(HELD_ITEMS));
         let mut ancestor = path;
         loop {
             match fs::canonicalize(ancestor) {
                 Ok(absolute) => {
+                    let target = absolute.join(path.strip_prefix(ancestor)?);
                     ensure!(
-                        !absolute.starts_with(&private),
-                        "the private circle item store cannot be a share root"
+                        private.as_ref().is_none_or(|private| !target.starts_with(private))
+                            && !target.starts_with(&held) && !held.starts_with(&target) && !self.held_overlaps(&target),
+                        "private sync storage cannot be in a share root"
                     );
                     return Ok(());
                 }
@@ -1112,7 +1129,6 @@ impl Catalogue {
                 incoming: false,
                 directory: None,
                 group_version: None,
-                kept_local: false,
                 seen,
             };
             state.items.insert(stage.id.clone(), item);
@@ -1126,9 +1142,11 @@ impl Catalogue {
     /// Mark an explicit deletion in the circles where the item was active.
     /// Filesystem absence alone does not call this method.
     pub fn record_delete(&self, id: &ItemId) -> Result<()> {
+        let now = crate::now_ms();
+        let expires_at = self.delete_deadline(now);
         let garbage = self.change(|state| {
             let active = state.active_group_routes(id);
-            state.suppress_received(id, &active);
+            state.record_group_delete(id, &active, &self.me, now, expires_at);
             let item = state.items.get_mut(id).context("unknown item")?;
             let mut garbage = None;
             if !item.deleted {
@@ -1171,6 +1189,7 @@ impl Catalogue {
         }
         self.change(|state| {
             state.clear_linked(folder);
+            state.retiring_roots.retain(|_, retirement| retirement.folder != folder);
             state.refresh(None);
             Ok(())
         })
@@ -1225,6 +1244,9 @@ impl Catalogue {
             );
             root.path = path.clone();
             state.get_or_insert(Circle::linked(kind));
+            let protected: BTreeSet<_> = state.held.values().filter(|row| row.locks_root(folder, &path) && self.recovery_in_progress(row))
+                .flat_map(|row| row.manifest_paths().filter_map(|path| folder.unit(path)))
+                .map(str::to_owned).collect();
             let known: BTreeMap<String, ItemId> = state
                 .items
                 .iter()
@@ -1254,14 +1276,14 @@ impl Catalogue {
                 candidates.retain(|unit, files| files.iter().any(|file| file.path == *unit));
             }
             for (unit, id) in &known {
-                if !candidates.contains_key(unit.as_str()) && !scan.held.contains(unit) {
+                if !candidates.contains_key(unit.as_str()) && !scan.held.contains(unit) && !protected.contains(unit) {
                     let item = state.items.get_mut(id).unwrap();
                     item.available = false;
                     item.linked.clear();
                 }
             }
             for (unit, files) in candidates {
-                if scan.held.contains(unit) || state.retiring_roots.values().any(|old|
+                if scan.held.contains(unit) || protected.contains(unit) || state.retiring_roots.values().any(|old|
                     old.folder == folder && old.unit == unit && old.root == path)
                 {
                     continue;
@@ -1290,7 +1312,6 @@ impl Catalogue {
                     incoming: false,
                     directory: None,
                     group_version: None,
-                    kept_local: false,
                     seen: BTreeMap::new(),
                 });
                 if item.origin == Origin::Local
@@ -1472,7 +1493,7 @@ impl Catalogue {
         let errors = self.change(|state| {
             let mut errors = Vec::new();
             for (id, item) in &mut state.items {
-                if item.location != Location::Private || item.deleted {
+                if item.location != Location::Private || item.deleted || state.held.values().any(|held| held.locks_item(id) && self.recovery_in_progress(held)) {
                     continue;
                 }
                 let base = self.item_directory(id, item);
@@ -1521,6 +1542,11 @@ impl Item {
         }
         if settled {
             self.available = true;
+            if !same_files(&self.manifest.files, &files) && files.iter().any(|file| file.entry.ver.by == me) {
+                // The device that edits a received item becomes its provider.
+                // The publication ID still names the same logical item.
+                self.incoming = false;
+            }
             self.update_files(files);
             self.seen = seen;
         }

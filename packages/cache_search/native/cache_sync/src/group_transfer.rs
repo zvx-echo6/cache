@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    circles::{Audience, Circle, Folder, GroupTransfer, MemberStamp, RootRetirement},
+    circles::{Audience, Circle, DeleteActor, Folder, GroupTransfer, MemberStamp, RootRetirement},
     group_serving::{Cursor, PageOptions, Publication, Query, Record, RecordOperation, Reply, ScopedFile, ViewRevision, WindowLimits, WindowRequest, VIEW_CHANGED},
     group_sync::{Asker, Compatibility, Operation, Refused, Request, Resource, ScopeGeneration},
 };
@@ -27,7 +27,7 @@ pub(crate) struct ReceivedView {
     pub view: ViewRevision,
     pub fresh: bool,
     pub linked: bool,
-    pub linked_folders: BTreeSet<Folder>,
+    pub actor: DeleteActor,
     pub inline_cap: Option<u64>,
     pub publications: BTreeMap<Publication, Vec<Record>>,
 }
@@ -81,13 +81,12 @@ impl Inner {
 
     async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
         let circles = self.circles.group_exchange_circles();
-        if circles.is_empty() {
+        if circles.is_empty() || !self.may_use_network() || !self.store_ready.load(Ordering::SeqCst) || self.net.group_rid().is_none() {
+            let _one = self.round.lock().await;
+            self.finish_group_deletes().await;
             return Ok(());
         }
         let members = self.reconcile_group_routes()?;
-        if !self.may_use_network() || !self.store_ready.load(Ordering::SeqCst) || self.net.group_rid().is_none() {
-            return Ok(());
-        }
         sent.retain(|(circle, peer), _| match circle.audience {
             Audience::Group(group) => members.get(&group).is_some_and(|roster| roster.contains_key(&peer.to_string())),
             Audience::Linked => false,
@@ -144,6 +143,10 @@ impl Inner {
         }
 
         current.sort_by_key(|view| (view.target.request.circle, view.target.peer));
+        {
+            let _one = self.round.lock().await;
+            self.finish_group_deletes().await;
+        }
         let linked = self.active_linked_folders();
         for view in &current {
             if !self.may_use_network() { break; }
@@ -194,10 +197,12 @@ impl Inner {
             }
             let known = known.filter(|known| known.epoch == view.epoch && known.fp == view.fp
                 && known.revision <= view.revision);
+            let Audience::Group(group) = target.request.circle.audience else { bail!(Refused) };
             let mut snapshot = ReceivedView {
                 peer: target.peer, request: target.request, generation, member: target.member, view,
                 fresh: known.is_none(), linked: self.contact_allowed(&target.peer.to_string()),
-                linked_folders: self.active_linked_folders(), inline_cap: None, publications: BTreeMap::new(),
+                actor: self.group_delete_actor(group, &target.peer.to_string()),
+                inline_cap: None, publications: BTreeMap::new(),
             };
             match self.read_group_pages(target, route, known, &mut snapshot).await {
                 Err(error) if error.to_string() == VIEW_CHANGED => continue,
@@ -268,7 +273,8 @@ impl Inner {
             // destinations of these file kinds.
             ensure!(!excluded(self.skip(file.folder.name()), &file.path), Refused);
         }
-        let _keep = WantedGroupFiles::new(&self.group_wanted, transfer);
+        let hashes = transfer.offer.rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.hash));
+        let _keep = WantedGroupFiles::new(&self.group_wanted, hashes);
         let mut route = view.route;
         for row in &transfer.offer.rows {
             self.fetch_group_file(view, transfer, row, &mut route).await.context("fetching an admitted file")?;
@@ -307,7 +313,10 @@ impl Inner {
             ensure!(engine.may_use_network(), Refused);
             engine.with_group_sync(Asker::Member(target.peer), target.request, Operation::Receive(Resource::View), Some(generation), |_| {
                 ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
-                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders())
+                let _update = engine.linked_offer_updates.lock().unwrap();
+                let attached = engine.saved.lock().unwrap().shares.iter()
+                    .filter_map(|share| Some((Folder::from_share(&share.id)?, share.path.clone()))).collect();
+                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)
             })
         }).await?
     }
@@ -394,6 +403,63 @@ impl Inner {
             .filter_map(|share| Folder::from_share(&share.id)).collect()
     }
 
+    pub(crate) fn attached_roots(&self) -> BTreeMap<Folder, PathBuf> {
+        self.saved.lock().unwrap().shares.iter().filter_map(|share| {
+            Some((Folder::from_share(&share.id)?, share.path.clone()))
+        }).collect()
+    }
+
+    pub(crate) fn share_roots(&self) -> Vec<PathBuf> {
+        self.saved.lock().unwrap().shares.iter().map(|share| share.path.clone()).collect()
+    }
+
+    async fn finish_group_deletes(self: &Arc<Self>) {
+        let pending = self.circles.pending_recovery();
+        if pending.is_empty() && self.circles.recovered_deletions_to_announce(true).is_empty() { return; }
+        let engine = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (id, author, binding) in pending {
+                let Ok(peer) = author.parse::<PublicKey>() else { continue };
+                let request = binding.request();
+                let result: Result<_> = engine.with_group_sync(Asker::Member(peer), request, Operation::Receive(Resource::View), Some(binding), |_| {
+                    let _update = engine.linked_offer_updates.lock().unwrap();
+                    engine.circles.finish_held_delete(&id, binding, &engine.attached_roots(), &engine.share_roots())
+                });
+                match result {
+                    Ok(_) => (),
+                    Err(error) if error.downcast_ref::<Refused>().is_some() => (),
+                    Err(error) => engine.note(format!("Could not safely hold a synced deletion: {error:#}")),
+                }
+            }
+            for held in engine.circles.recovered_deletions_to_announce(true) {
+                if let Audience::Group(group) = held.circle().audience {
+                    let event = json!({"id":held.id(), "message":held.notice(), "recoveryKey":held.key(), "by":held.author(), "by_name":held.name(),
+                        "title":held.item(), "deleted_at":held.at(), "self":false});
+                    if let Err(error) = engine.group_delete_activity(group, held.id(), now_ms(), event) {
+                        engine.note(format!("Could not save the group deletion activity: {error:#}"));
+                        continue;
+                    }
+                }
+                if let Err(error) = engine.announce_held_delete(&held) {
+                    engine.note(format!("Could not confirm the deletion alert: {error:#}"));
+                }
+            }
+        }).await;
+    }
+
+    pub(crate) async fn sweep_sync_recovery(self: Arc<Self>) {
+        while !self.stop.load(Ordering::Relaxed) {
+            let now = now_ms();
+            if self.circles.held_expiry_due(now) {
+                let _one = self.round.lock().await;
+                if let Err(error) = self.circles.purge_held(None, now, true) {
+                    self.note(format!("Could not expire held sync files: {error:#}"));
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
     pub(crate) async fn finish_group_root_writes(self: &Arc<Self>) {
         let pending = self.circles.pending_root_retirements();
         if pending.is_empty() {
@@ -402,7 +468,7 @@ impl Inner {
         let engine = self.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for (id, retirement) in pending {
-                let result = engine.finish_group_root_write(&retirement).and_then(|finished| {
+                let result = engine.finish_group_root_write(&id, &retirement).and_then(|finished| {
                     if finished {
                         engine.circles.finish_root_retirement(&id)?;
                     }
@@ -415,26 +481,35 @@ impl Inner {
         }).await;
     }
 
-    fn finish_group_root_write(&self, retirement: &RootRetirement) -> Result<bool> {
+    fn finish_group_root_write(&self, id: &circles::ItemId, retirement: &RootRetirement) -> Result<bool> {
+        // E4 previously queued retirements from incoming deletes as well. Only
+        // verifiable replacements from an install may finish on this version.
+        if !retirement.follow_linked {
+            return Ok(true);
+        }
         let share = retirement.folder.name();
+        let update = self.linked_offer_updates.lock().unwrap();
+        let attached = self.saved.lock().unwrap().shares.iter().any(|sh| sh.id == share && sh.path == retirement.root);
+        if (!attached && !self.circles.standalone_retirement_allowed(id, retirement))
+            || !self.circles.root_retirement_is_pending(id, retirement)
+        {
+            return Ok(true);
+        }
         let mut index = self.load_index(share);
         let Some(paths) = retirement.verified_paths(&index)? else { return Ok(false) };
         if paths.is_empty() {
             return Ok(true);
         }
-        let attached = self.saved.lock().unwrap().shares.iter().any(|sh| sh.id == share && sh.path == retirement.root);
-        if attached {
-            let mut seen = self.load_seen(share);
-            for file in &retirement.files {
-                if index.files.get(&file.path).is_some_and(|row| retirement.admits_linked_version(&file.entry, row)) {
-                    index.files.remove(&file.path);
-                    seen.remove(&file.path);
-                }
+        let mut seen = self.load_seen(share);
+        for file in &retirement.files {
+            if index.files.get(&file.path).is_some_and(|row| retirement.admits_linked_version(&file.entry, row)) {
+                index.files.remove(&file.path);
+                seen.remove(&file.path);
             }
-            // Removing older paths from a linked list changes its epoch.
-            // The next linked scan cannot turn the group install into deletes.
-            self.store_index(share, &index, &seen)?;
         }
+        // Removing older paths from a linked list changes its epoch.
+        // The next linked scan cannot turn the group install into deletes.
+        if attached { self.store_index_locked(&update, share, &index, &seen)?; }
         for path in paths {
             match std::fs::remove_file(path) {
                 Ok(()) => (),
@@ -446,17 +521,59 @@ impl Inner {
     }
 }
 
-struct WantedGroupFiles<'a>(&'a Mutex<HashSet<Hash>>);
+struct WantedGroupFiles<'a> {
+    wanted: &'a Mutex<HashMap<Hash, usize>>,
+    hashes: HashSet<Hash>,
+}
 
 impl<'a> WantedGroupFiles<'a> {
-    fn new(wanted: &'a Mutex<HashSet<Hash>>, transfer: &GroupTransfer) -> Self {
-        wanted.lock().unwrap().extend(transfer.offer.rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.hash)));
-        Self(wanted)
+    fn new(wanted: &'a Mutex<HashMap<Hash, usize>>, hashes: impl IntoIterator<Item = Hash>) -> Self {
+        let hashes: HashSet<_> = hashes.into_iter().collect();
+        {
+            let mut counts = wanted.lock().unwrap();
+            for hash in &hashes {
+                *counts.entry(*hash).or_default() += 1;
+            }
+        }
+        Self { wanted, hashes }
     }
 }
 
 impl Drop for WantedGroupFiles<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().clear();
+        let mut counts = self.wanted.lock().unwrap();
+        for hash in &self.hashes {
+            if let std::collections::hash_map::Entry::Occupied(mut count) = counts.entry(*hash) {
+                *count.get_mut() -= 1;
+                if *count.get() == 0 {
+                    count.remove();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_one_transfer_keeps_other_partial_files_protected() {
+        let wanted = Mutex::<HashMap<Hash, usize>>::default();
+        let protected = || wanted.lock().unwrap().len();
+        let first_only = Hash::new(b"first only");
+        let second_only = Hash::new(b"second only");
+        let shared = Hash::new(b"shared");
+        let first = WantedGroupFiles::new(&wanted, [first_only, shared, shared]);
+        let second = WantedGroupFiles::new(&wanted, [second_only, shared]);
+        assert_eq!(protected(), 3);
+        drop(first);
+        assert_eq!(protected(), 2);
+        let probe = WantedGroupFiles::new(&wanted, [second_only, shared]);
+        assert_eq!(protected(), 2, "both of the remaining hashes are still protected");
+        drop(probe);
+        assert_eq!(protected(), 2);
+        drop(second);
+        assert_eq!(protected(), 0);
     }
 }

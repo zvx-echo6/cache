@@ -2585,6 +2585,22 @@ impl Inner {
 }
 
 impl Inner {
+    pub(crate) fn group_delete_actor(&self, group: GroupId, author: &str) -> crate::circles::DeleteActor {
+        let member = self.name_of(author).unwrap_or_else(|| author.chars().take(12).collect());
+        let saved = self.groups.saved.lock().unwrap();
+        let name = saved.get(&group).map(|g| g.chain.head().name.clone()).unwrap_or_else(|| hex(&group));
+        crate::circles::DeleteActor { member, group: name }
+    }
+
+    pub(crate) fn group_delete_activity(&self, group: GroupId, id: &str, at: u64, data: Value) -> Result<()> {
+        let mut saved = self.groups.saved.lock().unwrap();
+        if let Some(group) = saved.get_mut(&group) {
+            group.record_or_replace(at, "item_deleted", id, data);
+            self.groups.save(&saved)?;
+        }
+        Ok(())
+    }
+
     /// The name of a device as far as this one knows it: a name a member gave when it joined, or a linked device's name.
     fn name_of(&self, dev: &str) -> Option<String> {
         self.groups.hints.lock().unwrap().get(dev).cloned().or_else(|| self.saved.lock().unwrap().peers.iter().find(|p| p.id == dev).map(|p| p.name.clone()))

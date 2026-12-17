@@ -58,6 +58,19 @@ pub fn call(e: &SyncEngine, m: &str, a: Value) -> Value {
     e.call(m, &a).unwrap_or_else(|err| panic!("{m}: {err:#}"))
 }
 
+pub fn restore_linked_hold(e: &SyncEngine, title: &str) -> Value {
+    let mut item = Value::Null;
+    wait(&format!("linked recovery row for {title}"), 15, || {
+        let list = call(e, "group_recovery_list", json!({}));
+        item = list["items"].as_array().unwrap().iter().find(|row| {
+            row["title"] == title && row["key"].as_str().is_some_and(|key| key.starts_with("linked:"))
+        }).cloned().unwrap_or_default();
+        !item.is_null()
+    });
+    assert_eq!(call(e, "group_recovery_restore", json!({"id":item["id"]}))["ok"], true);
+    item
+}
+
 /// A short link code's parts: the 16 byte destination and the 5 byte secret.
 pub fn short_parts(code: &str) -> (Vec<u8>, Vec<u8>) {
     let body: String = code.strip_prefix("CACHE-").expect("a short code").chars().filter(|c| *c != '-').collect();

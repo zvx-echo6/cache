@@ -40,6 +40,12 @@ pub struct ScopeGeneration {
     selection: [u8; 16],
 }
 
+impl ScopeGeneration {
+    pub(crate) fn request(self) -> Request {
+        Request { circle: self.circle, head: self.roster.head, version: self.version }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RosterScope {
     head: RosterHead,

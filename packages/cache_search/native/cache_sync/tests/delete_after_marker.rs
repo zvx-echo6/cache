@@ -173,6 +173,8 @@ fn r1_a2_a_delete_is_not_applied_in_a_round_where_the_marker_could_not_be_fetche
     // The fetch works again: the marker and the removal both come.
     std::fs::remove_file(db.join("fail-fetch")).unwrap();
     until("the marker on B and Charlie gone", 90, &a, &b, || fb.join(mk).exists() && !fb.join(md).exists());
+    common::restore_linked_hold(&b, std::path::Path::new(md).file_name().unwrap().to_str().unwrap());
+    until("Charlie's held file restored on A", 90, &a, &b, || fa.join(md).exists());
     a.close();
     b.close();
 }

@@ -192,6 +192,12 @@ fn a_repoint_records_no_deletes_and_pulls_missing_files_back() {
     assert!(fa.join("sub/two.txt").exists() && fa.join("one.txt").exists(), "nothing may be deleted on the peer");
     assert!(!deletes(&da, "nb1").contains(&"sub/two.txt".to_string()));
     assert!(!deletes(&db, "nb1").contains(&"sub/two.txt".to_string()));
+    common::restore_linked_hold(&a, "three.txt");
+    wait("the held file restored in the re-pointed folder", 90, &[&a, &b], || {
+        call(&a, "sync_now", json!({}));
+        call(&b, "sync_now", json!({}));
+        fb_few.join("three.txt").exists()
+    });
     a.close();
     b.close();
 }

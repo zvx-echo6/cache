@@ -978,14 +978,24 @@ struct Run {
     peers: HashMap<String, PeerState>,
     transfer: Option<Transfer>,
     paused: Option<String>,
-    log: Vec<(u64, String)>,
+    log: Vec<ActivityNote>,
     rounds: u64,
     last_round: Option<u64>,
 }
 
+struct ActivityNote {
+    at: u64,
+    text: String,
+    recovery_key: Option<String>,
+}
+
 impl Run {
     fn note(&mut self, msg: impl Into<String>) {
-        self.log.push((now_ms(), msg.into()));
+        self.push_note(msg.into(), None);
+    }
+
+    fn push_note(&mut self, text: String, recovery_key: Option<String>) {
+        self.log.push(ActivityNote { at: now_ms(), text, recovery_key });
         if self.log.len() > 200 {
             self.log.drain(..self.log.len() - 200);
         }
@@ -1036,7 +1046,7 @@ struct Inner {
     runtime:tokio::runtime::Handle,
     /// Hashes being fetched or about to be: kept from garbage collection so an interrupted transfer resumes.
     wanted: Arc<Mutex<HashSet<Hash>>>,
-    group_wanted: Arc<Mutex<HashSet<Hash>>>,
+    group_wanted: Arc<Mutex<HashMap<Hash, usize>>>,
     wake: Notify,
     /// The round interval, and when each asking device last woke a round: a device that asks may have changes, so a round comes
     /// soon, but at most once per interval per device (two idle devices asking each other must not keep each other awake).
@@ -1366,7 +1376,7 @@ fn rel_path_with(root: &Path, p: &Path, hidden: &[String]) -> Option<String> {
     let r = p.strip_prefix(root).ok()?;
     let parts: Vec<String> = r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let rel = parts.join("/");
-    if parts.iter().any(|c| c == circles::PRIVATE_ITEMS)
+    if parts.iter().any(|c| c == circles::PRIVATE_ITEMS || c == circles::HELD_ITEMS)
         || (parts.iter().any(|c| c.starts_with('.')) && !excluded(hidden, &rel))
     {
         return None;
@@ -1384,7 +1394,7 @@ fn safe_join_with(root: &Path, rel: &str, hidden: &[String]) -> Option<PathBuf> 
     let mut p = root.to_path_buf();
     let hidden_ok = excluded(hidden, rel);
     for c in rel.split('/') {
-        if c.is_empty() || c == "." || c == ".." || c == circles::PRIVATE_ITEMS || (c.starts_with('.') && !hidden_ok) || c.contains('\\') || c.contains(':') {
+        if c.is_empty() || c == "." || c == ".." || matches!(c, circles::PRIVATE_ITEMS | circles::HELD_ITEMS) || (c.starts_with('.') && !hidden_ok) || c.contains('\\') || c.contains(':') {
             return None;
         }
         p.push(c);
@@ -1891,7 +1901,11 @@ impl Inner {
     /// The only writer of the index, and so the one place that counts changes: every entry that differs from the saved one
     /// takes the folder's next counter, and an entry gone from the index starts a new epoch ([`delta::stamp`]).
     fn store_index(&self, share: &str, idx: &Index, seen: &Seen) -> Result<()> {
-        let _update = self.linked_offer_updates.lock().unwrap();
+        let update = self.linked_offer_updates.lock().unwrap();
+        self.store_index_locked(&update, share, idx, seen)
+    }
+
+    fn store_index_locked(&self, _update: &std::sync::MutexGuard<'_, ()>, share: &str, idx: &Index, seen: &Seen) -> Result<()> {
         let old = self.load_index(share);
         let stamped = delta::stamp(&old, idx);
         let changed = (stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter);
@@ -2065,6 +2079,12 @@ impl Inner {
         self.run.lock().unwrap().note(msg);
     }
 
+    fn announce_held_delete(&self, held: &circles::AppliedDeletion) -> Result<()> {
+        self.run.lock().unwrap().push_note(held.notice(), Some(held.key()));
+        say(&held.log_line());
+        self.circles.recovery_announced(held.id())
+    }
+
     /// A line that announces a normal change to one file of share `share_id`: left out when the share is [`Config::quiet`].
     fn note_file(&self, share_id: &str, msg: impl Into<String>) {
         if !self.quiet.contains(share_id) {
@@ -2198,6 +2218,7 @@ impl Inner {
             }
         }
         let mut changed = refetched;
+        let protected = circles::Folder::from_share(&share.id).map_or_else(BTreeSet::new, |folder| self.circles.pending_linked_paths(folder, &share.path));
         // What an earlier version listed under a path that never syncs now is forgotten, not marked deleted: a delete would go to
         // the other devices and remove their own copies.
         let forget: Vec<String> = idx.files.keys().filter(|p| excluded(self.skip(&share.id), p)).cloned().collect();
@@ -2219,6 +2240,7 @@ impl Inner {
         let mut present = HashSet::new();
         for (rel, full, m) in files {
             present.insert(rel.clone());
+            if protected.contains(&rel) { continue; }
             // After the start-up recovery a file at a path still waiting to be written is a new one put there by someone.
             writes.remove(&rel);
             let key = (m.len(), mtime_ms(&m));
@@ -2273,7 +2295,7 @@ impl Inner {
         }
         // A file still waiting to be written (cut off, to come again) has not gone.
         let gone: Vec<String> = if complete {
-            idx.files.iter().filter(|(p, e)| !e.deleted && !present.contains(*p) && !writes.contains_key(*p)).map(|(p, _)| p.clone()).collect()
+            idx.files.iter().filter(|(p, e)| !e.deleted && !present.contains(*p) && !writes.contains_key(*p) && !protected.contains(*p)).map(|(p, _)| p.clone()).collect()
         } else {
             Vec::new()
         };
@@ -3453,6 +3475,7 @@ impl Inner {
             return;
         }
         let all = self.saved.lock().unwrap().shares.clone();
+        self.recover_linked_deletes();
         if self.group_exchange {
             self.finish_group_root_writes().await;
         }
@@ -3838,12 +3861,21 @@ impl Inner {
                     let done: Result<()> = async {
                         let mut idx = self.load_index(&sh.id);
                         let mut seen = self.load_seen(&sh.id);
+                        let mut held_delete = None;
                         // Only what is still exactly the version the peer deleted (a newer local change shows up as a newer version).
                         if let Ok(m) = std::fs::metadata(&full) {
                             if seen.get(&path) != Some(&(m.len(), mtime_ms(&m))) {
                                 return Ok(());
                             }
-                            std::fs::remove_file(&full).with_context(|| format!("could not delete {path}"))?;
+                            let _update = self.linked_offer_updates.lock().unwrap();
+                            if !self.saved.lock().unwrap().shares.iter().any(|share| share.id == sh.id && share.path == sh.path) {
+                                return Ok(());
+                            }
+                            if self.hold_linked_deletes() {
+                                held_delete = Some(self.hold_linked_delete(sh, &path, &entry, &idx)?);
+                            } else {
+                                std::fs::remove_file(&full).with_context(|| format!("could not delete {path}"))?;
+                            }
                             prune_empty(&sh.path, &full, self.skip(&sh.id));
                         }
                         let _ = self.store.delete_tag(Self::tag_name(&sh.id, &path).as_bytes()).await;
@@ -3852,7 +3884,11 @@ impl Inner {
                         idx.files.insert(path.clone(), entry);
                         self.store_index(&sh.id, &idx, &seen)?;
                         self.unmark_writing(&sh.id, &path)?;
-                        self.note_file(&sh.id, format!("{}: {} deleted {path}", sh.name, self.peer_name(from)));
+                        if let Some(held) = held_delete {
+                            self.announce_held_delete(&held)?;
+                        } else {
+                            self.note_file(&sh.id, format!("{}: {} deleted {path}", sh.name, self.peer_name(from)));
+                        }
                         // The content that was here may live on at another path (a rename): the store reads it from there now.
                         if let Some(h) = gone {
                             self.repoint(&h, None).await;
@@ -3946,6 +3982,46 @@ impl Inner {
         match no_room {
             Some(e) => Err(e),
             None => Ok(()),
+        }
+    }
+
+    fn hold_linked_deletes(&self) -> bool {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("test-hard-linked-deletes").exists() { return false; }
+        true
+    }
+
+    fn hold_linked_delete(&self, sh: &Share, path: &str, delete: &Entry, index: &Index) -> Result<circles::AppliedDeletion> {
+        let folder = circles::Folder::from_share(&sh.id).unwrap_or(circles::Folder::Indexes);
+        let previous = index.files.get(path).filter(|file| !file.deleted).context("linked file version is unavailable")?;
+        let actor = circles::DeleteActor { member: self.peer_name(&delete.ver.by), group: sh.name.clone() };
+        let file = circles::ManifestFile { folder, path: path.to_owned(), entry: previous.clone() };
+        let shares = self.saved.lock().unwrap().shares.iter().map(|share| (share.id.clone(), share.path.clone())).collect();
+        self.circles.hold_linked_file((&sh.id, &sh.path), file, delete, actor, &shares, self.quiet.contains(&sh.id))
+    }
+
+    /// Resume after a hold moved the file but the linked index and activity still need the original operation.
+    fn recover_linked_deletes(&self) {
+        for held in self.circles.recovered_deletions_to_announce(false) {
+            let result = (|| -> Result<()> {
+                if let Some((share, root, path, delete)) = held.linked_target() {
+                    let update = self.linked_offer_updates.lock().unwrap();
+                    let attached = self.saved.lock().unwrap().shares.iter().any(|sh| sh.id == share && sh.path == root);
+                    if attached && safe_join_with(root, path, self.hidden_ok(share)).is_some_and(|full| !full.exists()) {
+                        let mut index = self.load_index(share);
+                        if index.files.get(path).is_some_and(|old| old.ver < delete.ver) {
+                            let mut seen = self.load_seen(share);
+                            seen.remove(path);
+                            index.files.insert(path.to_owned(), delete.clone());
+                            self.store_index_locked(&update, share, &index, &seen)?;
+                        }
+                    }
+                }
+                self.announce_held_delete(&held)
+            })();
+            if let Err(error) = result {
+                self.note(format!("Could not finish a linked deletion: {error:#}"));
+            }
         }
     }
 
@@ -4801,6 +4877,9 @@ impl SyncEngine {
             let transfer = inner.clone();
             rt.spawn(async move { transfer.group_transfer_loop().await });
         }
+        if inner.group_exchange || inner.circles.has_recovery() || inner.hold_linked_deletes() {
+            rt.spawn(inner.clone().sweep_sync_recovery());
+        }
         inner.resume_joining();
         let beat_start = inner.clone();
         rt.spawn(async move { beat_start.beat_loop().await });
@@ -4864,7 +4943,7 @@ impl SyncEngine {
             }
         }
         let wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
-        let group_wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let group_wanted = Arc::new(Mutex::new(HashMap::new()));
         // Reticulum (Android, Linux and iOS), when asked: the saved links with the destination saved for each. Where it is off, or
         // the platform has none, the engine runs with a network that carries nothing and says why.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
@@ -4887,7 +4966,7 @@ impl SyncEngine {
         let opts = StoreOptions {
             protect: Some(Arc::new(move || {
                 let mut keep = w2.lock().unwrap().clone();
-                keep.extend(group_protect.lock().unwrap().iter().copied());
+                keep.extend(group_protect.lock().unwrap().keys().copied());
                 keep
             })),
             ..StoreOptions::default()
@@ -5196,6 +5275,31 @@ impl SyncEngine {
                 inner.reconcile_group_routes()?;
                 let linked = inner.active_linked_folders();
                 Ok(inner.circles.group_item_status(&linked))
+            }
+            "group_recovery_list" => Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms())),
+            "group_recovery_restore" => {
+                let id = s("id").context("id is required")?;
+                self.rt.block_on(async {
+                    let _one = inner.round.lock().await;
+                    let _update = inner.linked_offer_updates.lock().unwrap();
+                    let attached = inner.saved.lock().unwrap().shares.iter()
+                        .map(|share| (share.id.clone(), share.path.clone())).collect();
+                    let result = inner.circles.restore_held(&id, now_ms(), &attached)?;
+                    if result["ok"] == true {
+                        inner.circles.group_wake.notify_one();
+                        inner.wake.notify_one();
+                    }
+                    Ok(result)
+                })
+            }
+            "group_recovery_purge" | "group_recovery_purge_expired" | "group_recovery_purge_all" => {
+                let id = if method == "group_recovery_purge" { Some(s("id").context("id is required")?) } else { None };
+                let expired = method == "group_recovery_purge_expired";
+                let now = if expired { args["now"].as_u64().unwrap_or_else(now_ms) } else { now_ms() };
+                self.rt.block_on(async {
+                    let _one = inner.round.lock().await;
+                    inner.circles.purge_held(id.as_deref(), now, expired)
+                })
             }
             "internal_fault"=>{
                 #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
@@ -6084,7 +6188,11 @@ impl SyncEngine {
             "store_move": inner.store_move.lock().unwrap().map(|(done, total)| json!({"done": done, "total": total})),
             "rounds": run.rounds,
             "last_round": run.last_round,
-            "log": run.log.iter().rev().take(50).map(|(t, m)| json!({"at": t, "text": m})).collect::<Vec<_>>(),
+            "log": run.log.iter().rev().take(50).map(|note| {
+                let mut row = json!({"at": note.at, "text": note.text});
+                if let Some(key) = &note.recovery_key { row["recoveryKey"] = json!(key); }
+                row
+            }).collect::<Vec<_>>(),
         })
     }
 
