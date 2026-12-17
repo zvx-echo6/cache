@@ -23,7 +23,9 @@ use std::{
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
 
 mod serving;
+mod transfer;
 pub(crate) use serving::ServingStamp;
+pub(crate) use transfer::{CurrentMembers, GroupTransfer, MemberStamp, PeerView, RootRetirement};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Audience {
@@ -249,6 +251,14 @@ pub struct Item {
     automatic: bool,
     /// A subset of the manifest in today's linked view.
     linked: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    incoming: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    kept_local: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     seen: BTreeMap<Folder, Seen>,
 }
@@ -324,6 +334,10 @@ struct CircleState {
     mirrors: BTreeMap<String, BTreeMap<Folder, Mirror>>,
     #[serde(default, skip_serializing_if = "serving::History::is_empty")]
     serving: serving::History,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    incoming: BTreeMap<String, PeerView>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
 }
 
 impl CircleState {
@@ -336,6 +350,8 @@ impl CircleState {
             revisions: BTreeMap::new(),
             mirrors: BTreeMap::new(),
             serving: serving::History::default(),
+            incoming: BTreeMap::new(),
+            retired: false,
         }
     }
 
@@ -361,6 +377,9 @@ impl CircleState {
         let next = self.counter + 1;
         let mut changed = policy_changed;
         for (id, item) in items.iter().filter(|(_, item)| item.kind == self.circle.kind) {
+            if item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == self.circle) {
+                continue;
+            }
             let old = self.revisions.get(id);
             let linked = if self.circle.audience == Audience::Linked {
                 item.linked.clone()
@@ -443,6 +462,8 @@ struct State {
     items: BTreeMap<ItemId, Item>,
     roots: BTreeMap<Folder, Root>,
     circles: Vec<CircleState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retiring_roots: BTreeMap<ItemId, RootRetirement>,
 }
 
 impl State {
@@ -479,6 +500,11 @@ pub struct StagedItem {
     id: ItemId,
     path: PathBuf,
     admitted: bool,
+}
+
+pub(crate) struct SealedGroupInstall {
+    stage: StagedItem,
+    seen: BTreeMap<Folder, Seen>,
 }
 
 impl StagedItem {
@@ -615,7 +641,11 @@ pub struct Catalogue {
     me: String,
     available: bool,
     state: Mutex<State>,
+    pub(crate) group_wake: tokio::sync::Notify,
+    group_hints: Mutex<GroupHints>,
 }
+
+type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::group_serving::ViewRevision)>;
 
 impl Catalogue {
     pub(crate) fn open(dir: &Path, me: String) -> (Self, Option<String>) {
@@ -634,16 +664,17 @@ impl Catalogue {
         for circle in &mut state.circles {
             circle.refresh_serving(&state.items);
         }
-        (
-            Self {
+        let catalogue = Self {
                 state_path,
                 private,
                 me,
                 available,
                 state: Mutex::new(state),
-            },
-            note,
-        )
+                group_wake: tokio::sync::Notify::new(),
+                group_hints: Mutex::default(),
+        };
+        catalogue.recover_group_installs();
+        (catalogue, note)
     }
 
     /// Stage and publish the state together. Readers see either complete version.
@@ -653,8 +684,16 @@ impl Catalogue {
         let mut next = current.clone();
         let result = apply(&mut next)?;
         if next != *current {
+            let serving_changed = next.circles.iter().any(|scope| {
+                scope.circle.is_group() && current.get(scope.circle).is_none_or(|old| {
+                    old.serving.stamp() != scope.serving.stamp() || old.selection != scope.selection
+                })
+            });
             save_catalogue(&self.state_path, &next)?;
             *current = next;
+            if serving_changed {
+                self.group_wake.notify_one();
+            }
         }
         Ok(result)
     }
@@ -708,6 +747,7 @@ impl Catalogue {
             let settings_direction_changed = circle.kind == Kind::Settings
                 && (scope.selection.enabled, scope.selection.settings_mode)
                     != (selection.enabled, selection.settings_mode);
+            scope.restrict_received(&selection);
             scope.selection = selection;
             scope.selection_generation = rand::random();
             if let (true, Audience::Group(group)) = (settings_direction_changed, circle.audience) {
@@ -734,8 +774,12 @@ impl Catalogue {
         let state = self.state.lock().unwrap();
         let scope = state.get(circle).ok_or(Refused)?;
         let selection = &scope.selection;
-        if !selection.enabled || bound.is_some_and(|generation| generation != scope.selection_generation) {
+        if scope.retired || bound.is_some_and(|generation| generation != scope.selection_generation) {
             return Err(Refused);
+        }
+        if !selection.enabled {
+            return (matches!(operation, GroupOperation::Send(Resource::History)) && scope.has_markers())
+                .then_some(scope.selection_generation).ok_or(Refused);
         }
         let mode = match circle.kind {
             Kind::Settings => selection.settings_mode,
@@ -757,7 +801,7 @@ impl Catalogue {
         };
         let item_kind = !matches!(circle.kind, Kind::Settings | Kind::ApiKeys);
         let permitted = match resource {
-            Resource::View => true,
+            Resource::View | Resource::History => true,
             Resource::Setting(name) => circle.kind == Kind::Settings && selection.settings.contains(name),
             Resource::Key(name) => circle.kind == Kind::ApiKeys && selection.key_names.contains(name),
             Resource::NewItem => item_kind && !send,
@@ -948,6 +992,10 @@ impl Catalogue {
     }
 
     pub fn begin_import(&self) -> Result<StagedItem> {
+        self.begin_staging("")
+    }
+
+    fn begin_staging(&self, prefix: &str) -> Result<StagedItem> {
         ensure!(self.available, "circle catalogue unavailable");
         create_catalogue_dir(&self.private)?;
         let items = self.private.join("items");
@@ -957,7 +1005,7 @@ impl Catalogue {
             "item directory must be a real directory"
         );
         loop {
-            let id = ItemId(token());
+            let id = ItemId(format!("{prefix}{}", token()));
             let path = items.join(&id.0);
             match fs::create_dir(&path) {
                 Ok(()) => {
@@ -1061,6 +1109,10 @@ impl Catalogue {
                 deleted: false,
                 automatic: false,
                 linked: BTreeSet::new(),
+                incoming: false,
+                directory: None,
+                group_version: None,
+                kept_local: false,
                 seen,
             };
             state.items.insert(stage.id.clone(), item);
@@ -1074,17 +1126,25 @@ impl Catalogue {
     /// Mark an explicit deletion in the circles where the item was active.
     /// Filesystem absence alone does not call this method.
     pub fn record_delete(&self, id: &ItemId) -> Result<()> {
-        self.change(|state| {
+        let garbage = self.change(|state| {
+            let active = state.active_group_routes(id);
+            state.suppress_received(id, &active);
             let item = state.items.get_mut(id).context("unknown item")?;
+            let mut garbage = None;
             if !item.deleted {
                 item.deleted = true;
                 item.available = false;
                 item.linked.clear();
                 item.manifest.version += 1;
+                garbage = item.directory.as_ref().map(|_| self.item_directory(id, item));
                 state.refresh(None);
             }
-            Ok(())
-        })
+            Ok(garbage)
+        })?;
+        if let Some(path) = garbage {
+            self.remove_transfer_directory(&path);
+        }
+        Ok(())
     }
 
     pub fn file_path(&self, id: &ItemId, folder: Folder, relative: &str) -> Option<PathBuf> {
@@ -1101,7 +1161,7 @@ impl Catalogue {
         }
         match item.location {
             Location::Root { .. } => safe_join_with(&state.roots.get(&folder)?.path, relative, &[]),
-            Location::Private => managed_path(&self.private.join("items").join(&id.0), folder, relative).ok(),
+            Location::Private => managed_path(&self.item_directory(id, item), folder, relative).ok(),
         }
     }
 
@@ -1154,7 +1214,7 @@ impl Catalogue {
     fn observe_root(&self, folder: Folder, path: &Path, scan: RootScan<'_>) -> Result<()> {
         let Some(kind) = folder.kind() else { return Ok(()) };
         let path = fs::canonicalize(path)?;
-        self.change(|state| {
+        let garbage = self.change(|state| {
             let root = state.roots.entry(folder).or_insert_with(|| Root {
                 path: path.clone(),
                 standalone: false,
@@ -1163,7 +1223,7 @@ impl Catalogue {
                 !root.standalone || path == root.path,
                 "registered inventory and linked share use different paths"
             );
-            root.path = path;
+            root.path = path.clone();
             state.get_or_insert(Circle::linked(kind));
             let known: BTreeMap<String, ItemId> = state
                 .items
@@ -1201,7 +1261,9 @@ impl Catalogue {
                 }
             }
             for (unit, files) in candidates {
-                if scan.held.contains(unit) {
+                if scan.held.contains(unit) || state.retiring_roots.values().any(|old|
+                    old.folder == folder && old.unit == unit && old.root == path)
+                {
                     continue;
                 }
                 let linked = files
@@ -1225,6 +1287,10 @@ impl Catalogue {
                     deleted: false,
                     automatic: kind != Kind::Notebooks,
                     linked: BTreeSet::new(),
+                    incoming: false,
+                    directory: None,
+                    group_version: None,
+                    kept_local: false,
                     seen: BTreeMap::new(),
                 });
                 if item.origin == Origin::Local
@@ -1256,9 +1322,14 @@ impl Catalogue {
                 }
                 item.update_files(files);
             }
+            let garbage = if scan.linked_view.is_some() { self.adopt_linked_installations(state, folder) } else { Vec::new() };
             state.refresh(None);
-            Ok(())
-        })
+            Ok(garbage)
+        })?;
+        for path in garbage {
+            self.remove_transfer_directory(&path);
+        }
+        Ok(())
     }
 
     /// Register an inventory root independently of linked sharing. It is scanned
@@ -1404,7 +1475,7 @@ impl Catalogue {
                 if item.location != Location::Private || item.deleted {
                     continue;
                 }
-                let base = self.private.join("items").join(&id.0);
+                let base = self.item_directory(id, item);
                 if let Err(error) = item.rescan_private(&self.me, &base) {
                     errors.push(format!("{}: {error:#}", id.0));
                 }
@@ -1413,6 +1484,10 @@ impl Catalogue {
             Ok(errors)
         })?;
         scan_result(errors)
+    }
+
+    fn item_directory(&self, id: &ItemId, item: &Item) -> PathBuf {
+        self.private.join("items").join(&item.directory.as_ref().unwrap_or(id).0)
     }
 }
 

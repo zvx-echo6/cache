@@ -20,6 +20,7 @@ pub mod delta;
 mod diagnostics;
 pub mod entries;
 pub mod group_serving;
+mod group_transfer;
 pub mod identity;
 pub mod index;
 pub mod missing;
@@ -1003,10 +1004,8 @@ struct Inner {
     device: SecretKey,
     /// The groups this device is in ([`groups`]).
     groups: groups::Groups,
-    /// Local group-sync choices and item provenance. Only the legacy linked
-    /// index and mirrors are used by the transport in this round.
+    /// Local group-sync choices and item provenance.
     circles: circles::Catalogue,
-    #[allow(dead_code, reason = "E3 group data paths will check this opt-in")]
     group_exchange: bool,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
@@ -1037,6 +1036,7 @@ struct Inner {
     runtime:tokio::runtime::Handle,
     /// Hashes being fetched or about to be: kept from garbage collection so an interrupted transfer resumes.
     wanted: Arc<Mutex<HashSet<Hash>>>,
+    group_wanted: Arc<Mutex<HashSet<Hash>>>,
     wake: Notify,
     /// The round interval, and when each asking device last woke a round: a device that asks may have changes, so a round comes
     /// soon, but at most once per interval per device (two idle devices asking each other must not keep each other awake).
@@ -1653,6 +1653,9 @@ impl Inner {
     fn note_network_change(&self) {
         self.net_gen.fetch_add(1, Ordering::Relaxed);
         self.resume_wake.notify_one();
+        if self.group_exchange {
+            self.circles.group_wake.notify_one();
+        }
     }
 
     fn recheck_routes(self:&Arc<Self>,connector_change:bool) {
@@ -1952,8 +1955,17 @@ impl Inner {
         self.store.set_tag(Self::tag_name(&sh.id, path).as_bytes(), hash).await.map_err(|e| anyhow!("{e}"))?;
         let mut idx = self.load_index(&sh.id);
         let mut seen = self.load_seen(&sh.id);
-        let m = std::fs::metadata(full)?;
-        seen.insert(path.to_string(), (m.len(), mtime_ms(&m)));
+        match std::fs::metadata(full) {
+            Ok(m) => {
+                seen.insert(path.to_string(), (m.len(), mtime_ms(&m)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // A complete file can move before this bookkeeping runs. Keep its received
+                // version so the next scan can record the rename or deletion against it.
+                seen.remove(path);
+            }
+            Err(e) => return Err(e.into()),
+        }
         idx.files.insert(path.to_string(), entry);
         self.store_index(&sh.id, &idx, &seen)?;
         self.unmark_writing(&sh.id, path)
@@ -3441,6 +3453,9 @@ impl Inner {
             return;
         }
         let all = self.saved.lock().unwrap().shares.clone();
+        if self.group_exchange {
+            self.finish_group_root_writes().await;
+        }
         if !self.recovered.swap(true, Ordering::Relaxed) {
             for sh in &all {
                 self.recover(sh).await;
@@ -4192,6 +4207,18 @@ impl Inner {
         self.wanted.lock().unwrap().remove(&hash);
         let entry_hash = entry.hash.clone();
         let size = entry.size;
+        #[cfg(feature = "test-hooks")]
+        {
+            let hold = self.dir.join("hold-linked-finalize");
+            if std::fs::read_to_string(&hold).is_ok_and(|name| name.trim() == path) {
+                let held = self.dir.join("hold-linked-finalize.held");
+                let _ = std::fs::write(&held, b"");
+                while hold.exists() && !self.stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                let _ = std::fs::remove_file(held);
+            }
+        }
         self.written(sh, path, &full, entry).await?;
         #[cfg(feature="diagnostics")]
         tracing::info!(target:"cache::diagnostics",operationCode=16u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64,publishedBytes=size);
@@ -4358,7 +4385,12 @@ fn rns_ifaces(cfg: &Config, entries: &[entries::EntryPoint]) -> Vec<cache_rns::I
 
 /// What the network asks of the engine: answers linking requests that carry the code being shown, and the questions of linked devices.
 impl Serve for Inner {
-    fn connector_changed(self:Arc<Self>,observed:Instant){let mut pending=self.connector_pending.lock().unwrap();*pending=Some(pending.map_or(observed,|old|old.min(observed)));drop(pending);self.connector_wake.notify_one();}
+    fn connector_changed(self:Arc<Self>,observed:Instant){let mut pending=self.connector_pending.lock().unwrap();*pending=Some(pending.map_or(observed,|old|old.min(observed)));drop(pending);self.connector_wake.notify_one();if self.group_exchange {self.circles.group_wake.notify_one();}}
+    fn group_reachable(&self) {
+        if self.group_exchange {
+            self.circles.group_wake.notify_one();
+        }
+    }
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
     fn group_exchange(&self) -> bool {
         self.group_exchange
@@ -4766,6 +4798,8 @@ impl SyncEngine {
         if inner.group_exchange {
             let discovery = inner.clone();
             rt.spawn(async move { discovery.sync_discovery_loop().await });
+            let transfer = inner.clone();
+            rt.spawn(async move { transfer.group_transfer_loop().await });
         }
         inner.resume_joining();
         let beat_start = inner.clone();
@@ -4830,6 +4864,7 @@ impl SyncEngine {
             }
         }
         let wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let group_wanted: Arc<Mutex<HashSet<Hash>>> = Arc::default();
         // Reticulum (Android, Linux and iOS), when asked: the saved links with the destination saved for each. Where it is off, or
         // the platform has none, the engine runs with a network that carries nothing and says why.
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
@@ -4848,8 +4883,13 @@ impl SyncEngine {
         steps.step("network ready");
 
         let w2 = wanted.clone();
+        let group_protect = group_wanted.clone();
         let opts = StoreOptions {
-            protect: Some(Arc::new(move || w2.lock().unwrap().clone())),
+            protect: Some(Arc::new(move || {
+                let mut keep = w2.lock().unwrap().clone();
+                keep.extend(group_protect.lock().unwrap().iter().copied());
+                keep
+            })),
             ..StoreOptions::default()
         };
         let store_dir = cfg.dir.join("store");
@@ -4890,6 +4930,7 @@ impl SyncEngine {
             route_task:Mutex::new(None),
             runtime:tokio::runtime::Handle::current(),
             wanted,
+            group_wanted,
             wake: Notify::new(),
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
             asked_at: Mutex::new(HashMap::new()),
@@ -4986,6 +5027,9 @@ impl SyncEngine {
         steps.step("state saved");
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
+        // Seed the saved route caps before opening a carrier. Waiting for the
+        // next entry edit would leave the first automatic downloads uncapped.
+        inner.push_entries();
         inner.net.set_ingress_control(cfg.rns_interfaces.as_ref().is_none_or(|t| t.ingress_control));
         inner.net.set_entry_roaming(cfg.entry_roaming.unwrap_or(cfg!(any(target_os = "android", target_os = "ios"))));
         // Set before the node starts: a node that is not running only keeps the setting.
@@ -5044,6 +5088,9 @@ impl SyncEngine {
                 *inner2.store_move.lock().unwrap() = None;
                 inner2.store_ready.store(true, Ordering::SeqCst);
                 inner2.wake.notify_one();
+                if inner2.group_exchange {
+                    inner2.circles.group_wake.notify_one();
+                }
             });
         } else {
             inner.store_ready.store(true, Ordering::SeqCst);
@@ -5142,6 +5189,14 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            "group_item_status" => {
+                if !inner.group_exchange {
+                    return Ok(json!({"items": {}}));
+                }
+                inner.reconcile_group_routes()?;
+                let linked = inner.active_linked_folders();
+                Ok(inner.circles.group_item_status(&linked))
+            }
             "internal_fault"=>{
                 #[cfg(all(feature="internal-acceptance",any(target_os="linux",target_os="android",target_os="ios")))]
                 {Ok(inner.internal_fault.call(args,inner.net.internal_fault_targets()))}
@@ -5520,11 +5575,27 @@ impl SyncEngine {
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let keep = args.get("keep_history").and_then(|v| v.as_bool()).unwrap_or(false);
                 let update = inner.linked_offer_updates.lock().unwrap();
-                let detached = {
+                let (detached, reconciled) = {
                     let mut saved = inner.saved.lock().unwrap();
+                    let folder = circles::Folder::from_share(&id);
+                    let mut reconciled = Ok(());
+                    if inner.group_exchange {
+                        if let Some(folder) = folder.filter(|folder| inner.circles.has_linked_group_items(*folder)) {
+                            if let Some(share) = saved.shares.iter().find(|share| share.id == id) {
+                                // Preserve the last accepted linked version of
+                                // overlapping items before removing the index.
+                                reconciled = inner.circles.observe_linked(
+                                    folder, &share.path, &inner.load_index(&id), &inner.view_inputs(&id),
+                                );
+                            }
+                        }
+                    }
                     saved.shares.retain(|x| x.id != id);
-                    circles::Folder::from_share(&id).map(|folder| inner.circles.detach_linked(folder))
+                    (folder.map(|folder| inner.circles.detach_linked(folder)), reconciled)
                 };
+                if let Err(error) = reconciled {
+                    inner.note(format!("Could not reconcile the linked copy of {id}: {error:#}"));
+                }
                 if let Some(Err(e)) = detached {
                     inner.note(format!("Could not turn off the linked catalogue view of {id}: {e:#}"));
                 }
@@ -6026,6 +6097,7 @@ impl SyncEngine {
         self.inner.connector_wake.notify_one();
         self.inner.wake.notify_one();
         self.inner.notice_wake.notify_one();
+        self.inner.circles.group_wake.notify_one();
         let net = self.inner.net.clone();
         let store = self.inner.store.clone();
         self.rt.block_on(async move {

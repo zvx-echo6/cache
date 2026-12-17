@@ -1,0 +1,462 @@
+//! Pull scoped views and install complete packages from current group offers.
+
+use super::*;
+use crate::{
+    circles::{Audience, Circle, Folder, GroupTransfer, MemberStamp, RootRetirement},
+    group_serving::{Cursor, PageOptions, Publication, Query, Record, RecordOperation, Reply, ScopedFile, ViewRevision, WindowLimits, WindowRequest, VIEW_CHANGED},
+    group_sync::{Asker, Compatibility, Operation, Refused, Request, Resource, ScopeGeneration},
+};
+use anyhow::{ensure, Context};
+use cache_rns::{blobs::CHUNK, GroupRoute};
+use cache_store::{keys::PublicKey, ChunkRanges, Status};
+
+const MAX_PARALLEL_PEERS: usize = 4;
+
+#[derive(Clone, Copy)]
+struct Target {
+    peer: PublicKey,
+    request: Request,
+    member: MemberStamp,
+}
+
+pub(crate) struct ReceivedView {
+    pub peer: PublicKey,
+    pub request: Request,
+    pub generation: ScopeGeneration,
+    pub member: MemberStamp,
+    pub view: ViewRevision,
+    pub fresh: bool,
+    pub linked: bool,
+    pub linked_folders: BTreeSet<Folder>,
+    pub inline_cap: Option<u64>,
+    pub publications: BTreeMap<Publication, Vec<Record>>,
+}
+
+struct CurrentView {
+    target: Target,
+    generation: ScopeGeneration,
+    view: ViewRevision,
+    route: GroupRoute,
+    provider_limits: WindowLimits,
+    notice: u64,
+}
+
+impl Target {
+    fn authorize(self, engine: &Inner, operation: Operation<'_>, bound: Option<ScopeGeneration>) -> Result<ScopeGeneration> {
+        Ok(engine.authorize_group_sync(Asker::Member(self.peer), self.request, operation, bound)?)
+    }
+
+    async fn ask(self, engine: &Inner, generation: ScopeGeneration, query: Query) -> Result<(Reply, GroupRoute, Option<WindowLimits>)> {
+        engine.request_group_data(self.peer, self.request, generation, query).await
+    }
+}
+
+impl CurrentView {
+    async fn confirm(&self, engine: &Inner) -> Result<GroupRoute> {
+        let (Reply::Summary(view), route, _) = self.target.ask(engine, self.generation, Query::Summary).await? else {
+            bail!(Refused)
+        };
+        ensure!(view == self.view, VIEW_CHANGED);
+        Ok(route)
+    }
+}
+
+impl Inner {
+    pub(crate) async fn group_transfer_loop(self: Arc<Self>) {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("no-group-auto").exists() {
+            return;
+        }
+        let mut notices = BTreeMap::new();
+        while !self.stop.load(Ordering::Relaxed) {
+            if let Err(error) = self.group_transfer_round(&mut notices).await {
+                self.note(format!("Group sync could not save its local view: {error:#}"));
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(self.every) => (),
+                _ = self.circles.group_wake.notified() => (),
+            }
+        }
+    }
+
+    async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
+        let circles = self.circles.group_exchange_circles();
+        if circles.is_empty() {
+            return Ok(());
+        }
+        let members = self.reconcile_group_routes()?;
+        if !self.may_use_network() || !self.store_ready.load(Ordering::SeqCst) || self.net.group_rid().is_none() {
+            return Ok(());
+        }
+        sent.retain(|(circle, peer), _| match circle.audience {
+            Audience::Group(group) => members.get(&group).is_some_and(|roster| roster.contains_key(&peer.to_string())),
+            Audience::Linked => false,
+        });
+        let mut jobs = Vec::new();
+        for (circle, receive) in circles {
+            let Audience::Group(group) = circle.audience else { continue };
+            let Some(roster) = members.get(&group) else { continue };
+            let Some((head, peers)) = self.group_sync_status(group) else { continue };
+            for row in peers {
+                let Some(member) = roster.get(&row.device.to_string()) else { continue };
+                jobs.push((group, circle, receive, head, row, *member));
+            }
+        }
+
+        // Slow or offline peers cannot hold up all the other circle views.
+        let mut waiting = jobs.into_iter();
+        let mut batch = tokio::task::JoinSet::new();
+        let mut current = Vec::new();
+        loop {
+            while batch.len() < MAX_PARALLEL_PEERS {
+                let Some((group, circle, receive, head, row, member)) = waiting.next() else { break };
+                let engine = self.clone();
+                let prior_notice = sent.get(&(circle, row.device)).copied();
+                batch.spawn(async move {
+                    let compatibility = match row.compatibility {
+                        Compatibility::Unknown => engine.probe_group_sync(group, row.device).await,
+                        known => known,
+                    };
+                    let Compatibility::Compatible { version } = compatibility else { return None };
+                    let target = Target { peer: row.device, member, request: Request { circle, head, version } };
+                    let notice = engine.send_group_hint(target, prior_notice).await.ok().flatten();
+                    let offer = if receive {
+                        match engine.pull_group_view(target).await {
+                            Ok(view) => Some(view),
+                            Err(error) => {
+                                engine.trace_group_attempt("pull", &error);
+                                None
+                            }
+                        }
+                    } else { None };
+                    Some((target, notice, offer))
+                });
+            }
+            let Some(result) = batch.join_next().await else { break };
+            if let Ok(Some((target, notice, offer))) = result {
+                if let Some(view) = notice {
+                    sent.insert((target.request.circle, target.peer), view);
+                }
+                if let Some(view) = offer {
+                    current.push(view);
+                }
+            }
+        }
+
+        current.sort_by_key(|view| (view.target.request.circle, view.target.peer));
+        let linked = self.active_linked_folders();
+        for view in &current {
+            if !self.may_use_network() { break; }
+            for transfer in self.circles.group_transfers(view.target.request.circle, view.target.peer, view.generation, view.view, &linked) {
+                if let Err(error) = self.install_group_item(view, &transfer).await {
+                    self.trace_group_attempt("install", &error);
+                    // Keep the mirror and any verified ranges. A later round
+                    // makes a new scoped request to an admitted provider.
+                }
+            }
+        }
+        let _one = self.round.lock().await;
+        self.finish_group_root_writes().await;
+        Ok(())
+    }
+
+    fn trace_group_attempt(&self, operation: &str, error: &anyhow::Error) {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("trace-group-transfer").exists() {
+            self.note(format!("Group {operation} deferred: {error:#}"));
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = (operation, error);
+    }
+
+    async fn send_group_hint(&self, target: Target, prior: Option<ViewRevision>) -> Result<Option<ViewRevision>> {
+        let (view, generation) = self.sending_view(target.peer, target.request)?;
+        if prior == Some(view) {
+            return Ok(None);
+        }
+        let (Reply::Notice, _, _) = target.ask(self, generation, Query::Notice { view }).await? else {
+            bail!(Refused);
+        };
+        Ok(Some(view))
+    }
+
+    async fn pull_group_view(&self, target: Target) -> Result<CurrentView> {
+        let generation = target.authorize(self, Operation::Receive(Resource::View), None)?;
+        for _ in 0..3 {
+            let notice = self.circles.group_hint(target.request.circle, target.peer);
+            let (Reply::Summary(view), route, limits) = target.ask(self, generation, Query::Summary).await.context("reading the group summary")? else {
+                bail!(Refused);
+            };
+            let provider_limits = limits.unwrap_or(WindowLimits { chunks: cache_rns::speed::BLE_MIN_WINDOW_CHUNKS, byte_cap: None });
+            let known = self.circles.received_view(target.request.circle, target.peer, generation);
+            if known == Some(view) {
+                return Ok(CurrentView { target, generation, view, route, provider_limits, notice });
+            }
+            let known = known.filter(|known| known.epoch == view.epoch && known.fp == view.fp
+                && known.revision <= view.revision);
+            let mut snapshot = ReceivedView {
+                peer: target.peer, request: target.request, generation, member: target.member, view,
+                fresh: known.is_none(), linked: self.contact_allowed(&target.peer.to_string()),
+                linked_folders: self.active_linked_folders(), inline_cap: None, publications: BTreeMap::new(),
+            };
+            match self.read_group_pages(target, route, known, &mut snapshot).await {
+                Err(error) if error.to_string() == VIEW_CHANGED => continue,
+                result => result?,
+            }
+            self.with_group_sync(Asker::Member(target.peer), target.request, Operation::Receive(Resource::View), Some(generation), |_| {
+                self.circles.accept_group_view(snapshot)
+            })?;
+            return Ok(CurrentView { target, generation, view, route, provider_limits, notice });
+        }
+        bail!(VIEW_CHANGED)
+    }
+
+    async fn read_group_pages(&self, target: Target, route: GroupRoute, prior: Option<ViewRevision>, snapshot: &mut ReceivedView) -> Result<()> {
+        let view = snapshot.view;
+        let generation = snapshot.generation;
+        let max = self.page_ask(crate::rns_transport::speed_of(route.speed));
+        if prior.is_none() {
+            let mut cursor = Cursor::default();
+            loop {
+                let query = Query::List { view: Some(view), page: PageOptions { cursor, max, inline: true } };
+                let (Reply::List(_, page), route, _) = target.ask(self, generation, query).await? else { bail!(Refused) };
+                self.collect_group_records(snapshot, route, page.records, false);
+                let Some(next) = page.next else { break };
+                cursor = next;
+            }
+        }
+        // A fresh list has no retirement markers. Replay the current epoch's
+        // retained markers from the beginning without collecting the files twice.
+        let mut cursor = prior.map_or_else(|| Cursor { epoch: Some(view.epoch), ..Default::default() }, ViewRevision::cursor);
+        loop {
+            let query = Query::Changes { view, page: PageOptions { cursor, max, inline: prior.is_some() } };
+            let (Reply::Changes(_, page), route, _) = target.ask(self, generation, query).await? else { bail!(Refused) };
+            self.collect_group_records(snapshot, route, page.records, prior.is_none());
+            let Some(next) = page.next else { return Ok(()) };
+            cursor = next;
+        }
+    }
+
+    fn collect_group_records(&self, snapshot: &mut ReceivedView, route: GroupRoute, records: Vec<Record>, markers_only: bool) {
+        if let Some(cap) = route.byte_cap {
+            snapshot.inline_cap = Some(snapshot.inline_cap.map_or(cap, |old| old.min(cap)));
+        }
+        for mut record in records {
+            if markers_only && record.operation == RecordOperation::Upsert {
+                continue;
+            }
+            if record.file.as_ref().is_some_and(|file| !self.group_inline_allowed(route, file)
+                || excluded(self.skip(file.component.folder().name()), &file.relative_path))
+            {
+                record.inline = None;
+            }
+            snapshot.publications.entry(record.publication.clone()).or_default().push(record);
+        }
+    }
+
+    fn validate_transfer(&self, view: &CurrentView, transfer: &GroupTransfer) -> Result<()> {
+        ensure!(self.may_use_network(), Refused);
+        view.target.authorize(self, Operation::Receive(Resource::View), Some(view.generation))?;
+        ensure!(self.circles.group_view_current(transfer.circle, transfer.peer, view.notice, transfer.view), VIEW_CHANGED);
+        Ok(self.circles.validate_group_transfer(transfer)?)
+    }
+
+    async fn install_group_item(self: &Arc<Self>, view: &CurrentView, transfer: &GroupTransfer) -> Result<()> {
+        self.validate_transfer(view, transfer).context("initial admission")?;
+        for file in &transfer.manifest.files {
+            // Inventory and linked exclusions also protect the usual native
+            // destinations of these file kinds.
+            ensure!(!excluded(self.skip(file.folder.name()), &file.path), Refused);
+        }
+        let _keep = WantedGroupFiles::new(&self.group_wanted, transfer);
+        let mut route = view.route;
+        for row in &transfer.offer.rows {
+            self.fetch_group_file(view, transfer, row, &mut route).await.context("fetching an admitted file")?;
+        }
+        view.confirm(self).await?;
+        self.validate_transfer(view, transfer)?;
+        let stage = self.circles.begin_group_install()?;
+        let engine = self.clone();
+        let transfer = transfer.clone();
+        let target = view.target;
+        let generation = view.generation;
+        let notice = view.notice;
+        let (transfer, stage) = tokio::task::spawn_blocking(move || {
+            for file in &transfer.manifest.files {
+                target.authorize(&engine, Operation::Receive(Resource::View), Some(generation))?;
+                engine.circles.validate_group_transfer(&transfer)?;
+                ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
+                engine.circles.stage_group_file(&stage, file, file.entry.hash.parse()?, engine.store.raw())?;
+                #[cfg(feature = "test-hooks")]
+                if engine.dir.join("fail-group-install").exists() {
+                    std::fs::write(engine.dir.join("group-install-interrupted"), b"staged")?;
+                    // Model a process stop that cannot run StagedItem::drop.
+                    std::mem::forget(stage);
+                    bail!("test: group install stopped during staging");
+                }
+            }
+            let sealed = engine.circles.seal_group_install(&transfer, stage)?;
+            Ok((transfer, sealed))
+        }).await??;
+        view.confirm(self).await?;
+        let engine = self.clone();
+        // Rotate the catalogue and repair any linked root under the same
+        // writer lock its own scan and apply code uses.
+        let _one = self.round.lock().await;
+        tokio::task::spawn_blocking(move || {
+            ensure!(engine.may_use_network(), Refused);
+            engine.with_group_sync(Asker::Member(target.peer), target.request, Operation::Receive(Resource::View), Some(generation), |_| {
+                ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
+                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders())
+            })
+        }).await?
+    }
+
+    async fn fetch_group_file(&self, view: &CurrentView, transfer: &GroupTransfer, row: &Record, route: &mut GroupRoute) -> Result<()> {
+        let file = row.file.as_ref().ok_or(Refused)?;
+        self.validate_transfer(view, transfer)?;
+        let store = self.store.raw();
+        let have = match store.status(&file.hash)? {
+            Status::Complete { size } => {
+                ensure!(size == file.size, Refused);
+                return Ok(());
+            }
+            Status::Partial { size, have } if size == file.size => have,
+            _ => ChunkRanges::empty(),
+        };
+        self.check_group_space(file)?;
+        if let Some(bytes) = row.inline_bytes()? {
+            *route = view.confirm(self).await?;
+            if self.group_inline_allowed(*route, file) && transfer.offer.inline_cap.is_none_or(|cap| file.size <= cap) {
+                let _writer = self.round.lock().await;
+                self.validate_transfer(view, transfer)?;
+                ensure!(store.add_bytes(&bytes)?.hash == file.hash, Refused);
+                return Ok(());
+            }
+        }
+
+        let mut start = 0;
+        let mut bootstrap = true;
+        let mut ramp = cache_rns::speed::RAMP_START_CHUNKS;
+        let end = file.size.div_ceil(CHUNK).max(1);
+        while start < end {
+            self.validate_transfer(view, transfer)?;
+            let request_class = crate::rns_transport::speed_of(route.speed);
+            ensure!(self.class_allows(request_class, file.component.folder().name(), file.size),
+                "group file held by the {} route class", route.speed.as_str());
+            ensure!(route.byte_cap.is_none_or(|cap| file.size <= cap), "group file held by its entry cap");
+            ensure!(view.provider_limits.byte_cap.is_none_or(|cap| file.size <= cap), "group file held by the provider's entry cap");
+            let local_max = if route.bluetooth { cache_rns::speed::BLE_MIN_WINDOW_CHUNKS }
+                else { route.speed.window_chunks().ok_or(Refused)? };
+            let chunks = local_max.min(view.provider_limits.chunks).min(ramp);
+            ensure!(chunks > 0, "group file held by the provider's route class");
+            let (count, held) = cache_rns::blobs::planned_window(&have, start, chunks, bootstrap);
+            let next = start.saturating_add(count).min(end);
+            if !held {
+                let want = WindowRequest {
+                    publication: row.publication.clone(), revision: row.revision, file: file.clone(),
+                    start_chunk: start, end_chunk: next,
+                };
+                let ranges = want.ranges()?;
+                let (Reply::Window(bytes), used, _) = view.target.ask(self, view.generation, Query::Window { view: view.view, file: want })
+                    .await.context("asking for a group window")? else {
+                    bail!(Refused)
+                };
+                *route = used;
+                let _writer = self.round.lock().await;
+                self.validate_transfer(view, transfer).context("checking the received window")?;
+                store.import_ranges(&file.hash, &ranges, &bytes).context("saving a verified group window")?;
+                bootstrap = false;
+                ramp = ramp.saturating_mul(2);
+            }
+            start = next;
+        }
+        ensure!(matches!(store.status(&file.hash)?, Status::Complete { size } if size == file.size), "the group file is incomplete");
+        Ok(())
+    }
+
+    fn check_group_space(&self, file: &ScopedFile) -> Result<()> {
+        // E4 uses the linked per-file space rule. The store and the managed
+        // destination share this volume.
+        let reserve = self.reserve.load(Ordering::Relaxed);
+        if Inner::allowed_bytes(&self.dir).is_some_and(|free| free < file.size.saturating_add(reserve)) {
+            bail!("Paused: insufficient space for group file");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn active_linked_folders(&self) -> BTreeSet<Folder> {
+        let (shares, peers) = {
+            let saved = self.saved.lock().unwrap();
+            (saved.shares.clone(), saved.peers.clone())
+        };
+        shares.iter().filter(|share| peers.iter().any(|peer| !peer.unconfirmed && self.shares_with(&share.id, &peer.id)))
+            .filter_map(|share| Folder::from_share(&share.id)).collect()
+    }
+
+    pub(crate) async fn finish_group_root_writes(self: &Arc<Self>) {
+        let pending = self.circles.pending_root_retirements();
+        if pending.is_empty() {
+            return;
+        }
+        let engine = self.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (id, retirement) in pending {
+                let result = engine.finish_group_root_write(&retirement).and_then(|finished| {
+                    if finished {
+                        engine.circles.finish_root_retirement(&id)?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    engine.note(format!("Could not retire the previous group copy: {error:#}"));
+                }
+            }
+        }).await;
+    }
+
+    fn finish_group_root_write(&self, retirement: &RootRetirement) -> Result<bool> {
+        let share = retirement.folder.name();
+        let mut index = self.load_index(share);
+        let Some(paths) = retirement.verified_paths(&index)? else { return Ok(false) };
+        if paths.is_empty() {
+            return Ok(true);
+        }
+        let attached = self.saved.lock().unwrap().shares.iter().any(|sh| sh.id == share && sh.path == retirement.root);
+        if attached {
+            let mut seen = self.load_seen(share);
+            for file in &retirement.files {
+                if index.files.get(&file.path).is_some_and(|row| retirement.admits_linked_version(&file.entry, row)) {
+                    index.files.remove(&file.path);
+                    seen.remove(&file.path);
+                }
+            }
+            // Removing older paths from a linked list changes its epoch.
+            // The next linked scan cannot turn the group install into deletes.
+            self.store_index(share, &index, &seen)?;
+        }
+        for path in paths {
+            match std::fs::remove_file(path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+}
+
+struct WantedGroupFiles<'a>(&'a Mutex<HashSet<Hash>>);
+
+impl<'a> WantedGroupFiles<'a> {
+    fn new(wanted: &'a Mutex<HashSet<Hash>>, transfer: &GroupTransfer) -> Self {
+        wanted.lock().unwrap().extend(transfer.offer.rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.hash)));
+        Self(wanted)
+    }
+}
+
+impl Drop for WantedGroupFiles<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().clear();
+    }
+}

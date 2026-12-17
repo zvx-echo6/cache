@@ -55,6 +55,12 @@ impl From<&GroupState> for RosterScope {
     }
 }
 
+impl ScopeGeneration {
+    pub(crate) fn selection(self) -> [u8; 16] {
+        self.selection
+    }
+}
+
 impl RosterScope {
     pub(super) fn matches(self, cursor: &RosterCursor) -> bool {
         self.head.version == cursor.version && hex(&self.head.hash) == cursor.hash
@@ -73,6 +79,8 @@ pub struct Request {
 #[derive(Debug, Clone, Copy)]
 pub enum Resource<'a> {
     View,
+    /// An outgoing file view can still carry retirement markers after switch-off.
+    History,
     Item(&'a ItemId),
     Tombstone(&'a ItemId),
     /// Incoming publication without a local item. Resolve known publications
@@ -207,6 +215,9 @@ impl Inner {
             && caps.observe(group, peer, scope, versions)
         {
             self.groups.bump();
+            if self.group_exchange {
+                self.circles.group_wake.notify_one();
+            }
         }
     }
 
@@ -300,14 +311,28 @@ impl Inner {
         operation: Operation<'_>,
         bound: Option<ScopeGeneration>,
     ) -> std::result::Result<ScopeGeneration, Refused> {
+        self.with_group_sync(asker, request, operation, bound, Ok)
+    }
+
+    /// Keep the signed roster stable through the final catalogue commit.
+    pub(crate) fn with_group_sync<T, E>(
+        &self,
+        asker: Asker,
+        request: Request,
+        operation: Operation<'_>,
+        bound: Option<ScopeGeneration>,
+        commit: impl FnOnce(ScopeGeneration) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E>
+    where E: From<Refused>,
+    {
         if !self.group_exchange || self.stop.load(Ordering::Relaxed) {
-            return Err(Refused);
+            return Err(Refused.into());
         }
         let Audience::Group(group) = request.circle.audience else {
-            return Err(Refused);
+            return Err(Refused.into());
         };
         let (Asker::Linked(peer) | Asker::Member(peer)) = asker else {
-            return Err(Refused);
+            return Err(Refused.into());
         };
         // Hold the live roster through the policy check. The network's tables
         // can still describe the old membership during a roster commit.
@@ -328,12 +353,12 @@ impl Inner {
             })
             || self.groups.sync_capabilities.lock().unwrap().get(group, peer, roster) != compatible
         {
-            return Err(Refused);
+            return Err(Refused.into());
         }
         let selection = self
             .circles
             .check_group_policy(request.circle, operation, bound.map(|b| b.selection))?;
-        Ok(ScopeGeneration {
+        commit(ScopeGeneration {
             local,
             peer,
             circle: request.circle,
@@ -343,7 +368,18 @@ impl Inner {
         })
     }
 
-    pub(super) fn group_sync_status(&self, group: GroupId) -> Option<(RosterHead, Vec<MemberStatus>)> {
+    pub(crate) fn reconcile_group_routes(&self) -> Result<crate::circles::CurrentMembers> {
+        let saved = self.groups.saved.lock().unwrap();
+        let me = self.device.public();
+        let members = saved.groups.iter().filter(|group| !saved.off && group.chain.head().member(&me).is_some())
+            .map(|group| (group.id(), group.chain.head().members.iter().filter(|member| member.dev != me)
+                .map(|member| (member.dev.to_string(), (member.added_at, member.seniority))).collect()))
+            .collect();
+        self.circles.reconcile_group_members(&members)?;
+        Ok(members)
+    }
+
+    pub(crate) fn group_sync_status(&self, group: GroupId) -> Option<(RosterHead, Vec<MemberStatus>)> {
         let saved = self.groups.saved.lock().unwrap();
         let g = saved.get(&group)?;
         let scope = RosterScope::from(g);

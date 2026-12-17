@@ -25,7 +25,7 @@ pub const WINDOW: &str = "/cache/group/sync/v1/window";
 pub(crate) const PATHS: &[&str] = &[SUMMARY, LIST, CHANGES, NOTICE, WINDOW];
 const MAX_REQUEST: usize = 16 * 1024;
 const MAX_WINDOW_HEADER: usize = 2048;
-const VIEW_CHANGED: &str = "group sync view changed";
+pub(crate) const VIEW_CHANGED: &str = "group sync view changed";
 
 pub(crate) fn serves_kind(kind: Kind) -> bool {
     matches!(kind, Kind::Library | Kind::Maps | Kind::Models | Kind::Videos)
@@ -59,7 +59,7 @@ impl TryFrom<Folder> for Component {
 }
 
 impl Component {
-    fn folder(self) -> Folder {
+    pub(crate) fn folder(self) -> Folder {
         match self {
             Self::Library => Folder::Library,
             Self::Libraries => Folder::Libraries,
@@ -94,6 +94,14 @@ pub struct ScopedFile {
 pub enum RecordOperation {
     Upsert,
     Delete,
+    Withdraw,
+}
+
+/// A publisher's item clock, independent of its page and roster epochs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PublicationVersion {
+    pub generation: u64,
+    pub version: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +110,10 @@ pub struct Record {
     pub publication: Publication,
     pub revision: u64,
     pub operation: RecordOperation,
+    #[serde(default, skip_serializing_if = "PublicationVersion::is_legacy")]
+    pub publication_version: PublicationVersion,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub item_revision: u64,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub file: Option<ScopedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,11 +125,15 @@ pub struct Record {
 impl Record {
     pub(crate) fn upsert(publication: Publication, revision: u64, file: ScopedFile, mut dependencies: Vec<Publication>) -> Self {
         dependencies.sort();
-        Self { publication, revision, operation: RecordOperation::Upsert, file: Some(file), dependencies, inline: None }
+        Self { publication, revision, operation: RecordOperation::Upsert, publication_version: PublicationVersion::default(), item_revision: 0, file: Some(file), dependencies, inline: None }
     }
 
     pub(crate) fn delete(publication: Publication, revision: u64) -> Self {
-        Self { publication, revision, operation: RecordOperation::Delete, file: None, dependencies: Vec::new(), inline: None }
+        Self::marker(publication, revision, RecordOperation::Delete)
+    }
+
+    pub(crate) fn marker(publication: Publication, revision: u64, operation: RecordOperation) -> Self {
+        Self { publication, revision, operation, publication_version: PublicationVersion::default(), item_revision: 0, file: None, dependencies: Vec::new(), inline: None }
     }
 
     fn order(&self) -> (u64, &Publication, Option<Component>, Option<&str>) {
@@ -143,6 +159,16 @@ impl Record {
         let bytes = BASE64.decode(encoded.as_bytes()).map_err(|_| Refused)?;
         ensure!(valid_bytes(file, &bytes), Refused);
         Ok(Some(bytes))
+    }
+}
+
+fn zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl PublicationVersion {
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.generation == 0 && self.version == 0
     }
 }
 
@@ -229,7 +255,7 @@ pub struct WindowRequest {
 }
 
 impl WindowRequest {
-    fn ranges(&self) -> Result<ChunkRanges, Refused> {
+    pub(crate) fn ranges(&self) -> Result<ChunkRanges, Refused> {
         if self.end_chunk <= self.start_chunk
             || self.end_chunk > self.file.size.div_ceil(blobs::CHUNK).max(1)
             || self.end_chunk - self.start_chunk > blobs::WINDOW_CHUNKS
@@ -387,8 +413,16 @@ impl Binding {
 struct Envelope {
     binding: Binding,
     view: ViewRevision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows: Option<WindowLimits>,
     #[serde(flatten)]
     response: Answer,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct WindowLimits {
+    pub chunks: u64,
+    pub byte_cap: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -437,7 +471,7 @@ impl ServingView {
     }
 
     fn file(&self, publication: &Publication, revision: u64, file: &ScopedFile) -> Result<std::path::PathBuf, Refused> {
-        self.check(Resource::View)?;
+        self.check(Resource::History)?;
         let (item, path) = self.admission.engine.circles.serving_file(self.admission.request.circle, publication, revision, file)?;
         self.check(Resource::Item(&item))?;
         Ok(path)
@@ -449,7 +483,7 @@ impl ServingView {
     }
 
     fn inline(&self, record: &Record, file: &ScopedFile) -> Option<String> {
-        if file.size > INLINE_MAX || self.route.byte_cap.is_some_and(|cap| file.size > cap) {
+        if !self.admission.engine.group_inline_allowed(self.route, file) {
             return None;
         }
         let path = self.file(&record.publication, record.revision, file).ok()?;
@@ -458,8 +492,17 @@ impl ServingView {
         valid_bytes(file, &bytes).then(|| BASE64.encode(&bytes))
     }
 
+    fn window_limits(&self) -> WindowLimits {
+        let route = self.route;
+        let ceiling = if route.bluetooth { cache_rns::speed::BLE_WINDOW_CHUNKS } else { blobs::WINDOW_CHUNKS };
+        WindowLimits {
+            chunks: route.speed.window_chunks().map_or(0, |count| count.min(ceiling)),
+            byte_cap: route.byte_cap,
+        }
+    }
+
     fn page(&self, list: bool, options: PageOptions) -> Result<Page> {
-        self.check(Resource::View)?;
+        self.check(Resource::History)?;
         ensure!(options.cursor.matches(self.view), VIEW_CHANGED);
         let engine = &self.admission.engine;
         let mut records = engine.circles.serving_records(self.admission.request.circle, list, options.cursor.c, self.stamp)?;
@@ -472,7 +515,9 @@ impl ServingView {
         for (item, mut record) in records {
             self.check(match record.operation {
                 RecordOperation::Upsert => Resource::Item(&item),
+                RecordOperation::Delete | RecordOperation::Withdraw if !record.publication_version.is_legacy() => Resource::History,
                 RecordOperation::Delete => Resource::Tombstone(&item),
+                RecordOperation::Withdraw => return Err(Refused.into()),
             })?;
             if options.inline {
                 record.inline = record.file.as_ref().and_then(|file| self.inline(&record, file));
@@ -493,13 +538,9 @@ impl ServingView {
         self.file(&want.publication, want.revision, &want.file)?;
         let route = self.route;
         let speed = crate::rns_transport::speed_of(route.speed);
-        let max_chunks = if route.bluetooth {
-            cache_rns::speed::BLE_WINDOW_CHUNKS
-        } else {
-            blobs::WINDOW_CHUNKS
-        };
+        let limits = self.window_limits();
         ensure!(
-            route.speed.window_chunks().is_some_and(|limit| want.end_chunk - want.start_chunk <= limit.min(max_chunks))
+            want.end_chunk - want.start_chunk <= limits.chunks
                 && crate::class_carries(speed, &self.admission.engine.bulk, want.file.component.folder().name(), want.file.size)
                 && route.byte_cap.is_none_or(|cap| want.file.size <= cap),
             Refused
@@ -536,7 +577,11 @@ impl Inner {
         ensure!(body.len() <= MAX_REQUEST, Refused);
         let wire: WireRequest = serde_json::from_slice(body).map_err(|_| Refused)?;
         let request = wire.scope()?;
-        let operation = if path == NOTICE { Operation::Receive(Resource::View) } else { Operation::Send(Resource::View) };
+        let operation = match path {
+            NOTICE => Operation::Receive(Resource::View),
+            WINDOW => Operation::Send(Resource::View),
+            _ => Operation::Send(Resource::History),
+        };
         let generation = self.authorize_group_sync(asker, request, operation, None)?;
         ensure!(serves_kind(request.circle.kind), Refused);
         let (Asker::Linked(peer) | Asker::Member(peer)) = asker else { return Err(Refused.into()) };
@@ -544,16 +589,18 @@ impl Inner {
         let admission = Admission { engine: self, asker, request, generation };
         let query = wire.query(path)?;
         if let Query::Notice { view } = query {
-            // The sender's revision is an advisory hint. E4 will decide when to follow it.
-            let body = serde_json::to_vec(&Envelope { binding, view, response: Answer::Notice })?;
+            admission.engine.circles.notice_group_view(request.circle, peer, view);
+            let body = serde_json::to_vec(&Envelope { binding, view, windows: None, response: Answer::Notice })?;
             return Ok(GroupReply { body, still_allowed: Box::new(move || admission.check(operation).is_ok()) });
         }
 
         let scope = ServingView::open(admission, route)?;
         match query {
             Query::Summary => {
-                let body = serde_json::to_vec(&Envelope { binding, view: scope.view, response: Answer::Summary })?;
-                Ok(GroupReply { body, still_allowed: Box::new(move || scope.check(Resource::View).is_ok()) })
+                let body = serde_json::to_vec(&Envelope {
+                    binding, view: scope.view, windows: Some(scope.window_limits()), response: Answer::Summary,
+                })?;
+                Ok(GroupReply { body, still_allowed: Box::new(move || scope.check(Resource::History).is_ok()) })
             }
             Query::List { view, page } => serve_page(scope, binding, view, page, true).await,
             Query::Changes { view, page } => serve_page(scope, binding, Some(view), page, false).await,
@@ -562,7 +609,7 @@ impl Inner {
                 let piece = scope.window(file.clone()).await?;
                 #[cfg(feature = "test-hooks")]
                 wait_before_sending_window(&scope.admission.engine.dir).await?;
-                let header = serde_json::to_vec(&Envelope { binding, view, response: Answer::Window })?;
+                let header = serde_json::to_vec(&Envelope { binding, view, windows: None, response: Answer::Window })?;
                 let mut body = Vec::with_capacity(4 + header.len() + piece.len());
                 body.extend_from_slice(&(header.len() as u32).to_be_bytes());
                 body.extend_from_slice(&header);
@@ -574,6 +621,55 @@ impl Inner {
             }
             Query::Notice { .. } => unreachable!("handled before opening a sending view"),
         }
+    }
+}
+
+impl Inner {
+    pub(crate) fn group_inline_allowed(&self, route: GroupRoute, file: &ScopedFile) -> bool {
+        file.size <= INLINE_MAX && route.byte_cap.is_none_or(|cap| file.size <= cap)
+            && (route.speed == cache_rns::Speed::Fast || !self.bulk.contains(file.component.folder().name()))
+    }
+
+    pub(crate) fn sending_view(&self, peer: PublicKey, request: Request) -> Result<(ViewRevision, ScopeGeneration)> {
+        let generation = self.authorize_group_sync(Asker::Member(peer), request, Operation::Send(Resource::History), None)?;
+        let view = ViewRevision::new(generation, self.circles.serving_stamp(request.circle)?);
+        Ok((view, generation))
+    }
+
+    pub(crate) async fn request_group_data(&self, peer: PublicKey, request: Request, generation: ScopeGeneration, query: Query) -> Result<(Reply, GroupRoute, Option<WindowLimits>)> {
+        let (path, body) = WireRequest::encode(request, &query)?;
+        ensure!(body.len() <= MAX_REQUEST && serves_kind(request.circle.kind), Refused);
+        let operation = if path == NOTICE { Operation::Send(Resource::History) } else { Operation::Receive(Resource::View) };
+        let present = || self.may_use_network()
+            && self.authorize_group_sync(Asker::Member(peer), request, operation, Some(generation)).is_ok();
+        ensure!(present(), Refused);
+        let carries = |route: GroupRoute| match &query {
+            Query::Window { file, .. } => {
+                let speed = crate::rns_transport::speed_of(route.speed);
+                let chunks = file.end_chunk - file.start_chunk;
+                route.speed.window_chunks().is_some_and(|max| chunks <= max)
+                    && (!route.bluetooth || chunks <= cache_rns::speed::BLE_WINDOW_CHUNKS)
+                    && self.class_allows(speed, file.file.component.folder().name(), file.file.size)
+                    && route.byte_cap.is_none_or(|cap| file.file.size <= cap)
+            }
+            _ => true,
+        };
+        let binding = Binding::new(path, &body, self.device.public(), peer);
+        let policy = cache_rns::GroupRequestPolicy {
+            current: &present,
+            carries: &carries,
+            pace: matches!(&query, Query::Window { .. } | Query::List { page: PageOptions { inline: true, .. }, .. }
+                | Query::Changes { page: PageOptions { inline: true, .. }, .. }),
+        };
+        let start = std::time::Instant::now();
+        let (bytes, route) = self.net.group_data_request(peer, path, body, policy).await?;
+        ensure!(present() && carries(route), Refused);
+        let (reply, limits) = decode_reply(&query, request.circle.kind, binding, bytes)?;
+        ensure!(present(), Refused);
+        if let Reply::Window(bytes) = &reply {
+            self.net.verified_group_window(peer, bytes.len() as u64, start.elapsed());
+        }
+        Ok((reply, route, limits))
     }
 }
 
@@ -600,17 +696,17 @@ async fn serve_page(scope: ServingView, binding: Binding, view: Option<ViewRevis
             Some((row.publication.clone(), row.revision, row.file.clone()?))
         }).collect();
         let response = if list { Answer::List(page) } else { Answer::Changes(page) };
-        let body = serde_json::to_vec(&Envelope { binding, view: scope.view, response })?;
+        let body = serde_json::to_vec(&Envelope { binding, view: scope.view, windows: None, response })?;
         Ok(GroupReply {
             body,
             still_allowed: Box::new(move || {
-                scope.check(Resource::View).is_ok() && inline.iter().all(|(source, revision, file)| scope.file(source, *revision, file).is_ok())
+                scope.check(Resource::History).is_ok() && inline.iter().all(|(source, revision, file)| scope.file(source, *revision, file).is_ok())
             }),
         })
     }).await.map_err(|_| Refused)?
 }
 
-fn decode_reply(query: &Query, kind: Kind, binding: Binding, mut bytes: Vec<u8>) -> Result<Reply> {
+fn decode_reply(query: &Query, kind: Kind, binding: Binding, mut bytes: Vec<u8>) -> Result<(Reply, Option<WindowLimits>)> {
     let (envelope, piece_offset) = match query {
         Query::Window { .. } => {
             let size = bytes.get(..4).ok_or(Refused)?;
@@ -623,7 +719,7 @@ fn decode_reply(query: &Query, kind: Kind, binding: Binding, mut bytes: Vec<u8>)
     };
     ensure!(envelope.binding == binding, Refused);
     let view = envelope.view;
-    match (query, envelope.response) {
+    let reply: Result<Reply> = match (query, envelope.response) {
         (Query::Summary, Answer::Summary) => Ok(Reply::Summary(view)),
         (Query::Notice { view: expected }, Answer::Notice) if *expected == view => Ok(Reply::Notice),
         (Query::Window { view: expected, file }, Answer::Window) if *expected == view => {
@@ -642,7 +738,8 @@ fn decode_reply(query: &Query, kind: Kind, binding: Binding, mut bytes: Vec<u8>)
             Ok(Reply::Changes(view, rows))
         }
         _ => Err(Refused.into()),
-    }
+    };
+    Ok((reply?, envelope.windows))
 }
 
 #[cfg(test)]
@@ -658,8 +755,8 @@ mod tests {
         let view = ViewRevision { epoch: Hash::EMPTY, fp: Hash::EMPTY, revision: 3 };
         let ask = b"{\"group_id\":\"same\"}";
         let expected = Binding::new(SUMMARY, ask, asker, provider);
-        let encode = |binding| serde_json::to_vec(&Envelope { view, binding, response: Answer::Summary }).unwrap();
-        assert_eq!(decode_reply(&Query::Summary, Kind::Models, expected, encode(expected)).unwrap(), Reply::Summary(view));
+        let encode = |binding| serde_json::to_vec(&Envelope { view, binding, windows: None, response: Answer::Summary }).unwrap();
+        assert_eq!(decode_reply(&Query::Summary, Kind::Models, expected, encode(expected)).unwrap().0, Reply::Summary(view));
         for other in [
             Binding::new(SUMMARY, ask, other, provider),
             Binding::new(SUMMARY, ask, asker, other),
@@ -688,10 +785,10 @@ mod tests {
         let asker = SecretKey::generate().public();
         let binding = Binding::new(WINDOW, b"the exact window request", asker, provider);
         let piece = store.encode_ranges_to_vec(&held.hash, &request.ranges().unwrap()).unwrap();
-        let header = serde_json::to_vec(&Envelope { view, binding, response: Answer::Window }).unwrap();
+        let header = serde_json::to_vec(&Envelope { view, binding, windows: None, response: Answer::Window }).unwrap();
         let response = [(header.len() as u32).to_be_bytes().as_slice(), &header, &piece].concat();
         let query = Query::Window { view, file: request };
-        assert_eq!(decode_reply(&query, Kind::Models, binding, response.clone()).unwrap(), Reply::Window(piece));
+        assert_eq!(decode_reply(&query, Kind::Models, binding, response.clone()).unwrap().0, Reply::Window(piece));
         let mut corrupted = response;
         *corrupted.last_mut().unwrap() ^= 1;
         assert!(decode_reply(&query, Kind::Models, binding, corrupted).is_err());
@@ -709,7 +806,7 @@ fn validate_page(options: &PageOptions, view: ViewRevision, page: &Page, kind: K
                 ensure!(file.component.serves(kind) && (options.inline || record.inline.is_none()), Refused);
                 record.inline_bytes()?;
             }
-            RecordOperation::Delete => {
+            RecordOperation::Delete | RecordOperation::Withdraw => {
                 ensure!(!list && record.file.is_none() && record.dependencies.is_empty() && record.inline.is_none(), Refused);
             }
         }
@@ -737,7 +834,7 @@ impl SyncEngine {
             &destination, linked, path, body, Arc::new(move || before_send.check(operation).is_ok()),
         ))?;
         admission.check(operation)?;
-        let reply = decode_reply(&query, request.circle.kind, binding, bytes)?;
+        let (reply, _) = decode_reply(&query, request.circle.kind, binding, bytes)?;
         admission.check(operation)?;
         Ok(reply)
     }

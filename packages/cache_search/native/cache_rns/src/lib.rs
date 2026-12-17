@@ -433,11 +433,19 @@ impl RouteFrom {
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Limits taken from the link that carried this request.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupRoute {
     pub speed: Speed,
     pub byte_cap: Option<u64>,
     pub bluetooth: bool,
+}
+
+/// A scoped data request checks the actual link before sending and before
+/// returning bytes to the sync engine.
+pub struct GroupRequestPolicy<'a> {
+    pub current: &'a (dyn Fn() -> bool + Send + Sync),
+    pub carries: &'a (dyn Fn(GroupRoute) -> bool + Send + Sync),
+    pub pace: bool,
 }
 
 /// The engine's final admission check for a scoped reply, including after pacing.
@@ -449,6 +457,7 @@ pub struct GroupReply {
 /// The caller's side: answers requests and takes notifications.
 pub trait Handler: Send + Sync + 'static {
     fn connector_changed(&self,_observed:std::time::Instant) {}
+    fn group_reachable(&self) {}
     fn authenticated_contact(&self,_peer:PublicKey,_via:Option<Via>,_observed:std::time::Instant) {}
     fn request(&self, asker: Asker, path: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>>;
     /// [`Handler::request`] with the class this end judges the asker's link to be ([`speed`]): what a request on a path may be
@@ -572,6 +581,12 @@ struct MemberInfo {
     groups: Vec<GroupId>,
 }
 
+#[derive(Clone)]
+struct MemberLink {
+    id: LinkId,
+    requests: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default)]
 struct State {
     /// The `cache.sync.v1` destinations heard announced lately (validated announces), with when: what a group invite code's
@@ -584,6 +599,8 @@ struct State {
     departing: HashMap<[u8; 32], MemberInfo>,
     /// Each member's `lxmf.delivery` hash (an LXMF message's source) back to its device key.
     member_by_delivery: HashMap<[u8; 16], [u8; 32]>,
+    group_destinations: HashSet<[u8; 16]>,
+    group_links: HashMap<[u8; 32], MemberLink>,
     /// Link -> the member (not linked) whose hello checked out on it, and the identity that hello was for.
     verified_members: HashMap<LinkId, ([u8; 32], IdentityHash)>,
     #[cfg(test)]
@@ -770,6 +787,7 @@ impl State {
         self.diagnostic_links.remove(&link);
         self.identity_on_link.remove(&link);
         self.verified_members.remove(&link);
+        self.group_links.retain(|_, current| current.id != link);
         if let Some((peer, _)) = self.verified.remove(&link) {
             // This inbound link may close after a newer outbound link was installed.
             if self.link_to.get(&peer).is_none_or(|current| *current == link) {
@@ -1715,6 +1733,7 @@ impl RnsNode {
             peers: cfg.peers.iter().map(|(p, _)| *p.as_bytes()).collect(),
             members: member_table(&cfg.members).0,
             member_by_delivery: member_table(&cfg.members).1,
+            group_destinations: group_destinations(&cfg.members),
             destination_of: cfg
                 .peers
                 .iter()
@@ -1826,7 +1845,13 @@ impl RnsNode {
                                         s.heard_sync.remove(&old);
                                     }
                                 }
-                                s.heard_sync.insert(*destination.as_bytes(), now);
+                                let prior = s.heard_sync.insert(*destination.as_bytes(), now);
+                                let group_reachable = s.group_destinations.contains(destination.as_bytes())
+                                    && prior.is_none_or(|time| now.duration_since(time) > Duration::from_secs(5));
+                                drop(s);
+                                if group_reachable {
+                                    handler.group_reachable();
+                                }
                             }
                         }
                         Ev::Pair { link, data } => nearby.on_message(link, &data),
@@ -2143,32 +2168,27 @@ impl RnsNode {
                             }
                             if name.starts_with(GROUP_SYNC_PATH_PREFIX) {
                                 let (Asker::Linked(peer) | Asker::Member(peer)) = asker else { continue };
-                                let (via, iface, rtt, metered, byte_cap) = {
-                                    let s = state.lock().unwrap();
-                                    let via = s.link_via.get(&token.link_id).cloned();
-                                    let byte_cap = match &via {
-                                        Some(Via::Entry(id)) => s.caps.get(id).copied(),
-                                        _ => None,
-                                    };
-                                    (via, s.link_iface.get(&token.link_id).copied(), s.link_info.get(&token.link_id).and_then(|i| i.1), s.metered, byte_cap)
-                                };
-                                let bluetooth = matches!(via, Some(Via::Bluetooth));
-                                let hop = iface.and_then(|id| handle.interface_timing_inventory().into_iter().find(|i| i.id == id).map(|i| i.bitrate.get()));
-                                let speed = metered_class(speed::classify_link(rtt, None, hop, bluetooth), metered, via.as_ref());
+                                let (class, pace) = (group_route(&handle, &state, token.link_id, None), name.ends_with("/window") || name.ends_with("/list") || name.ends_with("/changes"));
                                 #[cfg(feature = "test-hooks")]
-                                let speed = handler.test_serve_speed(speed);
-                                let route = GroupRoute { speed, byte_cap, bluetooth };
+                                let route = GroupRoute { speed: handler.test_serve_speed(class.speed), ..class };
+                                #[cfg(not(feature = "test-hooks"))]
+                                let route = class;
                                 let serving = link_supervisor::Inflight::new(&state, token.link_id);
-                                let (handler, handle, speeds) = (handler.clone(), handle.clone(), speeds.clone());
+                                let (handler, handle, speeds, state) = (handler.clone(), handle.clone(), speeds.clone(), state.clone());
                                 let response = async move {
                                     let _serving = serving;
                                     let reply = match handler.group_data(asker, route, &name, data).await {
                                         Ok(reply) => {
-                                            if bluetooth && name.ends_with("/window") {
+                                            if route.bluetooth && pace {
                                                 let wait = speeds.ble_serve_pace(&peer, reply.body.len() as u64);
                                                 if !wait.is_zero() { tokio::time::sleep(wait).await; }
                                             }
-                                            if (reply.still_allowed)() {
+                                            let after = group_route(&handle, &state, token.link_id, None);
+                                            if after.speed >= class.speed
+                                                && after.byte_cap.unwrap_or(u64::MAX) >= class.byte_cap.unwrap_or(u64::MAX)
+                                                && (!after.bluetooth || class.bluetooth)
+                                                && (reply.still_allowed)()
+                                            {
                                                 reply.body
                                             } else {
                                                 b"error: group sync refused".to_vec()
@@ -2192,8 +2212,8 @@ impl RnsNode {
                             let handle = handle.clone();
                             let speed = match asker {
                                 Asker::Linked(p) => speeds.serve_speed(&p),
-                                Asker::Member(_) | Asker::Unlinked => Speed::Fast,
-
+                                Asker::Member(_) => group_route(&handle, &state, token.link_id, None).speed,
+                                Asker::Unlinked => Speed::Fast,
                             };
                             let serving = link_supervisor::Inflight::new(&state, token.link_id);
                             let response=async move {
@@ -3111,11 +3131,24 @@ impl RnsNode {
     pub fn set_members(&self, members: &[MemberRow]) {
         let (table, by_delivery) = member_table(members);
         let mut s = self.state.lock().unwrap();
+        let retired: Vec<_> = s.group_links.iter().filter_map(|(key, link)| {
+            let still_member = table.get(key).is_some_and(|new| !new.groups.is_empty()
+                && s.members.get(key).is_some_and(|old| old.rid == new.rid));
+            (!still_member).then_some(link.id)
+        }).collect();
+        for link in &retired {
+            s.forget_closed_link(*link);
+        }
         s.members = table;
         s.member_by_delivery = by_delivery;
+        s.group_destinations = group_destinations(members);
         // A hello that checked out for a device that has left every roster no longer counts.
         let keep: HashSet<[u8; 32]> = s.members.keys().copied().collect();
         s.verified_members.retain(|_, (d, _)| keep.contains(d));
+        drop(s);
+        for link in retired {
+            let _ = self.handle.close_link(link);
+        }
     }
 
     /// Devices that left a roster but must still be asked once or twice by this device (told they were removed, or handed a leave
@@ -3207,15 +3240,112 @@ impl RnsNode {
         self.request_member_inner(member, path, body, timeout, Some(still)).await
     }
 
+    /// Data uses the signed roster member's carrier. Reuse its authenticated
+    /// link between windows and check the caller's scope for every request.
+    pub async fn request_group_data(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, policy: GroupRequestPolicy<'_>) -> Result<(Vec<u8>, GroupRoute)> {
+        anyhow::ensure!(path.starts_with(GROUP_SYNC_PATH_PREFIX) && (policy.current)(), NOT_DUE);
+        let deadline = tokio::time::Instant::now() + timeout;
+        let carrier = tokio::time::timeout_at(deadline, self.group_data_link(member, timeout, policy.current))
+            .await.map_err(|_| NoResponse("group link timed out".into()))??;
+        // A member link can carry several circles. Prns must finish one
+        // Resource exchange before a second scoped request uses that link.
+        let _request = tokio::time::timeout_at(deadline, carrier.requests.lock())
+            .await.map_err(|_| NoResponse("group request queue timed out".into()))?;
+        let link = carrier.id;
+        anyhow::ensure!(self.state.lock().unwrap().group_links.get(member.as_bytes()).is_some_and(|row| row.id == link), NOT_DUE);
+        let route = || group_route(&self.handle, &self.state, link, self.speeds.rate(member));
+        anyhow::ensure!((policy.current)(), NOT_DUE);
+        anyhow::ensure!((policy.carries)(route()), speed::TOO_SLOW_TEXT);
+        let _inflight = link_supervisor::Inflight::new(&self.state, link);
+        let before = std::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let response = tokio::time::timeout_at(deadline, self.handle.request_with_response_timeout(
+            link, RequestPathHash::of(path), body, exact(remaining),
+        )).await;
+        let reply = match response {
+            Ok(Ok((reply, _))) => unpack_bin(reply)?,
+            error => {
+                self.state.lock().unwrap().forget_closed_link(link);
+                let _ = self.handle.close_link(link);
+                return Err(match error {
+                    Ok(Err(error)) => response_error(error),
+                    _ => NoResponse("group request timed out".into()).into(),
+                });
+            }
+        };
+        let taken = before.elapsed();
+        if policy.pace && route().bluetooth {
+            tokio::time::sleep(speed::ble_gap_for(Some(taken), self.speeds.bt_audio())).await;
+        }
+        let actual = route();
+        anyhow::ensure!((policy.current)() && (policy.carries)(actual), NOT_DUE);
+        Ok((reply, actual))
+    }
+
+    async fn group_data_link(&self, member: &PublicKey, timeout: Duration, still: &(dyn Fn() -> bool + Send + Sync)) -> Result<MemberLink> {
+        let rid = {
+            let s = self.state.lock().unwrap();
+            let row = s.members.get(member.as_bytes()).filter(|row| !row.groups.is_empty())
+                .ok_or_else(|| anyhow!("not a group member"))?;
+            if let Some(link) = s.group_links.get(member.as_bytes()) {
+                return Ok(link.clone());
+            }
+            row.rid
+        };
+        let destination = member_destination(rid)?;
+        let setup = self.state.lock().unwrap().establish_lock(&destination);
+        let _building = setup.lock().await;
+        if let Some(link) = self.state.lock().unwrap().group_links.get(member.as_bytes()) {
+            return Ok(link.clone());
+        }
+        anyhow::ensure!(still(), NOT_DUE);
+        let _ = self.handle.request_path(destination).await;
+        let established = self.handle.establish_link_with_rtt(destination).await.map_err(|e| anyhow!("not reachable: {e:?}"))?;
+        let link = established.link_id;
+        let mut owned = NewSetupLink { handle: self.handle.clone(), state: self.state.clone(), link, committed: false,
+            #[cfg(test)] closes: self.setup_closes.clone() };
+        {
+            let mut s = self.state.lock().unwrap();
+            let iface = established.attached_interface;
+            let via = via_interface(&s, iface);
+            s.link_via.insert(link, via);
+            s.link_iface.insert(link, iface);
+            s.link_info.insert(link, (std::time::Instant::now(), Some(established.rtt_millis)));
+        }
+        self.handle.identify(link, self.my_identity).await.map_err(|e| anyhow!("could not identify: {e:?}"))?;
+        let answer = self.member_hello(link, timeout).await?;
+        anyhow::ensure!(answer == b"ok" || answer == GROUP_ONLY, Unlisted);
+        anyhow::ensure!(still(), NOT_DUE);
+        let mut s = self.state.lock().unwrap();
+        anyhow::ensure!(s.members.get(member.as_bytes()).is_some_and(|row| row.rid == rid && !row.groups.is_empty()), Unlisted);
+        let carrier = MemberLink { id: link, requests: Arc::new(tokio::sync::Mutex::new(())) };
+        s.group_links.insert(*member.as_bytes(), carrier.clone());
+        owned.committed = true;
+        Ok(carrier)
+    }
+
+    async fn member_hello(&self, link: LinkId, timeout: Duration) -> Result<Vec<u8>> {
+        let (hello, _) = self.handle
+            .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
+            .await.map_err(|e| {
+                let text = format!("no hello answer: {e:?}");
+                let error = anyhow::Error::new(Unlisted);
+                if matches!(e, SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {
+                    error.context(NoResponse(text))
+                } else {
+                    error.context(text)
+                }
+            })?;
+        unpack_bin(hello)
+    }
+
     async fn request_member_inner(&self, member: &PublicKey, path: &str, body: &[u8], timeout: Duration, still: Option<&(dyn Fn() -> bool + Send + Sync)>) -> Result<Vec<u8>> {
         let rid = {
             let s = self.state.lock().unwrap();
             s.members.get(member.as_bytes()).filter(|m| !m.groups.is_empty()).or_else(|| s.departing.get(member.as_bytes())).map(|m| m.rid)
         }
         .ok_or_else(|| anyhow!("not a group member"))?;
-        let identity_hash = PublicIdentityMaterial::from_bytes(rid).identity_hash();
-        let destination = personal_rns::routing::announce::derive_single_destination_hash(&identity_hash, APP_NAME, ASPECTS)
-            .map_err(|e| anyhow!("bad destination name: {e:?}"))?;
+        let destination = member_destination(rid)?;
         let deadline = tokio::time::Instant::now() + timeout;
         // Set while the hello is waiting for its answer: the deadline passing then means the device is on (the link came up and it
         // took our identity) and said nothing, which a device does to anyone it does not list.
@@ -3224,23 +3354,12 @@ impl RnsNode {
             // The member's announce may not have been heard: a path request is answered with one.
             let _ = self.handle.request_path(destination).await;
             let link = self.handle.establish_link(destination).await.map_err(|e| anyhow!("not reachable: {e:?}"))?;
+            let mut owned = NewSetupLink { handle: self.handle.clone(), state: self.state.clone(), link, committed: false,
+                #[cfg(test)] closes: self.setup_closes.clone() };
             let out = async {
                 self.handle.identify(link, self.my_identity).await.map_err(|e| anyhow!("could not identify: {e:?}"))?;
                 hello_pending.store(true, std::sync::atomic::Ordering::Relaxed);
-                let hello = self
-                    .handle
-                    .request_with_response_timeout(link, RequestPathHash::of(HELLO_PATH), &hello_body(&self.device, &self.my_identity), exact(timeout))
-                    .await
-                    .map_err(|e| {
-                        let text = format!("no hello answer: {e:?}");
-                        let error = anyhow::Error::new(Unlisted);
-                        if matches!(e, SendError::Failed(personal_rns::engine::SendRequestFailure::Timeout)) {
-                            error.context(NoResponse(text))
-                        } else {
-                            error.context(text)
-                        }
-                    })?;
-                let answer = unpack_bin(hello.0)?;
+                let answer = self.member_hello(link, timeout).await?;
                 if answer != b"ok" && !(path.starts_with(GROUP_PATH_PREFIX) && answer == GROUP_ONLY) {
                     return Err(Unlisted.into());
                 }
@@ -3257,6 +3376,7 @@ impl RnsNode {
             }
             .await;
             let _ = self.handle.close_link(link);
+            owned.committed = true;
             out
         };
         match tokio::time::timeout_at(deadline, work).await {
@@ -3485,6 +3605,22 @@ pub(crate) fn metered_class(class: Speed, metered: bool, via: Option<&Via>) -> S
     if metered && class == Speed::Fast && matches!(via, Some(Via::Entry(_))) { Speed::Medium } else { class }
 }
 
+fn group_route(handle: &PrnsNodeHandle, state: &Arc<Mutex<State>>, link: LinkId, rate: Option<f64>) -> GroupRoute {
+    let (via, iface, rtt, metered, byte_cap) = {
+        let s = state.lock().unwrap();
+        let via = s.link_via.get(&link).cloned();
+        let cap = match &via {
+            Some(Via::Entry(id)) => s.caps.get(id).copied(),
+            _ => None,
+        };
+        (via, s.link_iface.get(&link).copied(), s.link_info.get(&link).and_then(|info| info.1), s.metered, cap)
+    };
+    let bluetooth = matches!(via, Some(Via::Bluetooth));
+    let hop = iface.and_then(|id| handle.interface_timing_inventory().into_iter().find(|i| i.id == id).map(|i| i.bitrate.get()));
+    let speed = if via.is_none() { Speed::Slow } else { speed::classify_link(rtt, rate, hop, bluetooth) };
+    GroupRoute { speed: metered_class(speed, metered, via.as_ref()), byte_cap, bluetooth }
+}
+
 /// The interface of the link open to `peer`: the one this device opened ([`State::link_to`]), else one the device opened to us whose
 /// hello checked out; `None` when there is none.
 fn current_link_via(s: &State, peer: &[u8; 32]) -> Option<Via> {
@@ -3689,6 +3825,19 @@ fn member_table(rows: &[MemberRow]) -> MemberTables {
         table.insert(*dev.as_bytes(), MemberInfo { rid: *rid, groups: groups.clone() });
     }
     (table, by_delivery)
+}
+
+fn group_destinations(rows: &[MemberRow]) -> HashSet<[u8; 16]> {
+    rows.iter().filter(|(_, _, groups)| !groups.is_empty()).filter_map(|(_, rid, _)| {
+        let destination = member_destination(*rid).ok()?;
+        Some(*destination.as_bytes())
+    }).collect()
+}
+
+fn member_destination(rid: Rid) -> Result<DestinationHash> {
+    let identity = PublicIdentityMaterial::from_bytes(rid).identity_hash();
+    personal_rns::routing::announce::derive_single_destination_hash(&identity, APP_NAME, ASPECTS)
+        .map_err(|e| anyhow!("bad destination name: {e:?}"))
 }
 
 /// The member (not linked) whose hello checked out on `link`, if it still does: the identity on the link is the one the hello was

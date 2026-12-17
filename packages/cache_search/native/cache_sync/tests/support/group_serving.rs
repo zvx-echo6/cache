@@ -14,17 +14,62 @@ use crate::common::{call, wait};
 
 pub fn engine(dir: &Path, name: &str, port: u16, provider: bool, exchange: bool) -> SyncEngine {
     std::fs::create_dir_all(dir).unwrap();
-    std::fs::write(dir.join("group-approvals-lax"), b"").unwrap();
+    std::fs::write(dir.join("no-group-auto"), b"").unwrap();
     let addr = format!("127.0.0.1:{port}");
-    let cfg: Config = serde_json::from_value(json!({
-        "dir":dir, "name":name, "reticulum":true, "group_exchange":exchange,
+    configured_engine(dir, name, json!({
+        "group_exchange":exchange,
         "rns_interfaces":{
             "tcp_listen":provider.then_some(&addr), "tcp_connect":(!provider).then_some(&addr),
             "ingress_control":false
         },
-        "interval_secs":3600, "safety_secs":3600, "reserve_bytes":0, "bulk":[]
-    })).unwrap();
+        "interval_secs":3600,
+    }))
+}
+
+pub fn auto_engine(dir: &Path, name: &str, hub: &str) -> SyncEngine {
+    configured_engine(dir, name, json!({
+        "rns_interfaces":{"tcp_connect":hub, "ingress_control":false}
+    }))
+}
+
+pub fn configured_engine(dir: &Path, name: &str, extra: Value) -> SyncEngine {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("group-approvals-lax"), b"").unwrap();
+    std::fs::write(dir.join("trace-group-transfer"), b"").unwrap();
+    let mut config = json!({
+        "dir":dir, "name":name, "reticulum":true, "group_exchange":true,
+        "interval_secs":5, "safety_secs":3600, "reserve_bytes":0, "bulk":[]
+    });
+    config.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let cfg: Config = serde_json::from_value(config).unwrap();
     SyncEngine::open(cfg).unwrap()
+}
+
+pub const ENTRY_ID: &str = "461028ae0fecde36abf157ecf9522cd9";
+
+pub fn entry_engine(dir: &Path, name: &str, port: u16, cap: u64, metered: bool, bulk: &[&str]) -> SyncEngine {
+    std::fs::create_dir_all(dir).unwrap();
+    let entry = json!([{"id":ENTRY_ID,"host":"127.0.0.1","port":port,"on":true,
+        "private":false,"cap_bytes":cap,"t":1_790_000_000_000u64,"dev":"fixture"}]);
+    std::fs::write(dir.join("entry_points.json"), entry.to_string()).unwrap();
+    let engine = configured_engine(dir, name, json!({"metered":metered,"bulk":bulk,"rns_interfaces":{"ingress_control":false}}));
+    wait("the group entry point connects", 40, || {
+        call(&engine, "entry_points", json!({}))["entries"].as_array().unwrap().iter()
+            .any(|row| row["id"] == ENTRY_ID && row["status"] == "connected")
+    });
+    engine
+}
+
+pub fn installed(engine: &SyncEngine, kind: Kind, folder: Folder, file: &str) -> Vec<(ItemId, Vec<u8>)> {
+    engine.circles().items(kind).into_keys().filter_map(|id| {
+        let path = engine.circles().file_path(&id, folder, file)?;
+        Some((id, std::fs::read(path).ok()?))
+    }).collect()
+}
+
+pub fn item_status(engine: &SyncEngine, id: &ItemId) -> Value {
+    let key = serde_json::to_value(id).unwrap();
+    call(engine, "group_item_status", json!({}))["items"][key.as_str().unwrap()].clone()
 }
 
 pub fn key(engine: &SyncEngine) -> PublicKey {

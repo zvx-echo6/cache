@@ -748,6 +748,24 @@ impl Transport for MultiTransport {
         })
     }
 
+    fn group_data_request<'a>(&'a self, peer: PublicKey, path: &'a str, body: Vec<u8>, policy: cache_rns::GroupRequestPolicy<'a>) -> BoxFut<'a, Result<(Vec<u8>, cache_rns::GroupRoute)>> {
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
+            let wait = if path == crate::group_serving::WINDOW { WINDOW_TIMEOUT } else { Duration::from_secs(30) };
+            let (reply, route) = node.request_group_data(&peer, path, &body, wait, policy).await?;
+            if let Some(why) = reply.strip_prefix(b"error: ") {
+                bail!("{}", String::from_utf8_lossy(why));
+            }
+            Ok((reply, route))
+        })
+    }
+
+    fn verified_group_window(&self, peer: PublicKey, bytes: u64, elapsed: Duration) {
+        if let Some(node) = self.node() {
+            node.speeds().note_transfer(&peer, bytes, elapsed);
+        }
+    }
+
     fn group_send<'a>(&'a self, rid: [u8; 64], payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
         Box::pin(async move {
             let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
@@ -1221,6 +1239,9 @@ struct Serving {
 
 impl Handler for Serving {
     fn connector_changed(&self,observed:std::time::Instant){self.serve.clone().connector_changed(observed);}
+    fn group_reachable(&self) {
+        self.serve.group_reachable();
+    }
     fn authenticated_contact(&self,peer:PublicKey,via:Option<Via>,observed:std::time::Instant) {
         self.serve.authenticated_contact_at(&peer.to_string(),via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty()),observed);
     }

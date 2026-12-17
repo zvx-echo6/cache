@@ -501,7 +501,7 @@ pub async fn fetch_diagnosed(
 
 /// Plan within the original class grid and the next verified-range boundary. A
 /// resumed prefix is skipped at its actual extent, not in bootstrap-sized steps.
-fn planned_window(have: &ChunkRanges, at: u64, class_len: u64, bootstrap: bool) -> (u64, bool) {
+pub fn planned_window(have: &ChunkRanges, at: u64, class_len: u64, bootstrap: bool) -> (u64, bool) {
     let boundaries = have.boundaries();
     let next = boundaries.partition_point(|chunk| chunk.0 <= at);
     let already_held = next % 2 == 1;

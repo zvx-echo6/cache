@@ -1679,6 +1679,12 @@ impl Inner {
             }
         }
         self.net.group_set_members(rows.into_iter().map(|(dev, (rid, groups))| (dev.to_string(), rid, groups)).collect());
+        if self.group_exchange {
+            if let Err(error) = self.reconcile_group_routes() {
+                self.note(format!("Could not retire group sync routes: {error:#}"));
+            }
+            self.circles.group_wake.notify_one();
+        }
         // The position tables follow the rosters: a member that is gone loses its records at once.
         self.positions_sync();
         self.refresh_departing();

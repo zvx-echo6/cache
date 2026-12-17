@@ -804,6 +804,12 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     inner.place_unshared();
     inner.groups.pos.bump();
     inner.groups.pos.wake.notify_one();
+    if inner.group_exchange {
+        if let Err(error) = inner.reconcile_group_routes() {
+            inner.note(format!("Could not update group sync routes: {error:#}"));
+        }
+        inner.circles.group_wake.notify_one();
+    }
     Ok(json!({"ok": true, "off": !on}))
 }
 

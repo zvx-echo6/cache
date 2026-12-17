@@ -3111,7 +3111,11 @@ fn a_heartbeat_that_resends_an_old_fix_makes_no_stop() {
 #[test]
 fn clearing_the_location_drops_the_fix_at_once_and_closes_a_stop_without_its_place() {
     let tmp = tempfile::tempdir().unwrap();
-    let (a, b, c, g, [a_id, _, _]) = family(tmp.path());
+    let (a, b, c, g, [a_id, b_id, _]) = family_on(tmp.path(), private_hub());
+    wait("B and C hold the group", 60, || [&b, &c].iter().all(|e| group_of(e, &g).is_some_and(|row| row["version"] == 3)));
+    let sender = tmp.path().join("a");
+    let hold = sender.join(format!("group-told-hold-{b_id}"));
+    std::fs::write(&hold, "").unwrap();
     cache_sync::group_places::set_lookup(Some(std::sync::Arc::new(FakePlaces)));
     call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
     let far = (43.55, -96.73);
@@ -3120,14 +3124,24 @@ fn clearing_the_location_drops_the_fix_at_once_and_closes_a_stop_without_its_pla
         skew(&a, m * min);
         call(&a, "group_report_position", json!({"lat": far.0, "lon": far.1, "acc": 8.0}));
     }
-    wait("B has the open stop", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == false));
+    wait("B has the stop and A is holding its receipt", 60, || {
+        sender.join("group-told-held").exists()
+            && place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == false)
+    });
+    let open = place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "stop" && ev["closed"] == false).unwrap();
     let own = |e: &SyncEngine| call(e, "group_positions", json!({"group": g}))["positions"].as_array().unwrap().iter().find(|r| r["dev"] == a_id.as_str()).cloned().unwrap();
     assert!(own(&a)["lat"].is_number());
     call(&a, "group_clear_position", json!({}));
     assert!(own(&a)["lat"].is_null(), "{}", own(&a));
-    wait("B has the stop closed", 60, || place_events(&b, &g).iter().any(|ev| ev["kind"] == "stop" && ev["closed"] == true));
-    let closed = place_events(&b, &g).into_iter().find(|ev| ev["kind"] == "stop").unwrap();
-    assert!(closed["place"].as_str().is_some(), "B keeps the place it was told: {closed}");
+    // Let the outbox see the close while B's receipt for the open stop is still held.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    std::fs::remove_file(hold).unwrap();
+    let closed = || place_events(&b, &g).into_iter().find(|ev| ev["id"] == open["id"] && ev["closed"] == true);
+    wait_dbg("B has the same stop closed", 60, || closed().is_some(), || format!("A: {:?}\nB: {:?}", place_events(&a, &g), place_events(&b, &g)));
+    let closed = closed().unwrap();
+    assert_eq!(closed["stopped"], true, "{closed}");
+    assert!(open["place"].as_str().is_some());
+    assert_eq!(closed["place"], open["place"], "B keeps the place it was told: {closed}");
     for x in [a, b, c] {
         x.close();
     }

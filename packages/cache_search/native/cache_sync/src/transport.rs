@@ -309,6 +309,10 @@ pub trait Transport: Send + Sync + 'static {
     fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
     }
+    fn group_data_request<'a>(&'a self, _peer: cache_store::keys::PublicKey, _path: &'a str, _body: Vec<u8>, _policy: cache_rns::GroupRequestPolicy<'a>) -> BoxFut<'a, Result<(Vec<u8>, cache_rns::GroupRoute)>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    fn verified_group_window(&self, _peer: cache_store::keys::PublicKey, _bytes: u64, _elapsed: std::time::Duration) {}
     /// Sends a Cache message (a position bundle, at most 271 bytes) to a group member as one opportunistic LXMF packet; done when its
     /// delivery receipt comes. Best effort: an error is the member being out of reach for now.
     fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
@@ -406,6 +410,7 @@ pub const NO_REACH: &str = "Could not reach the other device. Check both are on 
 /// What the network asks of the engine.
 pub trait Serve: Send + Sync + 'static {
     fn connector_changed(self:Arc<Self>,_observed:std::time::Instant) {}
+    fn group_reachable(&self) {}
     /// Already authenticated by the transport, never an announcement.
     fn contact_allowed(&self,_peer:&str)->bool{false}
     fn authenticated_contact(&self,_peer:&str,_via:Option<String>) {}

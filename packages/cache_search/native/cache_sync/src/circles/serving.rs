@@ -1,5 +1,5 @@
 use super::*;
-use crate::group_serving::{Component, Publication, Record, ScopedFile};
+use crate::group_serving::{Component, Publication, PublicationVersion, Record, RecordOperation, ScopedFile};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ServingStamp {
@@ -14,22 +14,72 @@ pub(super) struct History {
     incarnation: [u8; 16],
     revision: u64,
     records: BTreeMap<ItemId, ServingRevision>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    publications: BTreeMap<ItemId, Published>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    received_deletes: BTreeMap<ItemId, ReceivedDelete>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 struct ServingRevision {
     revision: u64,
-    // None is a deliberate deletion of a previously published item.
+    // A missing digest is a retained retirement marker.
     digest: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct Published {
+    clock: PublicationVersion,
+    operation: RecordOperation,
+    digest: Option<[u8; 32]>,
+    #[serde(default)]
+    item_revision: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deleted_by_member: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct ReceivedDelete {
+    source: Publication,
+    clock: PublicationVersion,
+    item_revision: u64,
+    revision: u64,
 }
 
 impl History {
     pub(super) fn is_empty(&self) -> bool {
         self.selection == [0; 16] && self.incarnation == [0; 16] && self.revision == 0
+            && self.publications.is_empty() && self.received_deletes.is_empty()
     }
 
-    fn stamp(&self) -> ServingStamp {
+    pub(super) fn stamp(&self) -> ServingStamp {
         ServingStamp { selection: self.selection, incarnation: self.incarnation, revision: self.revision }
+    }
+
+    pub(super) fn record_received_delete(&mut self, id: &ItemId, source: Publication, clock: PublicationVersion, item_revision: u64) {
+        self.revision += 1;
+        self.received_deletes.insert(id.clone(), ReceivedDelete { source, clock, item_revision, revision: self.revision });
+    }
+
+    pub(super) fn accept_delete(&mut self, id: &ItemId, version: PublicationVersion, item_revision: u64) -> bool {
+        let Some(published) = self.publications.get_mut(id).filter(|p| p.clock == version
+            && p.item_revision == item_revision && p.operation == RecordOperation::Upsert) else {
+            return false;
+        };
+        published.operation = RecordOperation::Delete;
+        published.clock.version += 1;
+        published.deleted_by_member = true;
+        self.revision += 1;
+        self.records.insert(id.clone(), ServingRevision { revision: self.revision, digest: None });
+        true
+    }
+
+    pub(super) fn deleted_by_member(&self, id: &ItemId) -> bool {
+        self.publications.get(id).is_some_and(|p| p.deleted_by_member)
+    }
+
+    pub(super) fn published_items(&self) -> impl Iterator<Item = &ItemId> {
+        self.publications.keys()
     }
 }
 
@@ -52,12 +102,18 @@ fn publication(id: &ItemId, item: &Item, circle: Circle, me: &str) -> Publicatio
 }
 
 impl CircleState {
+    pub(super) fn has_markers(&self) -> bool {
+        self.serving.publications.values().any(|p| p.operation != RecordOperation::Upsert) || !self.serving.received_deletes.is_empty()
+    }
+
     pub(super) fn refresh_serving(&mut self, items: &BTreeMap<ItemId, Item>) {
         if !self.circle.is_group() || !crate::group_serving::serves_kind(self.circle.kind) {
             return;
         }
         let visible: BTreeMap<_, _> = items.iter().filter(|(id, item)| {
-            item.kind == self.circle.kind && item.available && self.selected(id, item) && files(item).next().is_some()
+            item.kind == self.circle.kind && item.available && self.selected(id, item)
+                && !(item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == self.circle))
+                && files(item).next().is_some()
         }).collect();
         let same_selection = self.serving.selection == self.selection_generation;
         let mut projected: BTreeMap<_, _> = visible.iter().map(|(&id, &item)| {
@@ -77,6 +133,39 @@ impl CircleState {
             }
             (id.clone(), Some(*hash.finalize().as_bytes()))
         }).collect();
+        // Only the originator can retire its own publication. A missing file
+        // changes the view, but preserves the clock and its last operation.
+        let mut changed = BTreeSet::new();
+        for (id, item) in items.iter().filter(|(_, item)| item.kind == self.circle.kind) {
+            if matches!(&item.origin, Origin::Group(source) if source.circle == self.circle) {
+                continue;
+            }
+            let digest = projected.get(id).copied().flatten();
+            let old = self.serving.publications.get(id).copied();
+            if old.is_some_and(|p| p.deleted_by_member && (digest.is_none() || p.digest == digest)) {
+                projected.remove(id);
+                continue;
+            }
+            let operation = match (old, digest) {
+                (_, Some(_)) => RecordOperation::Upsert,
+                (Some(old), None) if old.operation == RecordOperation::Upsert && !self.selected(id, item) => RecordOperation::Withdraw,
+                (Some(old), None) if old.operation == RecordOperation::Upsert && item.deleted => RecordOperation::Delete,
+                _ => continue,
+            };
+            if old.is_some_and(|old| old.operation == operation && old.digest == digest) {
+                continue;
+            }
+            let mut clock = old.map_or(PublicationVersion { generation: 1, version: 0 }, |old| old.clock);
+            if operation == RecordOperation::Upsert && old.is_some_and(|old| old.operation != RecordOperation::Upsert) {
+                clock.generation += 1;
+                clock.version = 0;
+            }
+            clock.version += 1;
+            self.serving.publications.insert(id.clone(), Published {
+                clock, operation, digest, item_revision: item.manifest.version, deleted_by_member: false,
+            });
+            changed.insert(id.clone());
+        }
         if same_selection {
             for id in self.serving.records.keys() {
                 if items.get(id).is_some_and(|item| item.deleted && self.selected(id, item)) {
@@ -84,19 +173,29 @@ impl CircleState {
                 }
             }
         }
-        let lost_record = self.serving.records.keys().any(|id| !projected.contains_key(id));
+        let lost_record = self.serving.records.keys().any(|id| !projected.contains_key(id)
+            && self.serving.publications.get(id).is_none_or(|published| published.operation == RecordOperation::Upsert));
         if !same_selection || lost_record {
-            self.serving = History {
-                selection: self.selection_generation,
-                incarnation: if same_selection { rand::random() } else { [0; 16] },
-                ..Default::default()
-            };
-            // A reset leads to a fresh list. That list has no tombstones.
+            self.serving.selection = self.selection_generation;
+            self.serving.incarnation = rand::random();
+            self.serving.revision = 0;
+            self.serving.records.clear();
             projected.retain(|_, digest| digest.is_some());
+            if !self.serving.received_deletes.is_empty() {
+                self.serving.revision = 1;
+                for marker in self.serving.received_deletes.values_mut() {
+                    marker.revision = 1;
+                }
+            }
+        }
+        for (id, published) in &self.serving.publications {
+            if published.operation != RecordOperation::Upsert {
+                projected.insert(id.clone(), None);
+            }
         }
         let revision = self.serving.revision + 1;
         for (id, digest) in projected {
-            if self.serving.records.get(&id).is_some_and(|old| old.digest == digest) {
+            if !changed.contains(&id) && self.serving.records.get(&id).is_some_and(|old| old.digest == digest) {
                 continue;
             }
             self.serving.records.insert(id, ServingRevision { revision, digest });
@@ -123,9 +222,16 @@ impl Catalogue {
         for (id, rev) in scope.serving.records.iter().filter(|(_, rev)| rev.revision >= since) {
             let item = state.items.get(id).ok_or(Refused)?;
             let source = publication(id, item, circle, &self.me);
+            let published = scope.serving.publications.get(id);
             if rev.digest.is_none() {
                 if !list {
-                    out.push((id.clone(), Record::delete(source, rev.revision)));
+                    let mut marker = Record::delete(source, rev.revision);
+                    if let Some(published) = published {
+                        marker.operation = published.operation;
+                        marker.publication_version = published.clock;
+                        marker.item_revision = published.item_revision;
+                    }
+                    out.push((id.clone(), marker));
                 }
                 continue;
             }
@@ -140,8 +246,21 @@ impl Catalogue {
                     hash: file.entry.hash.parse().map_err(|_| Refused)?,
                     size: file.entry.size,
                 };
-                out.push((id.clone(), Record::upsert(source.clone(), rev.revision, file, dependencies.clone())));
+                let mut record = Record::upsert(source.clone(), rev.revision, file, dependencies.clone());
+                if let Some(published) = published {
+                    record.publication_version = published.clock;
+                    record.item_revision = published.item_revision;
+                }
+                out.push((id.clone(), record));
             }
+        }
+        if !list {
+            out.extend(scope.serving.received_deletes.iter().filter(|(_, marker)| marker.revision >= since).map(|(id, marker)| {
+                let mut record = Record::delete(marker.source.clone(), marker.revision);
+                record.publication_version = marker.clock;
+                record.item_revision = marker.item_revision;
+                (id.clone(), record)
+            }));
         }
         Ok(out)
     }
@@ -180,7 +299,7 @@ impl Catalogue {
                 }
                 path
             }
-            Location::Private => managed_path(&self.private.join("items").join(&id.0), file.folder, &file.path)
+            Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path)
                 .map_err(|_| Refused)?,
         };
         let key = file_key(&path).map_err(|_| Refused)?;
