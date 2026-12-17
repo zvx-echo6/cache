@@ -178,6 +178,20 @@ class _HeldBackend extends FakeNotebookBackend {
   }
 }
 
+class _UnreadableReservationsBackend extends FakeNotebookBackend {
+  _UnreadableReservationsBackend() : super(syncRecovery: true);
+
+  bool failHeldIds = false;
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    if (op == 'recovery_sync_ids' && failHeldIds) {
+      throw const CacheSearchException('io', 'Held IDs could not be read');
+    }
+    return super.call(op, args);
+  }
+}
+
 class _HangingConnections extends ChangeNotifier implements SyncConnections {
   @override
   List<SyncTargetConfig> get targets => const [];
@@ -1595,6 +1609,129 @@ void main() {
       });
     }
 
+    test('merge follow-up: whole holders can restore after a surviving edit supersedes the delete', () async {
+      final a = linkedReceiver({});
+      final b = linkedReceiver({});
+      final c = linkedReceiver({});
+      const def = NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent);
+      for (final (rig, id) in [(a, 'trip-a'), (b, 'trip-b'), (c, 'trip-c')]) {
+        await rig.journal();
+        await rig.nb.saveNotebook(id: id, template: 'notes', def: def);
+      }
+      final entry = await a.nb.saveEntry(notebookId: 'trip-a', occurredAt: '2026-10-27T10:12:00-06:00', body: 'Original');
+      await rounds([a, b, c]);
+      a.now = a.now.add(const Duration(minutes: 1));
+      b.now = a.now;
+      c.now = a.now;
+      await a.nb.deleteNotebookToBatch('trip-a');
+      await a.engine.run();
+      const deletePath = '_deleted/notebook-trip-a.json';
+      final entryMarker = jsonDecode(a.folder.text['_deleted/${entry.id}.json']!) as Map;
+      final originalVersion = (entryMarker['book'] as List)[1];
+      mirror(a, c);
+      final held = (await c.engine.run()).heldDeletes.single;
+      expect(held.kind, 'notebook');
+
+      await b.nb.saveEntry(id: entry.id, notebookId: 'trip-b', occurredAt: entry.occurredAt, body: 'Edit on B');
+      mirror(a, b);
+      await b.engine.run();
+      expect((await b.nb.entry(entry.id))?.body, 'Edit on B');
+      expect(b.folder.text[deletePath], jsonEncode({'superseded': originalVersion}));
+
+      mirror(b, c);
+      await c.engine.run();
+      expect(c.nb.notebook('trip-c'), isNull);
+      expect((await c.nb.listDeletedBatches()).single.id, held.id);
+      await c.nb.restoreDeletedBatch(held.id);
+      await c.engine.run();
+      expect(jsonDecode(c.folder.text[deletePath]!), containsPair('restored', originalVersion));
+      mirror(c, a);
+      await a.engine.run();
+      expect(a.nb.notebook('trip-a')?.name, 'Trip');
+      expect(await a.nb.listDeletedBatches(), isEmpty);
+      expect((await a.nb.entries('trip-a')).map((e) => e.body), contains('Edit on B'));
+    });
+
+    for (final unreadable in [true, false]) {
+      test('merge follow-up: rename metadata survives ${unreadable ? 'an unreadable hold list' : 'purge with a pending restore receipt'}', () async {
+        final a = linkedReceiver({});
+        final backend = _UnreadableReservationsBackend();
+        final b = _Rig(SyncKind.share, backend: backend);
+        addTearDown(() => b.state.parent.deleteSync(recursive: true));
+        const def = NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent);
+        await a.journal();
+        await b.journal();
+        await a.nb.saveNotebook(id: 'trip-a', template: 'notes', def: def);
+        await b.nb.saveNotebook(id: 'trip-b', template: 'notes', def: def);
+        await rounds([a, b]);
+        await a.nb.saveNotebook(id: 'trip-a', def: def.copyWith(name: 'Hikes'));
+        await rounds([a, b]);
+        const renamePath = '_deleted/notebook-renames/trip-a.json';
+        final rename = a.folder.text[renamePath]!;
+        await a.nb.saveEntry(notebookId: 'trip-a', occurredAt: '2026-10-27T10:12:00-06:00', body: 'Ridge');
+        await rounds([a, b]);
+
+        b.now = b.now.add(const Duration(minutes: 1));
+        final deletion = await b.nb.deleteNotebookToBatch('trip-b');
+        await b.engine.run();
+        const deletePath = '_deleted/notebook-trip-b.json';
+        if (unreadable) {
+          b.folder.text.remove(deletePath);
+          backend.failHeldIds = true;
+        } else {
+          mirror(b, a);
+          final held = (await a.engine.run()).heldDeletes.single;
+          await a.nb.restoreDeletedBatch(held.id);
+          await a.engine.run();
+          await b.nb.purgeDeletedBatch(deletion.id);
+          // The receipt is visible before its restored Markdown arrives.
+          b.folder.text[deletePath] = a.folder.text[deletePath]!;
+          expect(jsonDecode(b.folder.text[deletePath]!), contains('restored'));
+        }
+        b.folder.text[renamePath] = rename;
+        await b.engine.run();
+        expect(b.folder.text[renamePath], rename);
+        expect(b.nb.notebook('trip-b'), isNull);
+        if (unreadable) {
+          backend.failHeldIds = false;
+          expect((await b.nb.listDeletedBatches()).single.id, deletion.id);
+          await b.engine.run();
+          expect(b.folder.text[renamePath], rename);
+        } else {
+          mirror(a, b);
+          await b.engine.run();
+          expect(b.nb.notebook('trip-b')?.name, 'Hikes');
+        }
+      });
+    }
+
+    test('merge follow-up: an entry changed only by a notebook name is held when a sibling edit prevents a whole hold', () async {
+      final a = linkedReceiver({});
+      final b = linkedReceiver({});
+      await a.journal();
+      await b.journal();
+      final trip = await a.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent));
+      final unchanged = await a.nb.saveEntry(notebookId: trip.id, occurredAt: '2026-10-27T10:12:00-06:00', body: 'Ridge');
+      final edited = await a.nb.saveEntry(notebookId: trip.id, occurredAt: '2026-10-27T11:12:00-06:00', body: 'Valley');
+      await rounds([a, b]);
+      final markdown = {for (final p in mds(b)) p: b.folder.text[p]!};
+      a.now = a.now.add(const Duration(minutes: 1));
+      await a.nb.deleteNotebookToBatch(trip.id);
+      await a.engine.run();
+      mirror(a, b);
+      for (final file in markdown.entries) {
+        b.folder.text[file.key] = file.value.contains('Ridge')
+            ? file.value.replaceFirst('notebook: Trip\n', 'notebook: Hikes\n')
+            : file.value.replaceFirst('Valley', 'New valley notes');
+      }
+
+      final report = await b.engine.run();
+      expect(report.heldDeletes.map((batch) => (batch.kind, batch.objectId)), [('entry', unchanged.id)]);
+      expect(await b.nb.entry(unchanged.id), isNull);
+      expect((await b.nb.entry(edited.id))?.body, 'New valley notes');
+      expect(b.folder.text.containsKey('_deleted/${unchanged.id}.json'), isTrue);
+    });
+
     for (final oldMarkdownPresent in [false, true]) {
       test('a linked whole delete crosses a populated notebook rename and holds the original ID (old Markdown present: $oldMarkdownPresent)', () async {
         final writers = <String, List<String>>{};
@@ -2676,8 +2813,7 @@ void main() {
       final deletePath = '_deleted/notebook-${origin.id}.json';
       expect((await b.nb.entry(entry.id))?.title, 'Newer ridge');
       expect(b.folder.text[renamePath], isNotNull, reason: 'the surviving notebook keeps its rename marker');
-      expect(b.folder.text.containsKey(deletePath), isFalse);
-      a.folder.text.remove(deletePath); // Transport mirrors deletion of the superseded marker.
+      expect(jsonDecode(b.folder.text[deletePath]!), containsPair('superseded', isA<String>()));
       await syncTo(b, a);
       expect((await a.nb.entry(entry.id))?.title, 'Newer ridge');
 
