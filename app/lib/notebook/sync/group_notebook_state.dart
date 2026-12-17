@@ -61,6 +61,8 @@ class GroupNotebookVersion {
     this.deleted = false,
     this.restored = false,
     this.holding,
+    this.tombstone,
+    this.conflictStamp,
     this.private = false,
   });
 
@@ -72,8 +74,22 @@ class GroupNotebookVersion {
   bool restored;
   bool private;
   GroupNotebookStamp? holding;
+  NotebookJson? tombstone;
+  GroupNotebookStamp? conflictStamp;
 
   bool precedes(GroupNotebookStamp other) => stamp == null || stamp!.compareTo(other) < 0;
+
+  void discardFutureStamps(int latest) {
+    if ((stamp?.at ?? 0) > latest) {
+      stamp = null;
+      tombstone = null;
+    }
+    if ((holding?.at ?? 0) > latest) {
+      holding = null;
+      tombstone = null;
+    }
+    if ((conflictStamp?.at ?? 0) > latest) conflictStamp = null;
+  }
 
   factory GroupNotebookVersion.fromJson(NotebookJson json) => GroupNotebookVersion(
     json['local'] as String,
@@ -83,6 +99,8 @@ class GroupNotebookVersion {
     deleted: json['deleted'] == true,
     restored: json['restored'] == true,
     holding: GroupNotebookStamp.decode(json['holding']),
+    tombstone: optionalNotebookJson(json['tombstone']),
+    conflictStamp: GroupNotebookStamp.decode(json['conflict_stamp']),
     private: json['private'] == true,
   );
 
@@ -95,6 +113,8 @@ class GroupNotebookVersion {
     if (restored) 'restored': true,
     'private': private,
     if (holding != null) 'holding': holding!.toJson(),
+    if (tombstone != null) 'tombstone': tombstone,
+    if (conflictStamp != null) 'conflict_stamp': conflictStamp!.toJson(),
   };
 }
 
@@ -147,24 +167,12 @@ class GroupNotebookBinding {
 }
 
 class GroupNotebookCircleState {
-  String? selection;
   final Map<String, GroupNotebookBinding> books = {};
   final Set<String> conflicts = {};
-
-  void suspend() {
-    selection = null;
-    for (final b in books.values) {
-      b.definition.visible = false;
-      for (final e in b.entries.values) {
-        e.visible = false;
-      }
-    }
-  }
 
   GroupNotebookCircleState();
 
   GroupNotebookCircleState.fromJson(NotebookJson json) {
-    selection = json['selection'] as String?;
     for (final e in notebookJson(json['books']).entries) {
       books[e.key] = GroupNotebookBinding.fromJson(notebookJson(e.value));
     }
@@ -172,7 +180,6 @@ class GroupNotebookCircleState {
   }
 
   NotebookJson toJson() => {
-    'selection': selection,
     'books': {for (final b in books.entries) b.key: b.value.toJson()},
     'conflicts': conflicts.toList()..sort(),
   };

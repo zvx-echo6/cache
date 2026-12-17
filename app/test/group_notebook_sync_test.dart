@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import '../lib/notebook/notebook_model.dart';
 import '../lib/notebook/notebook_store.dart';
+import '../lib/notebook/sync/group_notebook_state.dart';
 import 'support/group_notebook_fixture.dart';
 
 void main() {
@@ -206,7 +207,9 @@ void main() {
     expect(await b.store.photoBytes('private-copy'), [10, 20, 30]);
   });
 
-  test('non-member, unshared and switched-off receipts cannot delete a local notebook', () async {
+  // Native authorization is exercised by
+  // cache_sync/tests/rns_two_devices.rs::notebook_packages_are_complete_signed_and_checked_against_current_group_policy.
+  test('conversion honors simulated receipt refusal and rejects unshared and switched-off deletes', () async {
     final camp = a.book('Camp');
     final entry = a.entry(camp, 'original');
     await a.pass();
@@ -258,6 +261,236 @@ void main() {
     expect(b.held, isEmpty);
     expect(b.books, hasLength(1));
     expect(b.hardDeletes, isEmpty);
+  });
+
+  test('an edit made after receiving a fast clock wins on both members', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    await a.pass();
+    await b.pass();
+    b.advance(const Duration(minutes: 5).inMilliseconds);
+    b.entry(Notebook.fromJson(b.books.values.single), 'fast clock', id: entry.id);
+    await b.pass();
+    await a.pass();
+    expect(a.entries[entry.id]!['title'], 'fast clock');
+
+    a.advance();
+    a.entry(book, 'made later', id: entry.id);
+    await a.pass();
+    await b.pass();
+    await a.pass();
+    expect(a.entries[entry.id]!['title'], 'made later');
+    expect(b.entries[entry.id]!['title'], 'made later');
+  });
+
+  test('a far-future group edit is refused', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    await a.pass();
+    await b.pass();
+    b.advance(const Duration(days: 2).inMilliseconds);
+    b.entry(Notebook.fromJson(b.books.values.single), 'far future', id: entry.id);
+    await b.pass();
+    await a.pass();
+    expect(a.entries[entry.id]!['title'], 'original');
+  });
+
+  for (final otherCircle in [false, true]) {
+    test(
+      'a member follows a canonical alias ${otherCircle ? 'learned in another circle' : 'after legacy reconciliation'}',
+      () async {
+        final p3 = GroupNotebookDevice(root, 'p3', network);
+        final original = a.book('Camp');
+        final x = a.uuid(original.id);
+        final priorId = List.generate(100, (i) => 'older-$i').firstWhere((id) => b.uuid(id).compareTo(x) < 0);
+        final prior = b.book('Camp', id: priorId);
+        final y = b.uuid(prior.id);
+        final entry = a.entry(original, 'original', id: 'shared-note');
+        b.entry(prior, 'older linked copy', id: entry.id);
+        a.legacyAssociation([original], {entry.id: 'Camp'});
+        b.legacyAssociation([prior], {entry.id: 'Camp'});
+        if (otherCircle) b.select({}, enabled: false);
+        await a.pass();
+        await p3.pass();
+        final p3Book = p3.books.keys.single;
+
+        if (otherCircle) {
+          final extra = GroupNotebookNetwork();
+          final aExtra = GroupNotebookExchange('a', extra, group: 'another-circle');
+          final bExtra = GroupNotebookExchange('b', extra, group: 'another-circle');
+          await a.pass(transport: aExtra);
+          await b.pass(transport: bExtra);
+          await a.pass(transport: aExtra);
+        } else {
+          await b.pass();
+          await a.pass();
+        }
+        a.advance(1000);
+        a.entry(original, 'after alias', id: entry.id);
+        await a.pass();
+        expect(network.offers['a']!.keys, contains(y));
+        expect(network.offers['a']!.keys, isNot(contains(x)));
+        final p3State = p3.state;
+        await p3.pass();
+        await p3State.load();
+        expect(p3.books.keys, [p3Book]);
+        expect(p3.entries.values.single['title'], 'after alias');
+        expect(p3State.circles['family']!.books[p3Book]!.aliases, {x, y});
+        expect(p3State.circles['family']!.conflicts, isEmpty);
+      },
+    );
+  }
+
+  test('a new member receives the departed author’s edit with its original stamp', () async {
+    final book = a.book(
+      'Camp',
+      fields: const [LogField(fid: 'f1', label: 'Field image', type: FieldType.photo)],
+    );
+    final entry = a.entry(book, 'original');
+    await a.pass();
+    await b.pass();
+    b.advance(1000);
+    await b.photo('relay-image', [1, 4, 7]);
+    b.entry(
+      Notebook.fromJson(b.books.values.single),
+      'B’s version',
+      id: entry.id,
+      values: {
+        'f1': ['relay-image'],
+      },
+    );
+    await b.pass();
+    await a.pass();
+    final seen = a.state;
+    await seen.load();
+    final stamp = seen.circles['family']!.books[book.id]!.entries[entry.id]!.stamp!;
+    expect(stamp.author, 'b');
+    network.members.remove('b');
+    await a.pass();
+    final d = GroupNotebookDevice(root, 'd', network);
+    await d.pass();
+    expect(d.entries[entry.id]?['title'], 'B’s version');
+    final photo = (d.entries[entry.id]!['values']['f1'] as List).single as String;
+    expect(await d.store.photoBytes(photo), [1, 4, 7]);
+    final joined = d.state;
+    await joined.load();
+    expect(joined.circles['family']!.books.values.single.entries[entry.id]!.stamp!.toJson(), stamp.toJson());
+  });
+
+  test('a current publisher cannot alter another author’s entry stamp', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    await a.pass();
+    await b.pass();
+    b.advance(1000);
+    b.entry(Notebook.fromJson(b.books.values.single), 'B’s edit', id: entry.id);
+    await b.pass();
+    await a.pass();
+    final d = GroupNotebookDevice(root, 'd', network);
+    await d.pass();
+    expect(d.entries[entry.id]?['title'], 'B’s edit');
+    final uuid = a.uuid(book.id);
+    final aOffer = network.offers['a']![uuid]!;
+    final bBody = notebookJson(jsonDecode(network.offers['b']![uuid]!['body'] as String));
+    final row = notebookJson(bBody['entries'][entry.id]);
+    final forged = {
+      ...row,
+      'author': 'b',
+      'at': b.clock + 1000,
+      'data': {...notebookJson(row['data']), 'title': 'forged'},
+    };
+    aOffer['body'] = jsonEncode({
+      ...notebookJson(jsonDecode(aOffer['body'] as String)),
+      'entries': {entry.id: forged},
+    });
+    await d.pass();
+    expect(d.entries[entry.id]?['title'], 'B’s edit');
+  });
+
+  test('a relayed tombstone holds a live entry only while its original author is a current member', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    final uuid = a.uuid(book.id);
+    final d = GroupNotebookDevice(root, 'd', network);
+    await a.pass();
+    await b.pass();
+    await d.pass();
+    b.advance(1000);
+    b.entries.remove(entry.id);
+    await b.pass();
+    await a.pass();
+    expect(a.held.single.attribution.memberId, 'b');
+
+    network.members.remove('b');
+    await a.pass();
+    final relay = notebookJson(jsonDecode(network.offers['a']![uuid]!['body'] as String));
+    final marker = optionalNotebookJson(relay['entries'][entry.id]);
+    expect(marker?['deleted'], isTrue);
+    expect(marker?['author'], 'b');
+    await d.pass();
+    expect(d.entries[entry.id], isNotNull);
+    expect(d.held, isEmpty);
+
+    network.members.add('b');
+    network.offers['b']!.clear();
+    await d.pass();
+    expect(d.entries[entry.id], isNull);
+    expect(d.held.single.attribution.memberId, 'b');
+  });
+
+  test('an unrelated switch change preserves an unpublished local deletion', () async {
+    final book = a.book('Camp');
+    final other = a.book('Other');
+    final entry = a.entry(book, 'original');
+    await a.pass();
+    await b.pass();
+    a.advance(1000);
+    a.entries.remove(entry.id);
+    a.select({a.uuid(other.id): false});
+    await a.pass();
+    await b.pass();
+    expect(b.entries[entry.id], isNull);
+    expect(b.held.single.id, entry.id);
+  });
+
+  test('one failed entry write does not stop the rest of its package', () async {
+    final book = a.book('Camp');
+    final blocked = a.entry(book, 'first');
+    final good = a.entry(book, 'second');
+    b.failIncoming.add(blocked.id);
+    await a.pass();
+    await b.pass();
+    expect(b.entries[blocked.id], isNull);
+    expect(b.entries[good.id]?['title'], 'second');
+  });
+
+  test('a failed incoming hold does not author a later local delete', () async {
+    final book = a.book('Camp');
+    final entry = a.entry(book, 'original');
+    final uuid = a.uuid(book.id);
+    await a.pass();
+    await b.pass();
+    b.failHold = true;
+    a.advance(1000);
+    a.entries.remove(entry.id);
+    await a.pass();
+    await b.pass();
+    expect(b.entries[entry.id], isNotNull);
+    final state = b.state;
+    await state.load();
+    final pending = state.circles['family']!.books.values.single.entries[entry.id]!.holding;
+
+    b.advance(5000);
+    b.entries.remove(entry.id);
+    await b.pass();
+    final offer = notebookJson(jsonDecode(network.offers['b']![uuid]!['body'] as String));
+    final marker = optionalNotebookJson(offer['entries'][entry.id]);
+    expect(marker?['deleted'], isTrue);
+    expect(marker?['at'], b.clock);
+    expect(pending, isNull);
+    final deleted = b.state;
+    await deleted.load();
+    expect(deleted.circles['family']!.books.values.single.entries[entry.id]!.stamp!.author, 'b');
   });
 
   test('a late newer edit survives a delete and reaches the other member', () async {

@@ -17,7 +17,14 @@ pub(super) fn init(c: &Connection) -> Result<()> {
             local_id TEXT PRIMARY KEY, origin_group TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS group_notebook_applied(
             kind TEXT NOT NULL, local_id TEXT NOT NULL, rev INTEGER NOT NULL,
-            receipt TEXT NOT NULL, PRIMARY KEY(kind,local_id));",
+            receipt TEXT NOT NULL, PRIMARY KEY(kind,local_id));
+         CREATE TRIGGER IF NOT EXISTS group_notebook_entry_deleted AFTER DELETE ON entries BEGIN
+            DELETE FROM group_notebook_applied WHERE kind='entry' AND local_id=old.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS group_notebook_entry_changed AFTER UPDATE OF rev ON entries
+         WHEN old.rev <> new.rev BEGIN
+            DELETE FROM group_notebook_applied WHERE kind='entry' AND local_id=old.id;
+         END;",
     )?;
     Ok(())
 }
@@ -97,7 +104,7 @@ fn remember(tx: &Connection, kind: &str, id: &str, rev: &Value, receipt: &Value)
     if receipt.is_null() {
         return Ok(());
     }
-    check_keys(receipt, &["group", "author", "at", "restored"])?;
+    check_keys(receipt, &["group", "author", "at", "restored", "wire"])?;
     str_arg(receipt, "group")?;
     str_arg(receipt, "author")?;
     receipt["at"].as_u64().ok_or_else(|| Error::bad("invalid group change clock"))?;

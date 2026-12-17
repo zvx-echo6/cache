@@ -481,6 +481,21 @@ fn notebook_packages_are_complete_signed_and_checked_against_current_group_polic
     };
     select(&provider, json!({(private):true}));
     select(&client, json!({}));
+    let peer = scoped::key(&provider);
+    let mut change = json!({
+        "author": peer.to_string(), "origin": visible, "restricted": false, "at": 100,
+        "data": {"title": "Signed entry"}, "fields": [],
+    });
+    let mut sign = scope(&provider);
+    sign["uuid"] = json!(visible);
+    sign["private"] = json!(false);
+    sign["entries"] = json!({"note": change});
+    change["signature"] = call(&provider, "group_notebook_sign_entries", sign)["signatures"]["note"].clone();
+    let mut verify = scope(&client);
+    verify["entries"] = json!({"note": change});
+    assert_eq!(call(&client, "group_notebook_verify_entries", verify.clone())["verified"], json!(["note"]));
+    verify["entries"]["note"]["at"] = json!(101);
+    assert_eq!(call(&client, "group_notebook_verify_entries", verify)["verified"], json!([]));
     publish(visible, false);
     publish(private, true);
     let mut completed = scope(&provider);
@@ -488,7 +503,6 @@ fn notebook_packages_are_complete_signed_and_checked_against_current_group_polic
     completed["complete"] = json!(true);
     call(&provider, "group_notebook_restrict", completed);
     let request = scoped::scope(&provider, group, Kind::Notebooks);
-    let peer = scoped::key(&provider);
     let denied = scoped::raw(&outsider, peer, SUMMARY, scoped::raw_scope(request));
     assert_eq!(denied["ok"], false);
     let inbox = || client.call("group_notebook_inbox", &scope(&client)).unwrap_or_else(|_| json!({"packages":[]}));
@@ -507,6 +521,11 @@ fn notebook_packages_are_complete_signed_and_checked_against_current_group_polic
     check["revision"] = record["revision"].clone();
     check["hash"] = record["hash"].clone();
     assert_eq!(call(&client, "group_notebook_check", check.clone())["allowed"], true);
+    let mut relayed_delete = check.clone();
+    relayed_delete["delete_author"] = json!(peer.to_string());
+    assert_eq!(call(&client, "group_notebook_check", relayed_delete.clone())["allowed"], true);
+    relayed_delete["delete_author"] = json!(scoped::key(&outsider).to_string());
+    assert_eq!(call(&client, "group_notebook_check", relayed_delete)["allowed"], false);
 
     select(&client, json!({(visible):false,(private):true}));
     assert_eq!(call(&client, "group_notebook_check", check)["allowed"], false);

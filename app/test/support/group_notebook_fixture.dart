@@ -16,6 +16,7 @@ class GroupNotebookNetwork {
   final members = <String>{};
   final offers = <String, Map<String, NotebookJson>>{};
   final syntheticInbox = <NotebookJson>[];
+  final signatures = <String, String>{};
   int next = 0;
 }
 
@@ -47,6 +48,8 @@ class GroupNotebookDevice extends GroupNotebookExchange {
   int clock, next = 0;
   bool recoveryAvailable = true;
   bool photoWritesAvailable = true;
+  bool failHold = false;
+  final failIncoming = <String>{};
 
   Directory get syncDir => Directory('${support.path}/notebook-sync')..createSync(recursive: true);
   Directory get linked => Directory('${support.path}/notebook-share')..createSync(recursive: true);
@@ -54,10 +57,10 @@ class GroupNotebookDevice extends GroupNotebookExchange {
   String uuid(String id) => groupDerivedUuid('fixture-identity', [author, id]);
 
   void advance([int ms = 100]) => clock += ms;
-  Future<void> pass() => GroupNotebookSync(
+  Future<void> pass({GroupNotebookExchange? transport}) => GroupNotebookSync(
     notebooks: store,
     core: store.groupSyncCall,
-    exchange: exchange,
+    exchange: transport?.exchange ?? exchange,
     directory: syncDir,
     linkedFolder: linked,
     storePhoto: (id, bytes) async {
@@ -140,6 +143,9 @@ class GroupNotebookDevice extends GroupNotebookExchange {
     switch (op) {
       case 'recovery_list':
         return {'batches': const []};
+      case 'recovery_sync_ids':
+      case 'recovery_sync_entry':
+        return {};
       case 'notebooks':
         return {'notebooks': books.values.toList()};
       case 'notebook':
@@ -219,6 +225,7 @@ class GroupNotebookDevice extends GroupNotebookExchange {
       case 'group_sync_save_entry':
         final entry = notebookJson(args['entry']);
         final id = entry['id'] as String;
+        if (failIncoming.contains(id)) throw StateError('Fixture entry write failed');
         final old = entries[id];
         _guard(old, args);
         if (old != null && old['notebook_id'] != entry['notebook_id']) {
@@ -249,6 +256,7 @@ class GroupNotebookDevice extends GroupNotebookExchange {
     required DeleteAttribution attribution,
     Map<String, int>? expectedEntries,
   }) async {
+    if (failHold) throw StateError('Fixture hold failed');
     final revisions = expectedEntries!;
     for (final expected in revisions.entries) {
       if (entries[expected.key]?['rev'] != expected.value) throw StateError('Concurrent edit');
@@ -277,12 +285,13 @@ class GroupNotebookDevice extends GroupNotebookExchange {
 
 /// Stand-in at the verified package boundary. The stores can be native or in-memory.
 class GroupNotebookExchange {
-  GroupNotebookExchange(this.author, this.network) {
+  GroupNotebookExchange(this.author, this.network, {this.group = 'family'}) {
     network.members.add(author);
   }
 
   final String author;
   final GroupNotebookNetwork network;
+  final String group;
   final choices = <String, bool>{};
   int generation = 1;
   bool enabled = true;
@@ -302,7 +311,7 @@ class GroupNotebookExchange {
 
   Future<NotebookJson> exchange(String op, NotebookJson args) async {
     final on = enabled && network.members.contains(author);
-    final scope = {'group': 'family', 'generation': '$generation', 'roster': 'verified roster', 'choices': choices};
+    final scope = {'group': group, 'generation': '$generation', 'roster': 'verified roster', 'choices': choices};
     final own = network.offers.putIfAbsent(author, () => {});
     final fromOthers = [
       for (final other in network.offers.entries)
@@ -319,14 +328,37 @@ class GroupNotebookExchange {
           'packages': [if (on) ...fromOthers, ...network.syntheticInbox],
         };
       case 'group_notebook_check':
+        final actor = args['delete_author'] as String?;
         return {
           'allowed':
               on &&
               args['generation'] == '$generation' &&
+              (actor == null || network.members.contains(actor)) &&
               fromOthers.any(
                 (p) => p['id'] == args['id'] && p['revision'] == args['revision'] && p['hash'] == args['hash'],
               ),
+          'member_name': ?actor?.toUpperCase(),
         };
+      case 'group_notebook_sign_entries':
+        final rows = notebookJson(args['entries']);
+        final signatures = <String, String>{};
+        for (final row in rows.entries) {
+          if (row.value['author'] != author) throw StateError('A device can only sign for itself');
+          final body = jsonEncode([group, row.key, row.value]);
+          final signature = groupDerivedUuid('fixture-entry-proof', [body]);
+          network.signatures[signature] = body;
+          signatures[row.key] = signature;
+        }
+        return {'signatures': signatures};
+      case 'group_notebook_verify_entries':
+        final rows = notebookJson(args['entries']);
+        final verified = <String>[];
+        for (final row in rows.entries) {
+          final body = {...notebookJson(row.value)};
+          final signature = body.remove('signature');
+          if (network.signatures[signature] == jsonEncode([group, row.key, body])) verified.add(row.key);
+        }
+        return {'verified': verified};
       case 'group_notebook_aliases':
         return {};
       case 'group_notebook_restrict':

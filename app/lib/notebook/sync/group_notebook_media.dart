@@ -15,31 +15,37 @@ class GroupNotebookMedia {
   GroupNotebookMedia(this.store);
 
   final NotebookStore store;
-  final Map<String, String> paths = {};
   final Map<String, (String, String)?> _sources = {};
+
+  static Set<Object?> digests(NotebookJson row, {required Object? fields}) {
+    final data = optionalNotebookJson(row['data']);
+    if (data == null) return {};
+    final photoFields = {
+      for (final f in (fields is List ? fields : const []).whereType<Map>())
+        if (f['type'] == 'photo') f['fid'],
+    };
+    final values = optionalNotebookJson(data['values']) ?? const {};
+    return {
+      for (final photo in (data['photos'] as List? ?? const []).whereType<Map>()) photo['digest'],
+      for (final field in photoFields)
+        if (values[field] case final List photos) ...photos,
+    };
+  }
 
   /// Reject a claim without its corresponding content before importing even
   /// the definition. The bundle owns its files independently of local photos.
-  static Future<bool> complete(NotebookJson definition, NotebookJson entries, Map<String, String> media) async {
-    final photoFields = {
-      for (final f in (definition['fields'] as List? ?? const []).whereType<Map>())
-        if (f['type'] == 'photo') f['fid'],
+  static Future<bool> complete(
+    NotebookJson definition,
+    NotebookJson entries,
+    Map<String, String> media, {
+    required bool signedEntries,
+  }) async {
+    final required = {
+      for (final row in entries.values.map(optionalNotebookJson).nonNulls)
+        ...digests(row, fields: signedEntries ? row['fields'] : definition['fields']),
     };
-    final digests = <Object?>{};
-    for (final row in entries.values.map(optionalNotebookJson).nonNulls) {
-      final data = optionalNotebookJson(row['data']);
-      if (data == null) continue;
-      for (final photo in (data['photos'] as List? ?? const []).whereType<Map>()) {
-        digests.add(photo['digest']);
-      }
-      final values = optionalNotebookJson(data['values']) ?? const {};
-      for (final field in photoFields) {
-        final fieldPhotos = values[field];
-        if (fieldPhotos is List) digests.addAll(fieldPhotos);
-      }
-    }
-    if (digests.length != media.length) return false;
-    for (final digest in digests) {
+    if (required.length != media.length) return false;
+    for (final digest in required) {
       final path = media[digest];
       if (!groupNotebookDigest(digest) || path == null) return false;
       final file = File(path);
@@ -63,7 +69,11 @@ class GroupNotebookMedia {
 
   /// Only a positive attachment ownership row for this entry gives access.
   /// A mentioned photo ID is never enough, even if its bytes are present.
-  Future<NotebookJson?> project(Notebook book, NbEntry entry, Map<String, String> owners) async {
+  Future<({NotebookJson data, Map<String, String> paths})?> project(
+    Notebook book,
+    NbEntry entry,
+    Map<String, String> owners,
+  ) async {
     final used = <String, String>{};
     Future<String?> attach(String id) async {
       if (!groupNotebookEntryId(id) || owners[id] != entry.id) return null;
@@ -98,17 +108,19 @@ class GroupNotebookMedia {
         values[field.fid!] = value;
       }
     }
-    paths.addAll(used);
-    return {
-      'occurred_at': entry.occurredAt,
-      'title': ?entry.title,
-      'body': ?entry.body,
-      'private': entry.private,
-      'values': values,
-      'place': ?portablePlace(entry.place),
-      'photos': photos,
-      'props': entry.props,
-    };
+    return (
+      paths: used,
+      data: {
+        'occurred_at': entry.occurredAt,
+        'title': ?entry.title,
+        'body': ?entry.body,
+        'private': entry.private,
+        'values': values,
+        'place': ?portablePlace(entry.place),
+        'photos': photos,
+        'props': entry.props,
+      },
+    );
   }
 
   /// Store no bytes until every referenced file is present and verified. IDs

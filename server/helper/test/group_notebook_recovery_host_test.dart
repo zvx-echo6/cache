@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../app/lib/notebook/notebook_model.dart';
 import '../../../app/test/support/group_notebook_fixture.dart';
 import '../../../app/test/support/native_group_notebook_fixture.dart';
 import '../bin/core_notebook_store.dart';
@@ -79,45 +80,74 @@ void main() {
     });
   }
 
-  test('a newer group edit wins after an entry is held', skip: groupNotebookCoreSkip, () async {
-    final root = await Directory.systemTemp.createTemp('group-notebook-late-edit');
-    addTearDown(() => root.delete(recursive: true));
-    final network = GroupNotebookNetwork();
-    final sender = NativeGroupNotebookPeer(root, network, clockLead: Duration.zero);
-    final receiver = NativeGroupNotebookPeer(root, network, author: 'receiver');
-    final editor = NativeGroupNotebookPeer(root, network, author: 'editor');
-    for (final peer in [sender, receiver, editor]) {
-      addTearDown(peer.engine.close);
-    }
-    await sender.create(GroupDeletionCase.entry);
-    await receiver.pass();
-    await editor.pass();
-    final before = (await editor.store.entry(sender.entry.id))!;
-    await sender.delete(GroupDeletionCase.entry);
-    await receiver.pass();
-    expect(await receiver.store.entry(before.id), isNull);
-    expect((await receiver.store.listDeletedBatches()).single.attribution?.toJson()['member_id'], 'member');
+  for (final deleteKind in [GroupDeletionCase.entry, GroupDeletionCase.notebook]) {
+    test(
+      'an edit to a held ${deleteKind.name} is preserved in a private recovery draft',
+      skip: groupNotebookCoreSkip,
+      () async {
+        final root = await Directory.systemTemp.createTemp('group-notebook-late-edit');
+        addTearDown(() => root.delete(recursive: true));
+        final network = GroupNotebookNetwork();
+        final sender = NativeGroupNotebookPeer(root, network, clockLead: Duration.zero);
+        final receiver = NativeGroupNotebookPeer(root, network, author: 'receiver');
+        final editor = NativeGroupNotebookPeer(root, network, author: 'editor');
+        for (final peer in [sender, receiver, editor]) {
+          addTearDown(peer.engine.close);
+        }
+        await sender.create(deleteKind);
+        await receiver.pass();
+        await editor.pass();
+        final before = (await editor.store.entry(sender.entry.id))!;
+        final target = (await receiver.store.entry(before.id))!.notebookId;
+        await sender.delete(deleteKind);
+        await receiver.pass();
+        expect(await receiver.store.entry(before.id), isNull);
+        expect((await receiver.store.listDeletedBatches()).single.attribution?.toJson()['member_id'], 'member');
 
-    final marker = network.offers['member']!.values
-        .map((offer) => jsonDecode(offer['body'] as String)['entries'][before.id])
-        .whereType<Map>()
-        .single;
-    final after = marker['at'] as int;
-    final delay = after - DateTime.now().millisecondsSinceEpoch + 1;
-    if (delay > 0) await Future<void>.delayed(Duration(milliseconds: delay));
-    await editor.store.saveEntry(
-      id: before.id,
-      notebookId: before.notebookId,
-      occurredAt: before.occurredAt,
-      title: before.title,
-      body: 'Edited after the deletion',
+        final marker = network.offers['member']!.values
+            .map((offer) => jsonDecode(offer['body'] as String))
+            .map((body) => deleteKind == GroupDeletionCase.entry ? body['entries'][before.id] : body['definition'])
+            .whereType<Map>()
+            .where((mark) => mark['deleted'] == true)
+            .single;
+        final after = marker['at'] as int;
+        final delay = after - DateTime.now().millisecondsSinceEpoch + 1;
+        if (delay > 0) await Future<void>.delayed(Duration(milliseconds: delay));
+        await editor.store.saveEntry(
+          id: before.id,
+          notebookId: before.notebookId,
+          occurredAt: before.occurredAt,
+          title: before.title,
+          body: 'Edited after the deletion',
+        );
+        final following = await editor.store.saveEntry(
+          notebookId: before.notebookId,
+          occurredAt: before.occurredAt,
+          title: 'Following entry',
+        );
+        await editor.pass();
+        await receiver.pass();
+        if (deleteKind == GroupDeletionCase.entry) {
+          expect((await receiver.store.entry(following.id))?.title, 'Following entry');
+        } else {
+          expect(await receiver.store.storedNotebook(target), isNull);
+        }
+        expect(await receiver.store.entry(before.id), isNull);
+        final held = (await receiver.store.listDeletedBatches()).single;
+        final snapshot = (await receiver.store.heldSyncEntry(before.id))!;
+        expect(snapshot.entry.body, 'The original content');
+        Future<List<NbEntry>> drafts() async => [
+          for (final book in receiver.store.notebooks)
+            ...(await receiver.store.entries(book.id)).where((entry) => entry.draft),
+        ];
+        final draft = (await drafts()).single;
+        expect(draft.body, 'Edited after the deletion');
+        expect(draft.private, isTrue);
+        await receiver.pass();
+        expect(await drafts(), hasLength(1));
+        await receiver.store.restoreDeletedBatch(held.id);
+        expect((await receiver.store.entry(before.id))?.body, 'Edited after the deletion');
+      },
     );
-    await editor.pass();
-    await receiver.pass();
-    expect(
-      (await receiver.store.entry(before.id))?.body,
-      'Edited after the deletion',
-      reason: receiver.logs.join('\n'),
-    );
-  });
+  }
 }
