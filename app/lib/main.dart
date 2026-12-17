@@ -1220,6 +1220,7 @@ class _CacheAppState extends State<CacheApp> {
     shareFolder: () => _supportPath == null ? null : Directory('$_supportPath/$kNotebookShareDir'),
     shareOn: () => sharing.running && sharing.shareOf('notebooks') != null,
     onActivity: (line) => sharing.addActivity(line),
+    onHeldDelete: (line, key) => sharing.addActivity(line, recentlyDeletedKey: key),
     // Before notebook sync writes photos out, the engine is told which may go (nothing leaves for an entry not shared).
     prepareShare: () => sharing.refreshGate(),
     readShareVersions: () => sharing.callQuiet('share_file_versions', {'id': 'notebooks'}),

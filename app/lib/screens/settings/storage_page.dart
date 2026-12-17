@@ -23,12 +23,16 @@ import '../../video/format.dart';
 import 'deps.dart';
 import 'widgets.dart';
 
+/// Opens the existing Storage page at a held item, from anywhere Sharing is shown.
+void Function(BuildContext context, String itemKey)? openRecentlyDeleted;
+
 /// Settings > Storage: what Cache uses and what is free, Clean up, the mobile-data switch for big downloads, the space always kept
 /// for the phone (information, not a setting), and one row per kind that opens a list to remove items from.
 class StoragePage extends StatefulWidget {
-  const StoragePage({super.key, required this.deps});
+  const StoragePage({super.key, required this.deps, this.itemKey});
 
   final SettingsDeps deps;
+  final String? itemKey;
 
   @override
   State<StoragePage> createState() => _StoragePageState();
@@ -45,6 +49,13 @@ class _StoragePageState extends State<StoragePage> {
   final _restoreErrors = <String, String>{};
   final _failedItems = <String, RecentlyDeletedItem>{};
   RecentlyDeletedItem? _restoredWithLaterEdit;
+  final _recoveryHeading = GlobalKey();
+  final _focusRow = GlobalKey();
+  bool _focusLoaded = false;
+  bool _focusScheduled = false;
+  bool _focusMissing = false;
+  String? _highlightedItem;
+  Timer? _highlightTimer;
 
   @override
   void initState() {
@@ -56,13 +67,46 @@ class _StoragePageState extends State<StoragePage> {
         logError('Storage retention could not be refreshed', error: error);
       }));
       deleted!.resume();
-    } else {
+    }
+    if (widget.itemKey != null) {
+      unawaited(_loadFocus(deleted));
+    } else if (deleted?.hosted != true) {
       deleted?.refresh();
     }
   }
 
+  Future<void> _loadFocus(RecentlyDeleted? deleted) async {
+    await deleted?.refresh();
+    if (mounted) setState(() => _focusLoaded = true);
+  }
+
+  void _focusRecovery(RecentlyDeleted? deleted) {
+    final key = widget.itemKey;
+    if (key == null || !_focusLoaded || _focusScheduled || deleted?.unavailable == true) return;
+    _focusScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final row = deleted != null && deleted.items.any((item) => item.key == key && item.expiresAt.isAfter(deleted.now()))
+          ? _focusRow.currentContext : null;
+      final target = row ?? _recoveryHeading.currentContext;
+      setState(() {
+        _focusMissing = row == null;
+        _highlightedItem = row == null ? null : key;
+      });
+      if (target != null) {
+        unawaited(Scrollable.ensureVisible(target, alignment: 0.18, duration: const Duration(milliseconds: 300), curve: Curves.easeOut));
+      }
+      if (row != null) {
+        _highlightTimer = Timer(const Duration(seconds: 3), () {
+          if (mounted) setState(() => _highlightedItem = null);
+        });
+      }
+    });
+  }
+
   @override
   void dispose() {
+    _highlightTimer?.cancel();
     if (_deleted?.hosted == true) _deleted?.pause();
     super.dispose();
   }
@@ -183,19 +227,22 @@ class _StoragePageState extends State<StoragePage> {
 
   Widget _recoverySection(RecentlyDeleted? deleted, AppSettings settings, bool desktop) {
     final heldItems = deleted?.items ?? const <RecentlyDeletedItem>[];
+    final now = deleted?.now() ?? DateTime.now();
     final items = [
-      ...{..._failedItems, for (final item in heldItems) item.key: item}.values,
+      for (final item in {..._failedItems, for (final item in heldItems) item.key: item}.values)
+        if (item.key != widget.itemKey || item.expiresAt.isAfter(now)) item,
       ?_restoredWithLaterEdit,
     ]
       ..sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
-    final now = deleted?.now() ?? DateTime.now();
+    _focusRecovery(deleted);
     final held = deleted?.heldBytes ?? 0;
     final next = heldItems.where((item) => item.expiresAt.isAfter(now)).fold<RecentlyDeletedItem?>(null, (earliest, item) =>
         earliest == null || item.expiresAt.isBefore(earliest.expiresAt) ? item : earliest);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const GroupLabel('Recently deleted'),
+        GroupLabel('Recently deleted', key: _recoveryHeading),
+        if (_focusMissing) Semantics(liveRegion: true, child: const NoteText('That item is no longer in Recently deleted.')),
         Wrap(
           spacing: 12, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center,
           children: [
@@ -228,32 +275,36 @@ class _StoragePageState extends State<StoragePage> {
                   'Restored with the later edit from another device. The earlier version was kept as a copy.',
                 ))
               else
-              SettingsRow(
-                key: ValueKey(item.key),
-                compact: desktop,
-                icon: switch (item.kind) {
-                  'Notebook' => Icons.book_outlined,
-                  'Saved place' => Icons.place_outlined,
-                  'Chat' => Icons.chat_bubble_outline,
-                  _ => Icons.description_outlined,
-                },
-                title: _displayTitle(item),
-                statusLines: null,
-                status: [
-                  Part([
-                    item.kind,
-                    ?item.parent,
-                    if (item.entryCount case final count?) '$count ${count == 1 ? 'entry' : 'entries'}',
-                    _timeLeft(item, now),
-                    'About ${formatBytes(item.bytes)}',
-                  ].join(' · ')),
-                  if (_restoreErrors[item.key] case final error?) Part(error),
-                ],
-                trailing: RowButton(
-                  label: 'Restore', semanticLabel: 'Restore ${_displayTitle(item)}',
-                  onPressed: _restoring.contains(item.key) || _freeing || _cleaning ? null : () => _restore(item),
+                KeyedSubtree(
+                  key: item.key == widget.itemKey ? _focusRow : null,
+                  child: SettingsRow(
+                    key: ValueKey(item.key),
+                    compact: desktop,
+                    selected: item.key == _highlightedItem,
+                    icon: switch (item.kind) {
+                      'Notebook' => Icons.book_outlined,
+                      'Saved place' => Icons.place_outlined,
+                      'Chat' => Icons.chat_bubble_outline,
+                      _ => Icons.description_outlined,
+                    },
+                    title: _displayTitle(item),
+                    statusLines: null,
+                    status: [
+                      Part([
+                        item.kind,
+                        ?item.parent,
+                        if (item.entryCount case final count?) '$count ${count == 1 ? 'entry' : 'entries'}',
+                        _timeLeft(item, now),
+                        'About ${formatBytes(item.bytes)}',
+                      ].join(' · ')),
+                      if (_restoreErrors[item.key] case final error?) Part(error),
+                    ],
+                    trailing: RowButton(
+                      label: 'Restore', semanticLabel: 'Restore ${_displayTitle(item)}',
+                      onPressed: _restoring.contains(item.key) || _freeing || _cleaning ? null : () => _restore(item),
+                    ),
+                  ),
                 ),
-              ),
           ]),
       ],
     );
@@ -308,6 +359,7 @@ class _StoragePageState extends State<StoragePage> {
               ];
         return SettingsPage(
           title: 'Storage',
+          eager: widget.itemKey != null,
           children: [
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,

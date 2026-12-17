@@ -3,6 +3,56 @@ import 'dart:typed_data';
 
 import 'notebook_model.dart';
 
+enum IncomingNotebookDeleteKind { entry, notebook }
+
+/// The authenticated origin of an incoming delete. Null device details mean
+/// the share could not identify the writer. A local delete has no attribution.
+sealed class DeleteAttribution {
+  const DeleteAttribution();
+
+  static DeleteAttribution? fromJson(Object? json) => switch (json) {
+    {'type': 'device', 'device_id': final String? id, 'device_name': final String? name} => DeviceDeleteAttribution(id: id, name: name),
+    {'type': 'group', 'member_id': final String member, 'member_name': final String name,
+      'group_id': final String group, 'group_name': final String groupName} => GroupDeleteAttribution(
+        memberId: member, memberName: name, groupId: group, groupName: groupName),
+    _ => null,
+  };
+
+  Map<String, Object?> toJson();
+
+  String get parentText => switch (this) {
+    DeviceDeleteAttribution(name: final name?) => 'Deleted by $name',
+    DeviceDeleteAttribution() => 'Deleted on another device',
+    GroupDeleteAttribution(:final memberName, :final groupName) => 'Deleted by $memberName · $groupName',
+  };
+
+  String activityText(String item) => switch (this) {
+    DeviceDeleteAttribution(name: final name?) => '$name deleted $item · Restore it from Recently deleted',
+    DeviceDeleteAttribution() => 'Another device deleted $item · Restore it from Recently deleted',
+    GroupDeleteAttribution(:final memberName, :final groupName) => '$memberName deleted $item in $groupName · Restore it from Recently deleted',
+  };
+}
+
+final class DeviceDeleteAttribution extends DeleteAttribution {
+  const DeviceDeleteAttribution({this.id, this.name});
+
+  final String? id, name;
+
+  @override
+  Map<String, Object?> toJson() => {'type': 'device', 'device_id': id, 'device_name': name};
+}
+
+final class GroupDeleteAttribution extends DeleteAttribution {
+  const GroupDeleteAttribution({required this.memberId, required this.memberName, required this.groupId, required this.groupName});
+
+  final String memberId, memberName, groupId, groupName;
+
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'group', 'member_id': memberId, 'member_name': memberName, 'group_id': groupId, 'group_name': groupName,
+  };
+}
+
 /// The information Storage needs without loading the retained content.
 class DeletedNotebookBatch {
   DeletedNotebookBatch.fromJson(Map json)
@@ -12,6 +62,7 @@ class DeletedNotebookBatch {
         parentId = json['parent_id'] as String?,
         title = json['title'] as String?,
         parentTitle = json['parent_title'] as String?,
+        attribution = DeleteAttribution.fromJson(json['attribution']),
         private = json['private'] as bool,
         withLaterEdit = json['with_later_edit'] == true,
         deletedAt = DateTime.fromMillisecondsSinceEpoch(json['deleted_at'] as int, isUtc: true),
@@ -21,10 +72,35 @@ class DeletedNotebookBatch {
 
   final String id, kind, objectId;
   final String? title, parentId, parentTitle;
+  final DeleteAttribution? attribution;
   final bool private;
   final bool withLaterEdit;
   final DateTime deletedAt, expiresAt;
   final int entryCount, bytes;
+
+  String get key => 'notebook:$id';
+
+  String? get incomingDeleteActivity {
+    final label = switch ((private, kind)) {
+      (true, 'notebook') => 'a private notebook',
+      (true, _) => 'a private entry',
+      (false, _) when title?.trim().isNotEmpty == true => title!,
+      (false, 'notebook') => 'a notebook',
+      (false, 'place') => 'a saved place',
+      _ => 'an entry',
+    };
+    return attribution?.activityText(label);
+  }
+
+  String get incomingDeleteLog {
+    final origin = switch (attribution) {
+      DeviceDeleteAttribution(:final id) => 'by=${id ?? '-'} member=- group=-',
+      GroupDeleteAttribution(:final memberId, :final groupId) => 'by=- member=$memberId group=$groupId',
+      _ => 'by=- member=- group=-',
+    };
+    return 'delete held: key=linked:$id kind=$kind $origin '
+        'deleted_at=${deletedAt.toIso8601String()} expires_at=${expiresAt.toIso8601String()}';
+  }
 }
 
 /// The app and host share the recovery call and result shapes. Each owner
@@ -58,8 +134,22 @@ mixin NotebookRecovery {
   Future<DeletedNotebookBatch> deleteNotebookToBatch(String id) => _deleteToBatch('notebook_delete', id);
   Future<DeletedNotebookBatch> deleteSavedPlaceToBatch(String key) => _deleteToBatch('place_delete', key);
 
-  Future<DeletedNotebookBatch> _deleteToBatch(String op, String id) async =>
-      DeletedNotebookBatch.fromJson((await recoveryCall(op, {'id': id}))['batch'] as Map);
+  /// Shared by linked-device and group sync after their conflict checks.
+  /// When supplied, [expectedEntries] guards the observed entry revisions in
+  /// the same transaction that moves the item to recovery.
+  Future<DeletedNotebookBatch> holdIncomingDelete(String id, {
+    required IncomingNotebookDeleteKind kind,
+    required DeleteAttribution attribution,
+    Map<String, int>? expectedEntries,
+  }) => _deleteToBatch(kind == IncomingNotebookDeleteKind.notebook ? 'notebook_delete' : 'entry_delete', id,
+      attribution: attribution, expectedEntries: expectedEntries);
+
+  Future<DeletedNotebookBatch> _deleteToBatch(String op, String id, {DeleteAttribution? attribution, Map<String, int>? expectedEntries}) async =>
+      DeletedNotebookBatch.fromJson((await recoveryCall(op, {
+        'id': id,
+        if (attribution != null) 'attribution': attribution.toJson(),
+        'expected_entries': ?expectedEntries,
+      }))['batch'] as Map);
 
   Future<List<DeletedNotebookBatch>> listDeletedBatches() async => (await deletedBatchStatus()).batches;
 
@@ -85,8 +175,7 @@ mixin NotebookRecovery {
       (await recoveryCall(op, args))['purged'] as int;
 }
 
-/// Paths that were already permanent, including a delete received by notebook
-/// sync and removal of an unused Discover starter.
+/// Explicit permanent removal, for example an unused Discover starter.
 abstract interface class PermanentNotebookDeletion {
   Future<void> deleteEntryPermanently(String id);
   Future<void> deleteNotebookPermanently(String id);

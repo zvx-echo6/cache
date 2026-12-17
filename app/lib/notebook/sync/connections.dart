@@ -83,7 +83,7 @@ abstract interface class SyncConnections implements Listenable {
 /// change, when Cache comes back to the screen; never in the background), their status lines and the decisions they wait for.
 /// Errors never block Notebooks.
 class NotebookConnections extends ChangeNotifier implements PrivateSharing, SyncConnections {
-  NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor, this.onActivity, this.prepareShare, this.readShareVersions, DateTime Function()? clock})
+  NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor, this.onActivity, this.onHeldDelete, this.prepareShare, this.readShareVersions, DateTime Function()? clock})
     : _now = clock ?? DateTime.now;
 
   /// The time now: for the "Synced" line and for what each sync stamps (a fixed clock in tests and the guide's pictures).
@@ -94,6 +94,7 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   /// Told one short line when notebook entries arrive, change or are removed by a sync with the other devices (the Sharing page's
   /// Activity); the app log gets the same line.
   final void Function(String line)? onActivity;
+  final void Function(String line, String itemKey)? onHeldDelete;
 
   /// Run before the sync with the other devices' folder writes anything: the share's list of photos that may be sent is made
   /// current, so a photo that is not for sharing is never offered in the time between its writing and the next update.
@@ -349,6 +350,9 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
       logseqConfig: ls,
       importTag: t.tag,
       readShareVersions: t.kind == SyncKind.share ? readShareVersions : null,
+      onHeldDelete: (batch) {
+        if (batch.incomingDeleteActivity case final line?) onHeldDelete?.call(line, batch.key);
+      },
       clock: _now,
     );
     final sp = storePhoto;
@@ -442,7 +446,7 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
     for (final line in [
       if (r.arrived > 0) 'Notebooks: ${entries(r.arrived)} arrived from your other devices',
       if (changed > 0) 'Notebooks: ${entries(changed)} updated from your other devices',
-      if (r.removedHere > 0) 'Notebooks: ${entries(r.removedHere)} removed by your other devices',
+      if (r.removedHere > 0 && r.heldDeletes.isEmpty) 'Notebooks: ${entries(r.removedHere)} removed by your other devices',
       if (r.merged.isNotEmpty) 'Notebooks: ${entries(r.merged.length)} combined with changes from your other devices',
       for (final t in r.keptAsTwo) 'Notebooks: $t: both devices changed the same words; the other version is kept as a new entry',
       if (r.keptDeletedEdits.isNotEmpty) 'Notebooks: saved ${entries(r.keptDeletedEdits.length)} with edits to deleted entries as drafts',

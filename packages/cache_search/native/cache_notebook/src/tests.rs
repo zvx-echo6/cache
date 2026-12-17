@@ -321,6 +321,43 @@ fn deleting_holds_attachments_and_purging_unlinks_them() {
 }
 
 #[test]
+fn attributed_recovery_migrates_schema_three_and_purges_without_shared_photos() {
+    let (nb, t) = notebook("attributed-recovery");
+    let j = journal_id(&nb);
+    let local = call(&nb, "entry_save", json!({"notebook_id": j, "occurred_at": NOW, "title": "Local"}));
+    let legacy = call(&nb, "entry_delete", json!({"id":local["id"]}));
+    nb.raw_sql("ALTER TABLE recovery_batches DROP COLUMN attribution;
+        UPDATE meta SET value='3' WHERE key='schema_version';").unwrap();
+    drop(nb);
+    let nb = Notebook::new(cfg(&t.0));
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([legacy["batch"]]));
+
+    std::fs::create_dir_all(t.0.join("photos")).unwrap();
+    let photo = t.0.join("photos/incoming.jpg");
+    std::fs::write(&photo, b"test").unwrap();
+    let incoming = call(&nb, "entry_save", json!({
+        "id":"incoming", "notebook_id": j, "occurred_at": NOW, "title":"Private title", "private":true,
+        "photos":[{"id":"incoming"}],
+    }));
+    let origin = json!({"type":"group", "member_id":"m1", "member_name":"Robin", "group_id":"g1", "group_name":"Walkers"});
+    assert_eq!(err(&nb, "entry_delete", json!({
+        "id":"incoming", "attribution":origin, "expected_entries":{"incoming":0},
+    })).code, "conflict");
+    let held = call(&nb, "entry_delete", json!({
+        "id":"incoming", "attribution":origin, "expected_entries":{"incoming":incoming["rev"]}, "retention_days":7,
+    }));
+    let batch = &held["batch"];
+    assert_eq!(batch["attribution"], origin);
+    assert!(batch["title"].is_null());
+    assert_eq!(batch["expires_at"].as_i64().unwrap() - batch["deleted_at"].as_i64().unwrap(), 7 * 86_400_000);
+    assert!(photo.exists());
+    assert_eq!(call(&nb, "recovery_purge", json!({"id":batch["id"]}))["purged"], 1);
+    assert!(!photo.exists());
+    assert_eq!(call(&nb, "recovery_sync_ids", json!({}))["shared_photos"], json!({}));
+    assert_eq!(call(&nb, "recovery_list", json!({}))["batches"], json!([legacy["batch"]]));
+}
+
+#[test]
 fn recovery_upgrades_existing_rows_and_rolls_back_a_failed_move() {
     let (nb, t) = notebook("recovery-upgrade");
     let id = journal_id(&nb);
@@ -768,7 +805,7 @@ fn a_version_1_database_gains_props() {
     drop(nb);
     let c = rusqlite::Connection::open(t.0.join("notebook.sqlite")).unwrap();
     let v: String = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "3");
+    assert_eq!(v, "4");
 }
 
 #[test]
@@ -935,7 +972,7 @@ fn deleting_a_notebook_holds_its_ledger_until_restore() {
     let deleted = call(&nb, "notebook_delete", json!({"id": id}));
     assert_eq!(call(&nb, "source_rows", json!({"notebook_id": id}))["rows"].as_array().unwrap().len(), 0);
     let schema: String = nb.with_conn(|c| Ok(c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))?)).unwrap();
-    assert_eq!(schema, "3");
+    assert_eq!(schema, "4");
     call(&nb, "recovery_restore", json!({"id":deleted["batch"]["id"]}));
     assert_eq!(call(&nb, "source_rows", json!({"notebook_id": id})), before);
 }

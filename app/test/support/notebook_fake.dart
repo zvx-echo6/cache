@@ -8,7 +8,7 @@ import 'package:cache_search/cache_search.dart' show CacheSearchException;
 /// cs_notebook in memory, with the core's rules that the screens rely on: a Journal on first use, field ids, most recently used
 /// first, last entry and counts without drafts, names unique, deletes. Search is a plain substring match.
 class FakeNotebookBackend implements NotebookBackend {
-  FakeNotebookBackend({bool journal = true}) {
+  FakeNotebookBackend({bool journal = true, this.syncRecovery = false}) {
     if (journal) {
       _save({'template': 'journal', 'def': {'name': 'Journal', 'due_every': null, 'fields': []}, 'map': true});
     }
@@ -17,6 +17,7 @@ class FakeNotebookBackend implements NotebookBackend {
   final List<Map<String, dynamic>> notebooks = [];
   final List<Map<String, dynamic>> entries = [];
   final List<String> calls = [];
+  final bool syncRecovery;
   final recovery = <String, ({Map<String, dynamic> summary, Map<String, dynamic> book, List<Map<String, dynamic>> entries})>{};
   int filesPending = 0;
   int Function() recoveryNow = () => DateTime.now().millisecondsSinceEpoch;
@@ -54,6 +55,13 @@ class FakeNotebookBackend implements NotebookBackend {
         'entry_delete' || 'notebook_delete' || 'place_delete' => _hold(op, a),
         'recovery_list' => {'batches': [for (final row in recovery.values) row.summary], 'files_pending': filesPending},
         'recovery_restore' => _restore(a['id'] as String),
+        'recovery_sync_ids' when syncRecovery => {
+          'entries': [for (final batch in recovery.values) for (final entry in batch.entries) entry['id']],
+          'notebooks': [for (final batch in recovery.values) if (batch.summary['kind'] == 'notebook') batch.book['id']],
+          'notebook_defs': [for (final batch in recovery.values) if (batch.summary['kind'] == 'notebook') _nbJson(batch.book)],
+        },
+        'recovery_sync_entry' when syncRecovery => _syncEntry(a['id'] as String),
+        'recovery_purge' when syncRecovery => _purge(expired: false, idOnly: a['id'] as String),
         'recovery_purge_all' || 'recovery_purge_expired' => _purge(expired: op == 'recovery_purge_expired'),
         'search' => _search(a),
         'pins' => {
@@ -94,6 +102,7 @@ class FakeNotebookBackend implements NotebookBackend {
       'expires_at': now + (args['retention_days'] as int? ?? 30) * Duration.millisecondsPerDay,
       'entry_count': contents.length,
       'bytes': 2048,
+      if (args['attribution'] != null) 'attribution': args['attribution'],
     };
     entries.removeWhere(contents.contains);
     if (whole) notebooks.remove(book);
@@ -116,10 +125,24 @@ class FakeNotebookBackend implements NotebookBackend {
     return {'restored': batch.summary};
   }
 
-  Map<String, dynamic> _purge({required bool expired}) {
+  Map<String, dynamic> _syncEntry(String id) {
+    for (final batch in recovery.values) {
+      final entry = batch.entries.where((e) => e['id'] == id).firstOrNull;
+      if (entry != null) {
+        return {
+          'entry': {...entry, 'private': entry['private'] == true || batch.book['private'] == true},
+          'notebook': _nbJson(batch.book),
+          'batch_id': batch.summary['id'], 'expires_at': batch.summary['expires_at'],
+        };
+      }
+    }
+    return {};
+  }
+
+  Map<String, dynamic> _purge({required bool expired, String? idOnly}) {
     final ids = [
       for (final item in recovery.entries)
-        if (!expired || (item.value.summary['expires_at'] as int) <= recoveryNow()) item.key,
+        if ((idOnly == null || item.key == idOnly) && (!expired || (item.value.summary['expires_at'] as int) <= recoveryNow())) item.key,
     ];
     for (final id in ids) {
       for (final entry in recovery.remove(id)!.entries) {

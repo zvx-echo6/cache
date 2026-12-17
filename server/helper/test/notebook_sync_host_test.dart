@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
 import 'package:test/test.dart';
 
 import '../../../app/lib/notebook/notebook_model.dart';
@@ -23,6 +24,7 @@ class FakeNotebookCore {
   final Map<String, Map<String, dynamic>> books = {};
   final Map<String, Map<String, dynamic>> entries = {};
   final List<String> ops = [];
+  final List<Map<String, dynamic>> held = [];
   static int _next = 0;
 
   Map<String, dynamic> call(String op, Map<String, dynamic> a) {
@@ -65,9 +67,33 @@ class FakeNotebookCore {
           'props': a['props'] ?? {},
         };
       case 'entry_delete':
+      case 'notebook_delete':
+        final id = a['id'];
+        final whole = op == 'notebook_delete';
+        final entry = whole ? null : entries[id]!;
+        final book = books[whole ? id : entry!['notebook_id']]!;
+        final batch = <String, dynamic>{
+          'id': 'batch-$id', 'kind': whole ? 'notebook' : 'entry', 'object_id': id,
+          'title': whole ? book['def']['name'] : entry!['title'], 'private': false,
+          'deleted_at': 0, 'expires_at': (a['retention_days'] as int? ?? 30) * Duration.millisecondsPerDay,
+          'entry_count': whole ? entries.values.where((e) => e['notebook_id'] == id).length : 1, 'bytes': 0,
+          if (a['attribution'] != null) 'attribution': a['attribution'],
+        };
+        held.add(batch);
+        if (whole) {
+          books.remove(id);
+          entries.removeWhere((_, e) => e['notebook_id'] == id);
+        } else {
+          entries.remove(id);
+        }
+        return {'batch': batch};
       case 'entry_delete_permanent':
         entries.remove(a['id']);
         return {'ok': true};
+      case 'recovery_list':
+        return {'batches': held};
+      case 'recovery_effects':
+        return {'effects': []};
     }
     throw CacheSearchException('unsupported', 'unknown notebook op $op');
   }
@@ -155,7 +181,8 @@ void main() {
   Directory shareDir() => Directory('${support.path}/notebook-share');
 
   /// The server: its sharing host on a fake engine and its notebook sync, wired as the helper does.
-  ({SharingHost sharing, NotebookSyncHost nb, Device server}) rig({bool shareOnAlways = false, Device? server}) {
+  ({SharingHost sharing, NotebookSyncHost nb, Device server}) rig({bool shareOnAlways = false, Device? server,
+      Future<Map<String, dynamic>> Function()? readShareVersions, bool hostRetention = false, void Function(String)? log}) {
     final dev = server ?? Device(tmp, name: 'server');
     final h = SharingHost(
       dataDir: data,
@@ -172,10 +199,14 @@ void main() {
     hosts.add(h);
     final nb = NotebookSyncHost(
       support: support,
-      store: dev.store,
+      store: hostRetention ? CoreNotebookStore(mediaDir: dev.media,
+        call: NotebookRecoveryHost(support: support, dispatch: dev.core.call).call) : dev.store,
       shareOn: () => shareOnAlways || (h.running && h.shareOf('notebooks') != null),
       prepareShare: h.refreshGate,
       offChanged: h.refreshOff,
+      readShareVersions: readShareVersions,
+      onHeldDelete: h.addNotebookActivity,
+      log: log,
       debounce: const Duration(milliseconds: 30),
       every: const Duration(hours: 1),
     );
@@ -405,6 +436,49 @@ void main() {
   });
 
   group('the passes', () {
+    test('peer markers hold an entry and a whole notebook with host retention and browser activity', () async {
+      File('${support.path}/preferences.json').writeAsStringSync('{"deletedItemRetentionDays":7}');
+      final log = <String>[];
+      final r = rig(shareOnAlways: true, hostRetention: true, log: log.add, readShareVersions: () async {
+        final files = await IoFolder(shareDir().path).list('_deleted');
+        return {
+          'files': {for (final f in files) f.path: [1, f.mtime, f.size]},
+          'writers': {for (final f in files) f.path: ['phone-id', 'B']},
+        };
+      });
+      final journal = await r.server.book('Journal');
+      final entry = await r.server.entry(journal, 'Meeting');
+      final trip = await r.server.book('Trip');
+      final child = await r.server.entry(trip, 'Waypoint');
+      await r.nb.run();
+      final markerAt = DateTime.now().add(const Duration(seconds: 30)).millisecondsSinceEpoch;
+      final folder = IoFolder(shareDir().path);
+      await folder.writeText('_deleted/${entry.id}.json', jsonEncode({'id': entry.id, 'at': markerAt}));
+      final bookMarker = jsonEncode({'name': trip.name, 'at': markerAt, 'entries': [child.id]});
+      await folder.writeText('_deleted/${child.id}.json', jsonEncode({'id': child.id, 'at': markerAt,
+        'book': ['remote-trip', sha256.convert(utf8.encode(bookMarker)).toString()],
+      }));
+      await folder.writeText('_deleted/notebook-remote-trip.json', bookMarker);
+      await r.nb.shareChanged({'notebooks'});
+      final held = await r.server.store.listDeletedBatches();
+      expect(held.map((batch) => batch.kind), unorderedEquals(['entry', 'notebook']));
+      for (final batch in held) {
+        expect(batch.attribution?.parentText, 'Deleted by B');
+        expect(batch.expiresAt.difference(batch.deletedAt), const Duration(days: 7));
+        expect(log, contains(batch.incomingDeleteLog));
+      }
+      expect(await r.server.store.entry(entry.id), isNull);
+      expect(await r.server.store.storedNotebook(trip.id), isNull);
+      expect(r.server.core.ops, isNot(contains('entry_delete_permanent')));
+      final activity = (r.sharing.snapshot()['status'] as Map)['log'] as List;
+      expect(activity.map((line) => line['text']), unorderedEquals([
+        'B deleted Meeting · Restore it from Recently deleted', 'B deleted Trip · Restore it from Recently deleted',
+      ]));
+      expect(activity.map((line) => line['recently_deleted_key']), unorderedEquals(held.map((batch) => batch.key)));
+      await r.nb.run();
+      expect((await r.server.store.listDeletedBatches()), hasLength(2));
+    });
+
     test('one pass at start: the notebooks go out to <support>/notebook-share and what is there comes in, with no browser', () async {
       final r = rig(shareOnAlways: true);
       final book = await r.server.book('Journal');

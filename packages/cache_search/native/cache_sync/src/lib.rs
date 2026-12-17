@@ -5362,19 +5362,27 @@ impl SyncEngine {
                 // Compare these times with the caller's current directory
                 // listing. A received file's local mtime is its arrival time.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
-                if !inner.saved.lock().unwrap().shares.iter().any(|share| share.id == id) {
-                    return Ok(json!({"files": {}}));
-                }
+                let linked = {
+                    let saved = inner.saved.lock().unwrap();
+                    if !saved.shares.iter().any(|share| share.id == id) {
+                        return Ok(json!({"files": {}, "writers": {}}));
+                    }
+                    saved.peers.iter().map(|peer| (peer.id.clone(), peer.name.clone())).collect::<BTreeMap<_, _>>()
+                };
                 let seen = inner.load_seen(&id);
                 let writing = inner.load_writes(&id);
+                let mut writers = BTreeMap::new();
                 let files: BTreeMap<_, _> = inner.load_index(&id).files.into_iter().filter_map(|(path, entry)| {
                     let (size, mtime) = *seen.get(&path)?;
                     if entry.deleted || size != entry.size || writing.contains_key(&path) {
                         return None;
                     }
+                    if let Some(name) = linked.get(&entry.ver.by).filter(|_| path.starts_with("_deleted/")) {
+                        writers.insert(path.clone(), (entry.ver.by, name));
+                    }
                     Some((path, (entry.ver.at, mtime, size)))
                 }).collect();
-                Ok(json!({"files": files}))
+                Ok(json!({"files": files, "writers": writers}))
             }
             "share_items" => {
                 // A share's items: its paths grouped by their first `depth` segments (a library's folder, a ZIM, a map layer's

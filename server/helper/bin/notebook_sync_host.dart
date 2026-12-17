@@ -42,6 +42,7 @@ class NotebookSyncHost {
     this.prepareShare,
     this.offChanged,
     this.readShareVersions,
+    this.onHeldDelete,
     this.templates,
     this.clock,
     this.debounce = const Duration(seconds: 2),
@@ -65,6 +66,7 @@ class NotebookSyncHost {
   /// Told when the private notebooks left out changed: the engine's off list and photo gate are given again.
   final Future<void> Function()? offChanged;
   final Future<Map<String, dynamic>> Function()? readShareVersions;
+  final void Function(String line, String itemKey)? onHeldDelete;
 
   /// The built-in templates (see [serverTemplates]); none when null.
   final Future<Templates> Function()? templates;
@@ -236,6 +238,10 @@ class NotebookSyncHost {
         clock: clock,
         templates: templates ?? () async => const Templates([], []),
         onError: (what, {Object? error, String? detail}) => log?.call('$what${detail == null ? '' : ' ($detail)'}${error == null ? '' : ': $error'}'),
+        onInfo: log,
+        onHeldDelete: (batch) {
+          if (batch.incomingDeleteActivity case final line?) onHeldDelete?.call(line, batch.key);
+        },
       );
       final s = store;
       if (s is CoreNotebookStore) core.storePhotoBytes = s.storePhoto;
@@ -257,7 +263,7 @@ class NotebookSyncHost {
     for (final line in [
       if (r.arrived > 0) 'notebook sync: ${entries(r.arrived)} arrived from your other devices',
       if (updated > 0) 'notebook sync: ${entries(updated)} updated from your other devices',
-      if (r.removedHere > 0) 'notebook sync: ${entries(r.removedHere)} removed by your other devices',
+      if (r.removedHere > 0 && r.heldDeletes.isEmpty) 'notebook sync: ${entries(r.removedHere)} removed by your other devices',
       if (r.merged.isNotEmpty) 'notebook sync: ${entries(r.merged.length)} combined with changes from your other devices',
       if (r.keptAsTwo.isNotEmpty) 'notebook sync: ${entries(r.keptAsTwo.length)} changed in the same words on both devices; the other version is kept as a new entry',
       if (r.keptDeletedEdits.isNotEmpty) 'notebook sync: saved ${entries(r.keptDeletedEdits.length)} with edits to deleted entries as drafts',

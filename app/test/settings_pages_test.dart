@@ -5,11 +5,14 @@ import 'package:cache/history/conversation_store.dart';
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/maps/geo.dart';
 import 'package:cache/notebook/notebook_model.dart';
+import 'package:cache/notebook/notebook_store.dart';
 import 'package:cache/screens/home_screen.dart';
 import 'package:cache/screens/models_screen.dart';
 import 'package:cache/screens/settings/about_pages.dart';
 import 'package:cache/screens/settings/maps_page.dart';
+import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/screens/settings/storage_page.dart';
+import 'package:cache/screens/settings/widgets.dart';
 import 'package:cache/screens/settings_screen.dart';
 import 'package:cache/version.dart';
 import 'package:flutter/gestures.dart';
@@ -21,6 +24,72 @@ import 'support/settings_rig.dart';
 import 'support/notebook_fake.dart';
 
 void main() {
+  testWidgets('Sharing activity scrolls to the held item, highlights it and handles a stale tap', (tester) async {
+    final backend = FakeNotebookBackend();
+    final notebook = fakeNotebook(backend);
+    final r = await SettingsRig.create(tester, recoveryNotebooks: notebook);
+    await notebook.start();
+    var clock = DateTime.now().subtract(const Duration(seconds: 10)).millisecondsSinceEpoch;
+    backend.recoveryNow = () => clock++;
+    final book = notebook.journal!;
+    final entry = await notebook.saveEntry(notebookId: book.id, occurredAt: '2026-12-16T10:30:00-07:00', title: 'Private meeting', private: true);
+    final held = await notebook.holdIncomingDelete(entry.id, kind: IncomingNotebookDeleteKind.entry,
+      attribution: const DeviceDeleteAttribution(id: 'b', name: 'B'));
+    final activity = held.incomingDeleteActivity!;
+    for (var i = 0; i < 12; i++) {
+      final other = await notebook.saveEntry(notebookId: book.id, occurredAt: '2026-12-16T11:30:00-07:00', title: 'Other $i');
+      await notebook.deleteEntryToBatch(other.id);
+    }
+    await tester.runAsync(r.sharing.setUp);
+    r.sharing.addActivity(activity, recentlyDeletedKey: held.key);
+    openRecentlyDeleted = (context, key) => Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => StoragePage(deps: r.deps, itemKey: key)));
+    addTearDown(() => openRecentlyDeleted = null);
+    await r.show(tester, SharingPage(sharing: r.sharing));
+    await tester.tap(find.text('Activity'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(activity));
+    await tester.pumpAndSettle();
+    expect(find.text('Storage'), findsOneWidget);
+    final row = find.byKey(ValueKey(held.key));
+    expect(row.hitTestable(), findsOneWidget, reason: 'the oldest row starts below the viewport');
+    expect(tester.widget<SettingsRow>(row).selected, isTrue);
+    expect(find.text('Private meeting'), findsNothing);
+    expect(find.descendant(of: row, matching: find.textContaining('Deleted by B', findRichText: true)), findsOneWidget);
+    await tester.pump(const Duration(seconds: 3));
+    expect(tester.widget<SettingsRow>(row).selected, isFalse);
+    await tester.tap(find.descendant(of: row, matching: find.text('Restore')));
+    await tester.pumpAndSettle();
+    expect(await notebook.entry(entry.id), isNotNull);
+
+    Navigator.of(tester.element(find.byType(StoragePage))).pop();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(activity));
+    await tester.pumpAndSettle();
+    expect(find.text('Storage'), findsOneWidget);
+    expect(find.text('That item is no longer in Recently deleted.').hitTestable(), findsOneWidget);
+    expect(find.text('Other 11'), findsOneWidget);
+    await r.dispose(tester);
+  });
+
+  testWidgets('Storage treats an expired activity target as gone before its cleanup sweep', (tester) async {
+    final backend = FakeNotebookBackend()
+      ..recoveryNow = () => DateTime.now().subtract(const Duration(days: 31)).millisecondsSinceEpoch;
+    final notebook = fakeNotebook(backend);
+    final r = await SettingsRig.create(tester, recoveryNotebooks: notebook);
+    await notebook.start();
+    final entry = await notebook.saveEntry(notebookId: notebook.journal!.id,
+      occurredAt: '2026-12-16T10:30:00-07:00', title: 'Expired target');
+    final batch = await notebook.holdIncomingDelete(entry.id, kind: IncomingNotebookDeleteKind.entry,
+      attribution: const DeviceDeleteAttribution());
+    await r.show(tester, StoragePage(deps: r.deps, itemKey: batch.key));
+    await tester.pumpAndSettle();
+    expect(backend.recovery, contains(batch.id), reason: 'the expired batch has not been swept yet');
+    expect(find.byKey(ValueKey(batch.key)), findsNothing);
+    expect(find.text('That item is no longer in Recently deleted.'), findsOneWidget);
+    await r.dispose(tester);
+  });
+
   testWidgets('Home to Storage Restore takes three taps and restores a chat after restart', (tester) async {
     final notebook = fakeNotebook(FakeNotebookBackend());
     final r = await SettingsRig.create(tester, recoveryNotebooks: notebook,

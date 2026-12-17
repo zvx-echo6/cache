@@ -181,6 +181,7 @@ Future<void> main() async {
       prepareShare: host.refreshGate,
       offChanged: host.refreshOff,
       readShareVersions: () => host.call('share_file_versions', {'id': 'notebooks'}, trusted: true),
+      onHeldDelete: host.addNotebookActivity,
       templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
       lock: passLock,
       log: log,

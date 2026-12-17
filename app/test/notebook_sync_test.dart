@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:cache/notebook/notebook_model.dart';
 import 'package:cache/notebook/notebook_state.dart';
+import 'package:cache/notebook/notebook_store.dart';
 import 'package:cache/notebook/templates.dart';
 import 'package:cache/notebook/sync/folder.dart';
 import 'package:cache/notebook/sync/folder_access.dart';
@@ -19,6 +20,7 @@ import 'package:cache/screens/notebooks/notebooks_screen.dart';
 import 'package:cache/notebook/places.dart';
 import 'package:cache/screens/pin_screen.dart';
 import 'package:cache/settings/app_pin.dart';
+import 'package:cache/settings/recently_deleted.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:cache/video/token_store.dart';
@@ -1424,6 +1426,217 @@ void main() {
       expect(await b.nb.entries(named(b, 'Trip')!.id), hasLength(2));
       return (a, b, ids);
     }
+
+    _Rig linkedReceiver(Map<String, List<String>> writers, {bool stale = false}) {
+      late final _Rig receiver;
+      receiver = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true), readShareVersions: () async => {
+        'files': {
+          for (final file in await receiver.folder.list('_deleted'))
+            file.path: [1, file.mtime + (stale ? 1 : 0), file.size],
+        },
+        'writers': writers,
+      });
+      addTearDown(() => receiver.state.parent.deleteSync(recursive: true));
+      return receiver;
+    }
+
+    test('linked private entry is held with the writer and its restore returns to B once', () async {
+      final writers = <String, List<String>>{};
+      final a = linkedReceiver(writers);
+      final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+      addTearDown(() => b.state.parent.deleteSync(recursive: true));
+      await a.journal();
+      final book = await b.journal();
+      final entry = await b.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T10:12:00-06:00',
+        title: 'Hidden travel plan', body: 'Secret', private: true);
+      await rounds([b, a]);
+      final local = await b.nb.deleteEntryToBatch(entry.id);
+      expect(local.attribution, isNull);
+      await b.engine.run();
+      final markerPath = '_deleted/${entry.id}.json';
+      final staleMarker = b.folder.text[markerPath]!;
+      writers[markerPath] = ['device-b', 'B'];
+      mirror(b, a);
+      final report = await a.engine.run();
+      final held = (await a.nb.listDeletedBatches()).single;
+      expect(held.id, report.heldDeletes.single.id);
+      expect(await a.nb.entry(entry.id), isNull);
+      final item = RecentlyDeletedItem.notebook(held);
+      expect(item.key, held.key);
+      expect(item.parent, 'Deleted by B');
+      expect(item.title, 'Private entry');
+      expect(held.incomingDeleteActivity, 'B deleted a private entry · Restore it from Recently deleted');
+      expect(held.incomingDeleteLog, 'delete held: key=linked:${held.id} kind=entry by=device-b member=- group=- '
+        'deleted_at=${held.deletedAt.toIso8601String()} expires_at=${held.expiresAt.toIso8601String()}');
+      expect(held.expiresAt.difference(held.deletedAt), const Duration(days: 30));
+      expect((await a.engine.run()).heldDeletes, isEmpty);
+
+      await a.nb.restoreDeletedBatch(held.id);
+      expect((await a.engine.run()).written, 1);
+      mirror(a, b);
+      await b.engine.run();
+      expect((await b.nb.entry(entry.id))?.body, 'Secret');
+      expect(await b.nb.listDeletedBatches(), isEmpty);
+      mirror(b, a);
+      a.folder.text[markerPath] = staleMarker;
+      expect((await a.engine.run()).heldDeletes, isEmpty);
+      expect(marks(a), isEmpty);
+    });
+
+    test('unmatched writer metadata stays unknown and purging the incoming batch writes nothing', () async {
+      final writers = <String, List<String>>{};
+      final a = linkedReceiver(writers, stale: true);
+      final b = _Rig(SyncKind.share);
+      addTearDown(() => b.state.parent.deleteSync(recursive: true));
+      await a.journal();
+      final book = await b.journal();
+      final entry = await b.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T10:12:00-06:00', title: 'Trip');
+      await rounds([b, a]);
+      await b.nb.deleteEntryToBatch(entry.id);
+      await b.engine.run();
+      final marker = '_deleted/${entry.id}.json';
+      writers[marker] = ['wrong-index-version', 'Wrong name'];
+      b.folder.text[marker] = jsonEncode({'id': entry.id, 'at': 1, 'device_name': 'Wrong file name'});
+      mirror(b, a);
+      final report = await a.engine.run();
+      final batch = report.heldDeletes.single;
+      expect(RecentlyDeletedItem.notebook(batch).parent, 'Deleted on another device');
+      expect(batch.incomingDeleteActivity, 'Another device deleted Trip · Restore it from Recently deleted');
+      final before = Map.of(a.folder.text);
+      expect(await a.nb.purgeDeletedBatch(batch.id), 1);
+      final after = await a.engine.run();
+      expect(after.written, 0);
+      expect(after.deleted, 0);
+      expect(a.folder.text, before);
+      expect(await a.nb.listDeletedBatches(), isEmpty);
+    });
+
+    test('a linked marker does not duplicate an already held local delete', () async {
+      final writers = <String, List<String>>{};
+      final a = linkedReceiver(writers);
+      final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+      addTearDown(() => b.state.parent.deleteSync(recursive: true));
+      await a.journal();
+      final book = await b.journal();
+      final entry = await b.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T10:12:00-06:00', title: 'Shared note');
+      await rounds([b, a]);
+      final local = await a.nb.deleteEntryToBatch(entry.id);
+      await b.nb.deleteEntryToBatch(entry.id);
+      await b.engine.run();
+      writers['_deleted/${entry.id}.json'] = ['device-b', 'B'];
+      mirror(b, a);
+      expect((await a.engine.run()).heldDeletes, isEmpty);
+      final batch = (await a.nb.listDeletedBatches()).single;
+      expect(batch.id, local.id);
+      expect(batch.attribution, isNull);
+      expect(RecentlyDeletedItem.notebook(batch).parent, 'Journal');
+    });
+
+    for (final entryFirst in [true, false]) {
+      test('linked whole notebook is one batch and restores on B (${entryFirst ? 'entry marker first' : 'book marker first'})', () async {
+        final writers = <String, List<String>>{};
+        final a = linkedReceiver(writers);
+        final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+        addTearDown(() => b.state.parent.deleteSync(recursive: true));
+        await a.journal();
+        await b.journal();
+        await a.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'A only', fields: [], sort: NotebookSort.recent));
+        final trip = await b.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent));
+        final ids = [for (final name in ['Start', 'Finish']) (await b.nb.saveEntry(notebookId: trip.id,
+          occurredAt: '2026-10-27T10:12:00-06:00', title: name, body: '$name on B')).id];
+        await rounds([b, a]);
+        final tripA = named(a, 'Trip')!;
+        expect(tripA.id, isNot(trip.id));
+        final c = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+        addTearDown(() => c.state.parent.deleteSync(recursive: true));
+        await c.journal();
+        mirror(b, c);
+        await c.engine.run();
+
+        await b.nb.deleteNotebookToBatch(trip.id);
+        await b.engine.run();
+        final bookMarker = '_deleted/notebook-${trip.id}.json';
+        final entryMarker = '_deleted/${ids.first}.json';
+        final oldEntryMark = b.folder.text[entryMarker]!;
+        for (final path in marks(b)) {
+          writers[path] = ['device-b', 'B'];
+        }
+        final first = entryFirst ? entryMarker : bookMarker;
+        a.folder.text[first] = b.folder.text[first]!;
+        expect((await a.engine.run()).heldDeletes, isEmpty);
+        expect(await a.nb.entries(tripA.id), hasLength(2));
+        mirror(b, a);
+        final report = await a.engine.run();
+        final batch = (await a.nb.listDeletedBatches()).single;
+        expect(report.heldDeletes.single.id, batch.id);
+        expect(batch.entryCount, 2);
+        expect(batch.kind, 'notebook');
+        expect(RecentlyDeletedItem.notebook(batch).parent, 'Deleted by B');
+        expect(batch.incomingDeleteActivity, 'B deleted Trip · Restore it from Recently deleted');
+        expect(named(a, 'Trip'), isNull);
+        expect((await b.nb.listDeletedBatches()).single.attribution, isNull);
+
+        await a.nb.restoreDeletedBatch(batch.id);
+        expect((await a.engine.run()).written, 2);
+        c.folder.text[bookMarker] = a.folder.text[bookMarker]!;
+        c.folder.text[entryMarker] = oldEntryMark;
+        expect((await c.engine.run()).heldDeletes, isEmpty, reason: 'the restore reached C before the stale entry marker was removed');
+        expect(await c.nb.entries(named(c, 'Trip')!.id), hasLength(2));
+        mirror(a, b);
+        await b.engine.run();
+        expect(named(b, 'Trip')?.id, trip.id);
+        expect({for (final entry in await b.nb.entries(trip.id)) entry.id}, ids.toSet());
+        expect(await b.nb.listDeletedBatches(), isEmpty);
+        mirror(b, a);
+        expect((await a.engine.run()).heldDeletes, isEmpty);
+        expect(await a.nb.entries(tripA.id), hasLength(2));
+      });
+    }
+
+    test('a private empty notebook can return to the deleting device after it purged its copy', () async {
+      final writers = <String, List<String>>{};
+      final a = linkedReceiver(writers);
+      final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+      addTearDown(() => b.state.parent.deleteSync(recursive: true));
+      await a.journal();
+      await b.journal();
+      const def = NotebookDef(name: 'Hidden notebook name', fields: [], sort: NotebookSort.recent);
+      final bookA = await a.nb.saveNotebook(template: 'notes', def: def, private: true);
+      final bookB = await b.nb.saveNotebook(template: 'notes', def: def, private: true);
+      await rounds([b, a]);
+      final local = await b.nb.deleteNotebookToBatch(bookB.id);
+      await b.engine.run();
+      for (final path in marks(b)) {
+        writers[path] = ['device-b', 'B'];
+      }
+      mirror(b, a);
+      final batch = (await a.engine.run()).heldDeletes.single;
+      expect(batch.objectId, bookA.id);
+      expect(batch.entryCount, 0);
+      expect(RecentlyDeletedItem.notebook(batch).title, 'Private notebook');
+      expect(RecentlyDeletedItem.notebook(batch).parent, 'Deleted by B');
+      expect(batch.incomingDeleteActivity, 'B deleted a private notebook · Restore it from Recently deleted');
+
+      await b.nb.purgeDeletedBatch(local.id);
+      await a.nb.restoreDeletedBatch(batch.id);
+      await rounds([a, b]);
+      expect(named(b, def.name)?.id, bookB.id);
+      expect(named(b, def.name)?.private, isTrue);
+      expect(await b.nb.listDeletedBatches(), isEmpty);
+    });
+
+    test('group attribution uses the same incoming recovery call', () async {
+      final a = linkedReceiver({});
+      final book = await a.journal();
+      final entry = await a.nb.saveEntry(notebookId: book.id, occurredAt: '2026-10-27T10:12:00-06:00', title: 'Trail plan');
+      const origin = GroupDeleteAttribution(memberId: 'm-1', memberName: 'Robin', groupId: 'g-1', groupName: 'Walkers');
+      final held = await a.nb.holdIncomingDelete(entry.id, kind: IncomingNotebookDeleteKind.entry, attribution: origin);
+      final reloaded = (await a.nb.listDeletedBatches()).single;
+      expect(reloaded.attribution?.toJson(), origin.toJson());
+      expect(RecentlyDeletedItem.notebook(reloaded).parent, 'Deleted by Robin · Walkers');
+      expect(held.incomingDeleteActivity, 'Robin deleted Trail plan in Walkers · Restore it from Recently deleted');
+      expect(held.incomingDeleteLog, contains('by=- member=m-1 group=g-1'));
+    });
 
     test('a notebook deleted in Cache: the other device removes it and its entries, a device linked later never gets it, and a new one of that name travels', () async {
       final (a, b, ids) = await tripPair();

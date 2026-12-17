@@ -58,6 +58,7 @@ class SyncReport {
 
   /// Notebook sync: entries removed here because the other device removed their file.
   int removedHere = 0;
+  final List<DeletedNotebookBatch> heldDeletes = [];
 
   /// Entries changed in both places whose changes were merged (the person is told, not asked).
   final List<String> merged = [];
@@ -171,6 +172,11 @@ class _Unit {
   final String? origId;
 }
 
+typedef _BookMarker = ({String id, String name, int at, String text, FolderFile file, Set<String>? entries});
+typedef _BookDelete = ({String localId, String text, bool pending});
+typedef _BookLink = ({String id, String version});
+typedef _EntryMarker = ({String text, int at, _BookLink? book});
+
 /// The two-way sync of the notebooks with one folder, with the rules of the notebook spec (5.4, 6.3): what changed on one side
 /// since the last sync goes to the other; changed on both sides, the changes are merged word by word and the person is told;
 /// when both changed the same words, one version stays on the entry and the other is kept as a new entry in the same notebook
@@ -202,10 +208,14 @@ class NotebookSyncCore {
     DateTime Function()? clock,
     required this.templates,
     SyncErrorLog? onError,
+    this.onInfo,
+    this.onHeldDelete,
   })  : _now = clock ?? DateTime.now,
         _logError = onError ?? _noLog;
 
   final SyncErrorLog _logError;
+  final void Function(String message)? onInfo;
+  final void Function(DeletedNotebookBatch batch)? onHeldDelete;
 
   /// The built-in templates (and starter logs): a notebook that arrives without its definition is made from the one its files name.
   final Future<Templates> Function() templates;
@@ -239,6 +249,7 @@ class NotebookSyncCore {
   final _releasedImports = <String>{};
   final _consumed = <String, ({String? marker, Set<String> hashes})>{};
   final _liveFromPeer = <String>{};
+  final _bookDeletes = <String, _BookDelete>{};
 
   List<SyncConflict> get conflicts => List.unmodifiable(_conflicts);
   Set<String> _heldPhotoIds = {};
@@ -272,6 +283,13 @@ class NotebookSyncCore {
       _liveFromPeer
         ..clear()
         ..addAll((j['liveFromPeer'] as List? ?? const []).cast<String>());
+      _bookDeletes
+        ..clear()
+        ..addAll({
+          for (final e in (j['bookDeletes'] as Map? ?? const {}).entries)
+            if ((e.key, e.value) case (final String id, [final String localId, final String text, final bool pending]))
+              id: (localId: localId, text: text, pending: pending),
+        });
       _props = {for (final e in (j['props'] as Map? ?? const {}).entries) '${e.key}': (e.value as Map).cast<String, String>()};
       _conflicts = [for (final c in (j['conflicts'] as List? ?? const [])) ?SyncConflict.fromJson(c as Map)];
       _ignored
@@ -303,6 +321,9 @@ class NotebookSyncCore {
           for (final e in _consumed.entries) e.key: {'marker': e.value.marker, 'hashes': e.value.hashes.toList()},
         },
         if (_liveFromPeer.isNotEmpty) 'liveFromPeer': _liveFromPeer.toList(),
+        if (_bookDeletes.isNotEmpty) 'bookDeletes': {
+          for (final e in _bookDeletes.entries) e.key: [e.value.localId, e.value.text, e.value.pending],
+        },
       }),
     );
   }
@@ -590,11 +611,11 @@ class NotebookSyncCore {
 
   /// The ids of entries deleted in Cache on some device of the share (`_deleted/<id>.json`; a plain name, since hidden folders
   /// do not travel with the share). Markers are kept; one is removed only when its entry comes back.
-  Future<Set<String>> _markers() async {
-    final out = <String>{};
-    for (final f in await folder.list(_markerDir)) {
+  Map<String, FolderFile> _markers(List<FolderFile> files) {
+    final out = <String, FolderFile>{};
+    for (final f in files) {
       final n = f.path.substring(_markerDir.length + 1);
-      if (n.endsWith('.json') && !n.contains('/') && !n.startsWith(_bookMarkerPrefix)) out.add(n.substring(0, n.length - 5));
+      if (n.endsWith('.json') && !n.contains('/') && !n.startsWith(_bookMarkerPrefix)) out[n.substring(0, n.length - 5)] = f;
     }
     return out;
   }
@@ -605,15 +626,20 @@ class NotebookSyncCore {
   /// takes the file for the marker of an entry it never has and leaves it alone. Kept, as entry markers are.
   static const _bookMarkerPrefix = 'notebook-';
 
-  Future<List<({String id, String name, int at})>> _bookMarkers() async {
-    final out = <({String id, String name, int at})>[];
-    for (final f in await folder.list(_markerDir)) {
+  String _bookMarkerPath(String id) => '$_markerDir/$_bookMarkerPrefix$id.json';
+
+  Future<List<_BookMarker>> _bookMarkers(List<FolderFile> files) async {
+    final out = <_BookMarker>[];
+    for (final f in files) {
       final n = f.path.substring(_markerDir.length + 1);
       if (!n.startsWith(_bookMarkerPrefix) || !n.endsWith('.json') || n.contains('/')) continue;
       try {
-        final j = jsonDecode(await folder.readText(f.path) ?? '');
+        final text = await folder.readText(f.path);
+        if (text == null) continue;
+        final j = jsonDecode(text);
         if (j is Map && j['name'] is String && j['at'] is num) {
-          out.add((id: n.substring(_bookMarkerPrefix.length, n.length - 5), name: j['name'] as String, at: (j['at'] as num).toInt()));
+          out.add((id: n.substring(_bookMarkerPrefix.length, n.length - 5), name: j['name'] as String,
+            at: (j['at'] as num).toInt(), text: text, file: f, entries: (j['entries'] as List?)?.whereType<String>().toSet()));
         }
       } catch (_) {
         // Half-written or not one: read again next time.
@@ -635,12 +661,15 @@ class NotebookSyncCore {
       return;
     }
     final have = {for (final n in books) n.id};
+    final alreadyMarked = {for (final deletion in _bookDeletes.values) deletion.localId};
     Map<String, int>? deletedAt;
     for (final n in sent ?? const []) {
       if (n is! Map || n['id'] is! String || n['def'] is! Map || (n['def'] as Map)['name'] is! String) continue;
       final id = n['id'] as String;
-      final path = '$_markerDir/$_bookMarkerPrefix$id.json';
-      if (have.contains(id) || await folder.exists(path) || await notebook.storedNotebook(id) != null) continue;
+      final path = _bookMarkerPath(id);
+      if (have.contains(id) || alreadyMarked.contains(id) || await notebook.storedNotebook(id) != null) continue;
+      final previous = await folder.readText(path);
+      if (previous != null && _decodeMarker(previous)?['restored'] == null) continue;
       final name = (n['def'] as Map)['name'] as String;
       // A notebook of that name here now was made after the delete (names are unique): the delete is dated before it, so the
       // marker never takes it.
@@ -655,33 +684,28 @@ class NotebookSyncCore {
       for (final x in books) {
         if (x.name == name && x.created <= at) at = x.created - 1;
       }
-      await folder.writeText(path, jsonEncode({'notebook': id, 'name': name, 'at': at}));
+      final entries = [for (final item in _items.entries) if (item.value.path.startsWith('${folderName(name)}/')) item.key];
+      final text = jsonEncode({'notebook': id, 'name': name, 'at': at, 'entries': entries, 'event': _newId()});
+      await folder.writeText(path, text);
+      _bookDeletes[id] = (localId: id, text: text, pending: false);
     }
   }
 
-  /// Notebook markers here: the notebook of that name, made before the delete and synced here, goes once it holds no entries
-  /// (its entries' own markers empty it). An entry edited or added after the delete keeps it, and so the notebook, as an edit
-  /// keeps an entry; a notebook made after the delete is never touched. Returns the ids of the notebooks deleted.
-  Future<Set<String>> _applyBookMarkers(List<({String id, String name, int at})> marks) async {
-    final gone = <String>{};
-    for (final m in marks) {
-      final n = notebook.notebooks.where((x) => x.name == m.name).firstOrNull;
-      if (n == null || n.savedPlaces || n.created > m.at || !(includePrivate || !n.private || privateBooks.contains(n.id))) continue;
-      if ((await notebook.entries(n.id)).isNotEmpty) continue;
-      try {
-        final store = notebook;
-        if (store is PermanentNotebookDeletion) {
-          await (store as PermanentNotebookDeletion).deleteNotebookPermanently(n.id);
-        } else {
-          await store.deleteNotebook(n.id);
-        }
-        gone.add(n.id);
-      } catch (e) {
-        _logError('Notebook sync: could not delete a notebook deleted on another device',
-            error: n.private ? e.runtimeType : e, detail: n.private ? null : m.name);
-      }
+  Map? _decodeMarker(String text) {
+    try {
+      final value = jsonDecode(text);
+      return value is Map ? value : null;
+    } on FormatException {
+      return null;
     }
-    return gone;
+  }
+
+  Future<_EntryMarker?> _entryMarker(String id) async {
+    final text = await folder.readText('$_markerDir/$id.json');
+    if (text == null) return null;
+    final json = _decodeMarker(text);
+    return (text: text, at: switch (json?['at']) {final num n => n.toInt(), _ => 0},
+      book: switch (json?['book']) {[final String id, final String version] => (id: id, version: version), _ => null});
   }
 
   /// How far apart two devices' clocks may be. An edit recorded here less than this before a delete marker's `at` counts as
@@ -690,34 +714,19 @@ class NotebookSyncCore {
   /// win, as the person meant.
   static const deleteSkew = Duration(seconds: 10);
 
-  /// The time in entry [id]'s delete marker (the deleting device's clock, ms since epoch); 0 for a marker without one, or
-  /// one that cannot be read (any recorded local change then keeps the entry).
-  Future<int> _markerAt(String id) async {
-    try {
-      final j = jsonDecode(await folder.readText('$_markerDir/$id.json') ?? '');
-      return j is Map ? (j['at'] as num?)?.toInt() ?? 0 : 0;
-    } catch (_) {
-      return 0;
-    }
-  }
-
   /// Whether the delete marker for entry [id] (recorded here as [s]) is later than this device's last recorded change to it.
   /// No recorded change: the delete wins (as before change times were kept).
-  Future<bool> _deleteIsLater(String id, _Item? s) async {
-    final ch = s?.ch;
-    if (ch == null) return true;
-    return ch <= await _markerAt(id) - deleteSkew.inMilliseconds;
-  }
+  bool _deleteIsLater(_EntryMarker marker, _Item s) => s.ch == null || s.ch! <= marker.at - deleteSkew.inMilliseconds;
 
   Future<void> _removeMarker(String id) async {
     if (await folder.exists('$_markerDir/$id.json')) await folder.delete('$_markerDir/$id.json');
   }
 
-  Future<void> _deleteOutside(String id) async {
+  Future<void> _deleteOutside(String id, {_BookLink? bookDelete}) async {
     final it = _items[id];
     if (it == null) return;
     if (kind == SyncKind.share) {
-      await _writeDeleteMarker(id);
+      await _writeDeleteMarker(id, bookDelete);
     }
     if (_logseq) {
       await _removeBlock(it.path, id);
@@ -726,12 +735,15 @@ class NotebookSyncCore {
     }
   }
 
-  Future<void> _writeDeleteMarker(String id) =>
-      folder.writeText('$_markerDir/$id.json', jsonEncode({'id': id, 'at': _now().millisecondsSinceEpoch}));
+  Future<void> _writeDeleteMarker(String id, [_BookLink? bookDelete]) =>
+      folder.writeText('$_markerDir/$id.json', jsonEncode({
+        'id': id, 'at': _now().millisecondsSinceEpoch, 'event': _newId(),
+        if (bookDelete != null) 'book': [bookDelete.id, bookDelete.version],
+      }));
 
-  Future<void> _consumeSharedDelete(String id, _Unit file, _Item? previous, Set<String> marks, SyncReport report) async {
+  Future<void> _consumeSharedDelete(String id, _Unit file, _Item? previous, Set<String> marks, SyncReport report, {_BookLink? bookDelete}) async {
     if (!marks.contains(id)) {
-      await _writeDeleteMarker(id);
+      await _writeDeleteMarker(id, bookDelete);
       marks.add(id);
     }
     final marker = await folder.readText('$_markerDir/$id.json');
@@ -756,6 +768,187 @@ class NotebookSyncCore {
       await folder.delete(previous.path);
     }
     _items.remove(id);
+  }
+
+  DeviceDeleteAttribution _deleteWriter(FolderFile file, Map? versions, Map? writers) {
+    // The share index vouches for the writer of the installed version. A
+    // marker written locally or replaced since that version has no match.
+    if (versions?[file.path] case [int _, final int mtime, final int size] when file.mtime == mtime && file.size == size) {
+      if (writers?[file.path] case [final String id, final String name]) {
+        return DeviceDeleteAttribution(id: id, name: name.trim().isEmpty ? null : name);
+      }
+    }
+    return const DeviceDeleteAttribution();
+  }
+
+  Future<void> _holdIncoming(NotebookRecovery? recovery, String id, IncomingNotebookDeleteKind kind,
+      DeviceDeleteAttribution attribution, SyncReport report, {Map<String, int>? expectedEntries}) async {
+    if (recovery == null) {
+      throw StateError('Incoming notebook deletes require recovery storage');
+    }
+    final batch = await recovery.holdIncomingDelete(id, kind: kind, attribution: attribution, expectedEntries: expectedEntries);
+    // A concurrent local delete can return its original batch. It already
+    // has local ownership and must keep its existing attribution and notice.
+    if (batch.attribution == null) return;
+    report.heldDeletes.add(batch);
+    onInfo?.call(batch.incomingDeleteLog);
+    onHeldDelete?.call(batch);
+  }
+
+  /// Apply a whole-book marker only when every live entry would take its
+  /// delete. Waiting for related markers keeps a whole delete in one batch
+  /// even if the share delivered the entries and the book out of order.
+  Future<({Set<String> gone, Set<String> deferred})> _holdWholeBooks({
+    required List<_BookMarker> bookMarks, required Map<String, Notebook> byName,
+    required Map<String, List<NbEntry>> bookEntries, required Map<String, _Unit> outside,
+    required Map<String, _EntryMarker> entryMarks, required Set<String> marks, required Set<String> blockedEntries,
+    required NotebookRecovery? recovery, required Set<String> heldBooks, required Map? versions,
+    required Map? writers, required SyncReport report,
+  }) async {
+    final gone = <String>{};
+    final deferred = <String>{};
+    for (final m in [...bookMarks]..sort((a, b) => b.at.compareTo(a.at))) {
+      final n = byName[m.name];
+      if (n == null || n.savedPlaces || n.created > m.at || gone.contains(n.id) || heldBooks.contains(n.id) ||
+          (_bookDeletes[m.id]?.localId == n.id && _bookDeletes[m.id]?.text == m.text) ||
+          !(includePrivate || !n.private || privateBooks.contains(n.id))) {
+        continue;
+      }
+      final entries = bookEntries[n.id] ?? const <NbEntry>[];
+      final link = (id: m.id, version: _sha(m.text));
+      _EntryMarker? markerFor(NbEntry e) {
+        final marker = entryMarks[e.id];
+        return marker?.book == null || marker?.book == link ? marker : null;
+      }
+      final waiting = entries.where((e) => m.entries?.contains(e.id) == true && markerFor(e) == null);
+      final canHold = entries.every((e) {
+        final previous = _items[e.id];
+        final file = outside[e.id];
+        final marker = markerFor(e);
+        return !blockedEntries.contains(e.id) && _included(n, e) && previous != null && previous.rev == e.rev &&
+            (file == null || file.text == previous.base) &&
+            (m.entries?.contains(e.id) ?? true) &&
+            (marker != null ? _deleteIsLater(marker, previous) : m.entries != null);
+      });
+      if (!canHold) continue;
+      if (waiting.isNotEmpty) {
+        deferred.addAll(entries.map((e) => e.id));
+        continue;
+      }
+      try {
+        if (await folder.readText(m.file.path) != m.text) continue;
+        final markerChecks = await Future.wait(entries.map((e) async =>
+          (await _entryMarker(e.id))?.text == entryMarks[e.id]?.text));
+        if (markerChecks.contains(false)) continue;
+        // Persist the marker identity before the transaction, so a restore
+        // can supersede it even if the pass is interrupted after the hold.
+        _bookDeletes[m.id] = (localId: n.id, text: m.text, pending: true);
+        await _save();
+        await _holdIncoming(recovery, n.id, IncomingNotebookDeleteKind.notebook, _deleteWriter(m.file, versions, writers), report,
+          expectedEntries: {for (final e in entries) e.id: e.rev});
+        _bookDeletes[m.id] = (localId: n.id, text: m.text, pending: false);
+        gone.add(n.id);
+        report.removedHere += entries.length;
+        for (final e in entries) {
+          final previous = _items.remove(e.id);
+          final marker = entryMarks[e.id]!;
+          _consumed[e.id] = (marker: marker.text, hashes: {if (previous != null) _sha(previous.base)});
+        }
+        await _save();
+        for (final e in entries) {
+          if (outside[e.id] case final file?) await _consumeSharedDelete(e.id, file, null, marks, report);
+        }
+      } catch (error) {
+        deferred.addAll(entries.map((e) => e.id));
+        report.failed++;
+        _logError('Notebook sync: could not hold an incoming notebook delete', error: error.runtimeType);
+      }
+    }
+    return (gone: gone, deferred: deferred);
+  }
+
+  /// A whole notebook can be empty. Publish its restore as a replacement of
+  /// the exact book marker, alongside the usual returning Markdown files.
+  Future<void> _publishBookRestores(List<_BookMarker> bookMarks, List<Notebook> books, Set<String> heldBooks) async {
+    for (final marker in bookMarks) {
+      final deletion = _bookDeletes[marker.id];
+      if (deletion == null || deletion.text != marker.text || heldBooks.contains(deletion.localId)) continue;
+      final book = books.where((n) => n.id == deletion.localId).firstOrNull;
+      if (book == null || (book.private && !includePrivate && !privateBooks.contains(book.id))) continue;
+      final entries = [for (final e in await notebook.entries(book.id)) if (_included(book, e)) e.id];
+      // Wait for every entry's normal publish path, including its old marker
+      // removal, before telling peers to restore their retained notebook.
+      var ready = true;
+      for (final id in entries) {
+        final item = _items[id];
+        if (item == null || await folder.exists('$_markerDir/$id.json') || !await folder.exists(item.path)) {
+          ready = false;
+          break;
+        }
+      }
+      if (!ready || await folder.readText(marker.file.path) != marker.text) continue;
+      await folder.writeText(marker.file.path, jsonEncode({
+        'restored': _sha(marker.text), 'entries': entries,
+        'book': {'id': book.id, 'def': book.def.toJson(), 'template': book.template,
+          'private': book.private, 'map': book.map, 'template_ref': book.templateRef},
+      }));
+      _bookDeletes.remove(marker.id);
+    }
+  }
+
+  Future<bool> _receiveBookRestores(NotebookRecovery recovery, Map<String, _Unit> outside, Set<String> marks, SyncReport report) async {
+    var changed = false;
+    List<DeletedNotebookBatch>? batches;
+    for (final relation in _bookDeletes.entries.toList()) {
+      final text = await folder.readText(_bookMarkerPath(relation.key));
+      final receipt = text == null ? null : _decodeMarker(text);
+      if (receipt?['restored'] != _sha(relation.value.text) || receipt?['book'] is! Map || receipt?['entries'] is! List) continue;
+      try {
+        final definition = Notebook.fromJson(receipt!['book'] as Map);
+        final ids = (receipt['entries'] as List).cast<String>();
+        if (ids.any((id) => marks.contains(id) || outside[id]?.doc.notebook != definition.name)) continue;
+        final originalId = relation.value.localId;
+        batches ??= await recovery.listDeletedBatches();
+        final batch = batches.where((b) => b.kind == 'notebook' && b.objectId == originalId).firstOrNull;
+        var book = notebook.notebook(originalId);
+        final live = <String>{};
+        for (final id in ids) {
+          if (await notebook.entry(id) != null) live.add(id);
+        }
+        if (batch != null && batch.expiresAt.isAfter(_now())) {
+          await recovery.restoreDeletedBatch(batch.id);
+          book = notebook.notebook(originalId);
+        } else if (book == null && !notebook.nameTaken(definition.name)) {
+          if (batch != null) await recovery.purgeDeletedBatch(batch.id);
+          book = await notebook.saveNotebook(id: originalId, template: definition.template, def: definition.def,
+            private: definition.private, map: definition.map, templateRef: definition.templateRef);
+        } else if (book == null && batch == null && ids.isNotEmpty && live.length == ids.length) {
+          // A peer's Markdown can recreate a purged notebook before the
+          // receipt arrives. Its returning entries already went through sync.
+          _bookDeletes.remove(relation.key);
+          continue;
+        }
+        if (book == null) continue;
+        changed = true;
+        for (final id in ids) {
+          _liveFromPeer.remove(id);
+          if (live.contains(id)) continue;
+          if (await notebook.entry(id) case final restored?) {
+            // Use the restored snapshot as the base. The normal merge below
+            // applies the peer's Markdown and preserves an independent edit.
+            final file = outside[id]!;
+            final base = _renderFor(id, _docOf(book, restored));
+            _rec(id, file.path, base, restored.rev);
+            if (base == file.text) report.read++;
+          }
+        }
+        _bookDeletes.remove(relation.key);
+      } catch (error) {
+        report.failed++;
+        _logError('Notebook sync: could not apply a restored notebook', error: error.runtimeType);
+      }
+    }
+    return changed;
   }
 
   // ---- reading into Cache ----
@@ -1004,12 +1197,16 @@ class NotebookSyncCore {
     }
     _heldPhotoIds = reservations.attachments;
     _heldNotebookIds = reservations.notebooks;
-    final books = notebook.notebooks;
+    _bookDeletes.removeWhere((_, deletion) => deletion.pending && !reservations.notebooks.contains(deletion.localId));
+    _bookDeletes.updateAll((_, deletion) => (localId: deletion.localId, text: deletion.text, pending: false));
+    final books = notebook.notebooks.toList();
     final byName = {for (final n in books) n.name: n};
     final cache = <String, (Notebook, NbEntry)>{};
+    final bookEntries = <String, List<NbEntry>>{};
     final localPhotos = <String>{};
-    for (final n in books) {
-      for (final e in await notebook.entries(n.id)) {
+    Future<void> readEntries(Notebook n) async {
+      final entries = bookEntries[n.id] = await notebook.entries(n.id);
+      for (final e in entries) {
         if (_included(n, e)) cache[e.id] = (n, e);
         if (reservations.sharedPhotos.isNotEmpty) {
           localPhotos.addAll(e.photos.map((p) => p.id));
@@ -1017,21 +1214,52 @@ class NotebookSyncCore {
         }
       }
     }
+    for (final n in books) {
+      await readEntries(n);
+    }
     final newOutside = <_Unit>[];
     final unreadable = <SyncConflict>[];
     final candidates = <_Cand>[];
     final outside = await _scan(byName, newOutside, unreadable, cache: cache, candidates: kind == SyncKind.share ? null : candidates);
     _stopped.removeWhere((id) => !cache.containsKey(id));
-    final marks = kind == SyncKind.share ? await _markers() : <String>{};
     if (kind == SyncKind.share) await _markDeletedBooks(books, recovery, reservations.notebooks);
-    final bookMarks = kind == SyncKind.share ? await _bookMarkers() : const <({String id, String name, int at})>[];
-    Map? shareVersions;
-    if (reservations.notebooks.isNotEmpty && bookMarks.isNotEmpty && readShareVersions != null) {
+    final markerFiles = kind == SyncKind.share ? await folder.list(_markerDir) : const <FolderFile>[];
+    final listedEntryMarks = _markers(markerFiles);
+    final marks = listedEntryMarks.keys.toSet();
+    final bookMarks = await _bookMarkers(markerFiles);
+    final bookMarkerVersions = {for (final m in bookMarks) m.id: _sha(m.text)};
+    final localBookDeletes = {
+      for (final m in bookMarks)
+        if (m.id == _bookDeletes[m.id]?.localId && _bookDeletes[m.id]?.text == m.text)
+          for (final id in m.entries ?? const <String>{}) id: (id: m.id, version: bookMarkerVersions[m.id]!),
+    };
+    Map? shareVersions, markerWriters;
+    if ((marks.any(cache.containsKey) || (bookMarks.isNotEmpty &&
+        (reservations.notebooks.isNotEmpty || bookMarks.any((marker) => byName.containsKey(marker.name))))) && readShareVersions != null) {
       try {
-        shareVersions = (await readShareVersions!())['files'] as Map?;
+        final metadata = await readShareVersions!();
+        shareVersions = metadata['files'] as Map?;
+        markerWriters = metadata['writers'] as Map?;
       } catch (error) {
-        _logError('Notebook sync: could not read shared file dates', error: error.runtimeType);
+        _logError('Notebook sync: could not read shared file versions', error: error.runtimeType);
       }
+    }
+    if (kind == SyncKind.share && recovery != null && _bookDeletes.isNotEmpty && await _receiveBookRestores(recovery, outside, marks, r)) {
+      reservations = await recovery.heldSyncIds();
+      _heldPhotoIds = reservations.attachments;
+      _heldNotebookIds = reservations.notebooks;
+      books.clear();
+      books.addAll(notebook.notebooks);
+      byName.clear();
+      byName.addEntries(books.map((n) => MapEntry(n.name, n)));
+      cache.clear();
+      for (final n in books) {
+        await readEntries(n);
+      }
+    }
+    final entryMarks = <String, _EntryMarker>{};
+    for (final id in marks.where(cache.containsKey)) {
+      if (await _entryMarker(id) case final marker?) entryMarks[id] = marker;
     }
     _consumed.removeWhere((id, _) => !marks.contains(id) && !reservations.entries.contains(id) && !outside.containsKey(id));
     _liveFromPeer.removeWhere((id) => marks.contains(id) || !reservations.entries.contains(id));
@@ -1045,12 +1273,18 @@ class NotebookSyncCore {
       for (final c in unreadable) if (c.entryId.isNotEmpty) c.entryId,
       for (final e in _items.entries) if (_ignored.contains(e.value.path)) e.key,
     };
+    final whole = await _holdWholeBooks(bookMarks: bookMarks, byName: byName, bookEntries: bookEntries,
+      outside: outside, entryMarks: entryMarks, marks: marks, recovery: recovery, heldBooks: reservations.notebooks,
+      blockedEntries: {...open, ..._stopped, ...unreadableIds.where((id) => !outside.containsKey(id))},
+      versions: shareVersions, writers: markerWriters, report: r);
+    _heldNotebookIds.addAll(whole.gone);
     final ids = {...cache.keys, ..._items.keys, ...outside.keys};
     // Notes whose id the person took out by hand in this run: never imported as new (see below).
     final held = <String>{};
     for (final id in ids) {
       try {
         if (_stopped.contains(id)) continue;
+        if (whole.gone.contains(cache[id]?.$1.id) || whole.deferred.contains(id)) continue;
         if (open.contains(id)) {
           conflicts.addAll(_conflicts.where((c) => c.entryId == id));
           continue;
@@ -1072,8 +1306,16 @@ class NotebookSyncCore {
           }
         }
         if (c == null && f != null && _liveFromPeer.contains(id)) continue;
-        if (c != null) _consumed.remove(id);
         final consumed = _consumed[id];
+        if (c != null && consumed != null && marks.contains(id)) {
+          final marker = await _entryMarker(id);
+          if (marker != null && marker.text == consumed.marker) {
+            await _removeMarker(id);
+            marks.remove(id);
+          } else if (marker != null) {
+            _consumed.remove(id);
+          }
+        }
         if (kind == SyncKind.share && c == null && f != null && consumed != null) {
           final marker = marks.contains(id) ? await folder.readText('$_markerDir/$id.json') : null;
           if (marker == null || (consumed.marker != null && marker != consumed.marker)) {
@@ -1120,7 +1362,7 @@ class NotebookSyncCore {
                 if (kind != SyncKind.share && s?.imp == null) continue;
               }
               if (kind == SyncKind.share) {
-                await _consumeSharedDelete(id, f, s, marks, r);
+                await _consumeSharedDelete(id, f, s, marks, r, bookDelete: localBookDeletes[id]);
                 continue;
               }
               if (s?.imp == null && (s == null || s.base != f.text)) continue;
@@ -1199,16 +1441,24 @@ class NotebookSyncCore {
           // An edit already written out here (a phone's own pass runs right after the save, offline too) looks unchanged since the
           // last sync: the later action wins, by this device's change time against the marker's (near-ties keep the entry). A kept
           // entry is written out again below (its file is missing, or it is there and travels back) and its notebook stays.
-          if (c != null && !cacheChanged && !fileChanged && await _deleteIsLater(id, s)) {
-            final store = notebook;
-            if (store is PermanentNotebookDeletion) {
-              await (store as PermanentNotebookDeletion).deleteEntryPermanently(id);
-            } else {
-              await store.deleteEntry(id);
+          final marker = entryMarks[id];
+          if (c != null && s != null && !cacheChanged && !fileChanged && marker != null && _deleteIsLater(marker, s)) {
+            // The entry's marker may arrive before its notebook's delete,
+            // or linger after a restore has replaced that notebook marker.
+            if (marker.book case final book? when bookMarkerVersions[book.id] != book.version) {
+              continue;
             }
-            if (f != null) await folder.delete(f.path);
+            if (await folder.readText('$_markerDir/$id.json') != marker.text) continue;
+            await _holdIncoming(recovery, id, IncomingNotebookDeleteKind.entry,
+              _deleteWriter(listedEntryMarks[id]!, shareVersions, markerWriters), r, expectedEntries: {id: c.$2.rev});
             _items.remove(id);
-            r.deleted++;
+            _consumed[id] = (marker: marker.text, hashes: {_sha(s.base)});
+            await _save();
+            if (f != null) {
+              await _consumeSharedDelete(id, f, s, marks, r);
+            } else {
+              r.deleted++;
+            }
             r.removedHere++;
             continue;
           }
@@ -1285,14 +1535,17 @@ class NotebookSyncCore {
           if (f == null || kind == SyncKind.logseqExport) {
             // Gone from Cache: gone from the folder too (unless only the folder had it, already gone).
             if (f == null && kind != SyncKind.logseqExport) {
+              if (localBookDeletes[id] case final book? when !marks.contains(id)) {
+                await _writeDeleteMarker(id, book);
+              }
               _items.remove(id);
             } else {
-              await _deleteOutside(id);
+              await _deleteOutside(id, bookDelete: localBookDeletes[id]);
               _items.remove(id);
               r.deleted++;
             }
           } else if (!fileChanged) {
-            await _deleteOutside(id);
+            await _deleteOutside(id, bookDelete: localBookDeletes[id]);
             _items.remove(id);
             r.deleted++;
           } else {
@@ -1358,12 +1611,10 @@ class NotebookSyncCore {
     }
     _conflicts = conflicts;
     r.conflicts = conflicts.where((c) => c.kind != ConflictKind.heldNotebook).length;
-    var gone = const <String>{};
     if (kind == SyncKind.share) {
-      // Before `.cache/notebooks.json` is written again: it says what was here at the last sync.
-      gone = await _applyBookMarkers(bookMarks);
+      await _publishBookRestores(bookMarks, books.where((n) => !whole.gone.contains(n.id)).toList(), reservations.notebooks);
     }
-    if (!_logseq) await _writeBooks([for (final n in books) if (!gone.contains(n.id)) n]);
+    if (!_logseq) await _writeBooks([for (final n in books) if (!whole.gone.contains(n.id)) n]);
     if (kind == SyncKind.share && recovery != null && reservations.sharedPhotos.isNotEmpty) {
       await _purgeSharedPhotos(recovery, reservations.sharedPhotos, {...localPhotos, ...reservations.attachments}, r);
     }

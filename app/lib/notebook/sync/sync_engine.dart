@@ -21,9 +21,10 @@ class NotebookSync extends NotebookSyncCore {
     super.logseqConfig,
     super.importTag,
     super.readShareVersions,
+    super.onHeldDelete,
     super.clock,
     Future<Templates> Function()? templates,
-  }) : super(templates: templates ?? loadTemplates, onError: logError);
+  }) : super(templates: templates ?? loadTemplates, onError: logError, onInfo: logInfo);
 
   static String folderNameOf(Notebook n) => NotebookSyncCore.folderNameOf(n);
   static String photoPath(String id) => NotebookSyncCore.photoPath(id);

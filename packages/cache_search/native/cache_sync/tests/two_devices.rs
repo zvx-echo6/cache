@@ -84,10 +84,18 @@ fn two_devices_link_share_and_stay_the_same() {
     // An edit on B arrives on A.
     std::thread::sleep(Duration::from_millis(1100));
     std::fs::write(fb.join("notes.txt"), "edited on the phone").unwrap();
+    let marker = "_deleted/a-note.json";
+    std::fs::create_dir_all(fb.join("_deleted")).unwrap();
+    std::fs::write(fb.join(marker), r#"{"id":"a-note","at":1,"device":"untrusted file text"}"#).unwrap();
     call(&b, "sync_now", json!({}));
     std::thread::sleep(Duration::from_secs(1));
     call(&a, "sync_now", json!({}));
     wait("the edit on A", 60, || std::fs::read_to_string(fa.join("notes.txt")).map(|s| s == "edited on the phone").unwrap_or(false));
+    let phone_id = call(&b, "status", json!({}))["id"].clone();
+    wait("the marker writer on A", 20, || {
+        let metadata = call(&a, "share_file_versions", json!({"id": id}));
+        metadata["files"][marker].is_array() && metadata["writers"][marker] == json!([phone_id, "Phone"])
+    });
 
     // A new file and a delete on A arrive on B.
     std::fs::write(fa.join("maps/new.txt"), "new").unwrap();

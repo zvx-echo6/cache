@@ -9,13 +9,13 @@ import 'recovery_retry.dart';
 
 class RecentlyDeletedItem {
   RecentlyDeletedItem.notebook(DeletedNotebookBatch batch)
-      : key = 'notebook:${batch.id}',
+      : key = batch.key,
         kind = switch (batch.kind) {'notebook' => 'Notebook', 'place' => 'Saved place', _ => 'Entry'},
         title = batch.private
             ? (batch.kind == 'notebook' ? 'Private notebook' : 'Private entry')
             : batch.title ?? '',
         private = batch.private,
-        parent = batch.parentTitle,
+        parent = batch.attribution?.parentText ?? batch.parentTitle,
         entryCount = batch.kind == 'notebook' ? batch.entryCount : null,
         deletedAt = batch.deletedAt,
         expiresAt = batch.expiresAt,

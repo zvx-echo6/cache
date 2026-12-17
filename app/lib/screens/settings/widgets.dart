@@ -64,16 +64,25 @@ Widget statusText(BuildContext context, List<Part> parts, {double size = 13, int
 
 /// A Settings page: a back arrow, the title and the content, with the margins of the design.
 class SettingsPage extends StatelessWidget {
-  const SettingsPage({super.key, required this.title, required this.children, this.bottom});
+  const SettingsPage({super.key, required this.title, required this.children, this.bottom, this.eager = false});
 
   final String title;
   final List<Widget> children;
+
+  /// Mounts the whole page so a deep link can locate an offscreen row.
+  final bool eager;
 
   /// Something fixed under the list.
   final Widget? bottom;
 
   @override
   Widget build(BuildContext context) {
+    final contents = [
+      for (var i = 0; i < children.length; i++) ...[
+        if (i > 0) const SizedBox(height: 14),
+        children[i],
+      ],
+    ];
     return Scaffold(
       appBar: AppBar(leading: paneShowButton(context), title: Text(title)),
       body: SafeArea(
@@ -85,12 +94,7 @@ class SettingsPage extends StatelessWidget {
               child: LayoutBuilder(
                 builder: (context, c) => ListView(
                   padding: settingsDetailPad(context, c.maxWidth, min: 12).copyWith(top: 4, bottom: 24),
-                  children: [
-                    for (var i = 0; i < children.length; i++) ...[
-                      if (i > 0) const SizedBox(height: 14),
-                      children[i],
-                    ],
-                  ],
+                  children: eager ? [Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: contents)] : contents,
                 ),
               ),
             ),

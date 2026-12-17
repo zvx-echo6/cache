@@ -22,7 +22,7 @@ pub(super) fn migrate(c: &Connection) -> Result<()> {
              parent_id TEXT, title TEXT NOT NULL, parent_title TEXT, private INTEGER NOT NULL,
              deleted_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, entry_count INTEGER NOT NULL,
              bytes INTEGER NOT NULL DEFAULT 0, payload_version INTEGER NOT NULL DEFAULT 1,
-             external TEXT, pending TEXT, effects TEXT);
+             external TEXT, pending TEXT, effects TEXT, attribution TEXT);
          CREATE INDEX IF NOT EXISTS recovery_expiry ON recovery_batches(expires_at);
          CREATE INDEX IF NOT EXISTS recovery_object ON recovery_batches(object_id);
          CREATE INDEX IF NOT EXISTS recovery_pending ON recovery_batches(pending) WHERE pending IS NOT NULL;
@@ -44,7 +44,13 @@ pub(super) fn migrate(c: &Connection) -> Result<()> {
          CREATE INDEX IF NOT EXISTS recovery_sources_key ON recovery_sources(notebook_id,key);
          CREATE INDEX IF NOT EXISTS recovery_migrations_batch ON recovery_migrations(batch_id);"
     ))?;
-    tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version','3')", [])?;
+    let has_attribution: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('recovery_batches') WHERE name='attribution')", [], |r| r.get(0),
+    )?;
+    if !has_attribution {
+        tx.execute_batch("ALTER TABLE recovery_batches ADD COLUMN attribution TEXT;")?;
+    }
+    tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?1)", [SCHEMA_VERSION])?;
     tx.commit()?;
     Ok(())
 }
@@ -82,10 +88,20 @@ pub(crate) fn delete(
 ) -> Result<Value> {
     let whole = op == "notebook_delete";
     let place_only = op == "place_delete";
-    check_keys(args, &["id", "retention_days", "effects"])?;
+    check_keys(args, &["id", "retention_days", "effects", "attribution", "expected_entries"])?;
     let object_id = str_arg(args, "id")?;
     let days = retention_days(args)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(expected) = args.get("expected_entries") {
+        let expected = expected.as_object().filter(|_| !place_only).ok_or_else(|| Error::bad("expected_entries requires an entry or notebook delete"))?;
+        let sql = if whole { "SELECT id,rev FROM entries WHERE notebook_id=?1" } else { "SELECT id,rev FROM entries WHERE id=?1" };
+        let mut stmt = tx.prepare(sql)?;
+        let actual = stmt.query_map([object_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if actual.len() != expected.len() || actual.iter().any(|(id, rev)| expected.get(id).and_then(Value::as_i64) != Some(*rev)) {
+            return Err(Error::conflict("the entries changed during sync"));
+        }
+    }
     let entry = if whole || place_only {
         None
     } else {
@@ -115,10 +131,11 @@ pub(crate) fn delete(
     let expires = deleted + days * DAY_MS;
     let external = (!external.is_null()).then(|| external.to_string());
     let effects = args.get("effects").filter(|v| !v.is_null()).map(Value::to_string);
+    let attribution = args.get("attribution").filter(|v| !v.is_null()).map(Value::to_string);
     tx.execute(
-        "INSERT INTO recovery_batches(id,kind,object_id,parent_id,title,parent_title,private,deleted_at,expires_at,entry_count,external,pending,effects)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,CASE WHEN ?10 IS NOT NULL THEN 'delete' END,?11)",
-        params![batch, kind, object_id, book_id.filter(|_| !whole), title, parent_title, private, deleted, expires, external, effects],
+        "INSERT INTO recovery_batches(id,kind,object_id,parent_id,title,parent_title,private,deleted_at,expires_at,entry_count,external,pending,effects,attribution)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,0,?10,CASE WHEN ?10 IS NOT NULL THEN 'delete' END,?11,?12)",
+        params![batch, kind, object_id, book_id.filter(|_| !whole), title, parent_title, private, deleted, expires, external, effects, attribution],
     )?;
     if let Some(id) = book_id {
         tx.execute(&format!("INSERT INTO recovery_notebooks SELECT ?1,{BOOK} FROM notebooks WHERE id=?2"), params![batch, id])?;
@@ -197,17 +214,22 @@ const SUMMARY: &str = "id,kind,object_id,parent_id,title,
            OR EXISTS(SELECT 1 FROM notebooks n WHERE n.id=recovery_batches.parent_id AND n.private=1)
          THEN NULL ELSE parent_title END,
     (private OR EXISTS(SELECT 1 FROM notebooks n WHERE n.id=recovery_batches.parent_id AND n.private=1)),
-    deleted_at,expires_at,entry_count,bytes";
+    deleted_at,expires_at,entry_count,bytes,attribution";
 
 fn summary_row(r: &Row<'_>) -> rusqlite::Result<Value> {
     let private: bool = r.get(6)?;
     let title = if private { None } else { Some(r.get::<_, String>(4)?) };
-    Ok(json!({
+    let mut summary = json!({
         "id": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "object_id": r.get::<_, String>(2)?,
         "parent_id": r.get::<_, Option<String>>(3)?, "title": title, "parent_title": r.get::<_, Option<String>>(5)?,
         "private": private, "deleted_at": r.get::<_, i64>(7)?, "expires_at": r.get::<_, i64>(8)?,
         "entry_count": r.get::<_, i64>(9)?, "bytes": r.get::<_, i64>(10)?,
-    }))
+    });
+    if let Some(attribution) = r.get::<_, Option<String>>(11)? {
+        summary["attribution"] = serde_json::from_str(&attribution).map_err(|error|
+            rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(error)))?;
+    }
+    Ok(summary)
 }
 
 fn summary(c: &Connection, id: &str) -> Result<Value> {
@@ -774,7 +796,8 @@ pub(crate) fn purge(c: &mut Connection, media: &Path, op: &str, args: &Value) ->
         )?;
         tx.execute(
             "INSERT OR IGNORE INTO recovery_shared_photos(id,entry_id,purged_at)
-             SELECT id,entry_id,?2 FROM recovery_attachments WHERE batch_id=?1 AND kind='photo'",
+             SELECT a.id,a.entry_id,?2 FROM recovery_attachments a JOIN recovery_batches b ON b.id=a.batch_id
+              WHERE a.batch_id=?1 AND a.kind='photo' AND b.attribution IS NULL",
             params![id, purged_at],
         )?;
         let mut stmt = tx.prepare("SELECT id,kind FROM recovery_attachments WHERE batch_id=?1")?;
