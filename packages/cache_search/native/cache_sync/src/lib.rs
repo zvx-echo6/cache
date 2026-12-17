@@ -1370,6 +1370,15 @@ struct LibraryRoot {
     modified: Option<std::time::SystemTime>,
 }
 
+fn library_unavailable(root: &Path, name: &str) -> std::io::Result<bool> {
+    let library = root.join(name);
+    // The journal is outside the live library. It protects peers even when
+    // recovery rejects the generation and cannot create its quarantine.
+    Ok(root.join(format!(".{name}.publish-pending.json")).try_exists()?
+        || library.join(".publish.pending.json").try_exists()?
+        || library.join(".local/publish-unavailable").try_exists()?)
+}
+
 fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -1377,7 +1386,7 @@ fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> 
     for child in std::fs::read_dir(root)? {
         let child = child?;
         let name = child.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !child.file_type()?.is_dir() || child.path().join(".local/publish-unavailable").try_exists()? {
+        if name.starts_with('.') || !child.file_type()?.is_dir() || library_unavailable(root, &name)? {
             continue;
         }
         let metadata = child.metadata()?;
@@ -2251,7 +2260,7 @@ impl Inner {
                     if let (Some(roots), Some((library, _))) = (&roots, path.split_once('/')) {
                         if !roots.contains_key(library) {
                             let marker = share.path.join(format!("{LIBRARY_DELETE_PREFIX}{library}"));
-                            if !marker.try_exists()? || share.path.join(library).try_exists()? {
+                            if !marker.try_exists()? || share.path.join(library).try_exists()? || library_unavailable(&share.path, library)? {
                                 continue;
                             }
                             removal_markers.insert(marker);

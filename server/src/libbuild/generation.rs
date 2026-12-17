@@ -917,7 +917,8 @@ mod tests {
     }
 
     #[test]
-    fn startup_excludes_a_visible_generation_if_quarantine_cannot_move_it() {
+    #[cfg(debug_assertions)]
+    fn final_review_startup_and_sync_exclude_a_generation_if_quarantine_cannot_move_it() {
         let d = TempDir::new("quarantine-move-failed");
         let (svc, _) = rig_with(&d, Default::default());
         let bad = new_lib(&svc, "Unavailable");
@@ -926,6 +927,14 @@ mod tests {
             add(&svc, id, "old.pdf", &book("old bearings", 2, Some("Old")));
             svc.run_one();
         }
+        let root = svc.libs_dir();
+        let engine = cache_sync::SyncEngine::open(serde_json::from_value(serde_json::json!({
+            "dir": d.0.join("test-sync"), "name": "Offline fixture", "reticulum": false
+        })).unwrap()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let before = engine.test_scan_share("libraries", &root).unwrap();
+        let catalogue = format!("{bad}/documents.tsv");
+        assert!(before["files"][&catalogue]["hash"].is_string());
         add(&svc, &bad, "new.pdf", &book("new altitudes", 3, Some("New")));
         add(&svc, &bad, "waiting.pdf", &book("waiting", 2, None));
         svc.run_one();
@@ -936,11 +945,19 @@ mod tests {
         bundle.clear_previous().unwrap();
         let new = meta.books.iter().find(|b| b.title == "New").unwrap();
         fs::remove_file(bundle.live.join("packs").join(pack_file_name(&new.doc_id, new.doc_version))).unwrap();
+        let old = meta.books.iter().find(|b| b.title == "Old").unwrap();
+        let old_pack = pack_file_name(&old.doc_id, old.doc_version);
+        fs::remove_file(bundle.live.join("packs").join(&old_pack)).unwrap();
         fs::write(&bundle.rejected, b"block quarantine").unwrap();
         drop(svc);
         let recovery = BuildService::recover_shards(&d.0).unwrap();
         assert!(bundle.live.join("shard").is_dir());
         assert!(recovery.errors.contains_key(&bad));
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        let after = engine.test_scan_share("libraries", &root).unwrap();
+        assert_eq!(after["files"][&catalogue], before["files"][&catalogue]);
+        let key = format!("{bad}/packs/{old_pack}");
+        assert_eq!(after["files"][&key], before["files"][&key]);
         assert_eq!(recovery.unavailable, std::collections::BTreeSet::from([bad]));
         assert!(!recovery.errors.contains_key(&healthy));
     }
