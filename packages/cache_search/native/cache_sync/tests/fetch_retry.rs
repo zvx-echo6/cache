@@ -147,9 +147,10 @@ fn group_only_rounds_use_circle_offers_and_never_merge_on_a_hash() {
     assert_eq!(after.iter().filter(|(_, data)| *data == same).count(), 1);
     assert!(copies.iter().zip(&after).all(|((id, _), (after_id, _))| id == after_id));
     a.circles().set_selection(first_scope.circle, Selection::default()).unwrap();
-    wait("the first publisher's copy to freeze", 90, || {
-        after.iter().any(|(id, data)| *data == same && scoped::item_status(&b, id) == "No longer updating")
+    wait("the first publisher's copy to become an ordinary local item", 90, || {
+        after.iter().any(|(id, data)| *data == same && scoped::item_status(&b, id).is_null())
     });
+    assert_eq!(both(), after);
     let winner = after.iter().find(|(_, data)| *data == changed).unwrap();
     assert_eq!(scoped::item_status(&b, &winner.0), "Up to date");
     for engine in [a, b, c] {
@@ -206,7 +207,7 @@ fn the_same_publication_in_two_circles_has_one_installed_copy() {
     let Audience::Group(group) = circles[1].audience else { unreachable!() };
     scoped::negotiate(&a, &b, group);
     a.circles().set_selection(circles[1], Selection::default()).unwrap();
-    wait("the final route to freeze", 90, || scoped::item_status(&b, &id) == "No longer updating");
+    wait("the final route to retire", 90, || scoped::item_status(&b, &id).is_null());
     assert_eq!(item(), vec![(id, content)]);
     assert_eq!(std::fs::read_dir(dir.join(".circle-items/items")).unwrap().count(), 1);
     b.close();

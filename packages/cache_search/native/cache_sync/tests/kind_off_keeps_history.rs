@@ -118,7 +118,7 @@ fn share_remove_without_keep_history_deletes_index_and_seen() {
 }
 
 #[test]
-fn group_off_and_frozen_delete_leave_the_other_circle_history_intact() {
+fn switching_off_one_group_keeps_the_file_and_the_other_circle_history() {
     use cache_sync::circles::{Circle, Folder, Kind, Operation, Selection};
 
     let tmp = tempfile::tempdir().unwrap();
