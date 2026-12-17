@@ -476,13 +476,12 @@ fn seal_packs(
     Ok((seals, timing))
 }
 
-fn pack_checksums(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
-    headers.values().map(|header| {
-        let name = pack_file_name(&header.doc_id, header.doc_version);
-        let hash = blake3::Hasher::new().update_reader(fs::File::open(packs.join(&name)).map_err(|e| format!("opening pack {name}: {e}"))?)
-            .map_err(|e| format!("checking pack {name}: {e}"))?.finalize().to_hex().to_string();
-        Ok((name, hash))
-    }).collect()
+fn pack_checksum(path: &Path) -> Result<blake3::Hash, String> {
+    let name = path.display();
+    let file = fs::File::open(path).map_err(|e| format!("opening pack {name}: {e}"))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file).map_err(|e| format!("checking pack {name}: {e}"))?;
+    Ok(hasher.finalize())
 }
 
 fn verify_generation(library: &Path) -> Result<(), String> {
@@ -508,11 +507,21 @@ fn verify_generation(library: &Path) -> Result<(), String> {
     }
     if let Some(bytes) = absent(fs::read(library.join(PACK_CHECKSUMS))).map_err(|e| e.to_string())? {
         let expected: BTreeMap<String, PackSeal> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        let actual = pack_checksums(&packs, &headers)?;
-        let bad = expected.iter().find(|(name, seal)| actual.get(*name).map(String::as_str) != Some(seal.hash()))
-            .map(|(name, _)| name.as_str());
-        if actual.len() != expected.len() || bad.is_some() {
-            return Err(format!("a pack in the installed library changed: {}", bad.unwrap_or("unexpected pack")));
+        if headers.len() != expected.len() {
+            return Err("the installed pack seal disagrees with the number of published books".into());
+        }
+        for header in headers.values() {
+            let name = pack_file_name(&header.doc_id, header.doc_version);
+            let seal = expected.get(&name).ok_or_else(|| format!("the installed pack seal is missing {name}"))?;
+            let path = packs.join(&name);
+            let actual = match seal {
+                // The previous checksum format could seal an unreadable payload.
+                PackSeal::Legacy(_) => blake3::hash(&checked_pack_bytes(&path, header)?),
+                PackSeal::Checked { .. } => pack_checksum(&path)?,
+            };
+            if actual.to_hex().as_str() != seal.hash() {
+                return Err(format!("a pack in the installed library changed: {name}"));
+            }
         }
     } else {
         // Older copies did not have a seal. Read their payload and CRC as well as their headers.
@@ -725,7 +734,7 @@ mod tests {
         if cut == "switched" {
             std::process::exit(92);
         }
-        if matches!(cut.as_str(), "switched-missing" | "switched-damaged" | "switched-unsealed-damaged" | "old-cleaned-damaged") {
+        if matches!(cut.as_str(), "switched-missing" | "switched-damaged" | "switched-unsealed-damaged" | "switched-legacy-sealed-damaged" | "old-cleaned-damaged") {
             if cut == "old-cleaned-damaged" {
                 bundle.clear_previous().unwrap();
             }
@@ -734,10 +743,20 @@ mod tests {
             let path = packs.join(pack_file_name(&book.doc_id, book.doc_version));
             if cut == "switched-missing" {
                 fs::remove_file(path).unwrap();
-            } else if cut == "switched-unsealed-damaged" {
+            } else if matches!(cut.as_str(), "switched-unsealed-damaged" | "switched-legacy-sealed-damaged") {
                 fs::remove_file(bundle.live.join(PACK_CHECKSUMS)).unwrap();
                 let bytes = fs::read(&path).unwrap();
                 write_bytes_atomic(&path, &bytes[..bytes.len() - 9]).unwrap();
+                if cut == "switched-legacy-sealed-damaged" {
+                    // The old publisher wrote digests without reading the payload.
+                    let headers = published_headers(&bundle.live, &packs).unwrap();
+                    let checksums: BTreeMap<_, _> = headers.values().map(|header| {
+                        let name = pack_file_name(&header.doc_id, header.doc_version);
+                        let hash = pack_checksum(&packs.join(&name)).unwrap().to_hex().to_string();
+                        (name, hash)
+                    }).collect();
+                    write_json(&bundle.live.join(PACK_CHECKSUMS), &checksums).unwrap();
+                }
             } else {
                 let mut pack = cache_builder::read_pack(&path).unwrap();
                 pack.pieces[0].text = "The pack still parses, with the original header.".into();
@@ -994,7 +1013,7 @@ mod tests {
 
     #[test]
     fn corrupt_installed_pack_recovers_without_exposing_its_shard() {
-        for cut in ["switched-missing", "switched-damaged", "switched-unsealed-damaged", "old-cleaned-damaged"] {
+        for cut in ["switched-missing", "switched-damaged", "switched-unsealed-damaged", "switched-legacy-sealed-damaged", "old-cleaned-damaged"] {
             let d = TempDir::new(cut);
             let (svc, _) = rig_with(&d, Default::default());
             let id = new_lib(&svc, "Bundle");
