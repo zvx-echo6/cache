@@ -28,7 +28,7 @@
 //! ```
 
 use crate::error::{Error, Result};
-use crate::library::{load_library, HeaderReader, LibraryInput, LibraryRef};
+use crate::library::{load_catalogued_library, HeaderReader, LibraryInput, LibraryRef};
 use crate::resolve::{resolve, Call, Resolved};
 use crate::store::{read_logs, write_atomic, LOCAL_DIR, LOG_DIR};
 use serde_json::{json, Map, Value};
@@ -133,7 +133,7 @@ pub fn write_view(bookshelves_dir: &Path, v: &Value) -> Result<PathBuf> {
 /// Reads the logs in `<bookshelves>/log/` and the libraries, and resolves them to the view.
 pub fn build_view(bookshelves_dir: &Path, libraries: &[LibraryRef], read_header: HeaderReader) -> Result<Value> {
     let logs = read_logs(&bookshelves_dir.join(LOG_DIR))?;
-    let libs = libraries.iter().map(|l| load_library(l, read_header)).collect::<Result<Vec<_>>>()?;
+    let libs = libraries.iter().map(|l| load_catalogued_library(l, read_header)).collect::<Result<Vec<_>>>()?;
     let resolved = resolve(&logs.events, &libs);
     Ok(view_value(&resolved, &libs, &logs.files))
 }
