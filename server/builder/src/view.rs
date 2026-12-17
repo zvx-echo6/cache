@@ -171,6 +171,11 @@ pub struct ViewReport {
 /// Rebuilds `<library_dir>/.local/docs.json` from the packs in `packs_dir` and every log in `<library_dir>/log/`.
 pub fn rebuild_view(library_dir: &Path, packs_dir: &Path) -> Result<ViewReport> {
     let headers = live_headers(packs_dir)?;
+    rebuild_view_from_headers(library_dir, &headers)
+}
+
+/// Rebuild the view for an already selected set of document versions.
+pub fn rebuild_view_from_headers(library_dir: &Path, headers: &BTreeMap<String, Header>) -> Result<ViewReport> {
     let facts: BTreeMap<String, BookFacts> = headers.iter().map(|(id, h)| (id.clone(), BookFacts::from_header(h))).collect();
     let logs: LogSet = read_logs(&library_dir.join(LOG_DIR))?;
     let resolved = resolve(&logs.events);
