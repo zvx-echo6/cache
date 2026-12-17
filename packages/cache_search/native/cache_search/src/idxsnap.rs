@@ -34,6 +34,8 @@ use std::time::{Duration, Instant};
 
 pub const KIND_ZIM: &str = "zim";
 pub const KIND_LIBRARY: &str = "library";
+/// Keyword snapshots that travel inside a managed library's checked publication.
+pub const PUBLISHED_KEYWORDS: &str = "published-keywords";
 /// The Tantivy version the files are written by (the manifest's `tantivy`).
 pub const TANTIVY: &str = "0.27";
 /// Files of an index folder that are not part of a snapshot (bookkeeping and locks).
@@ -386,6 +388,18 @@ impl<T: Send + 'static> SnapSlot<T> {
 
     pub fn ready(&self) -> Option<&SnapOpen<T>> {
         self.ready.as_deref()
+    }
+
+    /// Load a checked snapshot before a managed generation's search slot is
+    /// exposed. This runs on the existing background library-open thread.
+    pub fn open_bundled(&mut self, root: &Path, source_id: &str) -> Result<()> {
+        let source = dir_for(root, self.kind, source_id);
+        let picked = snapshot::pick_with(&source, self.kind, source_id, compat_of(self.kind), self.rule)
+            .ok_or_else(|| Error::io(format!("the published keyword snapshot of {source_id} is incomplete")))?;
+        let index = (self.opener)(&picked.dir, &picked.manifest)?;
+        self.key = Some((source.clone(), listing_key(&source)));
+        self.ready = Some(Box::new(SnapOpen { name: picked.name, manifest: picked.manifest, dir: picked.dir, index }));
+        Ok(())
     }
 
     /// A pick is running and nothing is ready yet.

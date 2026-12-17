@@ -105,12 +105,14 @@ class FakeShelvesCalls implements ShelvesCalls {
   /// A library's live packs: doc id -> its header.
   static Map<String, Map<String, dynamic>> _packs(Map lib) {
     final dir = Directory('${lib['packs_dir'] ?? '${lib['dir']}/packs'}');
+    final versions = lib['document_versions'] as Map?;
     final best = <String, (int, File)>{};
     if (dir.existsSync()) {
       for (final f in dir.listSync().whereType<File>()) {
         final m = RegExp(r'^(.+)@(\d+)\.cdoc$').firstMatch(f.uri.pathSegments.last);
         if (m == null) continue;
         final v = int.parse(m.group(2)!);
+        if (versions != null && versions[m.group(1)!] != v) continue;
         if ((best[m.group(1)!]?.$1 ?? -1) < v) best[m.group(1)!] = (v, f);
       }
     }

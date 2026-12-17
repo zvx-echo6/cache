@@ -843,12 +843,19 @@ impl Library {
     /// Tell the helper to rescan the app folders (or `sources.json`, when there is one). The number of sources it now has.
     pub async fn rescan(&self) -> Result<u64, String> {
         let Some(h) = &self.helper else { return Ok(0) };
-        let sources = crate::helper::read_sources(&self.data.join("sources.json"))?;
-        let reply = h.call("sources.rescan", json!({"sources": sources})).await?;
-        if reply["ok"] == json!(true) {
-            Ok(reply["result"]["sources"].as_u64().unwrap_or(0))
-        } else {
-            Err(reply["error"]["message"].as_str().unwrap_or("the helper refused").to_string())
+        h.rescan_after(|| Ok(())).await
+    }
+
+    pub(crate) async fn rescan_after(&self, switch: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        match &self.helper {
+            Some(helper) => helper.rescan_after(switch).await.map(|_| ()),
+            None => switch(),
+        }
+    }
+
+    pub(crate) fn set_library_unavailable(&self, id: &str, unavailable: bool) {
+        if let Some(helper) = &self.helper {
+            helper.set_library_unavailable(id, unavailable);
         }
     }
 
@@ -1336,7 +1343,9 @@ impl Library {
                 gone(std::fs::remove_file(dir.join(format!("{name}.icon.png")))).map_err(fail)?;
                 gone(std::fs::remove_dir_all(self.index_dir_of_zim(name))).map_err(fail)?;
             } else {
-                gone(std::fs::remove_dir_all(self.libs_dir().join(name))).map_err(fail)?;
+                let library = self.libs_dir().join(name);
+                cache_sync::mark_library_removed(&library).map_err(fail)?;
+                gone(std::fs::remove_dir_all(library)).map_err(fail)?;
             }
             Ok(())
         })

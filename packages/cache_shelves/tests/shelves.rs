@@ -1028,6 +1028,46 @@ fn the_ops_import_and_resolve_read_copies_when_there_are_no_packs() {
 }
 
 #[test]
+fn final_review_resolution_and_detection_wait_for_matching_catalogue_versions() {
+    for with_copies in [false, true] {
+        let tmp = Tmp::new("versioned-shelf-data");
+        let lib = make_library(tmp.path(), "L", &[("new", "new", "Future title"), ("anchor", "anchor", "Anchor")], &[]);
+        let mut future: Value = serde_json::from_str(&header_line("new", "new", "Future title", "210")).unwrap();
+        future["doc_version"] = json!(2);
+        future["book"].as_object_mut().unwrap().remove("original_blake3");
+        let mut anchor: Value = serde_json::from_str(&header_line("anchor", "anchor", "Anchor", "210")).unwrap();
+        anchor["book"].as_object_mut().unwrap().remove("original_blake3");
+        std::fs::write(lib.packs().join("new@2.cdoc"), future.to_string()).unwrap();
+        std::fs::remove_file(lib.packs().join("new@1.cdoc")).unwrap();
+        std::fs::write(lib.packs().join("anchor@1.cdoc"), anchor.to_string()).unwrap();
+        let catalogue = lib.dir.join("documents.tsv");
+        let write_catalogue = |version| {
+            std::fs::write(&catalogue, format!("doc_id\tversion\ttitle\nnew\t{version}\tNew\nanchor\t1\tAnchor\n")).unwrap();
+        };
+        if with_copies {
+            let rows = [anchor, future].map(|h| PackFacts::from_header_line(&h.to_string()).unwrap().to_copies_line());
+            std::fs::write(lib.dir.join("copies.jsonl"), rows.join("\n")).unwrap();
+        }
+        let request = |version| json!({
+            "dir": tmp.path().join("bookshelves"),
+            "libraries": [{"library_id": "L", "dir": lib.dir, "document_versions": {"new": version, "anchor": 1}}],
+        });
+        for catalogue_version in [1, 2] {
+            write_catalogue(catalogue_version);
+            let req = request(1);
+            let view: Value = serde_json::from_str(&ops::resolve_view(&req.to_string(), &reader).unwrap()).unwrap();
+            assert!(view["books"].get("new").is_none(), "{with_copies}: {view}");
+            assert_eq!(view["books"]["anchor"]["title"], "Anchor");
+            assert_eq!(ops::detect_batch(&req, &reader).unwrap(), json!([]));
+        }
+        let req = request(2);
+        let view: Value = serde_json::from_str(&ops::resolve_view(&req.to_string(), &reader).unwrap()).unwrap();
+        assert_eq!(view["books"]["new"]["title"], "Future title");
+        assert_eq!(ops::detect_batch(&req, &reader).unwrap()[0]["copy"], "new");
+    }
+}
+
+#[test]
 fn resolve_writes_the_view_atomically_and_still_returns_it() {
     let tmp = Tmp::new("viewfile");
     let shelves = tmp.path().join("bookshelves");

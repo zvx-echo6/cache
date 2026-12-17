@@ -62,7 +62,7 @@ async fn rig(tag: &str, sources: Option<&str>) -> Rig {
     let library = Library::new(dir.0.clone(), Some(helper.clone()));
     let embed = cache_server::embed::EmbedService::new(dir.0.clone(), dir.0.join("none.so"));
     let llm = cache_server::llm::LlmService::new(dir.0.clone(), dir.0.join("none.so"), "bge-m3-Q8_0.gguf".into());
-    let build = cache_server::libbuild::BuildService::new(dir.0.clone(), library.clone(), Arc::new(embed.clone()), Default::default());
+    let build = cache_server::libbuild::BuildService::new(dir.0.clone(), library.clone(), Arc::new(embed.clone()), Default::default()).unwrap();
     let app = App { auth: Arc::new(auth), helper: Some(helper), web: dir.0.join("web"), library, embed, llm, build };
     let r: Reply = route(&app, "POST", "/auth/login", None, br#"{"password":"pw"}"#).await;
     assert_eq!(r.status, 204);
