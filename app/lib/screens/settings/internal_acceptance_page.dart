@@ -1,10 +1,9 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
-const internalAcceptanceEnabled = bool.fromEnvironment(
-  'CACHE_INTERNAL_ACCEPTANCE',
-  defaultValue: false,
-);
+import '../../internal_acceptance.dart';
+
+export '../../internal_acceptance.dart' show internalAcceptanceEnabled;
 
 const _safeMax = 9007199254740991;
 const _kinds = {'bluetooth', 'wifi_rns', 'entry_rns'};

@@ -13,6 +13,7 @@ import '../maps/palette/map_palette.dart';
 import '../maps/ui/map_assets.dart';
 import '../nav/nav_geojson.dart';
 import '../nav/nav_state.dart';
+import '../nav/route_choices.dart';
 import '../nav/saved_first.dart';
 import '../nav/speaker.dart';
 import 'car_answer.dart';
@@ -140,6 +141,7 @@ class CarBridge {
   Timer? _pushTimer;
   String? _lastTrip;
   String? _lastRouteSig;
+  String? _lastComparisonToken;
   String? _lastStyleKey;
   bool _answeringStyle = false;
   bool _started = false;
@@ -184,7 +186,10 @@ class CarBridge {
       try {
         // The native side may have a car session already (the car started the app): it answers with whether it does.
         final r = await _channel.invokeMethod<Object?>('hello');
-        if (r is Map && r['connected'] == true) _setConnected(true, sendScope: source);
+        if (r is Map && r['connected'] == true) {
+          _setConnected(true, sendScope: source);
+          nav.setCarRouteChoiceVisible(r['routeChoiceVisible'] == true);
+        }
       } on MissingPluginException catch (e) {
         _carFailure(span, e);
         // No car side on this platform or in this build (the tests): nothing to link.
@@ -203,6 +208,8 @@ class CarBridge {
     try {
       _pushTimer?.cancel();
       nav.removeListener(_schedule);
+      nav.closeRouteChoiceOverview(RouteChoiceSurface.car);
+      nav.setCarRouteChoiceVisible(false);
       if (_started) nav.location.removeListener(_onLocation);
       elevation?.removeListener(_schedule);
       settings?.removeListener(_onSettings);
@@ -212,6 +219,7 @@ class CarBridge {
       pins?.dispose();
       unawaited(places?.close());
       if (_started) _channel.setMethodCallHandler(null);
+      _started = false;
       connected.dispose();
       _sendFailureGate = null;
     } catch (e) { _carFailure(span, e); rethrow; }
@@ -226,10 +234,11 @@ class CarBridge {
     try {
       _diagnosticConnection++;
       connected.value = on;
+      _lastTrip = null;
+      _lastRouteSig = null;
+      _lastComparisonToken = null;
+      _pushedState = null;
       if (on) {
-        _lastTrip = null;
-        _lastRouteSig = null;
-        _pushedPhase = null;
         _schedule();
         // The tile server may have lost its socket while the app was in the back: a new port reloads the car's map ([_onMaps]).
         unawaited(maps.engine.recheckServer());
@@ -239,6 +248,10 @@ class CarBridge {
         // Saved places the car asked for before the core was open: tell it to ask again once it is.
         unawaited(_ready(sendScope: source).then((_) => _send('savedChanged', null, sendScope: source)));
       } else {
+        _pushTimer?.cancel();
+        _pushTimer = null;
+        nav.closeRouteChoiceOverview(RouteChoiceSurface.car);
+        nav.setCarRouteChoiceVisible(false);
         carries?.value = CarExtras.never;
         // The car's own handle goes with the car; its next call opens it again.
         unawaited(places?.close());
@@ -256,14 +269,15 @@ class CarBridge {
 
   // ---- pushing to the car ------------------------------------------------------------------------------------
 
-  /// The phase the car was last told.
-  NavPhase? _pushedPhase;
+  (NavPhase, int, RouteChoiceState, String?)? _pushedState;
+  (NavPhase, int, RouteChoiceState, String?) get _pushState =>
+      (nav.phase, nav.routePlanRevision, nav.routeChoiceState, nav.routeChoice?.token);
 
   void _schedule() {
     if (!connected.value) return;
     // Guidance starting or ending (or a preview opening or closing) is told at once, whoever ended it (End route on either
     // screen, the car's host, an arrival dismissed): nothing on the car that depends on "guiding" waits for the throttle.
-    if (nav.phase != _pushedPhase) {
+    if (_pushState != _pushedState) {
       _pushTimer?.cancel();
       _pushTimer = null;
       unawaited(push());
@@ -328,8 +342,19 @@ class CarBridge {
     if (e is NavNotice) unawaited(_send('notice', {'text': e.text}));
   }
 
-  /// The trip as it is now, and the route line when it changed.
+  /// The trip as it is now. A detached car has no actionable choice.
   Map<String, dynamic> snapshot() {
+    _refreshElevation();
+    return _snapshot(connected.value ? nav.routeChoice : null, nav.routePlanRevision);
+  }
+
+  void _refreshElevation() {
+    elevation?.request(nav.phase == NavPhase.browsing ? null : nav.route, following: nav.guiding);
+    final p = nav.progress, r = nav.route;
+    if (p != null && r != null) elevation?.positionOnProfile(p.distanceAlongM, r.distanceM);
+  }
+
+  Map<String, dynamic> _snapshot(RouteChoiceOffer? choice, int revision) {
     final p = nav.progress;
     // A simulated test drive starts at the route's start, not where the phone is: until its first fix has come the phone's
     // own fix is not the vehicle (the car drew its arrow there, beside the route, for the first frames of the drive). The
@@ -340,39 +365,56 @@ class CarBridge {
     final onRoute = nav.guiding && !nav.arrived && p != null && p.onRoute;
     final pos = onRoute ? p.matched : (f == null ? null : GeoPoint(f.lat, f.lon));
     final heading = onRoute ? p.routeBearingDeg.toDouble() : f?.heading;
-    // The Maps screen asks for the route's profile only while it is shown, so the car asks too (the same route again does nothing).
-    elevation?.request(nav.phase == NavPhase.browsing ? null : nav.route, following: nav.guiding);
-    // Keeps where the position is on the profile current, so a re-route carries the chart over from the right place.
-    if (p != null && nav.route != null) elevation?.positionOnProfile(p.distanceAlongM, nav.route!.distanceM);
-    return carTrip(nav, position: pos, heading: heading, elevation: elevation?.profile, climbAhead: elevation?.climbAhead, theme: carShows, overlay: overlay?.call());
+    return carTrip(nav, position: pos, heading: heading, elevation: elevation?.profile, climbAhead: elevation?.climbAhead, theme: carShows,
+        overlay: overlay?.call(), choiceSnapshot: (choice, revision));
   }
 
   Future<void> push({DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
     final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
     if (!connected.value) return;
-    _pushedPhase = nav.phase;
-    final trip = snapshot();
+    _pushedState = _pushState;
+    _refreshElevation();
+    final choice = nav.routeChoice;
+    final revision = nav.routePlanRevision;
+    final trip = _snapshot(choice, revision);
     final text = jsonEncode(trip);
-    if (text != _lastTrip) {
-      _lastTrip = text;
-      await _send('trip', trip, sendScope: source);
-    }
-    final sig = '${nav.phase.name}|${nav.routeIndex}|${[for (final r in nav.routes) r.routeId].join(',')}';
-    if (sig != _lastRouteSig) {
-      _lastRouteSig = sig;
-      final shown = nav.phase == NavPhase.browsing ? const <MapRoute>[] : nav.routes;
-      await _send('route', {'geojson': jsonEncode(routeGeoJson(shown, nav.routeIndex)), 'bounds': shown.isEmpty ? null : shown[nav.routeIndex.clamp(0, shown.length - 1)].bounds}, sendScope: source);
-    }
+    final shown = nav.phase == NavPhase.browsing ? const <MapRoute>[] : nav.routes;
+    final index = nav.routeIndex;
+    final active = shown.isEmpty ? null : shown[index.clamp(0, shown.length - 1)];
+    final sig = '${nav.phase.name}|$index|${[for (final r in shown) r.routeId].join(',')}';
+    final tripChanged = text != _lastTrip;
+    final routeChanged = sig != _lastRouteSig;
+    final comparisonChanged = choice?.token != _lastComparisonToken;
+    _lastTrip = text;
+    _lastRouteSig = sig;
+    _lastComparisonToken = choice?.token;
+    final candidates = comparisonChanged && choice != null ? nav.routeComparisonCandidates : const <MapRoute>[];
+    // The channel delivers these calls in issue order. Build and dispatch the same snapshot
+    // before awaiting any host reply, so an older route cannot overtake a newer trip.
+    await Future.wait([
+      if (tripChanged) _send('trip', trip, sendScope: source),
+      if (routeChanged) _send('route', {'geojson': jsonEncode(routeGeoJson(shown, index)), 'bounds': active?.bounds}, sendScope: source),
+      if (comparisonChanged) _send('routeComparison', {
+        'revision': revision,
+        'token': choice?.token,
+        if (active != null && candidates.isNotEmpty) ...{
+          'geojson': jsonEncode(routeGeoJson([active, ...candidates], 0)),
+          'bounds': routeComparisonBounds(active, candidates),
+        },
+      }, sendScope: source, optional: true),
+    ]);
   }
 
-  Future<void> _send(String method, Object? args, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope}) async {
+  Future<void> _send(String method, Object? args, {DiagnosticRecorderGetter? diagnostics, CarSendScope? sendScope, bool optional = false}) async {
     final source = sendScope ?? _captureScope(diagnostics ?? this.diagnostics);
+    final connection = _diagnosticConnection;
 
     try {
       await _channel.invokeMethod<void>(method, args);
     } on MissingPluginException catch (e) {
+      if (optional) return;
       source._failed(e);
-      _setConnected(false, sendScope: source);
+      if (_started && connection == _diagnosticConnection) _setConnected(false, sendScope: source);
     } on PlatformException catch (e) {
       source._failed(e);
       // The car side went away between the check and the call.
@@ -438,7 +480,7 @@ class CarBridge {
       'start' => DiagnosticSuboperation.carRequestStart,
       'stop' => DiagnosticSuboperation.carRequestStop,
       'navigateTo' => DiagnosticSuboperation.carRequestNavigate,
-      'connected' || 'extras' || 'snapshot' || 'style' || 'saved' || 'search' || 'selectRoute' || 'cancel' || 'voice' || 'answer' || 'autoDrive' => null,
+      'connected' || 'extras' || 'snapshot' || 'style' || 'saved' || 'search' || 'selectRoute' || 'cancel' || 'voice' || 'answer' || 'autoDrive' || 'requestRouteChoice' || 'acceptRouteChoice' || 'routeChoiceVisibility' => null,
       _ => DiagnosticSuboperation.carRequestUnknown,
     };
     final span = operation == null ? null : _carSpan(recorder, operation);
@@ -449,7 +491,12 @@ class CarBridge {
       if (const {'directions', 'navigateTo', 'start', 'addStop'}.contains(call.method)) await _ready(sendScope: source);
       switch (call.method) {
         case 'connected':
-          _setConnected(a['on'] == true, sendScope: source);
+          final on = a['on'] == true;
+          _setConnected(on, sendScope: source);
+          nav.setCarRouteChoiceVisible(on && a['routeChoiceVisible'] == true);
+          return null;
+        case 'routeChoiceVisibility':
+          nav.setCarRouteChoiceVisible(connected.value && a['visible'] == true);
           return null;
         case 'extras':
           // Received and unused: the phone's drive screen always shows the mini map and the elevation, whatever the car carries. The
@@ -482,6 +529,19 @@ class CarBridge {
         case 'selectRoute':
           nav.selectRoute((a['index'] as num?)?.toInt() ?? 0);
           return null;
+        case 'requestRouteChoice':
+          if (a['open'] == true && connected.value) {
+            await nav.requestRouteChoice(surface: RouteChoiceSurface.car);
+          } else {
+            nav.closeRouteChoiceOverview(RouteChoiceSurface.car);
+          }
+          return null;
+        case 'acceptRouteChoice':
+          final token = a['token'], revision = a['revision'];
+          if (!connected.value || !nav.supportsLiveNavigation) return {'status': 'unavailable'};
+          if (token is! String || token.isEmpty || revision is! int) return {'status': 'stale'};
+          final status = await nav.acceptRouteChoice(token, revision: revision);
+          return {'status': status.name};
         case 'start':
           await nav.start(diagnostics: () => recorder);
           return nav.guiding;
@@ -738,7 +798,7 @@ const String kPromptNone = 'none';
 ///
 /// On an iPhone with its car screen attached the car side says how iOS wants the prompt given. For a short one it has played
 /// a tone itself; for that and for none the phone's voice says nothing. Any other answer, or none, and the prompt is spoken.
-class CarAwareSpeaker implements Speaker {
+class CarAwareSpeaker implements GuardedSpeaker, TrackedSpeaker {
   CarAwareSpeaker(this.inner, {required this.car, this.diagnostics}) {
     final idle = inner;
     if (idle is IdleSpeaker) {
@@ -755,15 +815,33 @@ class CarAwareSpeaker implements Speaker {
   final DiagnosticRecorderGetter? diagnostics;
   final Speaker inner;
   final CarBridge? Function() car;
+  int _speechEpoch = 0;
+  Future<void>? _stopInFlight;
 
   @override
   Future<void> speak(String text) async {
+    await _speak(text);
+  }
+
+  @override
+  Future<void> speakWhile(String text, bool Function() isCurrent) async {
+    await _speak(text, isCurrent: isCurrent);
+  }
+
+  @override
+  Future<bool> speakTracked(String text, {bool Function()? isCurrent}) => _speak(text, isCurrent: isCurrent, tracked: true);
+
+  Future<bool> _speak(String text, {bool Function()? isCurrent, bool tracked = false}) async {
+    final epoch = _speechEpoch;
+    bool live() => epoch == _speechEpoch && isCurrent?.call() != false;
     final recorder = diagnosticRecorder(diagnostics);
     final source = CarSendScope._(recorder, null);
     final span = _carSpan(recorder, DiagnosticSuboperation.carSpeak);
     try {
       // Nothing to say: the car side is not asked, so it neither makes the audio session active nor plays a tone for it.
-      if (text.trim().isEmpty) return;
+      if (text.trim().isEmpty) return false;
+      if (_stopInFlight case final pending?) await pending;
+      if (!live()) return false;
       final bridge = car();
       String? how;
       try {
@@ -776,22 +854,44 @@ class CarAwareSpeaker implements Speaker {
         logInfo("Car prompts: the car side answered ${how ?? 'nothing'} with the app ${WidgetsBinding.instance.lifecycleState?.name ?? 'not started'}; "
             "the phone's voice ${silent ? 'stays silent' : 'speaks'}");
       }
-      if (silent) return;
-      await inner.speak(text);
+      // The car has already handled a short or silent prompt by the time it replies.
+      if (silent) return epoch == _speechEpoch;
+      if (!live()) return false;
+      final out = inner;
+      if (tracked) {
+        final spoken = await playTrackedSpeech(out, text, isCurrent: isCurrent == null ? null : live);
+        return spoken && epoch == _speechEpoch;
+      }
+      await (out is GuardedSpeaker ? out.speakWhile(text, live) : out.speak(text));
+      return true;
     } catch (e) { _carFailure(span, e); rethrow; }
     finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }
 
   @override
-  Future<void> stop() async {
+  Future<void> stop() {
+    _speechEpoch++;
+    final pending = _stopInFlight;
+    if (pending != null) return pending;
+    late final Future<void> stopped;
+    stopped = _stop().whenComplete(() {
+      if (identical(_stopInFlight, stopped)) _stopInFlight = null;
+    });
+    return _stopInFlight = stopped;
+  }
+
+  Future<void> _stop() async {
     final recorder = diagnosticRecorder(diagnostics);
     final source = CarSendScope._(recorder, null);
     final span = _carSpan(recorder, DiagnosticSuboperation.carPromptStop);
     try {
-      await inner.stop();
       try {
-        await car()?.promptStop(sendScope: source);
-      } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _carReason(e)); }
+        await inner.stop();
+      } finally {
+        try {
+          await car()?.promptStop(sendScope: source);
+        } catch (e) { span?.event(DiagnosticPhase.ignored, reason: _carReason(e)); }
+      }
     } catch (e) { _carFailure(span, e); rethrow; }
     finally { _carEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown); }
   }

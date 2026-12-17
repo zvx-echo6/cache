@@ -1373,10 +1373,22 @@ class RegionsState extends ChangeNotifier {
 
   /// Notes the ready regions and their build. The search core routes on the same engine's tile folder, so a region that
   /// finishes is used by the next route, with nothing to reopen.
-  Future<void> _routingCheck() async {
-    final ready = [for (final r in _routingRegions) if (_routingOf(r)?['state'] == 'ready') r]..sort((a, b) => (a['id'] as String).compareTo(b['id'] as String));
+  String? get installedRoutingKey {
+    final coverage = _routingCoverage;
+    return coverage.ready ? coverage.key : null;
+  }
+
+  ({String key, bool ready}) get _routingCoverage {
+    final ready = [
+      for (final r in _routingRegions)
+        if (_routingOf(r)?['state'] == 'ready') r['id'] as String,
+    ]..sort();
     final dir = status['tile_dir'] as String?;
-    final key = '${status['build']}|$dir|${ready.map((r) => r['id']).join(',')}';
+    return (key: '${status['build']}|$dir|${ready.join(',')}', ready: ready.isNotEmpty && dir != null);
+  }
+
+  Future<void> _routingCheck() async {
+    final key = _routingCoverage.key;
     if (key == _routingKey) {
       await _saving;
       return;

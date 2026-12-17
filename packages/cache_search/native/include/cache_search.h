@@ -931,7 +931,7 @@ char *cs_live_preview(const char *request_json);
  *      route end "kind:<id>" is the nearest place of that kind to the GPS fix.
  *
  * cs_map_route: {"from"?, "to", "via"?: [...], "mode"?: "drive"|"walk"|"bike"|"offroad_foot"|"offroad_vehicle", "land_access"?: "strict"|"pragmatic"|"emergency",
- *   "alternatives"?: 0-3 (default 2)}
+ *   "alternatives"?: 0-3 (default 2), "drive_choice"?: bool (default false), "base_route_id"?: string}
  *   An end is {"id"?, "lat"?, "lon"?, "name"?} (a result's id brings the place's own category) or a string (an id, coordinates,
  *   a saved place, a place name). No "from" is the last GPS fix. The complete route, built by the same code as the navigate
  *   tool: {"ok":true,"route_id","mode","land_access","routing":"road"|"offroad","from","via","to","distance_m","duration_s",
@@ -943,8 +943,13 @@ char *cs_live_preview(const char *request_json);
  *   ALL maneuvers are returned. Indices point into the decoded geometry. Alternatives are Valhalla's, for a plain road route.
  *   A route that cannot be made is {"ok":false,"route_id","mode","from","to","errors":[{"code","message"}]} with code no_route,
  *   too_far, out_of_coverage, route_too_long, upstream_timeout or internal, or not_set_up for an off-road mode where no
- *   off-road data covers both ends. The route (and each alternative) is kept for
- *   cs_map_progress.
+ *   off-road data covers both ends. Ordinary routes and their alternatives are kept for cs_map_progress.
+ *   "drive_choice":true uses installed data and seeks alternatives only to the next via point or the destination. It
+ *   accepts "base_route_id" only in this mode. The ID names the active route in this handle. The requested via points
+ *   must match the unvisited stops in order, and the destination must match. Every choice reuses that route's later
+ *   legs. A missing or unsuitable base returns {"ok":false,"errors":[{"code":"no_choice","message":...}],...}.
+ *   Choice snapshots use no progress-store entries. Follow one by sending its full snapshot with a fresh route_id to
+ *   cs_map_progress. Keep the returned base_route_id in a multi-leg choice snapshot so its native legs can be inherited.
  *
  * cs_map_progress: {"route_id" | "route": <a route object>, "lat","lon","accuracy_m"?,"now"?,"reset"?,"off_route_m"?: 50,
  *   "off_route_fixes"?: 3,"arrive_m"?: 25}
@@ -967,6 +972,10 @@ char *cs_map_search(cs_handle *h, const char *request_json);
  * not_configured without a "places" section; bad_json for another key or a "packs" that is not a list of paths. */
 char *cs_places_refresh(cs_handle *h, const char *args_json);
 char *cs_map_route(cs_handle *h, const char *request_json);
+/* Runs a drive_choice request on a short-lived router, independently of map progress.
+ * Poll the route in the job's result. Freeing the job discards its result without waiting for the router.
+ * NULL on error, including busy until the preceding probe has released its router. */
+cs_job *cs_map_choice_start(cs_handle *h, const char *request_json);
 char *cs_map_progress(cs_handle *h, const char *request_json);
 /* cs_map_voice_notes: {"route": <a route object, as cs_map_route returns it>, "options": {"depart_epoch_s": <Unix seconds>, "travel"?:
  *   "drive"|"bike"|"walk"|"offroad_drive"|"offroad_foot", "hidden_place_ids"?: ["place:..."]}}

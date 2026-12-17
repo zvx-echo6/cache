@@ -76,11 +76,92 @@ private final class BluetoothAccess: NSObject, CBCentralManagerDelegate {
   }
 }
 
+private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
+  private let channel: FlutterMethodChannel
+  private lazy var voice: AVSpeechSynthesizer = {
+    let synthesizer = AVSpeechSynthesizer()
+    synthesizer.delegate = self
+    return synthesizer
+  }()
+  private var ids: [ObjectIdentifier: String] = [:]
+  private let audio = AVAudioSession.sharedInstance()
+
+  init(messenger: FlutterBinaryMessenger) {
+    channel = FlutterMethodChannel(name: "co.cache/guidance_speech", binaryMessenger: messenger)
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self else { result(FlutterMethodNotImplemented); return }
+      switch call.method {
+      case "prepare":
+        try? self.audio.setCategory(.playback, mode: .voicePrompt, options: [.duckOthers, .interruptSpokenAudioAndMixWithOthers])
+        try? self.audio.setActive(true)
+        result(nil)
+      case "speak":
+        guard let args = call.arguments as? [String: String], let text = args["text"], let id = args["id"] else {
+          result(false)
+          return
+        }
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        utterance.rate = 0.5
+        self.ids[ObjectIdentifier(utterance)] = id
+        self.voice.speak(utterance)
+        result(true)
+      case "stop":
+        if !self.ids.isEmpty {
+          self.ids.removeAll()
+          self.voice.stopSpeaking(at: .immediate)
+        }
+        try? self.audio.setActive(false, options: .notifyOthersOnDeactivation)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private func send(_ event: String, for utterance: AVSpeechUtterance) {
+    guard let id = ids[ObjectIdentifier(utterance)] else { return }
+    channel.invokeMethod(event, arguments: id)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+    send("start", for: utterance)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didPause utterance: AVSpeechUtterance) {
+    send("pause", for: utterance)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didContinue utterance: AVSpeechUtterance) {
+    send("continue", for: utterance)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+    guard let id = ids.removeValue(forKey: ObjectIdentifier(utterance)) else { return }
+    let ducking: AVAudioSession.CategoryOptions = [.duckOthers, .interruptSpokenAudioAndMixWithOthers]
+    if ids.isEmpty && !audio.categoryOptions.isDisjoint(with: ducking) {
+      try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    channel.invokeMethod("complete", arguments: id)
+  }
+
+  func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
+    if let id = ids.removeValue(forKey: ObjectIdentifier(utterance)) {
+      channel.invokeMethod("cancel", arguments: id)
+    }
+    if ids.isEmpty {
+      try? audio.setActive(false, options: .notifyOthersOnDeactivation)
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   let folderAccess = FolderAccess()
   let routeSnapshot = RouteSnapshot()
   private let bluetoothAccess = BluetoothAccess()
+  private var guidanceSpeech: GuidanceSpeech?
   /// The app's one Flutter engine. It is made by the first scene that needs it (obtainFlutterEngine), not by a storyboard's
   /// view controller, so that it does not belong to one window: a window is built around it (SceneDelegate.swift).
   private var flutterEngine: FlutterEngine?
@@ -194,6 +275,7 @@ private final class BluetoothAccess: NSObject, CBCentralManagerDelegate {
       GeneratedPluginRegistrant.register(with: registry)
     }
     GeneratedPluginRegistrant.register(with: registry)
+    guidanceSpeech = GuidanceSpeech(messenger: messenger)
     let bluetooth = FlutterMethodChannel(name: "co.cache/bluetooth", binaryMessenger: messenger)
     bluetooth.setMethodCallHandler { [weak self] call, result in
       guard let self else { result(nil); return }

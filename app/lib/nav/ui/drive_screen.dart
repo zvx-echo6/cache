@@ -97,6 +97,24 @@ class _DriveScreenState extends State<DriveScreen> {
                 builder: (context, _) => LayoutBuilder(
                   builder: (context, box) {
                     final room = box.maxHeight;
+                    DriveTurns turns(double maxHeight) => DriveTurns(
+                      nav: nav,
+                      bannerMaxHeight: maxHeight,
+                      onBannerHeight: (h) {
+                        if (_bannerH == null && mounted) setState(() => _bannerH = h);
+                      },
+                    );
+                    // In a short landscape layout the turn banner needs the height beside the map,
+                    // especially when the system text size is large and a route is offered.
+                    if (box.maxWidth >= 520 && box.maxWidth > 2 * room) {
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(flex: 2, child: turns(room)),
+                          Expanded(child: DriveExtras(nav: nav, elevation: elevation, palette: palette, themeId: themeId)),
+                        ],
+                      );
+                    }
                     // A wide route stacks its boxes where there is room for both at their heights; otherwise side by side.
                     final f = math.max(1.0, MediaQuery.textScalerOf(context).scale(16) / 16);
                     final stacked = _stackedNow();
@@ -106,15 +124,7 @@ class _DriveScreenState extends State<DriveScreen> {
                     final turnsH = plan?.turnsH ?? side!.turnsH;
                     return Column(
                       children: [
-                        SizedBox(
-                          height: turnsH,
-                          child: DriveTurns(
-                            nav: nav,
-                            onBannerHeight: (h) {
-                              if (_bannerH == null && mounted) setState(() => _bannerH = h);
-                            },
-                          ),
-                        ),
+                        SizedBox(height: turnsH, child: turns(turnsH)),
                         Expanded(
                           child: DriveExtras(nav: nav, elevation: elevation, palette: palette, themeId: themeId, plan: plan, side: side),
                         ),
@@ -123,6 +133,10 @@ class _DriveScreenState extends State<DriveScreen> {
                   },
                 ),
               ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              child: RouteChoiceRow(nav: nav),
             ),
             // The guidance bar as it is in the dock (voice, arrive, left, to go, End), above the home indicator.
             SafeArea(
@@ -162,12 +176,13 @@ class _DriveScreenState extends State<DriveScreen> {
 /// The list of turns: the next turn as the phone's turn banner (lane arrows included), and under it the turns after it, with the
 /// stops where they come, as they are in the route.
 class DriveTurns extends StatefulWidget {
-  const DriveTurns({super.key, required this.nav, this.onBannerHeight});
+  const DriveTurns({super.key, required this.nav, this.onBannerHeight, this.bannerMaxHeight});
 
   final NavState nav;
 
   /// Told the height of the next turn's banner (with its padding) once it is laid out.
   final ValueChanged<double>? onBannerHeight;
+  final double? bannerMaxHeight;
 
   static const double rowHeight = 56;
 
@@ -223,16 +238,20 @@ class _DriveTurnsState extends State<DriveTurns> {
   Widget build(BuildContext context) {
     final rows = DriveTurns.rowsAfterNext(nav);
     final k = context.t;
+    final banner = _MeasureHeight(
+      onHeight: widget.onBannerHeight,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
+        child: GuidanceBanner(nav: nav, fmt: nav.fmt, showThen: false),
+      ),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _MeasureHeight(
-          onHeight: widget.onBannerHeight,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 8),
-            child: GuidanceBanner(nav: nav, fmt: nav.fmt, showThen: false),
-          ),
-        ),
+        if (widget.bannerMaxHeight case final height?)
+          ConstrainedBox(constraints: BoxConstraints(maxHeight: height), child: SingleChildScrollView(primary: false, child: banner))
+        else
+          banner,
         Expanded(
           child: Opacity(
             // The old list stays, dimmed, while a new route is worked out; it is replaced when the route lands.
@@ -487,7 +506,7 @@ SidePlan driveSidePlan({required double room, double textScale = 1, double listN
   final cap = room * kDriveTurnsShare;
   final rowH = room - math.min(math.max(0.0, listNeed), cap) - 8;
   final h = math.max(0.0, math.min(rowH, kDriveSideBoxMaxHeight));
-  return (turnsH: room - (h + 8), miniH: h, elevH: h);
+  return (turnsH: math.max(0.0, room - (h + 8)), miniH: h, elevH: h);
 }
 
 /// What the list of turns needs of the room for [rows] rows after the next turn: the next turn's banner (its measured height, with
@@ -521,7 +540,9 @@ class DriveExtras extends StatelessWidget {
     final chart = DriveElevation(nav: nav, elevation: elevation, palette: palette);
     if (overview == null) return Padding(padding: const EdgeInsets.fromLTRB(12, 4, 12, 4), child: chart);
     // A tap on the mini map shows the whole route on the phone's map.
-    final mini = GestureDetector(behavior: HitTestBehavior.opaque, onTap: nav.showRouteOnMap, child: DriveMiniMap(overview: overview, themeId: themeId));
+    final mini = GestureDetector(behavior: HitTestBehavior.opaque, onTap: nav.showRouteOnMap, child: DriveMiniMap(
+      overview: overview, themeId: themeId, comparison: nav.routeChoice?.comparisonPoints ?? const [],
+    ));
     final plan = this.plan;
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
@@ -671,10 +692,11 @@ Widget _steepRow(VoidCallback? onTap, Widget row) => onTap == null ? row : InkWe
 /// destination and the moving dot), drawn here in Flutter from the same data ([carOverview]) and colors ([carOverlayColors]).
 /// Not a live map.
 class DriveMiniMap extends StatelessWidget {
-  const DriveMiniMap({super.key, required this.overview, required this.themeId});
+  const DriveMiniMap({super.key, required this.overview, required this.themeId, this.comparison = const []});
 
   final Map<String, dynamic> overview;
   final CacheThemeId themeId;
+  final List<GeoPoint> comparison;
 
   @override
   Widget build(BuildContext context) {
@@ -684,7 +706,7 @@ class DriveMiniMap extends StatelessWidget {
       child: DecoratedBox(
         key: const ValueKey('drive-mini-map'),
         decoration: BoxDecoration(color: c['miniBg'], borderRadius: BorderRadius.circular(14), border: Border.all(color: c['miniBorder']!)),
-        child: CustomPaint(painter: RouteMiniMapPainter(overview: overview, colors: c), child: const SizedBox.expand()),
+        child: CustomPaint(painter: RouteMiniMapPainter(overview: overview, colors: c, comparison: comparison), child: const SizedBox.expand()),
       ),
     );
   }
@@ -696,10 +718,11 @@ class DriveMiniMap extends StatelessWidget {
 
 /// The mini map's drawing: the Android car overlay's (CarOverlayPainter.drawMiniContent), scaled to the box it is given.
 class RouteMiniMapPainter extends CustomPainter {
-  RouteMiniMapPainter({required this.overview, required this.colors});
+  RouteMiniMapPainter({required this.overview, required this.colors, this.comparison = const []});
 
   final Map<String, dynamic> overview;
   final Map<String, Color> colors;
+  final List<GeoPoint> comparison;
 
   /// The size the car draws it at: 220 x 140.
   static const double fullHeight = 140;
@@ -711,7 +734,8 @@ class RouteMiniMapPainter extends CustomPainter {
     if (pts.length < 2 || size.isEmpty) return;
     final s = math.min(size.height / fullHeight, size.width / fullWidth).clamp(0.5, 1.4).toDouble();
     final steep = overview['steep'] as Map?;
-    final all = [...pts, if (steep != null) (((steep['lat']) as num).toDouble(), ((steep['lon']) as num).toDouble())];
+    final all = [...pts, for (final p in comparison) (p.lat, p.lon),
+      if (steep != null) (((steep['lat']) as num).toDouble(), ((steep['lon']) as num).toDouble())];
     final px = _project(all, size, 24 * s);
     final route = px.sublist(0, pts.length);
 
@@ -735,6 +759,9 @@ class RouteMiniMapPainter extends CustomPainter {
       ..style = PaintingStyle.fill
       ..isAntiAlias = true;
 
+    if (comparison.length > 1) {
+      canvas.drawPath(poly(px.sublist(pts.length, pts.length + comparison.length)), stroke(colors['routeDriven']!, 4 * s));
+    }
     canvas.drawPath(poly(route), stroke(colors['route']!, 5 * s));
     final driven = _cut(route, (overview['drivenFraction'] as num).toDouble());
     if (driven.length >= 2) canvas.drawPath(poly(driven), stroke(colors['routeDriven']!, 5 * s));
@@ -810,7 +837,7 @@ class RouteMiniMapPainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(RouteMiniMapPainter old) => old.overview != overview || old.colors != colors;
+  bool shouldRepaint(RouteMiniMapPainter old) => old.overview != overview || old.colors != colors || old.comparison != comparison;
 }
 
 /// The elevation box before the first chunk: dashed guide lines across it (where the chart will draw), no words.
