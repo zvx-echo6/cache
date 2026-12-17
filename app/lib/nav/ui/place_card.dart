@@ -6,7 +6,7 @@ import '../../browse/place_about.dart';
 import '../../maps/area_tap.dart' show AreaCardInfo;
 import '../../maps/map_tap.dart' show kPoiMatched;
 import '../../maps/ui/map_widgets.dart';
-import '../../screens/settings/places_page.dart' show confirmRemovePlace;
+import '../../screens/delete_feedback.dart';
 import '../../theme.dart';
 import '../hours_text.dart';
 import '../nav_state.dart';
@@ -176,8 +176,19 @@ class PlaceCard extends StatelessWidget {
                             )
                           : OutlinedButton(
                               key: const ValueKey('place-remove'),
-                              onPressed: () async {
-                                if (await confirmRemovePlace(context, saved.name)) await nav.removePlace(saved);
+                              onPressed: nav.removingPlace(saved.key) ? null : () async {
+                                if (nav.removingPlace(saved.key)) return;
+                                if (nav.placeRecovery == null) {
+                                  await nav.removePlace(saved);
+                                  return;
+                                }
+                                await deleteWithUndo(
+                                  ScaffoldMessenger.of(context),
+                                  kind: 'Saved place',
+                                  linked: nav.savedPlacesShared?.call() ?? false,
+                                  delete: () => nav.removePlaceToBatch(saved),
+                                  restore: nav.restorePlace,
+                                );
                               },
                               child: const Text('Remove place'),
                             ),

@@ -444,7 +444,7 @@ pub fn run(engine: Engine, listen: &str, script: ActScript) -> Result<(), ApiErr
     for mut req in server.incoming_requests() {
         let mut body = String::new();
         let (status, out) = match std::io::Read::read_to_string(req.as_reader(), &mut body) {
-            Ok(_) => handle(&mut st, &req.method().clone(), &req.url().to_string(), &body),
+            Ok(_) => handle(&mut st, &req.method().clone(), req.url(), &body),
             Err(e) => (400, ApiError::new("bad_json", format!("reading the request body: {e}")).to_json()),
         };
         let _ = req.respond(Response::from_string(out).with_status_code(status).with_header(json_header.clone()));

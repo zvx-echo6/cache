@@ -6,7 +6,9 @@ import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
 
 import '../app_fs.dart';
+import '../notebook/recovery_preferences.dart';
 import '../weather/alert_preferences.dart';
+import 'retention.dart';
 
 export '../weather/alert_preferences.dart';
 
@@ -37,6 +39,7 @@ class AppSettings extends ChangeNotifier {
   bool _webSearchOn = false;
   bool _carSeen = false;
   bool _carVoiceCardDone = false;
+  DeletedItemRetention _deletedItemRetention = DeletedItemRetention.defaultValue;
   Set<String> _liveOn = {};
   Set<String> _watched = {kWatchHere};
   Set<String>? _seenPlaces;
@@ -73,6 +76,24 @@ class AppSettings extends ChangeNotifier {
 
   /// The one-time voice search card from the car was answered (Allow or Not now): it never shows again.
   bool get carVoiceCardDone => _carVoiceCardDone;
+
+  DeletedItemRetention get deletedItemRetention => _deletedItemRetention;
+  bool _preferencesReadable = false;
+
+  /// Confirm the write before exposing a new deletion policy to callers.
+  Future<void> setDeletedItemRetention(DeletedItemRetention value) async {
+    if (value == _deletedItemRetention) return;
+    final fs = _fs ?? (throw StateError('Preferences have not been opened'));
+    final text = jsonEncode(_json(retention: value));
+    if (kIsWeb) {
+      await fs.writeStringAtomic(AppRoot.support, _name, text);
+    } else {
+      fs.writeStringAtomicSync(AppRoot.support, _name, text);
+    }
+    _deletedItemRetention = value;
+    _preferencesReadable = true;
+    notifyListeners();
+  }
 
   /// The live data sources that are switched on (weather, alerts, fires...), by source id. Nothing is downloaded for a source that
   /// is not here. A source and the built-in one it replaces (see liveReplaces in weather/catalogue.dart) are on or off together.
@@ -149,6 +170,7 @@ class AppSettings extends ChangeNotifier {
   static const Set<String> _known = {
     'popUpFor', 'alertPopups', 'toldNoPopUps', 'quiet', 'mobileForDownloads', 'indexingSpeed', 'webSearchOn', 'liveSourcesOn', 'watchedPlaces',
     'weatherWatch', 'seenSavedPlaces', 'liveDefaultsSeen', 'catalogueUrl', 'extraCatalogues', 'carSeen', 'carVoiceCardDone', 'roadSources',
+    DeletedItemRetention.preferenceKey,
   };
 
   /// Each setting is read on its own: one that cannot be read keeps its default and the rest are still read (one bad value used
@@ -159,14 +181,21 @@ class AppSettings extends ChangeNotifier {
     final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsRead);
     try {
       final fs = _fs!;
-      final bytes = await fs.readBytes(AppRoot.support, _name);
-      if (bytes == null) { _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
+      final bytes = await readSettingsBytes(fs, _name);
+      if (bytes == null) {
+        _preferencesReadable = true;
+        _deletedItemRetention = DeletedItemRetention.defaultValue;
+        _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+        return;
+      }
       Map<String, dynamic> j;
       final parsing = _settingsSpan(recorder, DiagnosticSuboperation.settingsParse);
       try {
         j = (jsonDecode(utf8.decode(bytes)) as Map).cast<String, dynamic>();
         _settingsEnd(parsing, DiagnosticOutcome.succeeded);
       } catch (e) {
+        _preferencesReadable = false;
+        _deletedItemRetention = DeletedItemRetention.defaultValue;
         _settingsFailure(parsing, e);
         _settingsFailure(span, e);
         final preservation = _settingsSpan(recorder, DiagnosticSuboperation.settingsUnreadablePreserve, write: true);
@@ -176,6 +205,7 @@ class AppSettings extends ChangeNotifier {
         } catch (e) { _settingsFailure(preservation, e); }
         return;
       }
+      _preferencesReadable = true;
       var parseFailures = 0;
       void each(void Function() read) {
         try {
@@ -201,6 +231,7 @@ class AppSettings extends ChangeNotifier {
       each(() => _webSearchOn = j['webSearchOn'] == true);
       each(() => _carSeen = j['carSeen'] == true);
       each(() => _carVoiceCardDone = j['carVoiceCardDone'] == true);
+      _deletedItemRetention = DeletedItemRetention.read(j[DeletedItemRetention.preferenceKey]);
       each(() => _liveOn = _strings(j['liveSourcesOn']).toSet());
       each(() => _roadSources = [for (final m in (j['roadSources'] is List ? j['roadSources'] as List : const [])) if (m is Map) m.cast<String, dynamic>()]);
       each(() {
@@ -237,6 +268,32 @@ class AppSettings extends ChangeNotifier {
 
   static List<String> _strings(Object? v) => v is List ? [for (final e in v) if (e is String && e.isNotEmpty) e] : <String>[];
 
+  Map<String, dynamic> _json({DeletedItemRetention? retention}) => {
+        ..._other,
+        'popUpFor': _popUpFor.name,
+        if (_toldNoPopUps) 'toldNoPopUps': true,
+        'quiet': {'on': _quiet.on, 'from': _quiet.from, 'to': _quiet.to},
+        'mobileForDownloads': _mobileForDownloads,
+        'indexingSpeed': _indexingNormal ? 'normal' : 'gentle',
+        'webSearchOn': _webSearchOn,
+        if (_carSeen) 'carSeen': true,
+        if (_carVoiceCardDone) 'carVoiceCardDone': true,
+        DeletedItemRetention.preferenceKey: (retention ?? _deletedItemRetention).days,
+        'liveSourcesOn': _liveOn.toList()..sort(),
+        'watchedPlaces': _watched.toList()..sort(),
+        'weatherWatch': {
+          'format': kWeatherWatchFormat,
+          'here': watchHere,
+          'regions': watchedRegions.toList()..sort(),
+          'places': watchedSavedPlaces.toList()..sort(),
+        },
+        if (_seenPlaces != null) 'seenSavedPlaces': _seenPlaces!.toList()..sort(),
+        if (_defaultsSeen.isNotEmpty) 'liveDefaultsSeen': _defaultsSeen.toList()..sort(),
+        'catalogueUrl': _catalogueUrl,
+        'extraCatalogues': _extraCatalogues,
+        if (_roadSources.isNotEmpty) 'roadSources': _roadSources,
+      };
+
   void _save() {
     final recorder = diagnosticRecorder(diagnostics);
     final span = _settingsSpan(recorder, DiagnosticSuboperation.settingsWrite, write: true);
@@ -245,30 +302,8 @@ class AppSettings extends ChangeNotifier {
       try {
         final fs = _fs;
         if (fs == null) { _settingsEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return; }
-        fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode({
-          ..._other,
-          'popUpFor': _popUpFor.name,
-          if (_toldNoPopUps) 'toldNoPopUps': true,
-          'quiet': {'on': _quiet.on, 'from': _quiet.from, 'to': _quiet.to},
-          'mobileForDownloads': _mobileForDownloads,
-          'indexingSpeed': _indexingNormal ? 'normal' : 'gentle',
-          'webSearchOn': _webSearchOn,
-          if (_carSeen) 'carSeen': true,
-          if (_carVoiceCardDone) 'carVoiceCardDone': true,
-          'liveSourcesOn': _liveOn.toList()..sort(),
-          'watchedPlaces': _watched.toList()..sort(),
-          'weatherWatch': {
-            'format': kWeatherWatchFormat,
-            'here': watchHere,
-            'regions': watchedRegions.toList()..sort(),
-            'places': watchedSavedPlaces.toList()..sort(),
-          },
-          if (_seenPlaces != null) 'seenSavedPlaces': _seenPlaces!.toList()..sort(),
-          if (_defaultsSeen.isNotEmpty) 'liveDefaultsSeen': _defaultsSeen.toList()..sort(),
-          'catalogueUrl': _catalogueUrl,
-          'extraCatalogues': _extraCatalogues,
-          if (_roadSources.isNotEmpty) 'roadSources': _roadSources,
-        }));
+        fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode(_json()));
+        _preferencesReadable = true;
       } catch (e) { _settingsFailure(span, e); }
       _settingsEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {
@@ -388,11 +423,12 @@ class AppSettings extends ChangeNotifier {
 
   /// Takes the saved places there are now (by watched-place id). One that was not there last time is new and is watched. The first
   /// time, the places there already are only remembered: places saved before this was kept stay as the person set them.
-  void noteSavedPlaces(Iterable<String> ids) {
-    final now = ids.toSet();
+  void noteSavedPlaces(Iterable<String> ids, {Iterable<String> held = const []}) {
+    final heldIds = held.toSet();
+    final now = {...ids, ...heldIds};
     final seen = _seenPlaces;
     if (seen != null && seen.length == now.length && seen.containsAll(now)) return;
-    if (seen != null) _watched = {..._watched, ...now.difference(seen)};
+    if (seen != null) _watched = {..._watched, ...now.difference(seen).difference(heldIds)};
     _seenPlaces = now;
     _save();
   }
@@ -403,6 +439,26 @@ class AppSettings extends ChangeNotifier {
     if (next.length == _watched.length) return;
     _watched = next;
     _save();
+  }
+
+  bool? recoveryWatch(String key) => _preferencesReadable ? _watched.contains('place:$key') : null;
+
+  /// The device replays this through the same state used by its other saves.
+  /// A failed write propagates so the recovery effect stays in the queue.
+  void applyRecoveryWatch(String key, {required bool watched}) {
+    final fs = _fs ?? (throw StateError('Preferences have not been opened'));
+    if (!_preferencesReadable) throw StateError('Preferences could not be read');
+    final id = 'place:$key';
+    _watched = watched ? {..._watched, id} : ({..._watched}..remove(id));
+    _seenPlaces?.add(id);
+    if (fs is RecoveryPreferenceWriter) {
+      (fs as RecoveryPreferenceWriter).writeRecoveryEffect(_name, _json(),
+        (json) => applyPlaceWatch(json, {'place_key': key, 'watched': watched}, true));
+    } else {
+      fs.writeStringAtomicSync(AppRoot.support, _name, jsonEncode(_json()));
+    }
+    _preferencesReadable = true;
+    notifyListeners();
   }
 
   /// The catalogue address from Advanced; null or empty puts the default back.

@@ -110,7 +110,7 @@ pub(super) fn runtime(sidecar: &Path) -> Arc<Mutex<JobFile>> {
     }).clone()
 }
 
-fn op_lock(path: &Path) -> Arc<Mutex<()>> {
+pub(super) fn op_lock(path: &Path) -> Arc<Mutex<()>> {
     let mut operations = OPS.get_or_init(|| Mutex::new(HashMap::new()))
         .lock().unwrap_or_else(|e| e.into_inner());
     operations.entry(path.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
