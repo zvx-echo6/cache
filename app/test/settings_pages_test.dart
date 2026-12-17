@@ -201,7 +201,10 @@ void main() {
     await tester.tap(find.text('Restore'));
     await tester.pumpAndSettle();
     expect(find.text('Field report'), findsOneWidget);
-    expect(find.textContaining('failed', findRichText: true), findsOneWidget);
+    expect(
+      find.textContaining('Rename it, then restore again.', findRichText: true),
+      findsOneWidget,
+    );
     expect(core.recovery, hasLength(1));
 
     core.recovery[held.id]!.summary['with_later_edit'] = true;
