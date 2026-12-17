@@ -29,6 +29,7 @@ sync. `dirty` stays true until the switch and its metadata have been saved. On r
 complete generation selected by the switch or restore the previous one.
 Recovery checks the installed catalogue and pack checksums against the shard and verifies the selected keyword snapshot
 before search opens. A damaged installation is set aside, with the previous complete generation restored when available.
+The first startup after upgrading an older managed library reconciles its catalogue with the actual published shard.
 
 Publication checks free space before optimizing the working shard and before staging the replacement. The builder keeps a margin
 of at least 256 MiB and reports a publication error when there is too little space. An upload that cannot be saved to the queue

@@ -18,6 +18,8 @@ const COPYING: &str = ".shard.new.tmp";
 const PREVIOUS: &str = ".shard.old";
 const PREVIOUS_INDEX: &str = ".index.old";
 const UNVERIFIED: &str = ".shard.unverified";
+const LEGACY_CATALOGUE_CHECKED: &str = ".local/legacy-catalogue-checked";
+const UNAVAILABLE_MARKER: &str = ".local/publish-unavailable";
 
 #[derive(Deserialize, Serialize)]
 struct Pending {
@@ -197,7 +199,14 @@ impl Swap {
             let shard = self.live.join("shard");
             let unverified = self.live.join(UNVERIFIED);
             if !self.installed(&pending)? && !unverified.is_dir() {
-                return self.restore(&pending);
+                let old = self.live.join(PREVIOUS);
+                let previous = if old.is_dir() { &old } else { &shard };
+                if !pending.had_shard || self.check_rollback_packs(previous).is_ok() {
+                    return self.restore(&pending);
+                }
+                let ready = self.live.join(READY);
+                return Bundle::new(self.live.clone()).recover_legacy_forward(meta, &ready)
+                    .map_err(|error| io::Error::other(format!("the old publication is missing a usable pack; recovering its replacement: {error}")));
             }
             let candidate = if unverified.is_dir() { &unverified } else { &shard };
             let bundle = Bundle::new(self.live.clone());
@@ -212,8 +221,7 @@ impl Swap {
                             }
                             self.restore(&pending)?;
                         } else if shard.is_dir() && !unverified.exists() {
-                            self.rename("shard", UNVERIFIED)?;
-                            sync_dir(&self.live)?;
+                            self.quarantine_shard()?;
                         }
                     }
                     Err(io::Error::other(error))
@@ -268,12 +276,63 @@ impl Swap {
         };
         if let Err(error) = result {
             if !bundle.has_pending() && shard.is_dir() && !unverified.exists() {
-                self.rename("shard", UNVERIFIED)?;
-                sync_dir(&self.live)?;
+                self.quarantine_shard()?;
             }
             return Err(io::Error::other(error));
         }
         Ok(())
+    }
+
+    fn quarantine_shard(&self) -> io::Result<()> {
+        let path = self.live.join(UNAVAILABLE_MARKER);
+        let parent = path.parent().expect("quarantine marker has a parent");
+        fs::create_dir_all(parent)?;
+        write_bytes_atomic(&path, b"recovery")?;
+        sync_dir(parent)?;
+        sync_dir(&self.live)?;
+        self.rename("shard", UNVERIFIED)?;
+        sync_dir(&self.live)
+    }
+
+    fn check_rollback_packs(&self, shard: &Path) -> Result<(), String> {
+        if !shard.is_dir() {
+            return Err("the previous shard is missing".into());
+        }
+        let packs = self.live.join("packs");
+        let documents = incremental::published_documents(shard).map_err(|e| e.to_string())?;
+        for (doc, (version, pieces)) in documents {
+            checked_pack(&packs, &doc, version, pieces)?;
+            let name = cache_builder::pack::pack_file_name(&doc, version);
+            cache_builder::read_pack(&packs.join(name)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn reconcile_legacy_catalogue(&self) -> io::Result<()> {
+        let quarantined = self.live.join(UNAVAILABLE_MARKER);
+        if !self.live.join("shard").is_dir() || (!quarantined.try_exists()?
+            && (self.live.join(".local/publish-sequence").try_exists()? || self.live.join(LEGACY_CATALOGUE_CHECKED).try_exists()?))
+        {
+            return Ok(());
+        }
+        let headers = published_headers(&self.live, &self.live.join("packs")).map_err(io::Error::other)?;
+        let catalogue = self.live.join("documents.tsv");
+        let copies = self.live.join("copies.jsonl");
+        if if_missing(fs::read_to_string(&catalogue))?.as_deref() != Some(BuildService::catalogue_text(&headers).as_str()) {
+            BuildService::write_catalogue_from_headers(&self.live, &headers).map_err(io::Error::other)?;
+        }
+        let list = BuildService::copy_list_text(&headers).map_err(io::Error::other)?;
+        if if_missing(fs::read_to_string(&copies))?.as_deref() != Some(list.as_str()) {
+            write_bytes_atomic(&copies, list.as_bytes())?;
+        }
+        let marker = self.live.join(LEGACY_CATALOGUE_CHECKED);
+        let local = marker.parent().expect("catalogue check has a parent");
+        fs::create_dir_all(local)?;
+        // The marker can survive a restart only after the repaired lists.
+        sync_dir(&self.live)?;
+        write_bytes_atomic(&marker, b"checked")?;
+        if_missing(fs::remove_file(quarantined))?;
+        sync_dir(local)
     }
 
     fn restore_legacy_settings(&self, meta: &LibMeta, settings: Option<&str>, version: Option<u32>) -> io::Result<()> {
@@ -331,18 +390,28 @@ impl BuildService {
             let swap = Swap::new(live.clone());
             let bundle = Bundle::new(live);
             let had_pending = swap.has_pending();
+            let mut safely_restored = false;
             let result = (|| -> io::Result<()> {
                 let mut meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
                 if meta.id != id {
                     return Err(io::Error::other("invalid metadata ID for publication recovery"));
                 }
-                bundle.recover(|seq, reason| {
+                let restored = bundle.recover(|seq, reason| {
                     mark_rejected(&mut meta, seq, reason);
                     write_json(&path, &meta)?;
                     sync_dir(path.parent().expect("metadata file has a parent"))
-                })?;
+                });
+                if restored.is_err() {
+                    safely_restored = had_pending && !swap.has_pending();
+                }
+                restored?;
                 if !bundle.has_pending() {
-                    swap.recover(&meta)?;
+                    let restored = swap.recover(&meta);
+                    if restored.is_err() {
+                        safely_restored = had_pending && !swap.has_pending();
+                    }
+                    restored?;
+                    swap.reconcile_legacy_catalogue()?;
                 }
                 Ok(())
             })();
@@ -351,7 +420,7 @@ impl BuildService {
                 eprintln!("cache: {error}");
                 // A handled rejection can report an error after the old
                 // verified generation is back and its record is cleared.
-                if !had_pending || swap.has_pending() {
+                if !safely_restored {
                     status.unavailable.insert(id.to_string());
                 }
                 status.errors.insert(id.into_owned(), error);
@@ -432,8 +501,8 @@ impl BuildService {
         if swap.pending().map_err(io)?.is_some() {
             let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
             self.rescan_after_switch(|| {
-                let result = swap.recover(&meta).map_err(io);
-                self.lib.set_library_unavailable(id, result.is_err() && swap.has_pending());
+                let result = swap.recover(&meta).and_then(|()| swap.reconcile_legacy_catalogue()).map_err(io);
+                self.lib.set_library_unavailable(id, result.is_err());
                 result
             })?;
             if let Some(commit) = bundle.record().map_err(io)? {
@@ -656,6 +725,52 @@ mod tests {
                 assert!(!swap.live.join(READY).exists());
                 assert!(lock(&svc.st).libs[0].dirty);
             }
+        }
+    }
+
+    #[test]
+    fn upgrade_reconciles_a_clean_legacy_library_with_no_swap_leftovers() {
+        let d = TempDir::new("clean-legacy-stale-catalogue");
+        let (svc, _) = rig_with(&d, BuildConfig::default());
+        let id = new_lib(&svc, "Legacy catalogue");
+        add(&svc, &id, "keep.pdf", &book("old compass bearings", 3, Some("Keep")));
+        assert!(matches!(svc.run_one(), Run::Ran));
+        let live = svc.live_dir(&id);
+        let expected = fs::read(live.join("documents.tsv")).unwrap();
+        fs::remove_file(live.join(".local/publish-sequence")).unwrap();
+        fs::remove_dir_all(live.join(incremental::PUBLISHED_KEYWORDS)).unwrap();
+        fs::write(live.join("documents.tsv"), b"doc_id\tversion\ttitle\tsource_blake3\tpieces\tpages\n").unwrap();
+        assert!(!lock(&svc.st).libs[0].dirty);
+        drop(svc);
+        let svc = open(d.0.clone());
+        assert_eq!(fs::read(live.join("documents.tsv")).unwrap(), expected);
+        assert!(live.join(LEGACY_CATALOGUE_CHECKED).is_file());
+        assert_eq!(live_docs(&svc, &id), lock(&svc.st).libs[0].books[0].pieces as usize);
+    }
+
+    #[test]
+    fn legacy_rollback_does_not_restore_a_generation_whose_pack_is_gone() {
+        let d = TempDir::new("legacy-rollback-pack-missing");
+        let (svc, _) = rig_with(&d, BuildConfig::default());
+        let id = new_lib(&svc, "Old publisher");
+        add(&svc, &id, "old.pdf", &book("old compass bearings", 3, Some("Original")));
+        assert!(matches!(svc.run_one(), Run::Ran));
+        let old = lock(&svc.st).libs[0].books[0].clone();
+        svc.rename_book(&id, &old.doc_id, br#"{"title":"Updated"}"#).unwrap();
+        let meta = lock(&svc.st).libs[0].clone();
+        let swap = Swap::new(svc.live_dir(&id));
+        let pending = svc.prepare_publication(&meta, &swap).unwrap();
+        swap.install_record(&pending).unwrap();
+        swap.rename(COPYING, READY).unwrap();
+        swap.take_old_out(&pending).unwrap();
+        fs::remove_file(swap.live.join("packs").join(cache_builder::pack::pack_file_name(&old.doc_id, 1))).unwrap();
+        drop(svc);
+        for _ in 0..2 {
+            let svc = open(d.0.clone());
+            let rows = fs::read_to_string(swap.live.join("documents.tsv")).unwrap();
+            assert!(rows.contains("\t2\tUpdated\t"), "{rows}");
+            assert_eq!(live_docs(&svc, &id), old.pieces as usize);
+            assert!(!swap.has_pending());
         }
     }
 

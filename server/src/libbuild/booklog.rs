@@ -220,6 +220,14 @@ impl BuildService {
         tsv
     }
 
+    pub(super) fn copy_list_text(headers: &BTreeMap<String, cache_builder::pack::Header>) -> Result<String, String> {
+        let copies = headers.values().map(|header| {
+            let text = serde_json::to_string(header).map_err(|e| e.to_string())?;
+            PackFacts::from_header_line(&text).map_err(|e| e.to_string())
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(cache_builder::library::copies_text(&copies))
+    }
+
     pub(super) fn write_catalogue_from_headers(live: &Path, headers: &BTreeMap<String, cache_builder::pack::Header>) -> Result<(), String> {
         let tsv = Self::catalogue_text(headers);
         write_bytes_atomic(&live.join(cache_builder::library::DOCUMENTS_FILE), tsv.as_bytes()).map_err(|e| format!("writing documents.tsv: {e}"))?;
