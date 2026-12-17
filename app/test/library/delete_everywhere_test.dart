@@ -86,6 +86,29 @@ void main() {
     expect(gone, {for (final t in targets) 'my-books/$t'});
   });
 
+  test('a PDF unlink failure is reported after packs are deleted and the list is refreshed', () async {
+    final pdfDir = Directory(lib('my-books/bookshelf'));
+    final pdf = File(lib('my-books/bookshelf/${sampleHash('aid')}.pdf'));
+    final book = shelves.book('aid')!;
+    void chmod(String mode) {
+      final result = Process.runSync('chmod', [mode, pdfDir.path]);
+      if (result.exitCode != 0) {
+        throw FileSystemException('could not change test directory permissions: ${result.stderr}', pdfDir.path);
+      }
+    }
+
+    addTearDown(() => chmod('0755'));
+    chmod('0555'); // no write permission for the test user
+    await expectLater(
+      shelves.deleteOwnBook(book),
+      throwsA(isA<PdfCopyNotRemoved>().having((e) => e.paths, 'paths', [pdf.path])),
+    );
+    chmod('0755');
+    expect(File(lib('my-books/packs/aid@1.cdoc')).existsSync(), isFalse, reason: 'the pack deletion that completed stays done');
+    expect(pdf.existsSync(), isTrue, reason: 'the PDF copy remains and the caller must report the failure');
+    expect(shelves.ownCopiesOf(book), isEmpty, reason: 'rescan and _read removed the deleted book from the active list');
+  });
+
   test('a book with no copy in an own library is refused, and nothing is removed', () async {
     await expectLater(shelves.deleteOwnBook(shelves.book('surgery')!), throwsStateError);
     expect(File(lib('field/packs/surgery@1.cdoc')).existsSync(), isTrue);

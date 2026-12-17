@@ -928,7 +928,7 @@ class NavState extends ChangeNotifier {
   }
 
   void selectRoute(int i) {
-    if (i < 0 || i >= routes.length || i == routeIndex) return;
+    if (phase != NavPhase.previewing || i < 0 || i >= routes.length || i == routeIndex) return;
     routeIndex = i;
     notifyListeners();
   }

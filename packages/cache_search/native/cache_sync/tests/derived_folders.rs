@@ -233,8 +233,18 @@ fn a_library_index_never_travels() {
     let st = call(&a, "status", json!({}));
     assert_eq!(st["shares"][0]["files"], 4, "{st}");
 
-    // The library is removed on A: on B it goes, and its index (built from it) with it.
-    std::fs::remove_dir_all(fa.join("lib1")).unwrap();
+    // A missing library folder is unavailable. B keeps its files and its own index.
+    let library = fa.join("lib1");
+    std::fs::remove_dir_all(&library).unwrap();
+    rounds(&a, &b);
+    assert!(fb.join("lib1/shard/seg.bin").is_file());
+    assert!(fb.join("lib1/index/built-on-b").is_file());
+
+    // An explicit removal on A also removes the library and its local index on B.
+    cache_sync::mark_library_removed(&library).unwrap();
+    if library.is_dir() {
+        std::fs::remove_dir_all(&library).unwrap();
+    }
     until("the library gone from B", 60, &a, &b, || !fb.join("lib1").exists());
     assert!(fb.is_dir(), "the shared folder itself stays");
     common::restore_linked_hold(&b, "seg3.bin");

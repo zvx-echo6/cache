@@ -129,7 +129,8 @@ class _WaysToConnectPageState extends State<WaysToConnectPage> {
                 title: 'Bluetooth',
                 status: [Part(s.onServer && s.bluetoothStatus.error != null ? 'Bluetooth unavailable on this computer'
                   : !s.bluetoothWanted ? 'Off' : s.bluetoothStatus.error != null ? 'Bluetooth could not start'
-                  : s.onServer ? (s.bluetoothStatus.active ? 'Ready for nearby devices' : 'Starting on this computer…')
+                  : s.onServer ? (s.bluetoothStatus.active ? 'Ready for nearby devices'
+                    : s.bluetoothStatus.healthMessage ?? 'Starting on this computer…')
                   : s.bluetoothStatus.permissions.isNotEmpty ? 'Permission needed'
                   : !s.bluetoothStatus.enabled ? 'Turn on Bluetooth on this device'
                   : s.bluetoothStatus.active ? 'Ready for nearby devices' : 'Starting…')],
@@ -139,6 +140,9 @@ class _WaysToConnectPageState extends State<WaysToConnectPage> {
               if (s.bluetoothWanted && s.bluetoothStatus.permissions.isNotEmpty)
                 OutlinedButton(onPressed: _busy ? null : _allowBluetooth, child: const Text('Allow Bluetooth')),
               if (s.onServer && s.bluetoothStatus.error != null) NoteText('${s.bluetoothStatus.error}'),
+              if (s.bluetoothStatus.healthMessage case final message?
+                  when s.bluetoothWanted && (!s.onServer || s.bluetoothStatus.active))
+                NoteText(message),
               NoteText(s.onServer
                   ? 'Bluetooth peering uses this computer’s adapter while the Cache service is running, even with no browser open. Small changes can sync without a local network or internet connection.'
                   : 'Bluetooth peering runs while Cache is open. Small changes can sync without Wi-Fi or mobile data.'),

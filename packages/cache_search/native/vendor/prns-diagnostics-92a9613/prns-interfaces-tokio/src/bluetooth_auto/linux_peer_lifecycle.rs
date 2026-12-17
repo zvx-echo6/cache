@@ -33,13 +33,17 @@ impl<const MAX_PEERS: usize> PeerConnections<MAX_PEERS> {
         self.connected.contains(&address)
     }
 
+    pub fn is_full(&self) -> bool {
+        self.connected.len() >= MAX_PEERS
+    }
+
     /// Returns whether this is an owned connection. A duplicate event must not
     /// restart an existing deadline or re-arm a completed handshake.
     pub fn observe(&mut self, address: [u8; 6], evidence: ServiceEvidence, now: Instant) -> bool {
         if self.contains(address) {
             return true;
         }
-        if evidence == ServiceEvidence::None || self.connected.len() >= MAX_PEERS {
+        if evidence == ServiceEvidence::None || self.is_full() {
             return false;
         }
         self.connected.insert(address);

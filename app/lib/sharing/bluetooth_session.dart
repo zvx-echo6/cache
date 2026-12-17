@@ -76,7 +76,9 @@ class BluetoothSession {
       stage = 'backend status';
       final backend = await core('bluetooth_status', const {});
       if (backend['error'] != null) throw StateError('Bluetooth backend: ${backend['error']}');
-      return state.withActive(state.active && backend['ready'] != false);
+      final message = backend['health_message'];
+      if (backend['terminal'] == true) throw StateError(message is String ? message : 'Bluetooth backend stopped');
+      return state.withHealth(state.active && backend['ready'] != false, message is String ? message : null);
     } catch (error, stack) {
       // Capture the original failure before stop drops the Apple session and its stored backend error.
       // logError keeps error text/stack at Detailed, following the app's existing privacy levels.
