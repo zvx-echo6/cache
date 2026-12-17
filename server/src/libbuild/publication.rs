@@ -6,7 +6,7 @@ use super::generation::Bundle;
 use crate::library::{dir_bytes, now_rfc3339};
 use cache_builder::{incremental, library::SETTINGS_FILE};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -30,6 +30,12 @@ struct Pending {
 
 pub(super) struct Swap {
     live: PathBuf,
+}
+
+#[derive(Default)]
+pub struct RecoveryStatus {
+    pub errors: HashMap<String, String>,
+    pub unavailable: BTreeSet<String>,
 }
 
 pub(super) fn if_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
@@ -304,11 +310,11 @@ impl Swap {
 impl BuildService {
     /// Recover the on-disk selection before search opens it. A failed library
     /// keeps its record, and healthy libraries can still start.
-    pub fn recover_shards(data: &Path) -> Result<HashMap<String, String>, String> {
+    pub fn recover_shards(data: &Path) -> Result<RecoveryStatus, String> {
         let Some(entries) = if_missing(fs::read_dir(data.join("build/libs"))).map_err(|e| format!("reading library metadata: {e}"))? else {
-            return Ok(HashMap::new());
+            return Ok(RecoveryStatus::default());
         };
-        let mut errors = HashMap::new();
+        let mut status = RecoveryStatus::default();
         for entry in entries {
             let path = match entry {
                 Ok(entry) => entry.path(),
@@ -322,13 +328,14 @@ impl BuildService {
             }
             let id = path.file_stem().expect("metadata file has a stem").to_string_lossy();
             let live = data.join("app/docs/libraries").join(id.as_ref());
+            let swap = Swap::new(live.clone());
+            let bundle = Bundle::new(live);
+            let had_pending = swap.has_pending();
             let result = (|| -> io::Result<()> {
                 let mut meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
                 if meta.id != id {
                     return Err(io::Error::other("invalid metadata ID for publication recovery"));
                 }
-                let swap = Swap::new(live.clone());
-                let bundle = Bundle::new(live);
                 bundle.recover(|seq, reason| {
                     mark_rejected(&mut meta, seq, reason);
                     write_json(&path, &meta)?;
@@ -342,10 +349,15 @@ impl BuildService {
             if let Err(e) = result {
                 let error = format!("recovering library {id}: {e}");
                 eprintln!("cache: {error}");
-                errors.insert(id.into_owned(), error);
+                // A handled rejection can report an error after the old
+                // verified generation is back and its record is cleared.
+                if !had_pending || swap.has_pending() {
+                    status.unavailable.insert(id.to_string());
+                }
+                status.errors.insert(id.into_owned(), error);
             }
         }
-        Ok(errors)
+        Ok(status)
     }
 
     pub(super) fn finish_recovered_publications(&self, recovery_errors: &HashMap<String, String>) {
@@ -393,8 +405,9 @@ impl BuildService {
         let io = |e: io::Error| format!("publication files for {id}: {e}");
         // Validate an interrupted installation before reopening it, and free
         // abandoned staging before preparing another bundle.
+        let had_pending = bundle.has_pending();
         let recover = || {
-            bundle.recover(|seq, reason| {
+            let result = bundle.recover(|seq, reason| {
                 let mut st = lock(&self.st);
                 let meta = st.libs.iter_mut().find(|m| m.id == id).ok_or_else(|| io::Error::other("no such library"))?;
                 let mut updated = meta.clone();
@@ -402,9 +415,13 @@ impl BuildService {
                 self.save_meta(&updated)?;
                 *meta = updated;
                 Ok(())
-            }).map_err(io)
+            }).map_err(io);
+            if had_pending {
+                self.lib.set_library_unavailable(id, result.is_err() && bundle.has_pending());
+            }
+            result
         };
-        if bundle.has_pending() {
+        if had_pending {
             self.rescan_after_switch(recover)?;
         } else {
             recover()?;
@@ -414,7 +431,11 @@ impl BuildService {
         }
         if swap.pending().map_err(io)?.is_some() {
             let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
-            self.rescan_after_switch(|| swap.recover(&meta).map_err(io))?;
+            self.rescan_after_switch(|| {
+                let result = swap.recover(&meta).map_err(io);
+                self.lib.set_library_unavailable(id, result.is_err() && swap.has_pending());
+                result
+            })?;
             if let Some(commit) = bundle.record().map_err(io)? {
                 return self.finish_bundle(id, &bundle, &commit);
             }

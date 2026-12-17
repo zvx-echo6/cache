@@ -680,11 +680,15 @@ impl BuildService {
     /// library swap a crash cut short. No thread is started (see [`BuildService::start`]).
     pub fn new(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig) -> Result<Arc<BuildService>, String> {
         let recovery_errors = Self::recover_shards(&data)?;
+        for id in &recovery_errors.unavailable {
+            lib.set_library_unavailable(id, true);
+        }
         Ok(Self::new_after_recovery(data, lib, embed, cfg, recovery_errors))
     }
 
     /// The server recovers the filesystem before it starts the search helper.
-    pub fn new_after_recovery(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig, recovery_errors: HashMap<String, String>) -> Arc<BuildService> {
+    pub fn new_after_recovery(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig, recovery: publication::RecoveryStatus) -> Arc<BuildService> {
+        let recovery_errors = recovery.errors;
         for d in ["build/libs", "build/pending", "build/work", "build/removed/files", "app/docs/libraries", "app/docs/sources"] {
             let _ = std::fs::create_dir_all(data.join(d));
         }
@@ -1004,23 +1008,24 @@ impl BuildService {
 
     /// Handle the next waiting book, if any. The build thread calls this in a loop; tests call it directly.
     pub fn run_one(self: &Arc<Self>) -> Run {
-        let picked = {
+        let can_build = |item: &Item| {
+            item.state == S::Queued && !publication::Swap::new(self.live_dir(&item.library_id)).has_pending()
+        };
+        let readiness = {
             let st = lock(&self.st);
             if st.paused || self.is_stopping() {
-                None
+                Run::Idle
+            } else if st.items.iter().any(can_build) {
+                Run::Ran
+            } else if st.items.iter().any(|i| i.state == S::Queued) {
+                Run::Blocked
             } else {
-                st.items.iter().find(|i| i.state == S::Queued).map(|i| i.library_id.clone())
+                Run::Idle
             }
         };
-        let Some(id) = picked else {
+        if !matches!(readiness, Run::Ran) {
             self.publish_due();
-            return Run::Idle;
-        };
-        if publication::Swap::new(self.live_dir(&id)).has_pending() {
-            self.publish_due();
-            if publication::Swap::new(self.live_dir(&id)).has_pending() {
-                return Run::Blocked;
-            }
+            return readiness;
         }
         if let Err(why) = self.embed.ready() {
             lock(&self.st).blocked = Some(why);
@@ -1031,7 +1036,7 @@ impl BuildService {
             let mut st = lock(&self.st);
             st.blocked = None;
             // The queue may have changed while the model was checked.
-            let Some(idx) = st.items.iter().position(|i| i.state == S::Queued) else { return Run::Idle };
+            let Some(idx) = st.items.iter().position(can_build) else { return Run::Idle };
             if st.paused || self.is_stopping() {
                 return Run::Idle;
             }

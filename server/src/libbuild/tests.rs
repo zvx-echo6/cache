@@ -122,6 +122,22 @@ fn publication_catalogue_excludes_pack_from_failed_filing() {
 }
 
 #[test]
+fn an_unrecoverable_publication_does_not_block_the_next_librarys_upload() {
+    let d = TempDir::new("independent-library-intake");
+    let (svc, _) = rig(&d);
+    let bad = new_lib(&svc, "Blocked library");
+    let good = new_lib(&svc, "Healthy library");
+    let blocked = add(&svc, &bad, "waiting.pdf", &book("waiting", 2, None));
+    let healthy = add(&svc, &good, "ready.pdf", &book("alpine bearings", 3, Some("Ready")));
+    let record = svc.live_dir(&bad).with_file_name(format!(".{bad}.publish-pending.json"));
+    std::fs::write(record, b"damaged publication record").unwrap();
+    assert!(matches!(svc.run_one(), Run::Ran));
+    assert_eq!(state(&svc, &blocked), S::Queued);
+    assert_eq!(state(&svc, &healthy), S::Done);
+    assert!(live_docs(&svc, &good) > 0);
+}
+
+#[test]
 fn publication_catalogue_excludes_deleted_pack_after_restart() {
     let d = TempDir::new("publication-delete-intent");
     let (svc, _) = rig(&d);

@@ -7,6 +7,7 @@
 //! exit is watched without sending core requests, so headless work resumes even when no browser or API client is active.
 
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -149,6 +150,7 @@ pub struct Helper {
     state: Mutex<State>,
     next_id: AtomicU64,
     stopping: watch::Sender<bool>,
+    unavailable_libraries: std::sync::Mutex<BTreeSet<String>>,
     /// The port of the core's tile server, once asked for (see `tiles`).
     tile_port: std::sync::Mutex<Option<u16>>,
 }
@@ -160,6 +162,10 @@ fn unavailable(why: impl std::fmt::Display) -> String {
 impl Helper {
     /// Start the helper. If that fails the error is logged and the restart loop keeps trying; requests get 503 meanwhile.
     pub async fn start(cfg: HelperConfig) -> Arc<Helper> {
+        Self::start_excluding(cfg, BTreeSet::new()).await
+    }
+
+    pub async fn start_excluding(cfg: HelperConfig, unavailable_libraries: BTreeSet<String>) -> Arc<Helper> {
         let (stopping, _) = watch::channel(false);
         let h = Arc::new(Helper {
             cfg,
@@ -167,6 +173,7 @@ impl Helper {
             state: Mutex::new(State { run: None, failures: 0, restarting: false, reason: String::new() }),
             next_id: AtomicU64::new(1),
             stopping,
+            unavailable_libraries: std::sync::Mutex::new(unavailable_libraries),
             tile_port: std::sync::Mutex::new(None),
         });
         let mut st = h.state.lock().await;
@@ -182,6 +189,21 @@ impl Helper {
         drop(st);
         tokio::spawn(Self::watch_exit(Arc::downgrade(&h), h.stopping.subscribe()));
         h
+    }
+
+    pub(crate) fn set_library_unavailable(&self, id: &str, unavailable: bool) {
+        let mut libraries = self.unavailable_libraries.lock().unwrap_or_else(|e| e.into_inner());
+        if unavailable {
+            libraries.insert(id.to_string());
+        } else {
+            libraries.remove(id);
+        }
+    }
+
+    fn source_args(&self) -> Result<Value, String> {
+        let sources = self.current_sources()?;
+        let unavailable = self.unavailable_libraries.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(json!({"sources": sources, "unavailable_libraries": &*unavailable}))
     }
 
     /// Sends the sync engine's log lines (the helper's stderr lines that start with [`ENGINE_LOG_PREFIX`], prefix removed) to `f`.
@@ -226,8 +248,8 @@ impl Helper {
         let mut st = self.state.lock().await;
         let switched = switch();
         let result = async {
-            let sources = self.current_sources()?;
-            let reply = self.call_locked(&mut st, "sources.rescan", json!({"sources": sources})).await?;
+            let args = self.source_args()?;
+            let reply = self.call_locked(&mut st, "sources.rescan", args).await?;
             if reply["ok"] != json!(true) {
                 return Err(reply["error"]["message"].as_str().unwrap_or("the helper refused").to_string());
             }
@@ -398,7 +420,8 @@ impl Helper {
 
     /// Spawn the child, wait for ready, send open.
     async fn launch(&self) -> Result<Running, String> {
-        let sources = self.current_sources()?;
+        let args = self.source_args()?;
+        let configured_count = args["sources"].as_array().map(|a| a.len() as u64);
         let mut cmd = Command::new(&self.cfg.exe);
         cmd.env("CACHE_CORE_LIB", &self.cfg.core_lib).env("CACHE_VALHALLA_SHIM", &self.cfg.shim);
         // This program, which the helper re-runs as `pdf-text` to read the PDFs inside ZIMs for indexing (MuPDF is here, not in Dart).
@@ -473,7 +496,7 @@ impl Helper {
         }
         eprintln!("cache: helper ready");
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let reply = match timeout(self.cfg.open_timeout, run.exchange(id, "open", json!({"sources": sources}))).await {
+        let reply = match timeout(self.cfg.open_timeout, run.exchange(id, "open", args)).await {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Err(e),
             Err(_) => return Err("opening the core took too long".to_string()),
@@ -483,7 +506,7 @@ impl Helper {
         }
         // The helper builds the config and says what it opened: {"sources": N, "extras": [section names]}.
         let result = &reply["result"];
-        let n = result["sources"].as_u64().or_else(|| sources.as_array().map(|a| a.len() as u64)).unwrap_or(0);
+        let n = result["sources"].as_u64().or(configured_count).unwrap_or(0);
         match result["extras"].as_array() {
             Some(x) => {
                 let names: Vec<&str> = x.iter().filter_map(Value::as_str).collect();

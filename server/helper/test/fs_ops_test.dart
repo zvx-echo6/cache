@@ -262,6 +262,26 @@ void main() {
     expect(sent['sources'], isEmpty);
   });
 
+  test('publication quarantine excludes a still-present shard on open and rescan', () {
+    final dirs = AppDirs(support, docs);
+    for (final id in ['unavailable', 'healthy']) {
+      Directory('${docs.path}/libraries/$id/shard').createSync(recursive: true);
+    }
+    final fake = FakeNative();
+    final dispatcher = CoreDispatcher(() => fake);
+    final open = OpenOp(dirs, dispatcher);
+    final args = {'unavailable_libraries': ['unavailable']};
+    expect((open.handle('open', args) as Map)['sources'], 1);
+    expect(scanSources(dirs).single['path'], '${docs.path}/libraries/healthy/shard');
+    final rescan = RescanOp(dirs, dispatcher);
+    final sources = [
+      {'kind': 'library', 'path': '${docs.path}/libraries/unavailable/shard', 'index_dir': '${docs.path}/libraries/unavailable/index'},
+      {'kind': 'library', 'path': '${docs.path}/libraries/healthy/shard', 'index_dir': '${docs.path}/libraries/healthy/index'},
+    ];
+    expect(rescan.handle('sources.rescan', {...args, 'sources': sources}), {'sources': 1});
+    expect(rescan.handle('sources.rescan', {'unavailable_libraries': [], 'sources': sources}), {'sources': 2});
+  });
+
   test('sources.rescan scans the app folders and hands the core the new list', () {
     final fake = FakeNative();
     final d = CoreDispatcher(() => fake);

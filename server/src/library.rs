@@ -853,6 +853,12 @@ impl Library {
         }
     }
 
+    pub(crate) fn set_library_unavailable(&self, id: &str, unavailable: bool) {
+        if let Some(helper) = &self.helper {
+            helper.set_library_unavailable(id, unavailable);
+        }
+    }
+
     // ---- the API
 
     /// `POST /api/library/download`.

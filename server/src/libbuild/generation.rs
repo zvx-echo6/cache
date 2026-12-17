@@ -486,7 +486,11 @@ impl BuildService {
     pub(super) fn install_bundle(&self, bundle: &Bundle, commit: &Commit) -> Result<(), String> {
         let io = |error: io::Error| format!("switching the published library: {error}");
         bundle.write_record(commit).map_err(io)?;
-        let install = self.rescan_after_switch(|| bundle.switch().map_err(io));
+        let install = self.rescan_after_switch(|| {
+            bundle.switch().map_err(io)?;
+            self.lib.set_library_unavailable(bundle.live.file_name().expect("library has a name").to_string_lossy().as_ref(), false);
+            Ok(())
+        });
         if let Err(error) = install {
             if bundle.installed(commit).map_err(io)? {
                 return Err(error);
@@ -675,6 +679,35 @@ mod tests {
         svc.publish(&id).unwrap();
         assert!(!public.exists());
         assert!(!fs::read_to_string(bundle.live.join("documents.tsv")).unwrap().contains(doc));
+    }
+
+    #[test]
+    fn startup_excludes_a_visible_generation_if_quarantine_cannot_move_it() {
+        let d = TempDir::new("quarantine-move-failed");
+        let (svc, _) = rig_with(&d, Default::default());
+        let bad = new_lib(&svc, "Unavailable");
+        let healthy = new_lib(&svc, "Healthy");
+        for id in [&bad, &healthy] {
+            add(&svc, id, "old.pdf", &book("old bearings", 2, Some("Old")));
+            svc.run_one();
+        }
+        add(&svc, &bad, "new.pdf", &book("new altitudes", 3, Some("New")));
+        add(&svc, &bad, "waiting.pdf", &book("waiting", 2, None));
+        svc.run_one();
+        let meta = super::super::lock(&svc.st).libs.iter().find(|m| m.id == bad).unwrap().clone();
+        let bundle = Bundle::new(svc.live_dir(&bad));
+        let record = svc.prepare_bundle(&meta, &bundle).unwrap();
+        svc.install_bundle(&bundle, &record).unwrap();
+        bundle.clear_previous().unwrap();
+        let new = meta.books.iter().find(|b| b.title == "New").unwrap();
+        fs::remove_file(bundle.live.join("packs").join(pack_file_name(&new.doc_id, new.doc_version))).unwrap();
+        fs::write(&bundle.rejected, b"block quarantine").unwrap();
+        drop(svc);
+        let recovery = BuildService::recover_shards(&d.0).unwrap();
+        assert!(bundle.live.join("shard").is_dir());
+        assert!(recovery.errors.contains_key(&bad));
+        assert_eq!(recovery.unavailable, std::collections::BTreeSet::from([bad]));
+        assert!(!recovery.errors.contains_key(&healthy));
     }
 
     #[test]
