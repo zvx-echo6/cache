@@ -206,20 +206,6 @@ impl BuildService {
         Ok(cache_builder::library::copies_text(&copies))
     }
 
-    /// The catalogue and local view use the versions in the published shard.
-    /// A pack may already exist for pending work or a failed upload.
-    fn write_catalogue(&self, lib: &str) -> Result<(), String> {
-        let live = self.live_dir(lib);
-        let headers = super::publication::published_headers(&live, &live.join("packs"))?;
-        let copies = headers.values().map(|h| {
-            let json = serde_json::to_string(h).map_err(|e| e.to_string())?;
-            PackFacts::from_header_line(&json).map_err(|e| e.to_string())
-        }).collect::<Result<Vec<_>, _>>()?;
-        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&copies).as_bytes())
-            .map_err(|e| format!("writing {COPIES_FILE}: {e}"))?;
-        Self::write_catalogue_from_headers(&live, &headers)
-    }
-
     pub(super) fn catalogue_text(headers: &BTreeMap<String, cache_builder::pack::Header>) -> String {
         let mut tsv = String::from("doc_id\tversion\ttitle\tsource_blake3\tpieces\tpages\n");
         for h in headers.values() {
@@ -478,13 +464,6 @@ impl BuildService {
     fn rebuild_view(&self) -> Result<(), String> {
         let s = self.shelves()?;
         write_view(&self.shelves_dir(), &view_value(&s.resolved, &s.libs, &s.files)).map(|_| ()).map_err(|e| e.to_string())
-    }
-
-    /// What publishing does for the log: the copies file made again, books it has never seen shelved, the call numbers refreshed,
-    /// the view made again.
-    pub(crate) fn catch_up(&self, lib: &str) -> Result<(), String> {
-        self.write_catalogue(lib)?;
-        self.catch_up_bookshelves(lib)
     }
 
     pub(super) fn catch_up_bookshelves(&self, lib: &str) -> Result<(), String> {

@@ -188,12 +188,31 @@ impl Swap {
 
     fn recover(&self, meta: &LibMeta) -> io::Result<()> {
         if let Some(pending) = self.pending()? {
-            if !self.installed(&pending)? {
-                self.restore(&pending)?;
+            let shard = self.live.join("shard");
+            let unverified = self.live.join(UNVERIFIED);
+            if !self.installed(&pending)? && !unverified.is_dir() {
+                return self.restore(&pending);
             }
-            // An installed pair still needs its catalogue and metadata. Keep
-            // the record until those have been saved.
-            return Ok(());
+            let candidate = if unverified.is_dir() { &unverified } else { &shard };
+            let bundle = Bundle::new(self.live.clone());
+            return match bundle.recover_legacy_forward(meta, candidate) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    if !bundle.has_pending() {
+                        let previous = self.live.join(PREVIOUS);
+                        if previous.is_dir() && self.matches_catalogue(&previous) {
+                            if shard.is_dir() {
+                                self.rename("shard", READY)?;
+                            }
+                            self.restore(&pending)?;
+                        } else if shard.is_dir() && !unverified.exists() {
+                            self.rename("shard", UNVERIFIED)?;
+                            sync_dir(&self.live)?;
+                        }
+                    }
+                    Err(io::Error::other(error))
+                }
+            };
         }
         let settings = self.settings()?;
         let version = settings.as_ref().and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
@@ -336,14 +355,9 @@ impl BuildService {
                 continue;
             }
             let result = (|| -> Result<(), String> {
-                let live = self.live_dir(&id);
-                let bundle = Bundle::new(live.clone());
+                let bundle = Bundle::new(self.live_dir(&id));
                 if let Some(commit) = bundle.record().map_err(|e| format!("reading pending publication of {id}: {e}"))? {
                     return self.finish_bundle(&id, &bundle, &commit);
-                }
-                let swap = Swap::new(live);
-                if let Some(pending) = swap.pending().map_err(|e| format!("reading pending publication of {id}: {e}"))? {
-                    self.finish_publication(&id, &swap, &pending)?;
                 }
                 Ok(())
             })();
@@ -400,12 +414,13 @@ impl BuildService {
         if was_pending {
             self.rescan_checked()?;
         }
-        if let Some(pending) = swap.pending().map_err(io)? {
-            if swap.installed(&pending).map_err(io)? {
+        if swap.pending().map_err(io)?.is_some() {
+            let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
+            swap.recover(&meta).map_err(io)?;
+            if let Some(commit) = bundle.record().map_err(io)? {
                 self.rescan_checked()?;
-                return self.finish_publication(id, &swap, &pending);
+                return self.finish_bundle(id, &bundle, &commit);
             }
-            swap.restore(&pending).map_err(io)?;
             self.rescan_checked()?;
         }
         self.ensure_work_packs(id)?;
@@ -457,16 +472,6 @@ impl BuildService {
             Some(incremental::library_settings_json(id, &meta.title, &seq.to_string()))
         };
         Ok(Pending { seq, had_shard: swap.live.join("shard").is_dir(), old_settings, new_settings, published_at: now_rfc3339() })
-    }
-
-    fn finish_publication(&self, id: &str, swap: &Swap, pending: &Pending) -> Result<(), String> {
-        let started = Instant::now();
-        self.catch_up(id).map_err(|e| format!("refreshing the catalogue of {id}: {e}"))?;
-        swap.clean_staging().map_err(|e| format!("cleaning up the previous generation of {id}: {e}"))?;
-        self.finish_publication_metadata(id, pending.seq, &pending.published_at)?;
-        swap.clear_record().map_err(|e| format!("clearing the pending publication of {id}: {e}"))?;
-        eprintln!("cache: refreshed publication catalogue {id} in {:.3} s", started.elapsed().as_secs_f64());
-        Ok(())
     }
 
     pub(super) fn finish_publication_metadata(&self, id: &str, seq: u32, published_at: &str) -> Result<(), String> {
@@ -582,16 +587,17 @@ mod tests {
                 let svc = open(d.0.clone());
                 let swap = Swap::new(live.clone());
                 let settings: serde_json::Value = serde_json::from_str(&swap.settings().unwrap().unwrap()).unwrap();
-                assert_eq!(settings["version"], if installed { "2" } else { "1" }, "{cut}");
+                assert_eq!(settings["version"], if installed { "3" } else { "1" }, "{cut}");
                 assert_eq!(live_docs(&svc, &id), if installed { new } else { old }, "{cut}");
                 let m = &lock(&svc.st).libs[0];
-                assert_eq!(m.publish_seq, if installed { 2 } else { 1 }, "{cut}");
+                assert_eq!(m.publish_seq, if installed { 3 } else { 1 }, "{cut}");
                 assert_eq!(m.dirty, !installed, "{cut}");
                 assert_eq!(m.first_unpublished_addition.is_some(), !installed, "{cut}");
                 assert_eq!(index.join("generation-1").exists(), !installed, "{cut}");
                 let catalogue = fs::read(live.join("documents.tsv")).unwrap();
                 if installed {
                     assert_eq!(catalogue.split(|b| *b == b'\n').filter(|row| !row.is_empty()).count(), 3, "{cut}");
+                    assert_eq!(fs::read_dir(live.join(incremental::PUBLISHED_KEYWORDS).join("library")).unwrap().count(), 1, "{cut}");
                 } else {
                     assert_eq!(catalogue, old_catalogue, "{cut}");
                 }
