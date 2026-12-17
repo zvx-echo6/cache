@@ -6,7 +6,7 @@ use crate::error::{Error, Result};
 use crate::events::{By, Event, Kind};
 use crate::batch::find_pairs;
 use crate::import::import_own;
-use crate::library::{load_library, HeaderReader, LibraryInput, LibraryRef};
+use crate::library::{load_catalogued_library, load_library, HeaderReader, LibraryInput, LibraryRef};
 use crate::same::{detect_json, tuning_of, Facts};
 use crate::store::{now_ms, LogWriter, LOG_DIR};
 use crate::view::{build_view, write_view};
@@ -33,6 +33,8 @@ fn libraries(v: &Value) -> Result<Vec<LibraryRef>> {
                 library_id: text(l, "library_id")?.to_string(),
                 dir: PathBuf::from(text(l, "dir")?),
                 packs_dir: l.get("packs_dir").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from),
+                document_versions: l.get("document_versions").cloned()
+                    .map(serde_json::from_value).transpose().map_err(|e| Error::ctx("invalid document versions", e))?,
             })
         })
         .collect()
@@ -75,7 +77,7 @@ pub fn detect_batch(v: &Value, read_header: HeaderReader) -> Result<Value> {
     let known = key_set(v, "known")?.unwrap_or_default();
     let mut all: Vec<Facts> = Vec::new();
     for l in &refs {
-        all.extend(load_library(l, read_header)?.copies.iter().map(|c| c.detect_facts()));
+        all.extend(load_catalogued_library(l, read_header)?.copies.iter().map(|c| c.detect_facts()));
     }
     let pairs = find_pairs(&all, checked.as_ref(), &known, &tuning_of(v)?);
     Ok(Value::Array(pairs.into_iter().map(|p| json!({"copy": p.copy, "with": p.with, "how": p.how.as_str(), "score": p.score})).collect()))

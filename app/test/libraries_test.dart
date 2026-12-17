@@ -1125,12 +1125,12 @@ void main() {
       sharing.dispose();
     });
 
-    test('removing deletes the library and its index', () async {
+    test('removing deletes the library and its index and leaves explicit sync intent', () async {
       await setUpLibs();
       await libs.addFile(libFile('m.cache-library', _lib()), confirmUpdate: never, askSettings: noSettings);
       await libs.remove(libs.libraries.single);
       expect(libs.libraries, isEmpty);
-      expect(folders(), isEmpty);
+      expect(folders(), ['.delete-library-manuals']);
     });
 
     test('the blank template is made on the device, saved, and adds back as an empty ready library', () async {

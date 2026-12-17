@@ -489,14 +489,44 @@ pub fn write_pack(pack: &Pack, dir: &Path) -> Result<PathBuf> {
     if !valid_doc_id(&pack.header.doc_id) {
         return Err(Error::new(format!("invalid doc_id {:?}: use letters, digits, '.', '_' and '-'", pack.header.doc_id)));
     }
-    std::fs::create_dir_all(dir).map_err(|e| Error::ctx(&format!("creating {}", dir.display()), e))?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    ensure_pack_directory(dir).map_err(|e| Error::ctx(&format!("creating {}", dir.display()), e))?;
     let name = pack_file_name(&pack.header.doc_id, pack.header.doc_version);
     let path = dir.join(&name);
     let tmp = dir.join(format!(".{name}.tmp"));
     let bytes = pack_bytes(pack)?;
-    std::fs::write(&tmp, bytes).map_err(|e| Error::ctx(&format!("writing {}", tmp.display()), e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| Error::ctx(&format!("writing {}", path.display()), e))?;
+    let write = || -> std::io::Result<()> {
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, &path)?;
+        sync_pack_directory(dir)
+    };
+    if let Err(e) = write() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::ctx(&format!("writing {}", path.display()), e));
+    }
     Ok(path)
+}
+
+fn ensure_pack_directory(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let parent = dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    ensure_pack_directory(parent)?;
+    std::fs::create_dir_all(dir)?;
+    sync_pack_directory(parent)
+}
+
+fn sync_pack_directory(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// Read a pack's bytes back. Checks the format version, the piece count and that every vector has the declared size.

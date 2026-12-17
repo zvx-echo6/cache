@@ -62,6 +62,7 @@ impl Params {
                                     library_id: text(l, "library_id")?,
                                     dir: PathBuf::from(text(l, "dir")?),
                                     packs_dir: l.get("packs_dir").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from),
+                                    document_versions: None,
                                 })
                             })
                             .collect::<Result<Vec<_>>>()?,

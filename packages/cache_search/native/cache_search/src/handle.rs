@@ -590,7 +590,7 @@ impl Handle {
                         crate::libupdate::recover_if_leftovers(&path)?;
                     }
                     let existing = self.sources.iter().position(|s| match s {
-                        Source::Library(l) => l.path == path,
+                        Source::Library(l) => l.path == path && l.settings.version.as_ref() == parsed.as_ref().and_then(|s| s.version.as_ref()),
                         Source::Opening(o) | Source::Updating(o) => o.path == path && o.given == sc.settings,
                         _ => false,
                     });
@@ -759,7 +759,10 @@ impl Handle {
                 }
                 Source::Library(l) => {
                     // a library whose old index is on another volume keeps its snapshots beside it (see idxsnap::snap_root)
-                    l.indexes_dir = root.as_ref().map(|r| idxsnap::snap_root(r, idxsnap::KIND_LIBRARY, &l.source_id(), l.index_dir.as_deref()));
+                    let published = l.path.parent().map(|dir| dir.join(idxsnap::PUBLISHED_KEYWORDS));
+                    l.indexes_dir = published.filter(|dir| dir.is_dir()).or_else(|| {
+                        root.as_ref().map(|r| idxsnap::snap_root(r, idxsnap::KIND_LIBRARY, &l.source_id(), l.index_dir.as_deref()))
+                    });
                     if let (Some(root), Some(d)) = (&root, &l.index_dir) {
                         idxsnap::note_legacy(root, idxsnap::KIND_LIBRARY, &l.source_id(), d);
                     }
