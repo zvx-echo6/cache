@@ -47,6 +47,7 @@ class FakeComputer implements CoreTransport {
 
   /// The next `nbfolders.sync` waits for this.
   Completer<void>? syncGate;
+  Future<String> Function(Map<String, dynamic>)? resolveDelete;
   Map<String, dynamic> extra = {};
 
   int get listCalls => ops.where((o) => o == 'devfs.list').length;
@@ -90,6 +91,11 @@ class FakeComputer implements CoreTransport {
       case 'nbfolders.sync':
         await syncGate?.future;
         return null;
+      case 'nbfolders.resolve':
+        if (args['keep_cache'] != false || resolveDelete == null) return null;
+        final batch = await resolveDelete!(args);
+        targets.single['conflicts'] = [];
+        return batch;
     }
     return null;
   }
@@ -480,6 +486,29 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('conflict-keep-cache')));
       await tester.pumpAndSettle();
       expect(pc.opArgs[pc.ops.indexOf('nbfolders.resolve')], {'id': 'obsidian', 'entry': 'e1', 'kind': 'removedOutside', 'title': 'Water', 'path': 'Journal/Water.md', 'keep_cache': true});
+    });
+
+    testWidgets('Delete here too uses the host recovery batch and offers Undo', (tester) async {
+      final core = FakeNotebookBackend();
+      final notebook = fakeNotebook(core);
+      await notebook.start();
+      final row = await notebook.saveEntry(notebookId: notebook.journal!.id, occurredAt: '2026-12-16T10:00:00-07:00', title: 'Water');
+      pc.targets.add({
+        'id': 'obsidian', 'kind': 'obsidian', 'path': '$_home/Documents/Vault', 'paused': false,
+        'conflicts': [{'entry': row.id, 'kind': 'removedOutside', 'title': 'Water', 'path': 'Journal/Water.md'}],
+      });
+      pc.resolveDelete = (args) async => (await notebook.deleteEntryToBatch(args['entry'] as String)).id;
+      _window(tester, const Size(1440, 900));
+      await tester.pumpWidget(app(ConnectionsScreen(connections: conns, notebook: notebook, phone: false)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete here too'));
+      await tester.pumpAndSettle();
+      expect(core.recovery.values.single.summary['object_id'], row.id);
+      expect(find.text('Entry deleted'), findsOneWidget);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(await notebook.entry(row.id), isNotNull);
+      expect(core.recovery, isEmpty);
     });
 
     testWidgets('the polling stops when the page is left', (tester) async {

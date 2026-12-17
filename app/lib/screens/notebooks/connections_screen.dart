@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 
 import '../../notebook/sync/connections.dart';
+import '../../notebook/notebook_store.dart';
 import '../../notebook/sync/folder_access.dart';
 import '../../notebook/sync/formats.dart' show kDefaultImportTag, validImportTag;
 import '../../notebook/sync/sync_engine.dart';
 import '../../platform.dart' as plat;
 import '../../theme.dart';
 import '../../layout/adaptive.dart' show showFittedSheet;
+import '../delete_feedback.dart';
 
 /// Chooses a folder: its stored form and name, or null when none was chosen (tests give their own).
 typedef PickFolder = Future<({String path, String display})?> Function();
@@ -14,7 +16,7 @@ typedef PickFolder = Future<({String path, String display})?> Function();
 /// Notebooks > Connections: Obsidian and Logseq folders, and notebook sync between your devices. Each says once what it does,
 /// its status line, and the changes that need a decision (a file removed outside, a file Cache cannot read).
 class ConnectionsScreen extends StatelessWidget {
-  const ConnectionsScreen({super.key, required this.connections, this.pickFolder = pickSyncFolder, this.shareAvailable = false, this.folders = true, this.phone});
+  const ConnectionsScreen({super.key, required this.connections, this.notebook, this.pickFolder = pickSyncFolder, this.shareAvailable = false, this.folders = true, this.phone});
 
   /// On a phone (Android, iOS): the Obsidian section says that Obsidian syncs only while it is open. Null: this device.
   final bool? phone;
@@ -22,6 +24,7 @@ class ConnectionsScreen extends StatelessWidget {
   bool get _phone => phone ?? (plat.isAndroid || plat.isIOS);
 
   final SyncConnections connections;
+  final NotebookRecovery? notebook;
   final PickFolder pickFolder;
 
   /// Sharing and sync is set up on this phone (notebook sync is ticked there, as Notebooks).
@@ -252,13 +255,20 @@ class ConnectionsScreen extends StatelessWidget {
   }
 
   Widget _conflict(BuildContext context, String id, SyncConflict c) {
+    if (c.kind == ConflictKind.heldNotebook) {
+      return _InformationalConflict(
+        key: ValueKey('conflict-${c.entryId}-${c.kind.name}-${c.path}'),
+        conflict: c,
+      );
+    }
     final k = context.t;
     final (title, keepLabel, otherLabel) = switch (c.kind) {
       ConflictKind.removedOutside => ('Removed in the folder: ${c.title}', 'Keep in Cache', 'Delete here too'),
       ConflictKind.unreadable => ("Couldn't read ${c.title}. Cache left it alone.", 'Ignore', null),
+      ConflictKind.heldNotebook => (c.title, '', null),
     };
     return Card(
-      key: ValueKey('conflict-${c.entryId}-${c.kind.name}'),
+      key: ValueKey('conflict-${c.entryId}-${c.kind.name}-${c.path}'),
       margin: const EdgeInsets.only(top: 8),
       child: Padding(
         padding: const EdgeInsets.all(12),
@@ -269,10 +279,57 @@ class ConnectionsScreen extends StatelessWidget {
             Wrap(
               spacing: 8,
               children: [
-                TextButton(key: const ValueKey('conflict-keep-cache'), onPressed: () => connections.resolve(id, c, keepCache: true), child: Text(keepLabel)),
+                if (keepLabel.isNotEmpty)
+                  TextButton(key: const ValueKey('conflict-keep-cache'), onPressed: () => connections.resolve(id, c, keepCache: true), child: Text(keepLabel)),
                 if (otherLabel != null)
-                  TextButton(key: const ValueKey('conflict-keep-file'), onPressed: () => connections.resolve(id, c, keepCache: false), child: Text(otherLabel)),
+                  TextButton(
+                    key: const ValueKey('conflict-keep-file'),
+                    onPressed: () => deleteWithUndo(
+                      ScaffoldMessenger.of(context),
+                      kind: 'Entry',
+                      delete: () => connections.resolve(id, c, keepCache: false),
+                      restore: (batch) async { await notebook!.restoreDeletedBatch(batch); },
+                    ),
+                    child: Text(otherLabel),
+                  ),
               ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _InformationalConflict extends StatefulWidget {
+  const _InformationalConflict({super.key, required this.conflict});
+
+  final SyncConflict conflict;
+
+  @override
+  State<_InformationalConflict> createState() => _InformationalConflictState();
+}
+
+class _InformationalConflictState extends State<_InformationalConflict> {
+  bool _dismissed = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (_dismissed) return const SizedBox.shrink();
+    final k = context.t;
+    final c = widget.conflict;
+    return Card(
+      margin: const EdgeInsets.only(top: 8),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+        child: Row(
+          children: [
+            Expanded(child: Text(c.title, style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: k.text))),
+            IconButton(
+              key: ValueKey('conflict-dismiss-${c.path}'),
+              tooltip: 'Dismiss',
+              onPressed: () => setState(() => _dismissed = true),
+              icon: Icon(Icons.close, color: k.secondary),
             ),
           ],
         ),

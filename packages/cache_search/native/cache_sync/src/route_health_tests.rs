@@ -744,13 +744,18 @@ pub(super) fn verified_progress_consumer_fixture() {
     let entry:Entry=serde_json::from_value(json!({"hash":added.hash.to_hex().to_string(),"size":data.len(),"ver":{"at":1,"by":"PRIVATE_PROVIDER"}})).unwrap();
     let remote:RemoteIndex=serde_json::from_value(json!({"name":"PRIVATE_PROVIDER","shares":[{"id":"PRIVATE_SHARE","name":"PRIVATE_NAME","index":{"files":{"PRIVATE_FILE":entry.clone()}}}]})).unwrap();
     e.inner.run.lock().unwrap().peers.entry("PRIVATE_PROVIDER".into()).or_default().index=Some(remote);
-    let share=Share::new("PRIVATE_SHARE".into(),"PRIVATE_NAME".into(),e.inner.dir.join("PRIVATE_FOLDER"));std::fs::create_dir(&share.path).unwrap();
+    let folder = e.inner.dir.join("PRIVATE_FOLDER");
+    std::fs::create_dir(&folder).unwrap();
+    let destination = folder.join("PRIVATE_FILE");
     e.rt.block_on(async {
-        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
+        let _round = e.inner.round.lock().await;
+        e.inner.upsert_share("PRIVATE_SHARE", "PRIVATE_NAME".into(), folder).unwrap();
+        let share = e.inner.saved.lock().unwrap().shares[0].clone();
+        e.inner.network.store(true, Ordering::Relaxed);
         assert!(e.inner.fetch(&share,"PRIVATE_FILE",entry,false,"PRIVATE_PROVIDER").await.unwrap());
         assert!(e.inner.store.is_complete(added.hash).await);
     });
-    assert_eq!(std::fs::read(share.path.join("PRIVATE_FILE")).unwrap(),data);
+    assert_eq!(std::fs::read(destination).unwrap(),data);
     assert_eq!(control.fetch_calls.load(Ordering::Relaxed),2,"retired epoch requeues without discarding verified chunks");
     e.close();
 }

@@ -49,6 +49,7 @@ final class CarGuidance: CarLinkListener {
   private var shownTurnDistance: String?
   private var shownLeft: String?
   private var shownState: String?
+  private var shownRouteID: String?
   /// The panel's colour last given to CarPlay ("#rrggbb"), and as a colour; nil until the trip's palette has come.
   private var shownCard: String?
   private var cardColor: UIColor?
@@ -57,6 +58,16 @@ final class CarGuidance: CarLinkListener {
   private var wasArrived = false
   /// End route was pressed, or the car took guidance over: the phone's trip is not shown again until it has stopped guiding.
   private var stopping = false
+  private var routeChoiceAlert: CPNavigationAlert?
+  private var guidanceTemplateVisible = false
+  private weak var blockingAlert: CPNavigationAlert?
+  private lazy var routeChoiceAlerts = CarRouteChoiceAlerts(
+    present: { [weak self] choice, duration in self?.presentRouteChoice(choice, duration: duration) ?? false },
+    dismiss: { [weak self] in self?.dismissRouteChoice() },
+    accept: { choice in
+      CarLink.shared.call("acceptRouteChoice", ["token": choice.token, "revision": choice.revision])
+    }
+  )
 
   /// True while the phone guides and the car screen shows it.
   private(set) var guiding = false
@@ -70,7 +81,19 @@ final class CarGuidance: CarLinkListener {
 
   init(mapTemplate: CPMapTemplate) {
     self.mapTemplate = mapTemplate
+    routeChoiceAlerts.setVisible(false)
     CarLink.shared.addListener(self)
+  }
+
+  func setGuidanceTemplateVisible(_ visible: Bool) {
+    guidanceTemplateVisible = visible
+    updateRouteChoiceVisibility()
+  }
+
+  private func updateRouteChoiceVisibility() {
+    let visible = guiding && guidanceTemplateVisible
+    routeChoiceAlerts.setVisible(visible)
+    CarLink.shared.setRouteChoiceVisible(visible && blockingAlert == nil)
   }
 
   /// The car has gone. The phone keeps guiding.
@@ -123,6 +146,7 @@ final class CarGuidance: CarLinkListener {
     guard guiding else { return }
     overview.toggle()
     onOverview?(overview)
+    CarLink.shared.call("requestRouteChoice", ["open": overview])
     onChanged?()
   }
 
@@ -151,6 +175,14 @@ final class CarGuidance: CarLinkListener {
       begin(t, on: map)
     }
     guard let session = session, let trip = trip else { return }
+    if shownRouteID != t.routeId {
+      shownRouteID = t.routeId
+      shownTurns = nil
+      shownTurnDistance = nil
+      shownLeft = nil
+      shownState = nil
+    }
+    routeChoiceAlerts.update(t.routeChoice)
     if voiceOn != t.voiceOn {
       voiceOn = t.voiceOn
       onChanged?()
@@ -174,6 +206,54 @@ final class CarGuidance: CarLinkListener {
     shownState = nil
     showTurns(t, step, session)
     showLeft(t, map, trip)
+  }
+
+  private func presentRouteChoice(_ choice: CarRouteChoice, duration: TimeInterval) -> Bool {
+    guard let map = mapTemplate, map.currentNavigationAlert == nil else { return false }
+    let take = CPAlertAction(title: "Take", style: .default) { [weak self] _ in
+      self?.routeChoiceAlerts.choose(choice, take: true)
+    }
+    let notNow = CPAlertAction(title: "Not now", style: .cancel) { [weak self] _ in
+      self?.routeChoiceAlerts.choose(choice, take: false)
+    }
+    let alert = CPNavigationAlert(
+      titleVariants: [choice.road, choice.alertTitle], subtitleVariants: [choice.alertSubtitle], image: nil,
+      primaryAction: take, secondaryAction: notNow, duration: duration
+    )
+    routeChoiceAlert = alert
+    map.present(navigationAlert: alert, animated: true)
+    return true
+  }
+
+  func routeChoiceAlertWillShow(_ alert: CPNavigationAlert) {
+    guard routeChoiceAlert !== alert else { return }
+    blockingAlert = alert
+    updateRouteChoiceVisibility()
+  }
+
+  private func dismissRouteChoice() {
+    guard let alert = routeChoiceAlert else { return }
+    guard let map = mapTemplate, map.currentNavigationAlert === alert else {
+      routeChoiceAlertDidDismiss(alert)
+      return
+    }
+    map.dismissNavigationAlert(animated: false) { [weak self] _ in
+      self?.routeChoiceAlertDidDismiss(alert)
+    }
+  }
+
+  func routeChoiceAlertDidDismiss(_ alert: CPNavigationAlert) {
+    guard routeChoiceAlert === alert else {
+      if blockingAlert === alert { blockingAlert = nil }
+      // Wait until the template clears currentNavigationAlert after the delegate call.
+      DispatchQueue.main.async { [weak self] in
+        self?.routeChoiceAlerts.refresh()
+        self?.updateRouteChoiceVisibility()
+      }
+      return
+    }
+    routeChoiceAlert = nil
+    routeChoiceAlerts.didDismiss()
   }
 
   /// The guidance panel and the trip estimates in the palette's turn panel colour, given to CarPlay when it changes. While
@@ -215,11 +295,13 @@ final class CarGuidance: CarLinkListener {
     wasArrived = false
     voiceOn = t.voiceOn
     guiding = true
+    updateRouteChoiceVisibility()
     Self.log.info("car guidance: began")
     onChanged?()
   }
 
   private func endSession() {
+    routeChoiceAlerts.update(nil)
     if let session = session {
       if wasArrived {
         session.finishTrip()
@@ -234,14 +316,17 @@ final class CarGuidance: CarLinkListener {
     shownTurnDistance = nil
     shownLeft = nil
     shownState = nil
+    shownRouteID = nil
     wasArrived = false
     vehicleLanes = nil
     if overview {
       overview = false
       onOverview?(false)
+      CarLink.shared.call("requestRouteChoice", ["open": false])
     }
     if guiding {
       guiding = false
+      updateRouteChoiceVisibility()
       onChanged?()
     }
   }

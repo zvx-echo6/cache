@@ -175,6 +175,27 @@ class IoSettingsFileAccess implements SettingsFileAccess {
 
   @override
   Future<bool> exists(String path) async => await File(_p(path)).exists() || await Directory(_p(path)).exists();
+
+  /// Keep the read, edit and atomic write in one helper turn so a recovery
+  /// effect or a browser settings write cannot land between them.
+  void updateRecoveryJson(String path, void Function(Map<String, dynamic>) edit) {
+    final file = File(_p(path));
+    file.parent.createSync(recursive: true);
+    updateStringAtomicSync(file, (current) {
+      Map<String, dynamic> json = {};
+      if (current != null) {
+        try {
+          json = (jsonDecode(current) as Map).cast<String, dynamic>();
+        } catch (_) {
+          try {
+            file.copySync('${file.path}.unreadable');
+          } catch (_) {}
+        }
+      }
+      edit(json);
+      return jsonEncode(json);
+    });
+  }
 }
 
 // ------------------------------------------------------------------ read and write by key
@@ -328,6 +349,11 @@ class SettingsFiles {
   /// Reads [name], lets [change] set the setting's fields, writes the whole file back whole. A file that cannot be read is kept
   /// beside it as `<name>.unreadable` before it is written over (as preferences.json is), and a new file starts empty.
   Future<void> _update(String name, void Function(Map<String, dynamic> j) change) async {
+    final access = files;
+    if (access is IoSettingsFileAccess && (name == 'layout.json' || name == 'preferences.json')) {
+      access.updateRecoveryJson(name, change);
+      return;
+    }
     Map<String, dynamic> j = {};
     final text = await files.read(name);
     if (text != null) {

@@ -2021,6 +2021,7 @@ impl Inner {
         read_json(&self.writes_path(share)).unwrap_or_default()
     }
 
+    /// Save the write journal under the share fence.
     fn store_writes(&self, share: &str, w: &Writes) -> Result<()> {
         if w.is_empty() {
             let _ = std::fs::remove_file(self.writes_path(share));
@@ -2029,17 +2030,23 @@ impl Inner {
         write_json(&self.writes_path(share), w)
     }
 
-    fn mark_writing(&self, share: &str, path: &str, entry: &Entry) -> Result<()> {
-        let mut w = self.load_writes(share);
-        w.insert(path.to_string(), entry.clone());
-        self.store_writes(share, &w)
+    fn mark_writing(&self, share: &Share, path: &str, entry: &Entry) -> Result<bool> {
+        let saved = self.with_share_write(share, || {
+            let mut w = self.load_writes(&share.id);
+            w.insert(path.to_string(), entry.clone());
+            self.store_writes(&share.id, &w)
+        })?;
+        Ok(saved.is_some())
     }
 
-    fn unmark_writing(&self, share: &str, path: &str) -> Result<()> {
-        let mut w = self.load_writes(share);
-        if w.remove(path).is_some() {
-            self.store_writes(share, &w)?;
-        }
+    fn unmark_writing(&self, share: &Share, path: &str) -> Result<()> {
+        self.with_share_write(share, || {
+            let mut w = self.load_writes(&share.id);
+            if w.remove(path).is_some() {
+                self.store_writes(&share.id, &w)?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -2055,7 +2062,7 @@ impl Inner {
         seen.insert(path.to_string(), (m.len(), mtime_ms(&m)));
         idx.files.insert(path.to_string(), entry);
         self.store_index(sh, &idx, &seen)?;
-        self.unmark_writing(&sh.id, path)
+        self.unmark_writing(sh, path)
     }
 
     /// After a start, before anything scans a shared folder: puts right what a write that was cut off left there.
@@ -2098,11 +2105,11 @@ impl Inner {
         for (path, entry) in self.load_writes(&sh.id) {
             // A write an earlier version started into what never syncs now: whatever is there stays, and it is not finished.
             if excluded(self.skip(&sh.id), &path) {
-                let _ = self.unmark_writing(&sh.id, &path);
+                let _ = self.unmark_writing(sh, &path);
                 continue;
             }
             let Some(full) = safe_join_with(&sh.path, &path, self.hidden_ok(&sh.id)) else {
-                let _ = self.unmark_writing(&sh.id, &path);
+                let _ = self.unmark_writing(sh, &path);
                 continue;
             };
             let f2 = full.clone();
@@ -2451,11 +2458,16 @@ impl Inner {
         // Files this device stopped offering because it could not read them come back once they can be read.
         self.recheck_unreadable().await;
         // Reconciled: normal delete detection resumes (unless the scan was cut short, then the next scan reconciles too).
-        if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
-            let _ = std::fs::remove_file(self.moved_path(&share.id));
-        }
-        if writes.len() != writes_before {
-            self.store_writes(&share.id, &writes)?;
+        if (moved && complete) || writes.len() != writes_before {
+            self.with_share_write(share, || {
+                if moved && complete && self.moved_marker(&share.id).as_deref() == Some(share.path.as_path()) {
+                    let _ = std::fs::remove_file(self.moved_path(&share.id));
+                }
+                if writes.len() != writes_before {
+                    self.store_writes(&share.id, &writes)?;
+                }
+                Ok(())
+            })?;
         }
         for h in stale {
             self.repoint(&h, None).await;
@@ -4017,7 +4029,7 @@ impl Inner {
                         let gone = idx.files.get(&path).filter(|e| !e.deleted).map(|e| e.hash.clone());
                         idx.files.insert(path.clone(), entry);
                         self.store_index(sh, &idx, &seen)?;
-                        self.unmark_writing(&sh.id, &path)?;
+                        self.unmark_writing(sh, &path)?;
                         self.note_file(&sh.id, format!("{}: {} deleted {path}", sh.name, self.peer_name(from)));
                         // The content that was here may live on at another path (a rename): the store reads it from there now.
                         if let Some(h) = gone {
@@ -4331,7 +4343,9 @@ impl Inner {
             std::fs::create_dir_all(parent)?;
         }
         let old_hash = self.load_index(&sh.id).files.get(path).filter(|e| !e.deleted).map(|e| e.hash.clone());
-        self.mark_writing(&sh.id, path, &entry)?;
+        if !self.mark_writing(sh, path, &entry)? {
+            return Ok(false);
+        }
         let mut conflict_copy = None;
         if conflict && full.exists() {
             let stamp = chrono_stamp();
@@ -5670,6 +5684,8 @@ impl SyncEngine {
                 }
                 let _ = std::fs::remove_file(inner.index_path(&id));
                 let _ = std::fs::remove_file(inner.seen_path(&id));
+                let _ = std::fs::remove_file(inner.writes_path(&id));
+                let _ = std::fs::remove_file(inner.moved_path(&id));
                 inner.remove_share_tags(&id);
                 Ok(json!({"ok": true}))
             }
@@ -5750,6 +5766,36 @@ impl SyncEngine {
                 }
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
+            }
+            "share_file_versions" => {
+                // Compare these times with the caller's current directory
+                // listing. A received file's local mtime is its arrival time.
+                let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                // Read the index, its local times and its write journal from the same share generation.
+                let (linked, seen, writing, index) = {
+                    let lock = inner.share_write_lock(&id);
+                    let _read = lock.lock().unwrap();
+                    let linked = {
+                        let saved = inner.saved.lock().unwrap();
+                        if !saved.shares.iter().any(|share| share.id == id) {
+                            return Ok(json!({"files": {}, "writers": {}}));
+                        }
+                        saved.peers.iter().map(|peer| (peer.id.clone(), peer.name.clone())).collect::<BTreeMap<_, _>>()
+                    };
+                    (linked, inner.load_seen(&id), inner.load_writes(&id), inner.load_index(&id))
+                };
+                let mut writers = BTreeMap::new();
+                let files: BTreeMap<_, _> = index.files.into_iter().filter_map(|(path, entry)| {
+                    let (size, mtime) = *seen.get(&path)?;
+                    if entry.deleted || size != entry.size || writing.contains_key(&path) {
+                        return None;
+                    }
+                    if let Some(name) = linked.get(&entry.ver.by).filter(|_| path.starts_with("_deleted/")) {
+                        writers.insert(path.clone(), (entry.ver.by, name));
+                    }
+                    Some((path, (entry.ver.at, mtime, size)))
+                }).collect();
+                Ok(json!({"files": files, "writers": writers}))
             }
             "share_items" => {
                 // A share's items: its paths grouped by their first `depth` segments (a library's folder, a ZIM, a map layer's

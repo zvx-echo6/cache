@@ -18,6 +18,7 @@ import 'link_code_page.dart';
 import 'ways_to_connect_page.dart';
 import 'link_scan_screen.dart';
 import 'settings_link_pages.dart';
+import 'storage_page.dart' show openRecentlyDeleted;
 import 'widgets.dart';
 import 'internal_acceptance_page.dart';
 import '../../update/update_ui.dart' show updateCacheSnackAction;
@@ -1030,12 +1031,7 @@ class _ActivityPage extends StatelessWidget {
         children: [
           if (entries.isEmpty) const NoteText('Nothing yet.'),
           for (final e in entries.take(30))
-            ListTile(
-              dense: true,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-              title: Text(e['text'] as String? ?? ''),
-              trailing: Text(_ago(e['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
-            ),
+            _ActivityRow(entry: e, padding: const EdgeInsets.symmetric(horizontal: 6)),
         ],
       );
     },
@@ -1123,12 +1119,28 @@ class _Log extends StatelessWidget {
       tilePadding: const EdgeInsets.symmetric(horizontal: 6),
       children: [
         for (final e in entries.take(30))
-          ListTile(
-            dense: true,
-            title: Text(e['text'] as String? ?? ''),
-            trailing: Text(_ago(e['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
-          ),
+          _ActivityRow(entry: e),
       ],
+    );
+  }
+}
+
+class _ActivityRow extends StatelessWidget {
+  const _ActivityRow({required this.entry, this.padding});
+
+  final Map<String, dynamic> entry;
+  final EdgeInsets? padding;
+
+  @override
+  Widget build(BuildContext context) {
+    final key = entry['recently_deleted_key'] as String?;
+    final open = openRecentlyDeleted;
+    return ListTile(
+      dense: true,
+      contentPadding: padding,
+      title: Text(entry['text'] as String? ?? ''),
+      trailing: Text(_ago(entry['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
+      onTap: key == null || open == null ? null : () => open(context, key),
     );
   }
 }

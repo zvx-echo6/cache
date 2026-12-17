@@ -468,13 +468,14 @@ fn sync_now_requests_a_new_round_while_a_completed_receipt_has_a_held_transfer()
 }
 
 #[test]
-fn a_fetch_already_transferring_cannot_tag_a_removed_share() {
+fn a_fetch_already_transferring_cannot_leave_metadata_for_a_removed_share() {
     let (t, _) = held_fetch(&[], &[]);
     call(t.b(), "share_remove", json!({"id": "fam"}));
     std::fs::remove_file(t.db.join("hold-fetch-mid")).unwrap();
     call(t.b(), "test_round", json!({}));
     assert_eq!(call(t.b(), "test_file_tags", json!({"id": "fam"}))["count"], 0);
     assert!(!t.db.join("index/fam.json").exists() && !t.db.join("index/fam.seen.json").exists());
+    assert!(!t.db.join("index/fam.writing.json").exists());
     close(t);
 }
 

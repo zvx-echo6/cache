@@ -143,7 +143,6 @@ class RoadEventsState extends ChangeNotifier {
   bool _disposed = false;
   bool _reading = false;
   bool _again = false;
-  String _sig = '';
 
   /// The events to draw: de-duplicated (a 511 event and a WZDx work zone that are the same work zone are one, the 511 one).
   List<RoadEvent> get events => _events;
@@ -184,10 +183,8 @@ class RoadEventsState extends ChangeNotifier {
       do {
         _again = false;
         final next = await read();
-        final sig = next.map((e) => '${e.id}${e.stale}').join('|');
         if (_disposed) return;
-        if (sig != _sig) {
-          _sig = sig;
+        if (!listEquals(next, _events)) {
           _events = next;
           if (_selectedId != null && !next.any((e) => e.id == _selectedId)) _selectedId = null;
           notifyListeners();

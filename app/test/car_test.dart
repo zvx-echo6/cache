@@ -21,9 +21,12 @@ import 'package:cache/nav/nav_geojson.dart';
 import 'package:cache/notebook/pin_image.dart' show PinStyle;
 import 'package:cache/nav/nav_backend.dart' show CoreMapBackend;
 import 'package:cache/nav/nav_state.dart';
+import 'package:cache/nav/route_choices.dart' show RouteChoiceOrigin;
 import 'package:cache/nav/speaker.dart';
 import 'package:cache/nav/ui/lane_strip.dart';
 import 'package:cache/nav/units.dart';
+import 'package:cache/roads/road_event.dart';
+import 'package:cache/roads/road_geo.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/painting.dart' show Color, HSLColor;
@@ -121,6 +124,7 @@ void main() {
   late FakeNavPosition gps;
   late CarDriveSource drive;
   late NavState nav;
+  late DateTime now;
   final routeJson = fakeRouteJson();
 
   setUp(() async {
@@ -129,6 +133,7 @@ void main() {
     await location.init();
     backend = FakeBackend();
     speaker = FakeSpeaker();
+    now = DateTime(2026, 11, 8, 12);
     gps = FakeNavPosition();
     drive = CarDriveSource(gps, route: () => nav.route, tick: const Duration(milliseconds: 10));
     nav = NavState(
@@ -138,7 +143,7 @@ void main() {
       positionSource: drive,
       simulatedDrive: () => drive.simulating,
       fmt: const Fmt(UnitSystem.imperial),
-      clock: () => DateTime(2026, 11, 8, 12),
+      clock: () => now,
       searchDebounce: const Duration(milliseconds: 5),
       meaningDebounce: const Duration(milliseconds: 25),
     );
@@ -155,6 +160,24 @@ void main() {
     location.publish(fixAt(42.5, -113.8));
     backend.onRoute = (to, mode, from) async => MapRoute.fromJson(route ?? routeJson);
     await nav.openDirections(_place('place:4', 'Cassia Regional Hospital'));
+  }
+
+  Future<MapRoute> startChoiceTrip() async {
+    final active = choiceRoute();
+    final bypass = choiceRoute(id: 'probe', road: 'Bypass Road', detour: true, durationS: 1240);
+    backend.onRoute = (_, _, _) async => backend.driveChoices.last ? bypass : active;
+    backend.onProgress = (r, lat, lon) async => choiceProgress(r, GeoPoint(lat, lon));
+    location.publish(Fix(lat: 0, lon: 0, time: now, accuracyM: 8, heading: 90));
+    final end = active.points.last;
+    await nav.openDirections(_place('destination', 'Destination', lat: end.lat, lon: end.lon));
+    await nav.start(quietOpening: true);
+    await settle();
+    final p = choicePoint(1200);
+    nav.setRoadEvents([RoadEvent(id: 'closure-test', source: RoadEventSource.event511, sourceId: 'test',
+      kind: RoadEventKind.closure, fullClosure: true, road: 'Main Road',
+      line: [for (final east in [1160.0, 1240.0]) LL(p.lat, choicePoint(east).lon)],
+      point: LL(p.lat, p.lon), fetchedAt: now)]);
+    return active;
   }
 
   group('carTrip: the car shows the phone guidance', () {
@@ -837,6 +860,8 @@ void main() {
     late CarBridge bridge;
     // What the car side answers to a prompt (the iPhone's says how iOS wants it given; Android's says nothing).
     Object? promptAnswer;
+    Future<void>? stopReply;
+    Future<void>? offerTripReply;
     final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
 
     Future<Object?> fromCar(String method, [Object? args]) async {
@@ -851,10 +876,16 @@ void main() {
       maps = MapsState(engine: TestLayerEngine(), settingsDirOverride: dir);
       toCar = [];
       promptAnswer = null;
+      stopReply = offerTripReply = null;
       messenger.setMockMethodCallHandler(channel, (call) async {
         toCar.add(call);
         if (call.method == 'hello') return {'connected': true};
-        if (call.method == 'prompt') return promptAnswer;
+        if (call.method == 'prompt') {
+          final answer = promptAnswer;
+          return answer is Future<Object?> ? await answer : answer;
+        }
+        if (call.method == 'promptStop') await stopReply;
+        if (call.method == 'trip' && (call.arguments as Map).containsKey('routeChoice')) await offerTripReply;
         return null;
       });
       bridge = CarBridge(nav: nav, maps: maps, drive: drive, throttle: const Duration(milliseconds: 5), glyphs: () async => 'file:///g/{fontstack}/{range}.pbf');
@@ -865,6 +896,79 @@ void main() {
       bridge.dispose();
       maps.dispose();
       messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    test('alert capability alone cannot trigger a choice until car guidance is shown', () async {
+      await startChoiceTrip();
+      await fromCar('connected', {'on': true, 'routeChoiceAlerts': true});
+      expect(nav.routeChoice, isNull);
+      await fromCar('routeChoiceVisibility', {'visible': true});
+      await settle();
+      final offer = nav.routeChoice;
+      expect(offer?.origin, RouteChoiceOrigin.automatic);
+      await fromCar('routeChoiceVisibility', {'visible': false});
+      expect(nav.routeChoice, same(offer));
+    });
+
+    test('the shared choice block captures one revision and reconnect keeps its deadline', () async {
+      final active = await startChoiceTrip();
+      expect(nav.automaticRouteChoices, isTrue);
+      toCar.clear();
+      await fromCar('requestRouteChoice', {'open': true});
+      final block = (toCar.where((c) => c.method == 'trip').last.arguments as Map)['routeChoice'] as Map;
+      final fixture = jsonDecode(File('android/app/src/test/resources/car/route_choice.json').readAsStringSync()) as Map;
+      final offer = nav.routeChoice!;
+      expect(block, {...fixture, 'token': offer.token, 'revision': nav.routePlanRevision,
+        'expiresAt': offer.expiresAt.millisecondsSinceEpoch});
+      final captured = {'token': block['token'], 'revision': block['revision']};
+      final comparison = toCar.singleWhere((c) => c.method == 'routeComparison').arguments as Map;
+      expect(toCar.where((c) => c.method == 'route'), isEmpty, reason: 'the active camera route has not changed');
+      expect(comparison['geojson'], jsonEncode(routeGeoJson([active, offer.snapshot], 0)));
+      expect(comparison['token'], captured['token']);
+      expect(comparison['revision'], captured['revision']);
+      expect(await fromCar('acceptRouteChoice', {...captured, 'revision': -1}), {'status': 'stale'});
+      expect(nav.route, same(active));
+      await fromCar('connected', {'on': false});
+      expect((await fromCar('snapshot') as Map).containsKey('routeChoice'), isFalse);
+      expect(await fromCar('acceptRouteChoice', captured), {'status': 'unavailable'});
+      await fromCar('connected', {'on': true});
+      expect((toCar.where((c) => c.method == 'trip').last.arguments as Map)['routeChoice'], block);
+      expect(await fromCar('acceptRouteChoice', captured), {'status': 'applied'});
+      expect(await fromCar('acceptRouteChoice', captured), {'status': 'stale'});
+      expect(nav.route, isNot(same(active)));
+      expect((toCar.where((c) => c.method == 'trip').last.arguments as Map).containsKey('routeChoice'), isFalse);
+      expect((toCar.where((c) => c.method == 'routeComparison').last.arguments as Map)['token'], isNull);
+    });
+
+    test('End clears the choice immediately even while the host has not answered its earlier trip', () async {
+      await startChoiceTrip();
+      final gate = Completer<void>();
+      offerTripReply = gate.future;
+      addTearDown(() { if (!gate.isCompleted) gate.complete(); });
+      toCar.clear();
+      await fromCar('requestRouteChoice', {'open': true});
+      expect(toCar.map((c) => c.method), containsAllInOrder(['trip', 'routeComparison']));
+      expect(await fromCar('stop'), isTrue);
+      final trips = toCar.where((c) => c.method == 'trip').map((c) => c.arguments as Map);
+      expect(trips.first.containsKey('routeChoice'), isTrue);
+      expect(trips.last['phase'], 'browsing');
+      expect(trips.last.containsKey('routeChoice'), isFalse);
+      final comparisons = toCar.where((c) => c.method == 'routeComparison').map((c) => c.arguments as Map);
+      expect(comparisons.last.containsKey('geojson'), isFalse);
+      gate.complete();
+      await settle();
+      expect((toCar.where((c) => c.method == 'trip').last.arguments as Map)['phase'], 'browsing');
+    });
+
+    test('a rendered callback cannot accept an expired offer', () async {
+      final active = await startChoiceTrip();
+      await fromCar('requestRouteChoice', {'open': true});
+      final offer = nav.routeChoice!;
+      final captured = {'token': offer.token, 'revision': nav.routePlanRevision};
+      now = offer.expiresAt;
+      expect(await fromCar('acceptRouteChoice', captured), {'status': 'stale'});
+      expect(nav.route, same(active));
+      expect((toCar.where((c) => c.method == 'trip').last.arguments as Map).containsKey('routeChoice'), isFalse);
     });
 
     test('the car map style is the phone\'s chosen theme, each of the four, whatever the car\'s day or night', () async {
@@ -1833,6 +1937,29 @@ void main() {
       expect(speaker.said, ['Turn left.', 'Turn right.']);
     });
 
+    test('stopping invalidates an old focus reply and new speech waits for the stop', () async {
+      final audio = CarAwareSpeaker(speaker, car: () => bridge);
+      final oldFocus = Completer<String>();
+      final stop = Completer<void>();
+      promptAnswer = oldFocus.future;
+      stopReply = stop.future;
+      final old = audio.speak('Old turn');
+      await settle(0);
+      final stopping = audio.stop();
+      promptAnswer = kPromptNormal;
+      final next = audio.speak('Now via Bypass Road.');
+      await settle(0);
+      expect(toCar.where((c) => c.method == 'prompt'), hasLength(1));
+      expect(speaker.said, isEmpty);
+      oldFocus.complete(kPromptNormal);
+      await old;
+      expect(speaker.said, isEmpty);
+      stop.complete();
+      await Future.wait([stopping, next]);
+      expect(speaker.said, ['Now via Bypass Road.']);
+      expect(toCar.where((c) => ['prompt', 'promptStop'].contains(c.method)).map((c) => c.method), ['prompt', 'promptStop', 'prompt']);
+    });
+
     test('the iPhone car side says how a prompt may be given: spoken, or not by the phone voice', () async {
       final s = CarAwareSpeaker(speaker, car: () => bridge);
       // The states recorded for the iPhone car tests (tools/carplay-harness/recorded): what the system says, what the car side
@@ -1924,7 +2051,7 @@ void main() {
       };
       expect(carPlacesConfig(extra).keys.toSet(), {'user', 'places', 'regions'});
       // The car only reads the saved places: its handle opens user.sqlite read-only.
-      expect(carPlacesConfig(extra)['user'], {'db_path': '/u.sqlite', 'read_only': true});
+      expect(carPlacesConfig(extra)['user'], {'db_path': '/u.sqlite', 'read_only': true, 'notebook_db_path': '/n.sqlite'});
       expect(extra['user'], {'db_path': '/u.sqlite'}, reason: 'the main core\'s config is left as it is');
     });
 

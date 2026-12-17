@@ -8,6 +8,25 @@ use cache_user::UserStore;
 use cache_video::{Video, VideoCfg};
 use serde::Deserialize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Even a probe whose caller timed out holds the slot until its router is dropped.
+static CHOICE_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct ChoiceSlot;
+
+impl ChoiceSlot {
+    fn acquire() -> Result<Self> {
+        CHOICE_RUNNING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self).map_err(|_| Error::busy("A route choice is still running"))
+    }
+}
+
+impl Drop for ChoiceSlot {
+    fn drop(&mut self) {
+        CHOICE_RUNNING.store(false, Ordering::Release);
+    }
+}
 
 /// The app allows ten stops. `cache_navigate::map::route` routes each leg separately, so Valhalla receives two
 /// locations per request; its configured auto/taxi/truck limit of 20 is not the limiting factor here.
@@ -42,13 +61,13 @@ pub struct UserCfg {
     pub db_path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// Read-only handles can check recovery intents without opening a notebook for writing.
+    pub notebook_db_path: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Ext {
     pub user: Option<UserStore>,
-    /// The user.sqlite of [`Ext::user`], for a live fetch on a thread of its own (`cs_live_fetch_start`).
-    pub user_db: Option<String>,
     /// The user's map layers and imported repeater lists, in the same user.sqlite (`cs_userlayer*`).
     pub map_data: Option<std::sync::Arc<cache_user::mapdata::MapStore>>,
     /// The same store as the tools see it: `nearby` (repeater and layer categories), `navigate` and `locate` (layer points).
@@ -161,21 +180,23 @@ impl crate::handle::Handle {
         routing: Option<cache_navigate::NavigateCfg>,
         video: Option<VideoCfg>,
         places: Option<cache_places::PlacesCfg>,
+        notebook_db: Option<&str>,
     ) {
         if let Some(u) = user {
-            if u.read_only {
-                // no live data and no map layers on such a handle, so nothing else opens the file
-                self.ext.user = Some(UserStore::read_only(&u.db_path));
-                self.set_saved_places(Box::new(UserStore::read_only(&u.db_path)));
-            } else {
-                self.ext.user = Some(UserStore::new(&u.db_path));
-                self.ext.user_db = Some(u.db_path.clone());
-                self.set_saved_places(Box::new(UserStore::new(&u.db_path)));
+            let mut store = if u.read_only { UserStore::read_only(&u.db_path) } else { UserStore::new(&u.db_path) };
+            store.set_notebook_db(notebook_db.or(u.notebook_db_path.as_deref()));
+            self.set_saved_places(Box::new(store.clone()));
+            self.ext.user = Some(store);
+            if !u.read_only {
                 let store = std::sync::Arc::new(cache_user::mapdata::MapStore::new(&u.db_path));
                 *self.ext.user_points.write().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 self.ext.map_data = Some(store);
                 self.ext.plug_repeater_points();
             }
+        } else if let (Some(store), Some(db)) = (&mut self.ext.user, notebook_db) {
+            store.set_notebook_db(Some(db));
+            let store = store.clone();
+            self.set_saved_places(Box::new(store));
         }
         if let Some(l) = live {
             // the handle's own engine reads the keys the host pushed (cs_live_set_key) for a fetch whose request has none
@@ -397,12 +418,14 @@ impl Ext {
     }
 
     pub fn userlayers_list(&self) -> Result<String> {
-        self.migrate_repeaters_once();
-        self.map_data()?.list_json().map_err(user_err)
+        self.with_places(|| {
+            self.migrate_repeaters_once();
+            self.map_data()?.list_json().map_err(user_err)
+        })
     }
 
     pub fn userlayer_get(&self, id: &str) -> Result<String> {
-        self.map_data()?.get(id).map_err(user_err)
+        self.with_places(|| self.map_data()?.get(id).map_err(user_err))
     }
 
     pub fn userlayer_set_visible(&self, json: &str) -> Result<String> {
@@ -414,7 +437,7 @@ impl Ext {
     }
 
     pub fn userlayer_export(&self, json: &str) -> Result<String> {
-        self.map_data()?.export(json).map_err(user_err)
+        self.with_places(|| self.map_data()?.export(json).map_err(user_err))
     }
 
     fn live(&self) -> Result<&Live> {
@@ -435,24 +458,24 @@ impl Ext {
     }
 
     pub fn places_list(&self) -> Result<String> {
-        self.user()?.list_json().map_err(user_err)
+        self.with_places(|| self.user()?.list_json().map_err(user_err))
     }
 
     /// Saves the place; its entry in the saved-places notebook follows (nbplaces.rs).
     pub fn place_save(&self, json: &str) -> Result<String> {
-        let out = self.user()?.save(json).map_err(user_err)?;
-        self.place_saved(&out);
-        Ok(out)
+        self.with_places(|| {
+            let out = self.user()?.save(json).map_err(user_err)?;
+            self.place_saved(&out);
+            Ok(out)
+        })
     }
 
     /// Deletes the place, the live data downloaded for it and its entry in the saved-places notebook.
     pub fn place_delete(&self, key: &str) -> Result<String> {
-        let out = self.user()?.delete(key).map_err(user_err)?;
-        if let Some(l) = &self.live {
-            l.forget_place(key);
-        }
-        self.place_deleted(key);
-        Ok(out)
+        self.with_places(|| {
+            self.delete_place(&serde_json::json!({"id": key}))?;
+            Ok(serde_json::json!({"deleted": key}).to_string())
+        })
     }
 
     pub fn live_sources(&self) -> Result<String> {
@@ -472,9 +495,8 @@ impl Ext {
     pub fn live_fetch_job(&self, req: &str) -> Result<crate::job::Job> {
         // a copy of the handle's engine, with the same keys
         let live = self.live()?.clone();
-        let (user_db, slot, req) = (self.user_db.clone(), self.places.clone(), req.to_string());
+        let (user, slot, req) = (self.user.clone(), self.places.clone(), req.to_string());
         crate::job::Job::spawn_result("cs-live-fetch", move |_cancelled| {
-            let user = user_db.as_deref().map(UserStore::new);
             let places: &dyn cache_tool::SavedPlaces = match &user {
                 Some(u) => u,
                 None => &cache_tool::NoSavedPlaces,
@@ -640,7 +662,7 @@ impl crate::handle::Handle {
 
     /// One end of a route: an object `{id?, lat?, lon?, name?}` (an `id` from a search result brings the place's own details),
     /// or text (a result id, coordinates in any format, a saved place, a place name). `None` is the last GPS fix.
-    fn map_end(&self, v: Option<&serde_json::Value>, which: &str) -> Result<cache_navigate::map::MapEnd> {
+    fn map_end(&self, v: Option<&serde_json::Value>, which: &str, prepare: bool) -> Result<cache_navigate::map::MapEnd> {
         use cache_navigate::map::MapEnd;
         let near = self.location.as_ref().map(|l| (l.lat, l.lon));
         let places = self.ext.map_places.as_ref();
@@ -663,7 +685,7 @@ impl crate::handle::Handle {
                 // an id's place may be in a tile that is not on the phone yet (a chip or result in another area): fetch the tiles around
                 // the end first, as a map search does (it fetches only online, and waits at most as long as a search does)
                 if let (Some(c), Some(id), Some(la), Some(lo)) = (places, text("id"), num("lat"), num("lon")) {
-                    if !id.starts_with("kind:") && !id.starts_with("loc:") {
+                    if prepare && !id.starts_with("kind:") && !id.starts_with("loc:") {
                         c.feed.prepare(la, lo, cache_places::feed::SEARCH_PREPARE_WAIT);
                     }
                 }
@@ -707,21 +729,36 @@ impl crate::handle::Handle {
             self.ext.routes.add(std::slice::from_ref(&active));
             return Ok(snapshot.to_string());
         }
+        let (nav, req) = self.map_route_request(&v, false)?;
+        let (out, active) = cache_navigate::map::route(nav, &req, &self.ext.routes).map_err(tool_err)?;
+        if !active.is_empty() {
+            self.ext.routes.add(&active);
+        }
+        Ok(out.to_string())
+    }
+
+    pub fn map_choice_job(&self, request_json: &str) -> Result<crate::job::Job> {
+        let v = parse_json(request_json, "request")?;
+        let (nav, req) = self.map_route_request(&v, true)?;
+        let nav = nav.clone();
+        let base = req.base_route_id.as_deref().and_then(|id| self.ext.routes.get(id));
+        let slot = ChoiceSlot::acquire()?;
+        crate::job::Job::spawn_detached_result("cs-map-choice", move |cancelled| {
+            let _slot = slot;
+            let router = nav.choice_router();
+            cache_navigate::map::drive_choice(&router, &req, base.as_deref(), cancelled).map_err(tool_err)
+        })
+    }
+
+    fn map_route_request(&self, v: &serde_json::Value, choice_only: bool) -> Result<(&Arc<cache_navigate::NavCore>, cache_navigate::map::MapRouteReq)> {
+        let o = v.as_object().ok_or_else(|| Error::bad_json("the request must be a JSON object"))?;
         for k in o.keys() {
-            if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls"].contains(&k.as_str()) {
+            if !["from", "to", "via", "mode", "land_access", "alternatives", "avoid_highways", "avoid_tolls", "drive_choice", "base_route_id"].contains(&k.as_str()) {
                 return Err(Error::bad_json(format!("{k}: not allowed")));
             }
         }
         let nav = self.ext.nav.as_ref().filter(|n| n.routing_installed()).ok_or_else(|| Error::new(ErrorCode::NotConfigured, "routing needs an installed map region (\"routing\": {\"valhalla\": ...} in the cs_open config)"))?;
-        let (mode, land_access, alternatives) = cache_navigate::map::parse_opts(&v).map_err(tool_err)?;
-        let to = self.map_end(Some(o.get("to").ok_or_else(|| Error::bad_json("to: required"))?), "to")?;
-        let from = self.map_end(o.get("from"), "from")?;
-        let via = match o.get("via") {
-            None | Some(serde_json::Value::Null) => vec![],
-            Some(v) if via_count_is_supported(v) => v.as_array().expect("validated array").iter().enumerate().map(|(i, e)| self.map_end(Some(e), &format!("via[{i}]"))).collect::<Result<Vec<_>>>()?,
-            Some(_) => return Err(Error::bad_json("via: must be an array of at most 10 places")),
-        };
-        let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
+        let (mode, land_access, alternatives) = cache_navigate::map::parse_opts(v).map_err(tool_err)?;
         let flag = |k: &str| -> Result<bool> {
             match o.get(k) {
                 None | Some(serde_json::Value::Null) => Ok(false),
@@ -729,11 +766,25 @@ impl crate::handle::Handle {
                 Some(_) => Err(Error::bad_json(format!("{k}: must be true or false"))),
             }
         };
+        let drive_choice = flag("drive_choice")?;
+        if choice_only && !drive_choice {
+            return Err(Error::bad_json("drive_choice: required for a route choice job"));
+        }
+        let base_route_id = match o.get("base_route_id") {
+            None => None,
+            Some(_) if !drive_choice => return Err(Error::bad_json("base_route_id: requires drive_choice")),
+            Some(id) => Some(id.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| Error::bad_json("base_route_id: must be a non-empty string"))?.to_owned()),
+        };
+        let to = self.map_end(Some(o.get("to").ok_or_else(|| Error::bad_json("to: required"))?), "to", !drive_choice)?;
+        let from = self.map_end(o.get("from"), "from", !drive_choice)?;
+        let via = match o.get("via") {
+            None | Some(serde_json::Value::Null) => vec![],
+            Some(v) if via_count_is_supported(v) => v.as_array().expect("validated array").iter().enumerate().map(|(i, e)| self.map_end(Some(e), &format!("via[{i}]"), !drive_choice)).collect::<Result<Vec<_>>>()?,
+            Some(_) => return Err(Error::bad_json("via: must be an array of at most 10 places")),
+        };
+        let from_heading_deg = o.get("from").and_then(|f| f.get("heading_deg")).and_then(serde_json::Value::as_f64).filter(|h| h.is_finite() && (0.0..=360.0).contains(h));
         let (avoid_highways, avoid_tolls) = (flag("avoid_highways")?, flag("avoid_tolls")?);
-        let req = cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, from_heading_deg, avoid_highways, avoid_tolls };
-        let (out, active) = cache_navigate::map::route(nav, &req).map_err(tool_err)?;
-        self.ext.routes.add(&active);
-        Ok(out.to_string())
+        Ok((nav, cache_navigate::map::MapRouteReq { from, via, to, mode, land_access, alternatives, drive_choice, base_route_id, from_heading_deg, avoid_highways, avoid_tolls }))
     }
 
     /// `cs_map_progress`: where a GPS fix is on a route made by `cs_map_route` (by `route_id`), or on a route object sent
@@ -747,11 +798,7 @@ impl crate::handle::Handle {
                 let wanted = v["route_id"].as_str().or(r["route_id"].as_str()).unwrap_or("");
                 match self.ext.routes.get(wanted) {
                     Some(a) => a,
-                    None => {
-                        let a = std::sync::Arc::new(cache_navigate::map::ActiveRoute::from_json(r).map_err(Error::bad_json)?);
-                        self.ext.routes.add(std::slice::from_ref(&a));
-                        a
-                    }
+                    None => self.ext.routes.load_snapshot(r).map_err(Error::bad_json)?,
                 }
             }
             (None, None) => return Err(Error::bad_json("route_id (or a route object) is required")),
@@ -939,11 +986,15 @@ mod end_prepare_tests {
         assert!(core.lookup(&id).is_none());
         let feed = Arc::new(Installs { asked: Mutex::new(vec![]), dir: installed.clone(), core: Mutex::new(Some(core)) });
         h.ext.map_places.as_ref().unwrap().plug_feed(feed.clone());
-        let end = h.map_end(Some(&serde_json::json!({"id": id, "lat": wanted.lat, "lon": wanted.lon})), "to").unwrap();
+        let request = serde_json::json!({"id": id, "lat": wanted.lat, "lon": wanted.lon});
+        let offline = h.map_end(Some(&request), "to", false).unwrap();
+        assert!(offline.osm_category.is_none());
+        assert!(feed.asked.lock().unwrap().is_empty(), "a choice must not fetch the place");
+        let end = h.map_end(Some(&request), "to", true).unwrap();
         assert_eq!(feed.asked.lock().unwrap().as_slice(), [(wanted.lat, wanted.lon, Duration::from_secs(3))], "the tiles around the end are fetched first");
         assert_eq!(end.osm_category, wanted.osm_category, "the end got the place's own details");
         // a kind or coordinate end needs no tile of its own
-        h.map_end(Some(&serde_json::json!({"id": "loc:42.5,-113.7", "lat": 42.5, "lon": -113.7})), "to").unwrap();
+        h.map_end(Some(&serde_json::json!({"id": "loc:42.5,-113.7", "lat": 42.5, "lon": -113.7})), "to", true).unwrap();
         assert_eq!(feed.asked.lock().unwrap().len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }

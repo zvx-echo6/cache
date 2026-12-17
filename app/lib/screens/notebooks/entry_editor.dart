@@ -15,13 +15,13 @@ import '../../notebook/places.dart';
 import '../../notebook/sync/connections.dart';
 import '../../theme.dart';
 import 'field_inputs.dart';
-import 'quick_add_sheet.dart' show deleteWithUndo;
+import '../delete_feedback.dart';
 
 /// The entry editor, the same for every notebook (UX 2.2): [x] the date (tap to change) [Done]; a title; the text (Markdown,
 /// formatted as it is typed; a checklist is `- [ ]` lines in it); then only what applies: the notebook's fields when it has
 /// some, photos, the documents once something is attached, the place, Private. Saves as you type: a new entry is an unfinished draft until Done; [x] keeps it.
 class EntryEditor extends StatefulWidget {
-  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.onShowOnMap, this.dropListener});
+  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.deviceImportSource, this.onShowOnMap, this.dropListener});
 
   /// The tests' stand-in for the browser's drop listener; null listens to the page.
   final DropListenerMaker? dropListener;
@@ -29,6 +29,7 @@ class EntryEditor extends StatefulWidget {
   /// Obsidian and Logseq: an entry imported from a note by its tag offers "Stop syncing this note"; one that stopped shows the
   /// sync-off icon. Null leaves both out.
   final NotebookConnections? connections;
+  final FutureOr<String?> Function(String)? deviceImportSource;
 
   /// "Show on map" in the entry's menu (a repeater's page); null leaves it out. Called with the entry's place.
   final void Function(NbPlace place)? onShowOnMap;
@@ -65,6 +66,7 @@ class _EntryEditorState extends State<EntryEditor> {
   final List<NbFile> _addedFiles = [];
   Timer? _debounce;
   Future<void>? _saving;
+  bool _deleting = false;
   bool _failed = false;
   bool _dirty = false;
 
@@ -108,6 +110,7 @@ class _EntryEditorState extends State<EntryEditor> {
   Future<void> _save({bool done = false}) async {
     _debounce?.cancel();
     await _saving;
+    if (_deleting) return;
     if (_empty && _id == null) return;
     final run = () async {
       try {
@@ -143,6 +146,7 @@ class _EntryEditorState extends State<EntryEditor> {
   }
 
   Future<void> _close({required bool done}) async {
+    if (_deleting) return;
     if (_dirty || done) await _save(done: done);
     if (_failed) return;
     if (mounted) Navigator.pop(context);
@@ -159,34 +163,43 @@ class _EntryEditorState extends State<EntryEditor> {
   }
 
   Future<void> _delete() async {
+    if (_deleting) return;
     final id = _id;
-    final from = id == null ? null : widget.connections?.importedFrom(id);
-    if (from != null) {
-      // A note imported from Obsidian or Logseq: what happens to the note is said first.
-      final yes = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          key: const ValueKey('delete-imported'),
-          title: const Text('Delete this entry?'),
-          content: Text('It is removed from Cache. The note in $from stays and loses its Cache ID. '
-              'Cache does not add it again unless you delete the line "cachesync: off" from it.'),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
-            TextButton(key: const ValueKey('delete-imported-confirm'), onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
-          ],
-        ),
-      );
-      if (yes != true || !mounted) return;
+    _deleting = true;
+    if (!await confirmImportedEntryDelete(context, id == null ? null : _importSource(id)) || !mounted) {
+      _deleting = false;
+      return;
     }
     _debounce?.cancel();
     final messenger = ScaffoldMessenger.of(context);
-    Navigator.pop(context);
+    await _saving;
+    if (!mounted) return;
     if (id == null) {
       await discardUnsaved(widget.notebook, photos: _addedPhotos, files: _addedFiles);
+      if (mounted) Navigator.pop(context);
       return;
     }
-    final e = await widget.notebook.entry(id);
-    if (e != null) await deleteWithUndo(messenger, widget.notebook, e, 'Entry deleted');
+    final notebook = widget.notebook;
+    final deleted = await deleteWithUndo(
+      messenger,
+      kind: 'Entry',
+      linked: notebook.sharedDelete?.call(widget.book, widget.entry) ?? false,
+      delete: () => notebook.deleteEntryToBatch(id),
+      restore: (batch) async { await notebook.restoreDeletedBatch(batch.id); },
+      onDeleted: () {
+        if (mounted) Navigator.pop(context);
+      },
+    );
+    if (deleted) await discardUnsaved(notebook, photos: _addedPhotos, files: _addedFiles);
+    _deleting = false;
+  }
+
+  Future<String?> _importSource(String id) async {
+    final local = widget.connections?.importedFrom(id);
+    if (local != null) return Future<String?>.value(local).timeout(const Duration(seconds: 30));
+    final device = widget.deviceImportSource?.call(id);
+    if (device == null) return null;
+    return Future<String?>.value(device).timeout(const Duration(seconds: 30));
   }
 
   Future<void> _stopSyncing() async {

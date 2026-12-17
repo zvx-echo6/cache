@@ -14,6 +14,7 @@
 		7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */; };
 		CA0C0DE12F1B2C3D00CA7002 /* CarPlaySceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0C0DE12F1B2C3D00CA7001 /* CarPlaySceneDelegate.swift */; };
 		CA0C0DE12F1B2C3D00CA7006 /* CarTrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0C0DE12F1B2C3D00CA7005 /* CarTrip.swift */; };
+		CA0C0DE12F1B2C3D00CA7032 /* CarRouteChoiceAlerts.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0C0DE12F1B2C3D00CA7031 /* CarRouteChoiceAlerts.swift */; };
 		CA0C0DE12F1B2C3D00CA7004 /* CarLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0C0DE12F1B2C3D00CA7003 /* CarLink.swift */; };
 		CA0C0DE12F1B2C3D00CA7010 /* CarMarkerMotion.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0C0DE12F1B2C3D00CA700F /* CarMarkerMotion.swift */; };
 		CA0C0DE12F1B2C3D00CA7012 /* CarPrompts.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA0C0DE12F1B2C3D00CA7011 /* CarPrompts.swift */; };
@@ -67,6 +68,7 @@
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		CA0C0DE12F1B2C3D00CA7001 /* CarPlaySceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CarPlaySceneDelegate.swift; path = CarPlay/CarPlaySceneDelegate.swift; sourceTree = "<group>"; };
 		CA0C0DE12F1B2C3D00CA7005 /* CarTrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CarTrip.swift; path = CarPlay/CarTrip.swift; sourceTree = "<group>"; };
+		CA0C0DE12F1B2C3D00CA7031 /* CarRouteChoiceAlerts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CarRouteChoiceAlerts.swift; path = CarPlay/CarRouteChoiceAlerts.swift; sourceTree = "<group>"; };
 		CA0C0DE12F1B2C3D00CA7003 /* CarLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CarLink.swift; path = CarPlay/CarLink.swift; sourceTree = "<group>"; };
 		CA0C0DE12F1B2C3D00CA700F /* CarMarkerMotion.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CarMarkerMotion.swift; path = CarPlay/CarMarkerMotion.swift; sourceTree = "<group>"; };
 		CA0C0DE12F1B2C3D00CA7011 /* CarPrompts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CarPrompts.swift; path = CarPlay/CarPrompts.swift; sourceTree = "<group>"; };
@@ -155,6 +157,7 @@
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				CA0C0DE12F1B2C3D00CA7001 /* CarPlaySceneDelegate.swift */,
 				CA0C0DE12F1B2C3D00CA7005 /* CarTrip.swift */,
+				CA0C0DE12F1B2C3D00CA7031 /* CarRouteChoiceAlerts.swift */,
 				CA0C0DE12F1B2C3D00CA7003 /* CarLink.swift */,
 				CA0C0DE12F1B2C3D00CA700F /* CarMarkerMotion.swift */,
 				CA0C0DE12F1B2C3D00CA7011 /* CarPrompts.swift */,
@@ -331,6 +334,7 @@
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				CA0C0DE12F1B2C3D00CA7002 /* CarPlaySceneDelegate.swift in Sources */,
 				CA0C0DE12F1B2C3D00CA7006 /* CarTrip.swift in Sources */,
+				CA0C0DE12F1B2C3D00CA7032 /* CarRouteChoiceAlerts.swift in Sources */,
 				CA0C0DE12F1B2C3D00CA7004 /* CarLink.swift in Sources */,
 				CA0C0DE12F1B2C3D00CA7010 /* CarMarkerMotion.swift in Sources */,
 				CA0C0DE12F1B2C3D00CA7012 /* CarPrompts.swift in Sources */,
