@@ -525,10 +525,13 @@ pub struct BuildService {
     pub(crate) st: Mutex<State>,
     /// Held while pack files, work shards and the library folders change, and during a publish.
     ops: Mutex<()>,
+    work_repair: Mutex<BTreeSet<String>>,
     #[cfg(test)]
     publish_available: Mutex<Option<u64>>,
     #[cfg(test)]
     queue_sync_fails: AtomicBool,
+    #[cfg(test)]
+    meta_sync_fails: AtomicBool,
     wake: (Mutex<bool>, Condvar),
     rt: Mutex<Option<tokio::runtime::Handle>>,
     pub(crate) drop: dropdir::DropState,
@@ -750,6 +753,7 @@ impl BuildService {
         let data_for_models = data.clone();
         // The clock for "publish at most every so often" starts now for every library.
         let last_publish: HashMap<String, Instant> = libs.iter().map(|l| (l.id.clone(), Instant::now())).collect();
+        let work_repair = libs.iter().map(|l| l.id.clone()).collect();
         let device = booklog::load_device_id(&data);
         let svc = Arc::new(BuildService {
             data,
@@ -767,10 +771,13 @@ impl BuildService {
                 retry_after: HashMap::new(),
             }),
             ops: Mutex::new(()),
+            work_repair: Mutex::new(work_repair),
             #[cfg(test)]
             publish_available: Mutex::new(None),
             #[cfg(test)]
             queue_sync_fails: AtomicBool::new(false),
+            #[cfg(test)]
+            meta_sync_fails: AtomicBool::new(false),
             wake: (Mutex::new(false), Condvar::new()),
             rt: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             drop,
@@ -785,6 +792,12 @@ impl BuildService {
             classify_retry: Mutex::new(None),
             device,
         });
+        let ids: Vec<_> = lock(&svc.work_repair).iter().cloned().collect();
+        for id in ids {
+            if let Err(error) = svc.repair_work_if_needed(&id) {
+                eprintln!("cache: {id}: repairing working passages: {error}");
+            }
+        }
         svc.import_library_logs();
         svc.finish_recovered_publications(&recovery_errors);
         svc.save_queue();
@@ -950,9 +963,28 @@ impl BuildService {
     }
 
     fn save_meta(&self, m: &LibMeta) -> std::io::Result<()> {
-        let path = self.meta_path(&m.id);
-        write_json(&path, m)?;
-        publication::sync_dir(path.parent().expect("metadata file has a parent"))
+        write_json(&self.meta_path(&m.id), m)?;
+        self.sync_library_metadata()
+    }
+
+    fn sync_library_metadata(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.meta_sync_fails.load(Ordering::Relaxed) {
+            return Err(std::io::Error::from_raw_os_error(28));
+        }
+        publication::sync_dir(&self.data.join("build/libs"))
+    }
+
+    fn save_book_change(&self, current: &mut LibMeta, updated: LibMeta) -> std::io::Result<()> {
+        let result = write_json(&self.meta_path(&updated.id), &updated).map(|()| {
+            // Once the rename succeeds, the metadata may already survive a
+            // restart. Keep both generations until the directory is durable.
+            *current = updated;
+        }).and_then(|()| self.sync_library_metadata());
+        if result.is_err() {
+            lock(&self.work_repair).insert(current.id.clone());
+        }
+        result
     }
 
     /// Keep the most recent finished items. Their PDFs can go once the new queue is durable.
@@ -1159,7 +1191,6 @@ impl BuildService {
         opts.title = item.title.clone().or_else(|| replacing.as_ref().map(|b| b.title.clone()));
         if let Some(old) = &replacing {
             opts.doc_id = Some(old.doc_id.clone());
-            opts.doc_version = old.doc_version + 1;
         }
         let hold = || self.hold_while_paused();
         let adapter = Adapter { embed: self.embed.as_ref(), error: Mutex::new(None), hold: &hold };
@@ -1207,7 +1238,6 @@ impl BuildService {
                             // The same book in a better file: rebuilt from this copy as the next version, keeping the title,
                             // the call number and the place.
                             pack.header.doc_id = old.doc_id.clone();
-                            pack.header.doc_version = old.doc_version + 1;
                             pack.header.set_title(&old.title);
                             replaced_because = Some(reason);
                             replacing = Some(*old);
@@ -1225,7 +1255,7 @@ impl BuildService {
                     b.suggested = Some(s);
                 }
                 eprintln!("cache: book {id} comparison and placement in {:.3} s", classify_started.elapsed().as_secs_f64());
-                match self.store_book(item, &bytes, &pack, &hash, replacing.as_ref(), &report, place, replaced_because.as_deref(), compression.as_ref(), original_hash.as_deref()) {
+                match self.store_book(item, &bytes, &mut pack, &hash, replacing.as_ref(), &report, place, replaced_because.as_deref(), compression.as_ref(), original_hash.as_deref()) {
                     Ok(()) => match replaced_because {
                         Some(r) => Outcome::Replaced(Box::new(pack), format!("Replaced: {r}")),
                         None => Outcome::Built(Box::new(pack)),
@@ -1315,6 +1345,11 @@ impl BuildService {
             }
         }
         let books = lock(&self.st).libs.iter().find(|l| l.id == lib).map(|l| l.books.clone()).unwrap_or_default();
+        self.rebuild_work(lib, &books)
+    }
+
+    fn rebuild_work(&self, lib: &str, books: &[Book]) -> Result<WorkShard, String> {
+        let work = self.work_dir(lib);
         let staging = work.with_file_name("shard-rebuild");
         let io = |e: std::io::Error| format!("making the library's search data again: {e}");
         publication::if_missing(std::fs::remove_dir_all(&staging)).map_err(io)?;
@@ -1323,6 +1358,11 @@ impl BuildService {
             for book in books {
                 let path = self.packs_dir(lib).join(cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version));
                 let pack = read_pack(&path).map_err(|e| format!("rebuilding from {}: {e}", path.display()))?;
+                if pack.header.doc_id != book.doc_id || pack.header.doc_version != book.doc_version
+                    || pack.header.pieces != book.pieces as usize || pack.header.source.blake3 != book.blake3
+                {
+                    return Err(format!("working pack {} disagrees with its committed metadata", path.display()));
+                }
                 shard.upsert_pack(&pack).map_err(|e| e.to_string())?;
             }
             shard.flush().map_err(|e| e.to_string())?;
@@ -1332,10 +1372,34 @@ impl BuildService {
         WorkShard::open(&work).map_err(|e| e.to_string())
     }
 
+    fn repair_work_if_needed(&self, id: &str) -> Result<(), String> {
+        if !lock(&self.work_repair).contains(id) {
+            return Ok(());
+        }
+        let books = lock(&self.st).libs.iter().find(|l| l.id == id).map(|l| l.books.clone()).unwrap_or_default();
+        let work = self.work_dir(id);
+        if work.exists() || self.packs_dir(id).is_dir() {
+            self.sync_library_metadata().map_err(|e| format!("confirming library metadata before working-shard repair: {e}"))?;
+            let expected = books.iter().map(|book| (book.doc_id.as_str(), (book.doc_version, book.pieces, book.blake3.as_str()))).collect();
+            let matches = work.join("segments").is_dir() && WorkShard::open(&work)
+                .and_then(|shard| shard.matches_documents(&expected)).unwrap_or(false);
+            if !matches {
+                if books.is_empty() {
+                    publication::if_missing(std::fs::remove_dir_all(&work)).map_err(|e| e.to_string())?;
+                } else {
+                    self.ensure_work_packs(id)?;
+                    self.rebuild_work(id, &books)?;
+                }
+            }
+        }
+        lock(&self.work_repair).remove(id);
+        Ok(())
+    }
+
     /// Write the pack, keep the PDF (filed by subject), put the pieces in the work shard and record the book. For a replacement the
     /// old device copy (and the old copy in the drop folder's `complete/`) go to Removed.
     #[allow(clippy::too_many_arguments)]
-    fn store_book(&self, item: &Item, pdf: &[u8], pack: &Pack, hash: &str, replacing: Option<&Book>, rep: &Report, place: Placement, why: Option<&str>, compression: Option<&CompressionOutcome>, original_hash: Option<&str>) -> Result<(), String> {
+    fn store_book(&self, item: &Item, pdf: &[u8], pack: &mut Pack, hash: &str, replacing: Option<&Book>, rep: &Report, place: Placement, why: Option<&str>, compression: Option<&CompressionOutcome>, original_hash: Option<&str>) -> Result<(), String> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(&item.library_id)?;
         if let Some(old) = replacing {
@@ -1348,6 +1412,9 @@ impl BuildService {
             }
         }
         self.ensure_work_packs(&item.library_id)?;
+        if let Some(old) = replacing {
+            pack.header.doc_version = self.reserve_book_version(&item.library_id, &old.doc_id, old.doc_version)?;
+        }
         let files_started = Instant::now();
         let io = |what: &str, e: std::io::Error| {
             if is_disk_full(&e) {
@@ -1496,18 +1563,7 @@ impl BuildService {
             updated.books.retain(|b| b.doc_id != book.doc_id);
             updated.books.push(book);
             updated.dirty = true;
-            if let Err(e) = self.save_meta(&updated) {
-                drop(st);
-                let error = io("saving the library", e);
-                let rollback = self.open_work(&item.library_id).and_then(|work| {
-                    work.delete_doc(&h.doc_id, h.doc_version, h.pieces).and_then(|()| work.flush()).map_err(|e| e.to_string())
-                });
-                return match rollback {
-                    Ok(()) => Err(error),
-                    Err(e) => Err(format!("{error}; removing the uncommitted passages: {e}")),
-                };
-            }
-            *m = updated;
+            self.save_book_change(m, updated).map_err(|e| io("saving the library", e))?;
         }
         if let Some(p) = old_pack {
             let _ = std::fs::remove_file(p);
@@ -2190,7 +2246,7 @@ impl BuildService {
         let pack_path = self.packs_dir(id).join(cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version));
         let mut pack = read_pack(&pack_path).map_err(|e| err(500, "server_error", e.to_string()))?;
         pack.header.set_title(&title);
-        let version = book.doc_version.checked_add(1).ok_or_else(|| err(500, "server_error", "book version exhausted"))?;
+        let version = self.reserve_book_version(id, doc, book.doc_version).map_err(|e| err(500, "server_error", e))?;
         pack.header.doc_version = version;
         write_pack(&pack, &self.packs_dir(id)).map_err(|e| err(500, "server_error", e.to_string()))?;
         {
@@ -2225,15 +2281,8 @@ impl BuildService {
                 updated.pending_deletes.push(PendingDelete { doc_id: doc.to_string(), doc_version: book.doc_version, pieces: book.pieces });
                 updated.dirty = true;
                 updated.first_unpublished_addition = None;
-                if let Err(e) = self.save_meta(&updated) {
-                    drop(st);
-                    let rollback = self.open_work(id).and_then(|work| {
-                        work.delete_doc(doc, version, pack.pieces.len()).and_then(|()| work.flush()).map_err(|e| e.to_string())
-                    });
-                    let detail = rollback.err().map_or_else(String::new, |e| format!("; removing the uncommitted passages: {e}"));
-                    return Err(err(500, "server_error", format!("could not save the library: {e}{detail}")));
-                }
-                *m = updated;
+                self.save_book_change(m, updated)
+                    .map_err(|e| err(500, "server_error", format!("could not save the library: {e}")))?;
             }
         }
         if let Err(e) = self.apply_pending_deletes(id) {

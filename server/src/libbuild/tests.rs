@@ -6,6 +6,7 @@ use super::*;
 use crate::TempDir;
 use cache_builder::library::check_library_dir;
 use cache_builder::FakeEmbedder;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
 /// An [`Embed`] for tests: ready or not, counting calls, with a hook that runs inside each call.
@@ -659,13 +660,14 @@ fn a_deleted_book_cannot_be_resurrected_by_an_already_selected_automatic_replace
     let mut opts = BuildOptions::new("new.pdf", &now_rfc3339());
     opts.doc_id = Some(doc.clone());
     opts.doc_version = old.doc_version + 1;
-    let (pack, report) = cache_builder::build_pack(&pdf, &opts, &FakeEmbedder).unwrap();
+    let (mut pack, report) = cache_builder::build_pack(&pdf, &opts, &FakeEmbedder).unwrap();
     let waiting = Item::new(random_hex(), lib.clone(), String::new(), "new.pdf".into(), pdf.len() as u64, Origin::Upload);
     assert!(waiting.replace.is_none());
 
     // The chooser has taken its snapshot. The delete gets the writer first.
     assert_eq!(svc.delete_book(&lib, &doc).unwrap()["removed"], true);
-    let result = svc.store_book(&waiting, &pdf, &pack, &pack.header.source.blake3, Some(&old), &report, Placement::of(&old), Some("better copy"), None, None);
+    let hash = pack.header.source.blake3.clone();
+    let result = svc.store_book(&waiting, &pdf, &mut pack, &hash, Some(&old), &report, Placement::of(&old), Some("better copy"), None, None);
     assert!(result.is_err(), "the deletion must win against the stale selection");
     assert!(svc.book_of(&lib, &doc).is_none());
     assert!(!svc.packs_dir(&lib).join(format!("{doc}@2.cdoc")).exists());
@@ -675,6 +677,63 @@ fn a_deleted_book_cannot_be_resurrected_by_an_already_selected_automatic_replace
     svc.publish(&lib).unwrap();
     assert!(svc.books(&lib).unwrap().as_array().unwrap().is_empty());
     assert!(!svc.live_dir(&lib).join("shard").exists());
+}
+
+#[test]
+fn final_review_shorter_replacement_skips_an_interrupted_rename_version() {
+    let d = TempDir::new("shorter-replacement-after-rename");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "Recovery");
+    let first = add(&svc, &lib, "old.pdf", &book("old bearings", 7, Some("Original")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let mut pending = read_pack(&svc.packs_dir(&lib).join(format!("{doc}@1.cdoc"))).unwrap();
+    pending.header.doc_version = 2;
+    write_pack(&pending, &svc.packs_dir(&lib)).unwrap();
+    let work = svc.open_work(&lib).unwrap();
+    work.upsert_pack(&pending).unwrap();
+    work.flush().unwrap();
+    drop(work);
+    drop(svc);
+    let (svc, _) = rig(&d);
+    let committed = cache_builder::incremental::published_documents(&svc.work_dir(&lib)).unwrap();
+    assert_eq!(committed, BTreeMap::from([(doc.clone(), (1, pending.pieces.len()))]));
+    let pdf = book("replacement", 1, Some("Shorter"));
+    let old = svc.book_of(&lib, &doc).unwrap();
+    let mut opts = BuildOptions::new("new.pdf", &now_rfc3339());
+    opts.doc_id = Some(doc.clone());
+    opts.doc_version = 2;
+    let (mut pack, report) = cache_builder::build_pack(&pdf, &opts, &FakeEmbedder).unwrap();
+    assert!(pack.pieces.len() < pending.pieces.len());
+    let job = Item::new(random_hex(), lib.clone(), String::new(), "new.pdf".into(), pdf.len() as u64, Origin::Upload);
+    let hash = pack.header.source.blake3.clone();
+    svc.store_book(&job, &pdf, &mut pack, &hash, Some(&old), &report, Placement::of(&old), None, None, None).unwrap();
+    svc.publish(&lib).unwrap();
+    assert_eq!(svc.book_of(&lib, &doc).unwrap().doc_version, 3);
+    assert_eq!(live_docs(&svc, &lib), pack.pieces.len());
+}
+
+#[test]
+fn final_review_rename_metadata_sync_failure_keeps_passages_on_restart() {
+    let d = TempDir::new("rename-meta-sync-error");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "Recovery");
+    let first = add(&svc, &lib, "old.pdf", &book("old bearings", 3, Some("Original")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let old = svc.book_of(&lib, &doc).unwrap();
+    svc.meta_sync_fails.store(true, Ordering::Relaxed);
+    assert!(svc.rename_book(&lib, &doc, br#"{"title":"New"}"#).is_err());
+    assert!(svc.publish(&lib).is_err());
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+    drop(svc);
+    let (svc, _) = rig(&d);
+    let new = svc.book_of(&lib, &doc).unwrap();
+    assert_eq!((new.doc_version, new.title.as_str()), (2, "New"));
+    let committed = cache_builder::incremental::published_documents(&svc.work_dir(&lib)).unwrap();
+    assert_eq!(committed, BTreeMap::from([(doc, (2, old.pieces as usize))]));
+    svc.publish(&lib).unwrap();
+    assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
 }
 
 #[test]
@@ -709,6 +768,8 @@ fn publication_repairs_a_rename_interrupted_after_the_new_points_were_flushed() 
     let (svc, _) = rig(&d);
     svc.publish(&lib).unwrap();
     assert_eq!(live_docs(&svc, &lib), old.pieces as usize);
+    svc.rename_book(&lib, &doc, br#"{"title":"After recovery"}"#).unwrap();
+    assert_eq!(svc.book_of(&lib, &doc).unwrap().doc_version, 3);
 }
 
 #[test]

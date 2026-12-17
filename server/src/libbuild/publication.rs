@@ -463,7 +463,7 @@ impl BuildService {
         if lock(&self.st).libs.iter().any(|l| l.id == id) && Swap::new(self.live_dir(id)).has_pending() {
             return Err("The library is still recovering a publication.".into());
         }
-        Ok(())
+        self.repair_work_if_needed(id)
     }
 
     /// Make the core's copy of a library match the work shard, under the writer lock.
@@ -515,6 +515,7 @@ impl BuildService {
                 return self.finish_bundle(id, &bundle, &commit);
             }
         }
+        self.repair_work_if_needed(id)?;
         self.ensure_work_packs(id)?;
         self.apply_pending_deletes(id)?;
         let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;

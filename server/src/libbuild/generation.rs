@@ -559,6 +559,42 @@ fn link_tree(source: &Path, dest: &Path) -> io::Result<()> {
 }
 
 impl BuildService {
+    pub(super) fn reserve_book_version(&self, id: &str, doc: &str, current: u32) -> Result<u32, String> {
+        let io = |e: io::Error| format!("reserving a version for {doc}: {e}");
+        let mut latest = current;
+        for entry in fs::read_dir(self.packs_dir(id)).map_err(io)? {
+            let name = entry.map_err(io)?.file_name();
+            if let Some((book, version)) = pack_identity(&name.to_string_lossy()) {
+                if book == doc {
+                    latest = latest.max(version);
+                }
+            }
+        }
+        let path = self.book_version_path(id, doc)?;
+        latest = latest.max(reserved_version(&path)?);
+        let next = latest.checked_add(1).ok_or("book version exhausted")?;
+        self.persist_book_version(&path, next)?;
+        Ok(next)
+    }
+
+    fn book_version_path(&self, id: &str, doc: &str) -> Result<PathBuf, String> {
+        if !cache_builder::pack::valid_doc_id(doc) {
+            return Err(format!("invalid document ID: {doc}"));
+        }
+        Ok(self.work_root(id).join("book-versions").join(doc))
+    }
+
+    fn persist_book_version(&self, path: &Path, version: u32) -> Result<(), String> {
+        let io = |e: io::Error| format!("persisting book version at {}: {e}", path.display());
+        let dir = path.parent().expect("version record has a directory");
+        if !dir.is_dir() {
+            fs::create_dir(dir).map_err(io)?;
+        }
+        write_bytes_atomic(path, version.to_string().as_bytes()).map_err(io)?;
+        sync_dir(dir).map_err(io)?;
+        sync_dir(dir.parent().expect("version directory has a parent")).map_err(io)
+    }
+
     /// Before this layout, the builder wrote directly into the shared packs
     /// directory. Seed the private directory from the committed book versions.
     pub(super) fn ensure_work_packs(&self, id: &str) -> Result<(), String> {
@@ -638,6 +674,14 @@ impl BuildService {
         }
         self.refresh_working_copies(&meta.id)?;
         for path in abandoned {
+            // Old publishers left no reservation record. Preserve the version
+            // before removing its remaining evidence from the working packs.
+            if let Some((doc, version)) = path.file_name().and_then(|name| name.to_str()).and_then(pack_identity) {
+                let record = self.book_version_path(&meta.id, doc)?;
+                if reserved_version(&record)? < version {
+                    self.persist_book_version(&record, version)?;
+                }
+            }
             fs::remove_file(path).map_err(io)?;
         }
         sync_dir(packs).map_err(io)
@@ -668,6 +712,19 @@ impl BuildService {
         self.catch_up_bookshelves(id).map_err(|e| format!("refreshing Bookshelves for {id}: {e}"))?;
         self.finish_publication_metadata(id, commit.seq, &commit.published_at)?;
         bundle.clear_record().map_err(|e| format!("clearing the pending publication of {id}: {e}"))
+    }
+}
+
+fn pack_identity(filename: &str) -> Option<(&str, u32)> {
+    let (doc, version) = filename.strip_suffix(".cdoc")?.rsplit_once('@')?;
+    cache_builder::pack::valid_doc_id(doc).then_some((doc, version.parse().ok()?))
+}
+
+fn reserved_version(path: &Path) -> Result<u32, String> {
+    let error = |e: &dyn std::fmt::Display| format!("reading version reservation {}: {e}", path.display());
+    match absent(fs::read_to_string(path)).map_err(|e| error(&e))? {
+        Some(version) => version.trim().parse().map_err(|e| error(&e)),
+        None => Ok(0),
     }
 }
 

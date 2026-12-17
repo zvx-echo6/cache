@@ -104,6 +104,45 @@ impl WorkShard {
         self.flush()
     }
 
+    /// A working shard is usable after a crash only if it contains every
+    /// committed point identity and no point from an incomplete write.
+    pub fn matches_documents(&self, expected: &BTreeMap<&str, (u32, u32, &str)>) -> Result<bool> {
+        let fields = ["doc_id", "doc_version", "piece", "source_blake3"]
+            .into_iter().map(|field| field.parse().expect("point payload field")).collect();
+        let fields = WithPayloadInterface::Fields(fields);
+        let mut offset = None;
+        let mut total = 0u64;
+        loop {
+            let mut request = ScrollRequest::new();
+            request.limit = Some(1024);
+            request.offset = offset;
+            request.with_payload = Some(fields.clone());
+            request.with_vector = WithVector::Bool(false);
+            let (points, next) = EdgeShardRead::scroll(&self.shard, request)
+                .map_err(|e| Error::ctx("checking the working passages", e))?;
+            total += points.len() as u64;
+            for point in points {
+                let Some(payload) = point.payload else { return Ok(false) };
+                let payload = payload.0;
+                let (Some(doc), Some(piece)) = (
+                    payload.get("doc_id").and_then(serde_json::Value::as_str),
+                    payload.get("piece").and_then(serde_json::Value::as_u64).and_then(|n| u32::try_from(n).ok()),
+                ) else { return Ok(false) };
+                let Some(&(version, pieces, hash)) = expected.get(doc) else { return Ok(false) };
+                if piece >= pieces
+                    || payload.get("doc_version").and_then(serde_json::Value::as_u64) != Some(u64::from(version))
+                    || payload.get("source_blake3").and_then(serde_json::Value::as_str) != Some(hash)
+                    || point.id != PointId::Uuid(point_uuid(doc, version, piece))
+                {
+                    return Ok(false);
+                }
+            }
+            let Some(next) = next else { break };
+            offset = Some(next);
+        }
+        Ok(total == expected.values().map(|(_, pieces, _)| u64::from(*pieces)).sum::<u64>())
+    }
+
     pub fn flush(&self) -> Result<()> {
         self.shard.flush().map_err(|e| Error::ctx("flushing the work shard", e))
     }

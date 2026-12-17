@@ -33,6 +33,9 @@ Recovery checks the installed catalogue and pack checksums against the shard and
 before search opens. A damaged installation is set aside, with the previous complete generation restored when available.
 The first startup after upgrading an older managed library reconciles its catalogue with the actual published shard. Libraries
 without a usable published generation are omitted from search, and their publication failures do not hold up other libraries' books.
+Title changes and replacements reserve their pack version before writing. On startup the builder checks the working passages
+against committed metadata and repairs the working shard from the committed packs. If a metadata rename succeeded but syncing its
+directory failed, the builder keeps both versions until it can establish which metadata is durable.
 
 Publication checks free space before optimizing the working shard and before staging the replacement. The builder keeps a margin
 of at least 256 MiB and reports a publication error when there is too little space. Removing the last book does not need room for
