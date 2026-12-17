@@ -162,8 +162,8 @@ class _BookRename {
   bool isDeletedBy(_BookDelete delete) {
     if (delete.id == id) return true;
     final created = book['created'];
-    if (created is int && created > delete.at) return false;
-    return before.contains(delete.name) || (name == delete.name && (created is int || at <= delete.at));
+    return at <= delete.at && (created is! int || created <= delete.at) &&
+        (name == delete.name || before.contains(delete.name));
   }
 
   int compareTo(_BookRenameState state, String localName) {
@@ -661,22 +661,30 @@ class NotebookSyncCore {
     }
   }
 
+  Notebook? _homeOfBookDelete(_BookDelete marker, Map<String, String> previous) {
+    final books = notebook.notebooks;
+    final identified = books.where((n) => n.id == marker.id || _bookRenames[n.id]?.aliases.contains(marker.id) == true).firstOrNull;
+    final eligible = books.where((n) {
+      final rename = _bookRenames[n.id];
+      return n.created <= marker.at && !(rename != null && rename.name == marker.name && rename.at > marker.at);
+    });
+    return identified ?? eligible.where((n) => previous[n.id] == marker.name).firstOrNull ??
+        eligible.where((n) => n.name == marker.name).firstOrNull;
+  }
+
   /// A notebook delete follows its id across a rename. Name matching also supports older peers with different local ids.
   /// The notebook goes once its entry markers have emptied it. An entry edit that wins its own conflict still keeps the book.
-  Future<Set<String>> _applyBookMarkers(List<_BookDelete> marks, Map<String, String> previous) async {
+  Future<Set<String>> _applyBookMarkers(List<_BookDelete> marks, Map<String, String> previous, Set<String> applied) async {
     final gone = <String>{};
     for (final m in marks) {
-      final books = notebook.notebooks;
-      final identified = books.where((n) => n.id == m.id || _bookRenames[n.id]?.aliases.contains(m.id) == true).firstOrNull;
-      final eligible = books.where((n) => n.created <= m.at);
-      final n = identified ?? eligible.where((n) => previous[n.id] == m.name).firstOrNull ??
-          eligible.where((n) => n.name == m.name).firstOrNull ??
-          eligible.where((n) => _bookAliasNames[n.id]?.contains(m.name) == true).firstOrNull;
+      if (applied.contains(m.id)) continue;
+      final n = _homeOfBookDelete(m, previous);
       if (n == null || n.savedPlaces || !_bookIncluded(n)) continue;
       if ((await notebook.entries(n.id)).isNotEmpty) continue;
       try {
         await notebook.deleteNotebook(n.id);
         gone.add(n.id);
+        applied.add(m.id);
       } catch (e) {
         _logError('Notebook sync: could not delete a notebook deleted on another device', error: e, detail: m.name);
       }
@@ -740,49 +748,69 @@ class NotebookSyncCore {
   void _rememberLinkedBookNames(Iterable<_BookRename> changes) {
     for (final change in changes) {
       for (final e in _bookRenames.entries) {
-        if (e.value.aliases.contains(change.id)) _rememberBookNames(e.key, change);
+        final localName = notebook.notebook(e.key)?.name;
+        if (localName == change.name && change.compareTo(e.value, localName!) == 0) _rememberBookNames(e.key, change);
       }
     }
   }
 
+  /// Two devices can both make their first proposal for a notebook before receiving its peer's marker.
+  /// Only a locally authored first proposal from the same name can give way to a competing marker id.
+  bool _competingBookRenames(Notebook home, _BookRename change, _BookRename? local) {
+    final state = _bookRenames[home.id];
+    return state != null && state.written && state.id == home.id && state.aliases.length == 1 &&
+        local != null && local.name == home.name && local.before.length == 1 &&
+        change.before.length == 1 && local.before.single == change.before.single;
+  }
+
   Future<Set<_BookRename>> _applyBookRenames(Map<String, Notebook> byName, Map<String, String> previous,
-      List<_BookDelete> deletes, Iterable<_BookRename> changes) async {
+      List<_BookDelete> deletes, Map<String, _BookRename> files, Map<String, _BookRename> pending, Set<String> retired) async {
     final retry = <_BookRename>{};
-    final ordered = changes.toList()..sort((a, b) {
+    final previouslyNamed = {for (final e in previous.entries) e.value: e.key};
+    final liveMarkerIds = {for (final change in files.values) change.id};
+    final ordered = files.values.toList()..sort((a, b) {
       final time = b.at.compareTo(a.at);
       if (time != 0) return time;
       final marker = b.id.compareTo(a.id);
       return marker == 0 ? b.name.compareTo(a.name) : marker;
     });
     for (final change in ordered) {
+      if (retired.contains(change.id)) continue;
       final name = change.name;
       final linked = _bookRenames.entries.where((e) => e.value.aliases.contains(change.id)).firstOrNull?.key;
       final sameId = notebook.notebook(change.id);
-      final previousHome = previous.entries.where((e) => change.before.contains(e.value)).firstOrNull?.key;
+      String? previousHome;
       Notebook? home;
+      var competing = false;
       if (linked != null) {
         home = notebook.notebook(linked);
       } else if (sameId != null && (sameId.name == name || change.before.contains(sameId.name))) {
         home = sameId;
       } else {
-        home = (previousHome == null ? null : notebook.notebook(previousHome)) ??
-            notebook.notebooks.where((n) => change.before.any((alias) => _bookAliasNames[n.id]?.contains(alias) == true)).firstOrNull ??
-            change.before.map((alias) => byName[alias]).nonNulls.firstOrNull ?? byName[name];
+        for (final alias in change.before) {
+          previousHome = previouslyNamed[alias];
+          home = previousHome == null ? byName[alias] : notebook.notebook(previousHome);
+          if (home != null || previousHome != null) break;
+        }
+        if (previousHome == null && home == null) {
+          home = notebook.notebooks.where((n) => _competingBookRenames(n, change, pending[n.id] ?? files[_bookRenamePath(n.id)])).firstOrNull;
+          competing = home != null;
+          home ??= byName[name];
+        }
       }
       final state = home == null ? null : _bookRenames[home.id];
       final deleted = deletes.any((d) => state?.aliases.contains(d.id) == true || change.isDeletedBy(d));
       if (deleted || (home == null && (linked != null || previousHome != null || sameId != null))) continue;
       if (home != null && (!_bookIncluded(home) || (linked == null && home.created > change.at && home.name != name))) continue;
-      if (home != null) _rememberBookNames(home.id, change);
-      if (state != null && change.compareTo(state, home!.name) <= 0) {
-        state.aliases.add(change.id);
-        continue;
-      }
+      final otherLiveMarker = state != null && linked == null && state.aliases.any(liveMarkerIds.contains);
+      if (otherLiveMarker && !competing) continue;
+      if (state != null && change.compareTo(state, home!.name) <= 0) continue;
       if (notebook.nameTaken(name, exceptId: home?.id)) continue;
       try {
         final local = home == null ? await _saveSharedBook(name, byName, change.book) : (home.name == name ? home : await _renameBook(home, name, byName));
+        if (otherLiveMarker) retired.add(state.id);
         _rememberBookNames(local.id, change);
-        _bookRenames[local.id] = _BookRenameState(change.id, change.at, name, aliases: state?.aliases);
+        _bookRenames[local.id] = _BookRenameState(change.id, change.at, name, aliases: linked == null ? null : state?.aliases);
       } catch (e) {
         retry.add(change);
         _logError('Notebook sync: could not follow a notebook renamed on another device', error: e, detail: name);
@@ -803,15 +831,27 @@ class NotebookSyncCore {
   }
 
   Future<void> _writeBookRenames(Map<String, _BookRename> pending, Map<String, _BookRename> files,
-      Set<String> linked, Map<String, List<String>> sharedEntries, List<_BookDelete> deletes, Set<_BookRename> retry) async {
+      Set<String> linked, Map<String, List<String>> sharedEntries, List<_BookDelete> deletes, Set<_BookRename> retry, Set<String> retired) async {
+    final liveIds = <String>{
+      for (final book in notebook.notebooks) book.id,
+    };
+    final gone = <String>{};
+    for (final e in _bookRenames.entries) {
+      if (notebook.notebook(e.key) != null || await notebook.storedNotebook(e.key) != null) {
+        liveIds.addAll(e.value.aliases);
+      } else {
+        gone.add(e.key);
+      }
+    }
     final discard = <String>{
-      for (final d in deletes) d.id,
-      for (final change in files.values) if (deletes.any(change.isDeletedBy)) change.id,
+      ...retired,
+      for (final d in deletes) if (!liveIds.contains(d.id)) d.id,
+      for (final change in files.values) if (!liveIds.contains(change.id) && deletes.any(change.isDeletedBy)) change.id,
     };
     for (final e in _bookRenames.entries.toList()) {
       final book = notebook.notebook(e.key);
       final state = e.value;
-      if (book == null && await notebook.storedNotebook(e.key) == null) {
+      if (gone.contains(e.key)) {
         discard.addAll(state.aliases);
         _bookRenames.remove(e.key);
       }
@@ -830,7 +870,7 @@ class NotebookSyncCore {
       }
       if (!isPending && !overwritten && (winnerCopy == null || canonical?.compareTo(state, book.name) == 0)) continue;
       final at = overwritten ? max(_now().millisecondsSinceEpoch, state.at + 1) : state.at;
-      final before = {...?local?.before, ...?winnerCopy?.before, ...?canonical?.before, if (canonical != null) canonical.name}..remove(book.name);
+      final before = {...?local?.before, ...?winnerCopy?.before, ?canonical?.name, ...?canonical?.before}..remove(book.name);
       await folder.writeText(path, jsonEncode({
         'at': at, 'before': before.take(_bookRenameHistory).toList(), 'book': {..._bookJson(book), 'id': state.id, 'created': book.created},
       }));
@@ -839,9 +879,9 @@ class NotebookSyncCore {
     for (final e in files.entries) {
       if (discard.contains(e.value.id) || (e.key != _bookRenamePath(e.value.id) && !retry.contains(e.value))) await folder.delete(e.key);
     }
-    final liveIds = {for (final f in files.values) if (!discard.contains(f.id)) f.id};
+    final liveFileIds = {for (final f in files.values) if (!discard.contains(f.id)) f.id};
     for (final state in _bookRenames.values) {
-      state.aliases.removeWhere((id) => id != state.id && !liveIds.contains(id));
+      state.aliases.removeWhere((id) => id != state.id && !liveFileIds.contains(id));
     }
   }
 
@@ -1140,17 +1180,21 @@ class NotebookSyncCore {
     final linked = _bookRenames.keys.toSet();
     final pending = _planBookRenames(books, previous, renameFiles);
     final sharedEntries = <String, List<String>>{};
+    final appliedBookDeletes = <String>{};
+    final survivingBooks = <String>{};
+    final retiredRenames = <String>{};
     var retryBookRenames = const <_BookRename>{};
+    var receivedBookDeletes = const <_BookDelete>[];
     if (kind == SyncKind.share) {
       for (final id in outside.keys) {
         final local = cache[id];
         if (local != null) sharedEntries.putIfAbsent(local.$1.id, () => []).add(id);
       }
-      final deletes = await _bookMarkers();
+      receivedBookDeletes = await _bookMarkers();
       _rememberLinkedBookNames([...renameFiles.values, ...pending.values]);
-      final gone = await _applyBookMarkers(deletes, previous);
+      final gone = await _applyBookMarkers(receivedBookDeletes, previous, appliedBookDeletes);
       byName.removeWhere((_, n) => gone.contains(n.id));
-      retryBookRenames = await _applyBookRenames(byName, previous, deletes, renameFiles.values);
+      retryBookRenames = await _applyBookRenames(byName, previous, receivedBookDeletes, renameFiles, pending, retiredRenames);
       final byId = {for (final n in byName.values) n.id: n};
       cache.removeWhere((_, c) => gone.contains(c.$1.id));
       cache.updateAll((_, c) => (byId[c.$1.id] ?? c.$1, c.$2));
@@ -1227,6 +1271,7 @@ class NotebookSyncCore {
         if (c != null || (f != null && (s == null || fileChanged) && await notebook.entry(id) == null)) {
           await _removeMarker(id);
           marks.remove(id);
+          if (c != null) survivingBooks.add(c.$1.id);
         }
       }
       if (c != null) {
@@ -1354,9 +1399,19 @@ class NotebookSyncCore {
     if (kind == SyncKind.share) {
       await _markDeletedBooks(books, sent);
       final deletes = await _bookMarkers();
-      final gone = await _applyBookMarkers(deletes, previous);
+      for (final marker in deletes.toList()) {
+        final home = _homeOfBookDelete(marker, previous);
+        if (home == null || !receivedBookDeletes.contains(marker)) continue;
+        final entries = await notebook.entries(home.id);
+        if (entries.isEmpty || (!survivingBooks.contains(home.id) && !entries.any((entry) => (_items[entry.id]?.ch ?? 0) > marker.at))) continue;
+        // The entry edit also superseded this notebook delete. Retire it before the notebook can become empty again.
+        await folder.delete('$_markerDir/$_bookMarkerPrefix${marker.id}.json');
+        deletes.remove(marker);
+      }
+      final gone = await _applyBookMarkers(deletes, previous, appliedBookDeletes);
       byName.removeWhere((_, n) => gone.contains(n.id));
-      await _writeBookRenames(pending, renameFiles, linked, sharedEntries, deletes, retryBookRenames);
+      final completedDeletes = deletes.where((marker) => appliedBookDeletes.contains(marker.id) || _homeOfBookDelete(marker, previous) == null).toList();
+      await _writeBookRenames(pending, renameFiles, linked, sharedEntries, completedDeletes, retryBookRenames, retiredRenames);
     }
     if (!_logseq) await _writeBooks(kind == SyncKind.share ? byName.values : books);
     await _save();

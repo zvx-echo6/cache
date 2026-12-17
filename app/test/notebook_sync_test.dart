@@ -1520,6 +1520,131 @@ void main() {
       await rig.nb.saveNotebook(id: book.id, def: book.def.copyWith(name: name));
     }
 
+    test('rename re-review 1: deleting a reused name preserves the notebook that formerly held it', () async {
+      final (a, b, origin, peer) = await emptyPair();
+      await rename(a, origin, 'Hikes 2025');
+      await syncTo(a, b);
+      final replacement = await a.nb.saveNotebook(id: 'replacement-hikes', template: 'notes', def: hikes);
+      final entry = await a.nb.saveEntry(notebookId: replacement.id, occurredAt: '2026-10-20T09:00:00-06:00', title: 'New notebook');
+      await syncTo(a, b);
+      expect(await b.nb.entry(entry.id), isNotNull);
+      a.now = a.now.add(const Duration(seconds: 30));
+      await a.nb.deleteNotebook(replacement.id);
+      await syncTo(a, b);
+      await syncTo(b, a);
+
+      expect(a.nb.notebook(origin.id)?.name, 'Hikes 2025');
+      expect(b.nb.notebook(peer.id)?.name, 'Hikes 2025');
+      expect(a.folder.text.containsKey('$renameDir/${origin.id}.json'), isTrue);
+      expect(b.folder.text.containsKey('$renameDir/${origin.id}.json'), isTrue);
+      expect(b.nb.notebooks.map((n) => n.name), unorderedEquals(['Journal', 'Hikes 2025']));
+      expect(await b.nb.entry(entry.id), isNull);
+    });
+
+    test('rename re-review 1: an older delete permits a different notebook to take the name later', () async {
+      final (a, b, origin, _) = await emptyPair();
+      final routes = await a.nb.saveNotebook(id: 'origin-routes', template: 'log', def: hikes.copyWith(name: 'Routes'));
+      final peerRoutes = await b.nb.saveNotebook(id: 'peer-routes', template: 'log', def: routes.def);
+      await syncTo(a, b);
+      await a.nb.deleteNotebook(origin.id);
+      await syncTo(a, b);
+      a.now = a.now.add(const Duration(seconds: 30));
+      await rename(a, routes, 'Hikes');
+      await syncTo(a, b);
+      await syncTo(b, a);
+
+      expect(a.nb.notebook(routes.id)?.name, 'Hikes');
+      expect(b.nb.notebook(peerRoutes.id)?.name, 'Hikes');
+    });
+
+    test('rename re-review 2: an incoming rename cannot take over a different marker after a local swap', () async {
+      final (a, b, origin, peer) = await emptyPair();
+      final other = await a.nb.saveNotebook(id: 'origin-routes', template: 'log', def: hikes.copyWith(name: 'Routes'));
+      await a.engine.run();
+      await rename(a, origin, 'Temporary');
+      await a.engine.run();
+      await rename(a, other, 'Hikes');
+      await a.engine.run();
+      await rename(a, origin, 'Routes');
+      await a.engine.run();
+
+      b.now = b.now.add(const Duration(seconds: 30));
+      await rename(b, peer, 'Trails');
+      await syncTo(b, a);
+      await a.engine.run();
+
+      expect(a.nb.notebook(origin.id)?.name, 'Routes');
+      expect(a.nb.notebook(other.id)?.name, 'Hikes');
+      expect(a.nb.notebooks.map((n) => n.name), unorderedEquals(['Journal', 'Routes', 'Hikes']));
+    });
+
+    test('rename re-review 2: the newest former name beats an older snapshot match', () async {
+      final a = _Rig(SyncKind.share), b = _Rig(SyncKind.share);
+      await a.journal();
+      await b.journal();
+      final source = await a.nb.saveNotebook(id: 'origin', template: 'log', def: hikes);
+      final recent = await b.nb.saveNotebook(id: 'recent', template: 'log', def: hikes.copyWith(name: 'Routes'));
+      final old = await b.nb.saveNotebook(id: 'old', template: 'log', def: hikes);
+      await a.engine.run();
+      await b.engine.run();
+      await rename(a, source, 'Routes');
+      await a.engine.run();
+      await rename(a, source, 'Trails');
+      await syncTo(a, b);
+
+      expect(b.nb.notebook(recent.id)?.name, 'Trails');
+      expect(b.nb.notebook(old.id)?.name, 'Hikes');
+    });
+
+    test('an unlinked peer keeps both original notebooks when a plain name swap is blocked', () async {
+      final (a, b, origin, peer) = await emptyPair();
+      final other = await a.nb.saveNotebook(id: 'origin-routes', template: 'log', def: hikes.copyWith(name: 'Routes'));
+      final peerOther = await b.nb.saveNotebook(id: 'peer-routes', template: 'log', def: other.def);
+      await syncTo(a, b);
+      await rename(a, origin, 'Temporary');
+      await a.engine.run();
+      await rename(a, other, 'Hikes');
+      await a.engine.run();
+      await rename(a, origin, 'Routes');
+      await syncTo(a, b);
+      await b.engine.run();
+
+      expect(b.nb.notebook(peer.id)?.name, 'Hikes');
+      expect(b.nb.notebook(peerOther.id)?.name, 'Routes');
+      expect(b.nb.notebooks.map((n) => n.name), unorderedEquals(['Journal', 'Hikes', 'Routes']));
+    });
+
+    test('rename re-review 3: a notebook kept by an entry edit can sync a later empty rename', () async {
+      final (a, b, origin, peer) = await emptyPair();
+      await rename(a, origin, 'Routes');
+      await syncTo(a, b);
+      final entry = await a.nb.saveEntry(notebookId: origin.id, occurredAt: '2026-10-20T09:00:00-06:00', title: 'Ridge');
+      await syncTo(a, b);
+      a.now = a.now.add(const Duration(seconds: 20));
+      await a.nb.deleteNotebook(origin.id);
+      await a.engine.run();
+      b.now = a.now.add(const Duration(seconds: 1));
+      await b.nb.saveEntry(id: entry.id, notebookId: peer.id, occurredAt: entry.occurredAt, title: 'Newer ridge');
+      carry(a, b);
+      await b.engine.run();
+      final renamePath = '$renameDir/${origin.id}.json';
+      final deletePath = '_deleted/notebook-${origin.id}.json';
+      expect((await b.nb.entry(entry.id))?.title, 'Newer ridge');
+      expect(b.folder.text[renamePath], isNotNull, reason: 'the surviving notebook keeps its rename marker');
+      expect(b.folder.text.containsKey(deletePath), isFalse);
+      a.folder.text.remove(deletePath); // Transport mirrors deletion of the superseded marker.
+      await syncTo(b, a);
+      expect((await a.nb.entry(entry.id))?.title, 'Newer ridge');
+
+      b.now = b.now.add(const Duration(seconds: 30));
+      await b.nb.deleteEntry(entry.id);
+      await rename(b, peer, 'Trails');
+      await syncTo(b, a);
+      expect(b.nb.notebook(peer.id)?.name, 'Trails');
+      expect(a.nb.notebooks.map((n) => n.name), unorderedEquals(['Journal', 'Trails']));
+      expect(await a.nb.entry(entry.id), isNull);
+    });
+
     test('rename review 1A: the first entry and its rename arrive in the same pass', () async {
       final (a, b, origin, peer) = await emptyPair();
       await rename(a, origin, 'Trips');
@@ -1603,18 +1728,16 @@ void main() {
       expect(b.folder.text.containsKey('$renameDir/${origin.id}.json'), isFalse);
     });
 
-    test('rename review 4: a delete blocks a rename starting on a peer before any marker connected them', () async {
+    test('rename review 4: an unlinked delete blocks a pending rename through the last-sent name', () async {
       final (a, b, origin, peer) = await emptyPair();
       await a.nb.deleteNotebook(origin.id);
       await a.engine.run();
       b.now = b.now.add(const Duration(seconds: 2));
       await rename(b, peer, 'Trips');
-      await b.engine.run();
 
-      carry(b, a);
       carry(a, b);
-      await a.engine.run();
       await b.engine.run();
+      await syncTo(b, a);
       for (final rig in [a, b]) {
         expect(rig.nb.notebooks.map((n) => n.name), ['Journal']);
         expect(rig.folder.text.containsKey('$renameDir/${peer.id}.json'), isFalse);
