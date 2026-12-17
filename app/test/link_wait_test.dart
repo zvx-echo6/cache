@@ -410,8 +410,8 @@ void main() {
 
   for (final (kind, sentence) in <(String, String)>[
     ('link_no_reach', "Couldn't reach the other device. Check both are on and on the same network, then try again."),
-    ('link_no_reticulum', "This device can't link because Reticulum isn't running."),
-    ('link_code_used', 'That link code was already used. Ask for a new one.'),
+    ('link_no_reticulum', 'Linking needs Reticulum running on both devices. Turn on a Reticulum entry point under Settings → Sharing and sync → Ways to connect on both devices, then try again.'),
+    ('link_code_used', "That link code isn't valid any more. Ask for a new one."),
     ('link_code_wrong', "That link code isn't right. Check it and try again."),
   ]) {
     testWidgets('$kind has a clear one-sentence message', (tester) async {

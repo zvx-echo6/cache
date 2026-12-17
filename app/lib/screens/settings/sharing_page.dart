@@ -444,9 +444,9 @@ class _SharingPageState extends State<SharingPage> {
         case 'link_no_reach':
           return "Couldn't reach the other device. Check both are on and on the same network, then try again.";
         case 'link_no_reticulum':
-          return "This device can't link because Reticulum isn't running.";
+          return 'Linking needs Reticulum running on both devices. Turn on a Reticulum entry point under Settings → Sharing and sync → Ways to connect on both devices, then try again.';
         case 'link_code_used':
-          return 'That link code was already used. Ask for a new one.';
+          return "That link code isn't valid any more. Ask for a new one.";
         case 'link_code_wrong':
           return "That link code isn't right. Check it and try again.";
         case 'link_code_not_a_code':
