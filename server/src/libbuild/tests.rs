@@ -631,6 +631,37 @@ fn a_title_change_keeps_the_vectors_and_rewrites_the_payload() {
 }
 
 #[test]
+fn a_deleted_book_cannot_be_resurrected_by_an_already_selected_automatic_replacement() {
+    let d = TempDir::new("delete-versus-replacement");
+    let (svc, _) = rig(&d);
+    let lib = new_lib(&svc, "L");
+    let first = add(&svc, &lib, "old.pdf", &book("alpine bearings", 3, Some("Old")));
+    drain(&svc);
+    let doc = item(&svc, &first).doc_id.unwrap();
+    let old = svc.book_of(&lib, &doc).unwrap();
+    let pdf = book("more alpine bearings", 5, Some("Replacement"));
+    let mut opts = BuildOptions::new("new.pdf", &now_rfc3339());
+    opts.doc_id = Some(doc.clone());
+    opts.doc_version = old.doc_version + 1;
+    let (pack, report) = cache_builder::build_pack(&pdf, &opts, &FakeEmbedder).unwrap();
+    let waiting = Item::new(random_hex(), lib.clone(), String::new(), "new.pdf".into(), pdf.len() as u64, Origin::Upload);
+    assert!(waiting.replace.is_none());
+
+    // The chooser has taken its snapshot. The delete gets the writer first.
+    assert_eq!(svc.delete_book(&lib, &doc).unwrap()["removed"], true);
+    let result = svc.store_book(&waiting, &pdf, &pack, &pack.header.source.blake3, Some(&old), &report, Placement::of(&old), Some("better copy"), None, None);
+    assert!(result.is_err(), "the deletion must win against the stale selection");
+    assert!(svc.book_of(&lib, &doc).is_none());
+    assert!(!svc.packs_dir(&lib).join(format!("{doc}@2.cdoc")).exists());
+    drop(svc);
+
+    let (svc, _) = rig(&d);
+    svc.publish(&lib).unwrap();
+    assert!(svc.books(&lib).unwrap().as_array().unwrap().is_empty());
+    assert!(!svc.live_dir(&lib).join("shard").exists());
+}
+
+#[test]
 fn libraries_are_created_renamed_and_deleted() {
     let d = TempDir::new("b14");
     let (svc, _) = rig(&d);

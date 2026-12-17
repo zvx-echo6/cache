@@ -1281,6 +1281,15 @@ impl BuildService {
     fn store_book(&self, item: &Item, pdf: &[u8], pack: &Pack, hash: &str, replacing: Option<&Book>, rep: &Report, place: Placement, why: Option<&str>, compression: Option<&CompressionOutcome>, original_hash: Option<&str>) -> Result<(), String> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(&item.library_id)?;
+        if let Some(old) = replacing {
+            match self.book_of(&item.library_id, &old.doc_id) {
+                None => return Err("The book to replace is no longer in this library.".into()),
+                Some(current) if current.doc_version != old.doc_version => {
+                    return Err("The book to replace changed during this upload. Try again.".into());
+                }
+                Some(_) => {}
+            }
+        }
         self.ensure_work_packs(&item.library_id)?;
         let files_started = Instant::now();
         let io = |what: &str, e: std::io::Error| {
