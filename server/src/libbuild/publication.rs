@@ -74,8 +74,9 @@ pub(super) fn published_headers(live: &Path, packs: &Path) -> Result<BTreeMap<St
         .collect()
 }
 
-pub(super) fn check_publication_documents(shard: &Path, packs: &Path, meta: &LibMeta) -> Result<(), String> {
+pub(super) fn check_publication_documents(shard: &Path, packs: &Path, meta: &LibMeta) -> Result<BTreeMap<String, cache_builder::pack::Header>, String> {
     let documents = incremental::published_documents(shard).map_err(|e| e.to_string())?;
+    let mut headers = BTreeMap::new();
     for book in &meta.books {
         let (doc, version, pieces) = (&book.doc_id, book.doc_version, book.pieces as usize);
         if documents.get(doc) != Some(&(version, pieces)) {
@@ -85,11 +86,12 @@ pub(super) fn check_publication_documents(shard: &Path, packs: &Path, meta: &Lib
         if header.source.blake3 != book.blake3 || header.page_count != book.pages as usize {
             return Err(format!("pack for {doc}@{version} disagrees with its managed source or page count"));
         }
+        headers.insert(doc.clone(), header);
     }
-    if documents.len() != meta.books.len() {
+    if documents.len() != headers.len() || headers.len() != meta.books.len() {
         return Err(format!("staged shard has {} document IDs, expected {}", documents.len(), meta.books.len()));
     }
-    Ok(())
+    Ok(headers)
 }
 
 fn mark_rejected(meta: &mut LibMeta, seq: u32, error: &str) {

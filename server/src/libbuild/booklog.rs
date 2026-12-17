@@ -237,11 +237,8 @@ impl BuildService {
         Ok(())
     }
 
-    pub(super) fn stage_copies(live: &Path, id: &str) -> Result<(), String> {
-        let packs = live.join("packs");
-        let reference = LibraryRef { library_id: id.to_string(), dir: packs.clone(), packs_dir: Some(packs) };
-        let input = load_library(&reference, &header_line).map_err(|e| e.to_string())?;
-        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&input.copies).as_bytes())
+    pub(super) fn stage_copies(live: &Path, headers: &BTreeMap<String, cache_builder::pack::Header>) -> Result<(), String> {
+        write_bytes_atomic(&live.join(COPIES_FILE), Self::copy_list_text(headers)?.as_bytes())
             .map_err(|e| format!("writing {COPIES_FILE}: {e}"))
     }
 

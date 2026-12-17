@@ -10,9 +10,53 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const GENERATION: &str = ".local/publish-sequence";
 const PACK_CHECKSUMS: &str = ".local/publish-pack-checksums.json";
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum PackSeal {
+    Legacy(String),
+    Checked { hash: String, stamp: Option<FileStamp> },
+}
+
+impl PackSeal {
+    fn hash(&self) -> &str {
+        match self {
+            Self::Legacy(hash) | Self::Checked { hash, .. } => hash,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    seconds: i64,
+    nanos: i64,
+}
+
+fn file_stamp(metadata: &fs::Metadata) -> Option<FileStamp> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileStamp {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            bytes: metadata.len(),
+            seconds: metadata.mtime(),
+            nanos: metadata.mtime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        None
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Commit {
@@ -255,6 +299,7 @@ impl Bundle {
         }
         fs::create_dir(&self.stage).map_err(io)?;
         let staging = (|| -> Result<(), String> {
+            let linking = Instant::now();
             self.copy_library_files().map_err(io)?;
             absent(fs::remove_file(self.stage.join(".local/publish-unavailable"))).map_err(io)?;
             let packs = self.stage.join("packs");
@@ -266,27 +311,40 @@ impl Bundle {
                 if fs::hard_link(&from, &to).is_err() {
                     require_space("copying a pack", &packs, fs::metadata(&from).map_err(io)?.len(), measure)?;
                     fs::copy(&from, &to).map_err(io)?;
-                    fs::File::open(&to).and_then(|f| f.sync_all()).map_err(io)?;
                 }
             }
-            sync_dir(&packs).map_err(io)?;
-            if !meta.books.is_empty() {
+            eprintln!("cache: publication {id} staged pack links and library files in {:.3} s", linking.elapsed().as_secs_f64());
+            let headers = if meta.books.is_empty() {
+                BTreeMap::new()
+            } else {
                 let shard = self.stage.join("shard");
                 let points = stage_shard(&shard)?;
-                check_publication_documents(&shard, &packs, meta)?;
+                let reconciling = Instant::now();
+                let headers = check_publication_documents(&shard, &packs, meta)?;
+                eprintln!("cache: publication {id} reconciled catalogue IDs and versions in {:.3} s", reconciling.elapsed().as_secs_f64());
                 let settings = incremental::library_settings_json(id, &meta.title, &version);
                 write_bytes_atomic(&self.stage.join(SETTINGS_FILE), settings.as_bytes()).map_err(io)?;
                 let value = serde_json::from_str(&settings).map_err(|e| e.to_string())?;
                 require_space("keyword staging", &self.stage, self.keyword_bytes(dir_bytes(&shard)), measure)?;
                 incremental::stage_publication_keywords(&self.stage, &value, id, &version, points, cancelled)
                     .map_err(|e| e.to_string())?;
-            }
-            let headers = published_headers(&self.stage, &packs)?;
+                headers
+            };
+            let cataloguing = Instant::now();
             BuildService::write_catalogue_from_headers(&self.stage, &headers)?;
-            BuildService::stage_copies(&self.stage, id)?;
-            write_json(&self.stage.join(PACK_CHECKSUMS), &seal_packs(&packs, &headers)?).map_err(io)?;
+            BuildService::stage_copies(&self.stage, &headers)?;
+            eprintln!("cache: publication {id} wrote the catalogue and copy list in {:.3} s", cataloguing.elapsed().as_secs_f64());
+            let previous = fs::read(self.live.join(PACK_CHECKSUMS)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+            let sealing = Instant::now();
+            let (seals, reused) = seal_packs(&packs, &headers, &previous)?;
+            write_json(&self.stage.join(PACK_CHECKSUMS), &seals).map_err(io)?;
+            eprintln!("cache: publication {id} validated, hashed and synced {} packs, reused {reused} seals in {:.3} s",
+                seals.len() - reused, sealing.elapsed().as_secs_f64());
             write_bytes_atomic(&self.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
-            sync_tree(&self.stage).map_err(io)
+            let syncing = Instant::now();
+            sync_tree(&self.stage, &packs).map_err(io)?;
+            eprintln!("cache: publication {id} synced the remaining staged files in {:.3} s", syncing.elapsed().as_secs_f64());
+            Ok(())
         })();
         if let Err(error) = staging {
             self.clear_stage().map_err(|e| format!("{error}; discarding the staged library: {e}"))?;
@@ -348,9 +406,6 @@ impl Bundle {
     /// different shard. Recover forward under a new, fully checked bundle.
     pub(super) fn recover_legacy_forward(&self, meta: &LibMeta, shard: &Path) -> Result<(), String> {
         let packs = self.live.join("packs");
-        if !meta.books.is_empty() {
-            check_publication_documents(shard, &packs, meta)?;
-        }
         let io = |e: io::Error| format!("installing the recovered publication: {e}");
         let record = self.prepare(meta, &packs, dir_bytes(shard), |dest| {
             link_tree(shard, dest).map_err(io)?;
@@ -371,12 +426,36 @@ fn checked_pack_bytes(path: &Path, header: &Header) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn seal_packs(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
-    headers.values().map(|header| {
+fn seal_packs(
+    packs: &Path, headers: &BTreeMap<String, Header>, previous: &BTreeMap<String, PackSeal>,
+) -> Result<(BTreeMap<String, PackSeal>, usize), String> {
+    let mut seals = BTreeMap::new();
+    let mut reused = 0;
+    for header in headers.values() {
         let name = pack_file_name(&header.doc_id, header.doc_version);
-        let bytes = checked_pack_bytes(&packs.join(&name), header)?;
-        Ok((name, blake3::hash(&bytes).to_hex().to_string()))
-    }).collect()
+        let path = packs.join(&name);
+        let io = |e: io::Error| format!("sealing pack {name}: {e}");
+        let stamp = file_stamp(&fs::metadata(&path).map_err(io)?);
+        // The builder replaces packs by rename. Hard linking the same checked
+        // inode preserves its bytes and modification time.
+        let hash = match previous.get(&name) {
+            Some(PackSeal::Checked { hash, stamp: Some(old) }) if stamp == Some(*old) => {
+                reused += 1;
+                hash.clone()
+            }
+            _ => {
+                let bytes = checked_pack_bytes(&path, header)?;
+                fs::File::open(&path).and_then(|f| f.sync_all()).map_err(io)?;
+                if stamp != file_stamp(&fs::metadata(&path).map_err(io)?) {
+                    return Err(format!("pack {name} changed while being sealed"));
+                }
+                blake3::hash(&bytes).to_hex().to_string()
+            }
+        };
+        seals.insert(name, PackSeal::Checked { hash, stamp });
+    }
+    sync_dir(packs).map_err(|e| format!("syncing the staged packs directory: {e}"))?;
+    Ok((seals, reused))
 }
 
 fn pack_checksums(packs: &Path, headers: &BTreeMap<String, Header>) -> Result<BTreeMap<String, String>, String> {
@@ -410,10 +489,11 @@ fn verify_generation(library: &Path) -> Result<(), String> {
         }
     }
     if let Some(bytes) = absent(fs::read(library.join(PACK_CHECKSUMS))).map_err(|e| e.to_string())? {
-        let expected: BTreeMap<String, String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let expected: BTreeMap<String, PackSeal> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let actual = pack_checksums(&packs, &headers)?;
-        if actual != expected {
-            let bad = expected.iter().find(|(name, hash)| actual.get(*name) != Some(*hash)).map(|(name, _)| name.as_str());
+        let bad = expected.iter().find(|(name, seal)| actual.get(*name).map(String::as_str) != Some(seal.hash()))
+            .map(|(name, _)| name.as_str());
+        if actual.len() != expected.len() || bad.is_some() {
             return Err(format!("a pack in the installed library changed: {}", bad.unwrap_or("unexpected pack")));
         }
     } else {
@@ -564,14 +644,18 @@ impl BuildService {
     }
 }
 
-/// Sync the complete staged tree, including Tantivy's own subdirectories and manifest.
-fn sync_tree(root: &Path) -> io::Result<()> {
+/// Sync the staged tree apart from packs, whose files and directory were synced during sealing.
+fn sync_tree(root: &Path, packs: &Path) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
+        let path = entry.path();
+        if path == packs {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
-            sync_tree(&entry.path())?;
+            sync_tree(&path, packs)?;
         } else {
-            fs::File::open(entry.path())?.sync_all()?;
+            fs::File::open(path)?.sync_all()?;
         }
     }
     sync_dir(root)
@@ -853,6 +937,41 @@ mod tests {
         let svc = open(d.0.clone());
         svc.publish(&id).unwrap();
         assert!(live_docs(&svc, &id) > old);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unchanged_packs_get_a_reusable_seal_and_changed_packs_do_not() {
+        let d = TempDir::new("pack-seal-reuse");
+        let (svc, _) = rig_with(&d, Default::default());
+        let id = new_lib(&svc, "Packed books");
+        add(&svc, &id, "old.pdf", &book("old bearings", 3, Some("Old")));
+        svc.run_one();
+        let bundle = Bundle::new(svc.live_dir(&id));
+        let read_seal = |root: &Path| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(root.join(PACK_CHECKSUMS)).unwrap()).unwrap()
+        };
+        let meta = super::super::lock(&svc.st).libs[0].clone();
+        let book = &meta.books[0];
+        let name = pack_file_name(&book.doc_id, book.doc_version);
+        let first = read_seal(&bundle.live);
+        assert!(first[&name]["stamp"].is_object(), "the seal cannot recognize an unchanged file");
+        let previous = serde_json::from_value(first.clone()).unwrap();
+        svc.prepare_bundle(&meta, &bundle).unwrap();
+        assert_eq!(first, read_seal(&bundle.stage));
+        let packs = bundle.stage.join("packs");
+        let headers = published_headers(&bundle.stage, &packs).unwrap();
+        assert_eq!(seal_packs(&packs, &headers, &previous).unwrap().1, 1);
+        bundle.clear_stage().unwrap();
+
+        let work_pack = svc.packs_dir(&id).join(&name);
+        let mut changed = cache_builder::read_pack(&work_pack).unwrap();
+        changed.pieces[0].text.push_str(" Revised text.");
+        cache_builder::write_pack(&changed, &svc.packs_dir(&id)).unwrap();
+        svc.prepare_bundle(&meta, &bundle).unwrap();
+        assert_ne!(first[&name]["hash"], read_seal(&bundle.stage)[&name]["hash"]);
+        assert_eq!(seal_packs(&packs, &headers, &previous).unwrap().1, 0);
+        assert_eq!(first, read_seal(&bundle.live));
     }
 
     #[test]

@@ -188,6 +188,7 @@ pub fn published_documents(dir: &Path) -> Result<BTreeMap<String, (u32, usize)>>
 /// that its stored point IDs match the checked vector shard in both directions.
 pub fn stage_publication_keywords(library: &Path, settings: &serde_json::Value, id: &str, version: &str, points: usize, cancelled: &dyn Fn() -> bool) -> Result<()> {
     use cache_search::{idxsnap, index, libindex, snapshot};
+    let started = std::time::Instant::now();
     let shard = library.join("shard");
     let source_id = idxsnap::library_source_id(id, Some(version));
     let source = idxsnap::dir_for(&library.join(PUBLISHED_KEYWORDS), idxsnap::KIND_LIBRARY, &source_id);
@@ -216,6 +217,7 @@ pub fn stage_publication_keywords(library: &Path, settings: &serde_json::Value, 
             return Err(Error::new("keyword publication was cancelled"));
         }
     }
+    let checking = std::time::Instant::now();
     let picked = snapshot::pick(&source, idxsnap::KIND_LIBRARY, &source_id, idxsnap::compat_library)
         .ok_or_else(|| Error::new("the staged keyword snapshot did not verify"))?;
     let keywords = libindex::LibOpenIndex::open(&picked.dir, libindex::TOKENIZER)
@@ -229,6 +231,8 @@ pub fn stage_publication_keywords(library: &Path, settings: &serde_json::Value, 
     if snapshot::build_dir(&source).exists() {
         std::fs::remove_dir_all(snapshot::build_dir(&source)).map_err(|e| Error::ctx("retiring the keyword build directory", e))?;
     }
+    eprintln!("cache: publication {id} keyword staging: built and sealed in {:.3} s, reconciled passage IDs in {:.3} s",
+        checking.duration_since(started).as_secs_f64(), checking.elapsed().as_secs_f64());
     Ok(())
 }
 

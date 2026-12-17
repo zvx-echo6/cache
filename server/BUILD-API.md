@@ -26,14 +26,19 @@ The previous generation remains searchable while the builder prepares the next o
 filesystem operation. The helper refreshes the search source before it answers another request. Working packs stay in
 `<data>/build/work/<library_id>/packs` until publication. A device uses the pack version in its catalogue as files arrive through
 sync. `dirty` stays true until the switch and its metadata have been saved. On restart the pending record lets Cache keep the
-complete generation selected by the switch or restore the previous one.
+complete generation selected by the switch or restore the previous one. A sync scan that cannot read the library root, or that
+crosses a generation switch, defers deletion decisions. A device missing part of a keyword snapshot can use vector search while
+its status shows `keyword_pending`.
 Recovery checks the installed catalogue and pack checksums against the shard and verifies the selected keyword snapshot
 before search opens. A damaged installation is set aside, with the previous complete generation restored when available.
-The first startup after upgrading an older managed library reconciles its catalogue with the actual published shard.
+The first startup after upgrading an older managed library reconciles its catalogue with the actual published shard. Libraries
+without a usable published generation are omitted from search, and their publication failures do not hold up other libraries' books.
 
 Publication checks free space before optimizing the working shard and before staging the replacement. The builder keeps a margin
-of at least 256 MiB and reports a publication error when there is too little space. An upload that cannot be saved to the queue
-fails the request and discards its temporary PDF.
+of at least 256 MiB and reports a publication error when there is too little space. Removing the last book does not need room for
+a replacement shard. Before switching, new or changed packs are read in full, checked and synced. Subsequent publications can
+reuse seals for unchanged pack files. An upload that cannot save the queue fails the request. If queue installation reached the
+rename but directory sync failed, Cache keeps the PDF and asks the caller to check the queue before uploading again.
 
 Each PDF is read (MuPDF) in a child process: the server runs itself as the hidden `cache extract-pdf`, with a time limit
 (2 minutes plus 15 seconds per MB, at most an hour) and, on Linux, an address-space limit (2 GiB plus 64 times the file size, at
