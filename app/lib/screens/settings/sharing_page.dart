@@ -126,7 +126,6 @@ class _SharingPageState extends State<SharingPage> {
   String? _linkError;
   bool _linkNewer = false;
   String? _linkCode;
-  int? _linkErrorAttempt;
   int? _activeLinkAttempt;
 
   /// Gives each link a unique id; [_activeLinkAttempt] tells whether a newer link is running.
@@ -345,7 +344,6 @@ class _SharingPageState extends State<SharingPage> {
       _linking = true;
       _linkError = null;
       _linkNewer = false;
-      _linkErrorAttempt = null;
       _linkCode = code;
     });
     var waitExpired = false;
@@ -360,17 +358,36 @@ class _SharingPageState extends State<SharingPage> {
           _busy = false;
           _linking = false;
         }
-        if (_linkErrorAttempt == attempt) {
-          _linkError = null;
-          _linkNewer = false;
-          _linkErrorAttempt = null;
-        }
+        _linkError = null;
+        _linkNewer = false;
       });
       say(context, 'Linked with ${result.name}');
       _incomingSoon();
       if (result.peer.isNotEmpty) await _ask(result.peer);
     }
-    Map<String, dynamic>? appearedPeer() => s.peers.where((p) => p['id'] is String && !peersBefore.contains(p['id'])).firstOrNull;
+    Map<String, dynamic>? appearedPeer() {
+      final appeared = s.peers.where((p) => p['id'] is String && !peersBefore.contains(p['id'])).toList();
+      if (appeared.isEmpty) return null;
+      final String body;
+      try {
+        body = linkCodeFrom(code);
+      } on BadLinkCode {
+        return null;
+      }
+      try {
+        final id = decodeLinkCode(body).id;
+        if (id.isNotEmpty) return appeared.where((p) => (p['id'] as String).toLowerCase() == id.toLowerCase()).firstOrNull;
+      } on BadLinkCode {
+        return null;
+      }
+      final destination = shortLinkDestination(body);
+      if (destination == null) return null;
+      final withDestination = appeared.where((p) => p['rns_dest'] is String).toList();
+      if (withDestination.isNotEmpty) {
+        return withDestination.where((p) => (p['rns_dest'] as String).toLowerCase() == destination).firstOrNull;
+      }
+      return appeared.length == 1 ? appeared.single : null;
+    }
     Future<void> acceptAppearedPeer() async {
       final peer = appearedPeer();
       final id = peer?['id'];
@@ -385,7 +402,6 @@ class _SharingPageState extends State<SharingPage> {
         _linking = false;
         _linkError = message;
         _linkNewer = newer;
-        _linkErrorAttempt = attempt;
       });
       _incomingSoon();
     }
@@ -419,9 +435,20 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   String _linkFailureMessage(Object error) {
-    if (error is BadLinkCode && error.newer) return kNewerCode;
+    if (error is BadLinkCode) {
+      final message = error.message.trim();
+      return message.isEmpty ? "Couldn't link. Check the code on the other device and try again." : '${message[0].toUpperCase()}${message.substring(1)}';
+    }
     if (error is CacheSearchException) {
       switch (error.code) {
+        case 'link_no_reach':
+          return "Couldn't reach the other device. Check both are on and on the same network, then try again.";
+        case 'link_no_reticulum':
+          return "This device can't link because Reticulum isn't running.";
+        case 'link_code_used':
+          return 'That link code was already used. Ask for a new one.';
+        case 'link_code_wrong':
+          return "That link code isn't right. Check it and try again.";
         case 'link_code_not_a_code':
           return "That isn't a Cache link code; check the code and try again.";
         case 'link_code_older':
@@ -441,7 +468,6 @@ class _SharingPageState extends State<SharingPage> {
       _linking = false;
       _linkError = null;
       _linkNewer = false;
-      _linkErrorAttempt = null;
     });
     _incomingSoon();
   }
@@ -474,7 +500,6 @@ class _SharingPageState extends State<SharingPage> {
               key: const ValueKey('link-dismiss'),
               onPressed: () => setState(() {
                 _linkError = null;
-                _linkErrorAttempt = null;
                 _linkNewer = false;
               }),
               child: const Text('Dismiss'),

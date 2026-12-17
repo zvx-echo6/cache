@@ -87,6 +87,20 @@ class BadLinkCode implements Exception {
 /// Whether [code] is a short link code (`CACHE-`, then groups; not the `CACHE1-` form). Case, spaces and dashes do not matter, as in the engine.
 bool isShortLinkCode(String code) => RegExp(r'^CACHE-[A-Z0-9-]+$').hasMatch(code.replaceAll(RegExp(r'\s'), '').toUpperCase());
 
+/// The Reticulum destination embedded in a valid short device code, as lower-case hex; null for other codes.
+String? shortLinkDestination(String code) {
+  final body = code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
+  if (body.length != 39 || !body.startsWith('CACHE')) return null;
+  try {
+    if (decodeLinkCode(code).id.isNotEmpty) return null;
+  } on BadLinkCode {
+    return null;
+  }
+  final bytes = _base32(body.substring('CACHE'.length));
+  if (bytes == null || bytes.length != 21) return null;
+  return bytes.take(16).map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+}
+
 /// Whether [code] is a group invite code rather than a device link code. Both start `CACHE-`; the body tells them apart: a group
 /// invite is 16 base32 characters (a 10 byte destination prefix and secret), or 20 with the fifth group the engine adds to check the
 /// group (CACHE-XXXX-XXXX-XXXX-XXXX-YYYY); a device link code is 34 (cache_sync, `SHORT_LEN`).

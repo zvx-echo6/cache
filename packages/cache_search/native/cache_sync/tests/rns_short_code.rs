@@ -53,14 +53,17 @@ fn a_wrong_secret_is_refused_and_three_burn_the_code() {
     for _ in 0..2 {
         let e = b.call("link", &json!({"code": bad})).expect_err("a wrong secret is refused");
         assert!(format!("{e:#}").contains("not right"), "{e:#}");
+        assert_eq!(cache_sync::error_kind(&e), Some("link_code_wrong"));
     }
     assert_eq!(peers(&a) + peers(&b), 0);
     // Two strikes: the right one still works... but this test burns it first, so show it on a second code below.
     let e = b.call("link", &json!({"code": bad})).expect_err("the third");
     assert!(format!("{e:#}").contains("not right"), "{e:#}");
+    assert_eq!(cache_sync::error_kind(&e), Some("link_code_wrong"));
     // Burned: the right secret fails now too.
     let e = b.call("link", &json!({"code": code})).expect_err("a burned code is refused");
     assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
+    assert_eq!(cache_sync::error_kind(&e), Some("link_code_used"));
     assert_eq!(peers(&a) + peers(&b), 0);
     // Two wrong ones do not burn it.
     let code = call(&a, "link_code", json!({}))["code"].as_str().unwrap().to_string();
@@ -87,6 +90,7 @@ fn the_code_runs_out_after_fifteen_minutes() {
     assert!(call(&a, "status", json!({}))["showing_code"].is_null());
     let e = b.call("link", &json!({"code": code})).expect_err("an old code is refused");
     assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
+    assert_eq!(cache_sync::error_kind(&e), Some("link_code_used"));
     assert_eq!(peers(&a) + peers(&b), 0);
     a.close();
     b.close();
@@ -101,6 +105,7 @@ fn a_code_works_once() {
     assert_eq!(call(&b, "link", json!({"code": code}))["name"], "Desk");
     let e = c.call("link", &json!({"code": code})).expect_err("the second use is refused");
     assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
+    assert_eq!(cache_sync::error_kind(&e), Some("link_code_used"));
     assert_eq!(peers(&c), 0);
     assert_eq!(peers(&a), 1);
     a.close();

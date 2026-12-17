@@ -127,10 +127,15 @@ void main() {
       expect(linkCodeFrom('cachelink:$short'), short);
       expect(linkCodeFrom(buildLinkUrl(short)), short);
       expect(buildLinkUrl(short).length, lessThan(70), reason: 'a small QR');
+      final destination = shortLinkDestination(short);
+      expect(destination, isNotNull);
+      expect(destination, hasLength(32));
       for (final c in [short, short.toLowerCase(), ' ${short.replaceAll('-', ' ')} ', short.replaceFirst('CACHE-', 'CACHE')]) {
         final i = decodeLinkCode(c);
         expect((i.id, i.name), ('', ''), reason: c);
+        expect(shortLinkDestination(c), destination, reason: c);
       }
+      expect(shortLinkDestination('CACHE1-OLD'), isNull);
       for (final c in [short.substring(0, short.length - 1), '${short}A', 'CACHE-7KQF-1111-P4WN-R7TA-H3JC-V6YB-Q5LE-W2FS-ZQ']) {
         expect(() => decodeLinkCode(c), throwsA(isA<BadLinkCode>().having((e) => e.message, 'm', kNotACode)), reason: c);
       }

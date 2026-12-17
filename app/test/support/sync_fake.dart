@@ -26,6 +26,10 @@ class FakeSync implements SyncCoreLike {
   /// When set, `link` waits for it before answering (a slow link); a test completes it to answer late.
   Completer<void>? linkGate;
 
+  /// Per-call link gates and failures for overlapping late-result tests, keyed from 1 by link call order.
+  final Map<int, Completer<void>> linkGatesByCall = {};
+  final Map<int, Object> linkErrorsByCall = {};
+
   /// When set, `link_code` waits for it before answering (a busy-page regression test completes it).
   Completer<void>? linkCodeGate;
 
@@ -168,8 +172,11 @@ class FakeSync implements SyncCoreLike {
         if (linkCodeGate != null) await linkCodeGate!.future;
         return {'code': codeOverride, 'valid_secs': 900};
       case 'link':
-        if (linkGate != null) await linkGate!.future;
-        if (linkError != null) throw linkError!;
+        final call = argsOf['link']!.length;
+        final gate = linkGatesByCall[call] ?? linkGate;
+        if (gate != null) await gate.future;
+        final failure = linkErrorsByCall[call] ?? linkError;
+        if (failure != null) throw failure;
         peers.removeWhere((p) => p['id'] == 'peer1');
         // As the engine makes a link: Off, waiting for the answer.
         peers.add({
