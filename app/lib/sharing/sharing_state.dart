@@ -758,58 +758,69 @@ class SharingState extends ChangeNotifier {
 
   /// Sync now: everything ("Sync all now").
   Future<void> syncNow() async {
+    await syncNowResult();
+  }
+
+  Future<Map<String, dynamic>> syncNowResult() async {
     await _prepare();
-    await _call('sync_now');
+    return _call('sync_now');
   }
 
   /// Sync now for one kind ("Sync all" on its page): its shared folders only.
-  Future<void> syncKind(DataKind k) async {
+  Future<Map<String, dynamic>> syncKind(DataKind k) async {
     await _prepare();
     final ids = [for (final id in k.shared().keys) if (shareOf(id) != null) id];
-    if (ids.isEmpty) return;
-    await _call('sync_now', {'shares': ids});
+    if (ids.isEmpty) return const {};
+    return _call('sync_now', {'shares': ids});
   }
 
   /// Sync now for one item: its paths in its shared folder only.
-  Future<void> syncItem(ShareItem it) => _call('sync_now', {
+  Future<Map<String, dynamic>> syncItem(ShareItem it) => _call('sync_now', {
     'share': it.share,
     'paths': [it.path, for (final k in kinds) ...?k.alongside?.call(it.share, it.path)],
   });
 
   /// Sync now with one linked device only.
-  Future<void> syncPeer(String peer) async {
+  Future<Map<String, dynamic>> syncPeer(String peer) async {
     await _prepare();
-    await _call('sync_now', {'peer': peer});
+    return _call('sync_now', {'peer': peer});
   }
 
-  /// What to tell the person after Sync now is admitted, from the last status read: nothing reaches any device (no linked device, or no
-  /// folder in [shareIds] kept with one: every folder when null, and only [peer] when given); something still to fetch, a
-  /// transfer running here, or a linked device fetching from this one (then [working], the line the page already showed); or
-  /// otherwise the request was accepted ("Sync requested"). A cached clean status is not proof that this round completed.
-  /// Only what the person
-  /// would call shared counts: a folder of a kind switched on, and the settings log (which the engine keeps from a device whose
-  /// settings sync is Off); never the folders the app always shares (the search indexes, the Bookshelves log). A folder with no
-  /// `with` goes to every linked device; otherwise `with` lists link kinds (a device's `link.mode`, "match" when it has none), and
-  /// an empty list goes to none.
-  String syncResult({Iterable<String>? shareIds, String? peer, required String working}) {
+  /// The snackbar uses the round receipt for contacts and work. Sharing configuration decides whether any folder in scope is
+  /// shared at all. Search indexes and Bookshelves do not count as folders the person chose to share.
+  String syncResult({Map<String, dynamic> reply = const {}, Iterable<String>? shareIds, String? peer, required String working}) {
     final ids = shareIds?.toSet();
     final counted = {for (final k in kinds) ...k.shared().keys, kSettingsShareId};
     final devices = [for (final p in peers) if (peer == null || p['id'] == peer) p];
     String mode(Map<String, dynamic> p) => ((p['link'] as Map?)?['mode'] as String?) ?? 'match';
-    final scoped = [
+    final scoped = {
       for (final sh in shares)
         if (counted.contains(sh['id']) &&
             (ids == null || ids.contains(sh['id'])) &&
             devices.any((p) => sh['with'] is! List || (sh['with'] as List).contains(mode(p))))
-          sh,
-    ];
+          sh['id'],
+    };
     if (scoped.isEmpty) return 'Nothing is shared yet';
-    final pending = scoped.any((sh) => ((sh['pending_files'] as num?) ?? 0) > 0);
-    // A transfer to a device that only this one sends to shows nowhere here, so each device says when it is fetching (the engine's
-    // `fetching` on a linked device, as of the last time this one asked it).
-    final scopedIds = {for (final sh in scoped) sh['id']};
-    final sending = devices.any((p) => scopedIds.contains((p['fetching'] as Map?)?['share']));
-    return pending || sending || transfer != null ? working : 'Sync requested';
+    final round = reply['round'];
+    if (round is! Map || round['contacts'] is! Map) return 'Sync requested';
+    if (round['complete'] == true) {
+      switch (round['blocked']) {
+        case 'store_converting': return 'Moving the file store to its new format';
+        case 'no_network': return 'Sync is paused: no network it may use';
+        case 'stopping': return 'Sharing is stopping';
+      }
+    }
+    final contacts = (round['contacts'] as Map).values;
+    final unreachable = contacts.where((contact) => contact == 'unreachable').length;
+    final unavailable = '$unreachable device${unreachable == 1 ? '' : 's'} not reachable';
+    if (round['complete'] != true) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
+    final pending = round['pending_shares'];
+    if (pending is! List) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
+    final unfinished = contacts.any((contact) => contact != 'answered' && contact != 'unreachable');
+    if (unfinished) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
+    if (unreachable > 0) return pending.any(scoped.contains) ? '$working · $unavailable' : unavailable;
+    if (pending.any(scoped.contains)) return working;
+    return contacts.isNotEmpty && contacts.every((contact) => contact == 'answered') ? 'Up to date' : 'Sync requested';
   }
 
   /// Switches one kind on or off: every folder of it. Switching it on shares every item (a private one stays as it is); off

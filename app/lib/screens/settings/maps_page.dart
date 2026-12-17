@@ -40,6 +40,7 @@ class _MapsPageState extends State<MapsPage> {
   void initState() {
     super.initState();
     _regions?.addListener(_note);
+    unawaited(_regions?.init());
     WidgetsBinding.instance.addPostFrameCallback((_) => _note());
   }
 
@@ -72,22 +73,43 @@ class _MapsPageState extends State<MapsPage> {
         final layers = maps.catalogueLayers;
         final on = layers.where((l) => maps.isOn(l.id)).length;
         final local = regions?.local ?? const <LocalRegion>[];
-        final areas = regions == null ? maps.engine.allAreas.where((a) => !DirectionsElevation.owns(a)) : const <DownloadedArea>[];
+        final areas = regions == null
+            ? maps.engine.allAreas.where((a) => !DirectionsElevation.owns(a))
+            : regions.unassignedMapAreas;
         return SettingsPage(
           title: 'Maps settings',
           children: [
             SettingsGroup(
               label: 'Regions',
               rows: [
+                if (regions != null && !regions.initialized)
+                  const SettingsRow(
+                    key: ValueKey('regions-loading'),
+                    title: 'Checking downloaded maps',
+                    status: [Part('Loading…')],
+                    chevron: false,
+                  ),
                 if (regions != null) ...[
                   for (final l in local) RegionRow(regions: regions, region: l),
-                  SettingsRow(
-                    key: const ValueKey('regions-row'),
-                    icon: Icons.add_location_alt_outlined,
-                    title: local.isEmpty ? 'Download a region' : 'Download another region',
-                    status: const [Part('Map and directions, with off-road data where available')],
-                    onTap: openRegions,
-                  ),
+                  for (final a in areas)
+                    SettingsRow(
+                      key: ValueKey('area-${a.id}'),
+                      title: a.label,
+                      status: switch (a.phase) {
+                        AreaPhase.running => [Part('Downloading ${(a.fraction * 100).toStringAsFixed(0)}%')],
+                        AreaPhase.failed => [Part(a.error ?? 'Stopped', Tone.danger)],
+                        AreaPhase.done => [Part('${formatBytes(a.bytes)}${a.fetchedAt == null ? '' : ' · ${formatDate(a.fetchedAt!)}'}')],
+                      },
+                      onTap: () => openAreaPage(context, maps, a.id),
+                    ),
+                  if (regions.initialized)
+                    SettingsRow(
+                      key: const ValueKey('regions-row'),
+                      icon: Icons.add_location_alt_outlined,
+                      title: local.isEmpty ? 'Download a region' : 'Download another region',
+                      status: const [Part('Map and directions, with off-road data where available')],
+                      onTap: openRegions,
+                    ),
                 ] else ...[
                   if (areas.isEmpty)
                     SettingsRow(title: 'Nothing downloaded', status: const [Part('Download an area so the map works without a connection')], onTap: openLayers),

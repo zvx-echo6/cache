@@ -300,23 +300,30 @@ at index time. If the library has its own scored text index (`keyword_source` "o
 tagged with its embedding model id:
 1. Keyword: top 50 (plus offset) from each selected source's keyword index (BM25): a ZIM's own Xapian index
    if it has one (feature `xapian`), else its Tantivy index; a library's own scored index if present, else the
-   library's device Tantivy index.
+   library's device Tantivy index. For queries with multiple analyzed tokens, the device Library also considers a bounded
+   list of passages covering all the tokens in the body.
 2. Vector: only for libraries whose settings `embedding.model` matches the query vector's model id; other
-   libraries are keyword-only, and the response says which sources used vectors.
+   libraries are keyword-only, and the response says which sources used vectors. For a library with a ready device
+   keyword index, the same keyword query scores vector candidates outside the keyword window.
 3. Merge. The keyword lists of all sources (ZIMs and libraries) are scored hit by hit and merged into one list; where a
-   vector list exists it joins that list in a reciprocal rank fusion (k=60), one entry per address. A source's best hit
+   vector list exists it joins that list in a reciprocal rank fusion (k=60), one entry per address. For eligible
+   device Library hits, ordered proximity of the analyzed query terms in the passage body adds a bounded bonus. In hybrid
+   fusion, closer body matches shift the keyword contribution from rank toward the normalized keyword score. The scorer reads
+   the text of the candidates, using the index's analyzer.
+   A source's best hit
    is not worth the same everywhere (the earlier merge gave every source's best hit 1.0, so with 19 sources the weak
    matches of small ZIMs competed with the strong ones), so each hit gets a score of its own:
    - `rel`: the hit's raw score over the best raw score of its source (Tantivy BM25; for a Xapian source libzim's
-     percentage, which is 100 for the source's best hit, so it is relative too). It orders hits inside a source; it
-     cannot compare two sources.
+     percentage, which is 100 for the source's best hit). The Library device index can also qualify a passage using
+     body-only BM25 over the strongest body BM25, scaled by `1 / (1 + skipped tokens)` in its shortest in-order match.
+     The relevance cutoff uses the stronger of the two normalized scores.
    - `coverage`: the fraction of the query's distinct words (compared after the source's own stemming) found in the hit.
      Tantivy hits: found in title, lead or body. Xapian hits: found in the title or the text of the article (read from the
      ZIM; the first 300 KB), because libzim reports no matched terms. `title_cov`: the same fraction counting the title only
      (for a Tantivy hit it equals `coverage`: the title is already boosted x2 in its BM25). Every word counts the same,
      including "how" or "the": a chatty question is not cleaned up here (it is for the vector list, or for the model that
      writes the query).
-   - `score = rel * (coverage + title_cov) / 2`. The title is the one signal that crosses sources: a hit whose title lacks
+   - `score = rel * (coverage + title_cov) / 2`, plus the bounded bonus for qualifying Library passage bodies. A hit whose title lacks
      the query words keeps at most half its source-relative score, so an article that merely mentions the words cannot
      outrank one about them from another source. (Measured on the 15 evaluation queries, top-3 hits for a title share
      of 0 / 0.25 / 0.5 / 0.75 / 1.0: 8 / 11 / 14 / 13 / 12, so 0.5.)

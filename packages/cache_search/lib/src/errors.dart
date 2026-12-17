@@ -1,8 +1,9 @@
 import 'dart:convert';
 
-/// An error from the search core: [code] is one of the core's stable codes (bad_json, not_found,
-/// index_missing, index_stale, busy, unsupported, io, cancelled, no_space, damaged, not_configured, fetch_failed,
-/// quota, bad_response, auth_failed, otp_required, internal).
+/// An error from the search core: [code] is one of its stable codes (`bad_json`, `not_found`, `conflict`, `expired`,
+/// `index_missing`, `index_stale`, `busy`, `unsupported`, `io`, `cancelled`, `no_space`, `damaged`, `not_configured`,
+/// `fetch_failed`, `quota`, `key_missing`, `bad_response`, `auth_failed`, `otp_required`, `limit_exceeded`, `offline`,
+/// `not_pdf`, `locked`, `embed`, `no_text`, `internal`).
 class CacheSearchException implements Exception {
   const CacheSearchException(this.code, this.message, {this.needed, this.available});
 

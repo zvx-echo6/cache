@@ -120,6 +120,7 @@ class _SharingPageState extends State<SharingPage> {
   SharingState get s => widget.sharing;
   LinkInbox get _inbox => widget.inbox ?? linkInbox;
   bool _busy = false;
+  bool _syncing = false;
   bool _incomingOpen = false;
 
   /// A code is being linked now (the page shows "Linking…" and Cancel), and why the last link failed (shown until dismissed).
@@ -226,6 +227,19 @@ class _SharingPageState extends State<SharingPage> {
         setState(() => _busy = false);
         _incomingSoon();
       }
+    }
+  }
+
+  Future<void> _syncAll() async {
+    if (_syncing) return;
+    setState(() => _syncing = true);
+    try {
+      final reply = await s.syncNowResult();
+      if (mounted) say(context, s.syncResult(reply: reply, working: 'Sync requested'));
+    } catch (e) {
+      if (mounted) say(context, '$e');
+    } finally {
+      if (mounted) setState(() => _syncing = false);
     }
   }
 
@@ -675,12 +689,7 @@ class _SharingPageState extends State<SharingPage> {
                   key: const ValueKey('sync-all'),
                   icon: const Icon(Icons.sync),
                   label: const Text('Sync all now'),
-                  onPressed: _busy
-                      ? null
-                      : () => _run(() async {
-                          await s.syncNow();
-                          if (context.mounted) say(context, s.syncResult(working: 'Sync requested'));
-                        }),
+                  onPressed: _busy || _syncing ? null : _syncAll,
                 ),
               ],
             ),
@@ -912,9 +921,9 @@ class _SharingKindPageState extends State<SharingKindPage> {
     }
   }
 
-  Future<void> _sync(Future<void> Function() f, String Function() done) => _run(() async {
-    await f();
-    if (mounted) say(context, done());
+  Future<void> _sync(Future<Map<String, dynamic>> Function() f, Iterable<String> shares) => _run(() async {
+    final reply = await f();
+    if (mounted) say(context, s.syncResult(reply: reply, shareIds: shares, working: 'Sync requested'));
   });
 
   @override
@@ -948,7 +957,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                       key: const ValueKey('kind-sync'),
                       icon: const Icon(Icons.sync, size: 20),
                       label: const Text('Sync all'),
-                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), () => s.syncResult(shareIds: k.shared().keys, working: 'Sync requested')),
+                      onPressed: _busy || !on ? null : () => _sync(() => s.syncKind(k), k.shared().keys),
                     ),
                   ],
                 ),
@@ -964,7 +973,7 @@ class _SharingKindPageState extends State<SharingKindPage> {
                           on: s.itemOn(k, i.item),
                           busy: _busy,
                           onChanged: (v) => _run(() => s.setItem(k, i.item, v)),
-                          onSync: () => _sync(() => s.syncItem(i.item), () => s.syncResult(shareIds: [i.item.share], working: 'Sync requested')),
+                          onSync: () => _sync(() => s.syncItem(i.item), [i.item.share]),
                           onOpen: widget.onOpenItem?.call(context, k, i.item),
                         ),
                     ],
@@ -1176,8 +1185,8 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
               onPressed: _busy
                   ? null
                   : () => _run(() async {
-                      await s.syncPeer(widget.peer);
-                      if (context.mounted) say(context, s.syncResult(peer: widget.peer, working: 'Sync requested'));
+                      final reply = await s.syncPeer(widget.peer);
+                      if (context.mounted) say(context, s.syncResult(reply: reply, peer: widget.peer, working: 'Sync requested'));
                     }),
               child: const Text('Sync now', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
             ),

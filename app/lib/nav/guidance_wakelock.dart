@@ -19,6 +19,9 @@ class GuidanceWakeLock {
     _lifecycle = AppLifecycleListener(onStateChange: (s) {
       // Inactive is a passing state (a call banner, the notification shade): the app is still on the screen.
       _onScreen = s == AppLifecycleState.resumed || s == AppLifecycleState.inactive;
+      if (s == AppLifecycleState.paused || s == AppLifecycleState.hidden || s == AppLifecycleState.detached) {
+        nav.appBackgrounded();
+      }
       _update();
     });
     _update();

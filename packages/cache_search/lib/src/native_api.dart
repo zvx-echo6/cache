@@ -89,6 +89,12 @@ abstract class CsJobNative {
   String? jobSet(int job, String json);
 }
 
+/// cs_map_release_router: lets go of the road router and its tile cache when guidance is over (the next route opens it again).
+/// Kept apart from [CsMapNative] so its fakes do not change; null when the core is older than the call.
+abstract class CsRouterNative {
+  String? mapReleaseRouter(int handle);
+}
+
 /// The map calls (cs_map_search, cs_map_route, cs_map_progress) and saved places (cs_place_*). Kept apart from [CsNative] so
 /// the fakes of the older seam do not change. [FfiCsNative] implements it; [hasMap] is false when the loaded core is older
 /// than the map calls (the symbols are looked up when first used, never at load).
@@ -105,6 +111,12 @@ abstract class CsMapNative {
   String? placesList(int handle);
   String? placeSave(int handle, String placeJson);
   String? placeDelete(int handle, String key);
+}
+
+/// A map choice job leaves the core worker available for progress replies.
+abstract class CsMapChoiceNative {
+  /// The native job, 0 on error, or -1 when the core is older than this call.
+  int mapChoiceStart(int handle, String requestJson);
 }
 
 /// The live-fetch policy, the keys and the connector checker (cs_live_set_fetch_policy, cs_live_set_key, cs_live_preview). Kept apart

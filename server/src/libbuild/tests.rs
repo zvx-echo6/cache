@@ -946,26 +946,29 @@ fn schedule(svc: &BuildService, id: &str, now: Instant, wall: u64) -> Option<&'s
 
 #[test]
 fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart() {
+    const THRESHOLD: u64 = 2;
     let d = TempDir::new("large-timer");
     let (svc, _) = rig_with(&d, BuildConfig::default());
+    *lock(&svc.large_library_passages) = THRESHOLD;
     let id = new_lib(&svc, "Large");
     let other = new_lib(&svc, "Small");
     for i in 0..6 {
-        add(&svc, &id, &format!("{i}.pdf"), &book(&format!("large topic {i}"), 2, None));
+        let pages = if i == 0 { 12 } else { 2 };
+        add(&svc, &id, &format!("{i}.pdf"), &book(&format!("large topic {i}"), pages, None));
     }
     add(&svc, &other, "small.pdf", &book("small", 2, None));
     add(&svc, &other, "small-next.pdf", &book("small next", 2, None));
     assert!(matches!(svc.run_one(), Run::Ran));
-    let (first, actual_pieces) = {
+    let first = {
         let mut st = lock(&svc.st);
         let m = st.libs.iter_mut().find(|m| m.id == id).unwrap();
-        let actual_pieces = std::mem::replace(&mut m.books[0].pieces, LARGE_LIBRARY_PASSAGES as u32);
+        assert!(u64::from(m.books[0].pieces) >= THRESHOLD);
         // Write a controlled first-add timestamp to the same metadata file as a normal store.
         m.first_unpublished_addition = Some(1_000_000);
         let first = m.first_unpublished_addition.unwrap();
         svc.save_meta(m).unwrap();
         st.last_publish.insert(id.clone(), Instant::now() - Duration::from_secs(8 * 3600));
-        (first, actual_pieces)
+        first
     };
     let now = Instant::now();
     assert_eq!(schedule(&svc, &id, now, first), None, "an old idle interval does not count toward the checkpoint");
@@ -975,6 +978,7 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     // A restart resets the ordinary clock, not the saved first-add age.
     drop(svc);
     let (svc, _) = rig_with(&d, BuildConfig::default());
+    *lock(&svc.large_library_passages) = THRESHOLD;
     let now = Instant::now();
     assert_eq!(schedule(&svc, &id, now, first + 14_399), None);
     assert_eq!(schedule(&svc, &id, now, first + 14_400), Some("checkpoint"));
@@ -999,7 +1003,6 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     assert_eq!(meta.first_unpublished_addition, Some(first), "arrivals do not slide the checkpoint");
     assert!(meta.dirty && meta.publish_seq == 0);
     assert!(!svc.live_dir(&id).join("shard").exists(), "book five can start without a timer copy");
-    lock(&svc.st).libs[0].books[0].pieces = actual_pieces;
     svc.pause();
     svc.run_one();
     assert_eq!(lock(&svc.st).libs.iter().find(|m| m.id == id).unwrap().publish_seq, 1);

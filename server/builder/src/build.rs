@@ -3,7 +3,7 @@
 use crate::embed::Embedder;
 use crate::error::{Error, Result};
 use crate::extract::{extract_pdf, Extracted, EXTRACTOR_NAME, EXTRACTOR_VERSION};
-use crate::layout::{layout, Element, Layout, LAYOUT_VERSION};
+use crate::layout::{layout_for_library, Element, Layout, LAYOUT_VERSION};
 use crate::ocr::{OCR_ENGINE, OCR_VERSION};
 use crate::pack::{valid_doc_id, OcrInfo, Pack, Tool};
 pub use cache_pack::build_types::{first_big_heading, tidy_file_title, usable_metadata_title, BuildOptions, Progress, Report, EMBED_BATCH};
@@ -35,7 +35,7 @@ pub fn build_pack_with_extractor(
         return Err(Error::new("doc_version starts at 1"));
     }
     let ext = extract(pdf)?;
-    let lay = layout(&ext);
+    let lay = layout_for_library(&ext);
     let (src, pages) = pages_of(&ext, &lay, pdf, &opts.file_name);
     // Pages read by OCR are recorded in the book facts (`book.ocr`) and marked `text_source: ocr` in `pages_of`. The file stays as it was.
     let mut with_ocr;

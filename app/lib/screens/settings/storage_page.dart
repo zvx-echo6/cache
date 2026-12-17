@@ -171,9 +171,10 @@ class _StoragePageState extends State<StoragePage> {
       setState(() {
         _failedItems[item.key] = item;
         _restoreErrors[item.key] = switch (e) {
-          CacheSearchException(code: 'conflict') when item.private => 'A conflict prevented this private item from being restored.',
+          CacheSearchException(code: 'conflict') =>
+            'A conflict prevented this item from being restored. Rename it, then restore again.',
           CacheSearchException(code: 'expired' || 'not_found') when !item.expiresAt.isAfter(_deleted!.now()) =>
-            'The recovery deadline has passed.',
+            'That item is no longer in Recently deleted.',
           CacheSearchException(:final message) => message,
           _ => 'Could not restore this item. Try again.',
         };

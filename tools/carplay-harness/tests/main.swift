@@ -1,8 +1,6 @@
 // The car link's rules, checked on a Mac on recorded messages: the messages are the ones in tools/carplay-harness/recorded,
 // whose shape app/test/car_test.dart holds to what the phone's Dart side really sends. Compiled with the product's own
-// CarTrip.swift and CarLink.swift (app/ios/Runner/CarPlay), which need no Flutter for this.
-//
-//   swiftc CarTrip.swift CarLink.swift main.swift -o car-tests && ./car-tests <folder of recorded messages>
+// CarPlay sources (app/ios/Runner/CarPlay), which need no Flutter for this. See tools/carplay-harness/build.sh.
 import CoreGraphics
 import Foundation
 
@@ -91,6 +89,21 @@ check(previewing.routeIndex == 0, "previewing: which route is chosen")
 check(previewing.step == nil && previewing.remainingM == nil && previewing.etaMs == nil, "previewing: no guidance fields")
 
 let guiding = CarTrip.from(map("trip_guiding.json"))
+var tripWithChoice = map("trip_guiding.json")
+let choiceBlock = map("../../../app/android/app/src/test/resources/car/route_choice.json")
+tripWithChoice["routeChoice"] = choiceBlock
+check(CarTrip.from(tripWithChoice).routeChoice == CarRouteChoice(
+  token: "example-offer", revision: 7, road: "Bypass Road", reason: "closure", deltaS: 240, kind: "closure",
+  expiresAt: 1_797_440_415_000, alertTitle: "Take Bypass Road",
+  alertSubtitle: "Avoids the reported closure · 4 min longer", acceptLabel: "Take Bypass Road"
+), "the shared route-choice block decodes in guidance")
+var incompleteChoice = choiceBlock
+incompleteChoice.removeValue(forKey: "acceptLabel")
+tripWithChoice["routeChoice"] = incompleteChoice
+check(CarTrip.from(tripWithChoice).routeChoice == nil && guiding.routeChoice == nil, "incomplete and absent route choices are ignored")
+tripWithChoice["routeChoice"] = choiceBlock
+tripWithChoice["rerouting"] = true
+check(CarTrip.from(tripWithChoice).routeChoice == nil, "a reroute clears the alert offer")
 check(guiding.guiding, "guiding: the phase")
 check(guiding.step == CarStep(turn: "left", type: "left", cue: "Turn left onto Road 1.", road: "Road 1", distanceM: 320.4), "guiding: the next maneuver")
 let after = guiding.then
@@ -100,6 +113,91 @@ check(guiding.currentRoad == "Road 0", "guiding: the road now")
 check(isNumber(guiding.remainingM, 22860.45) && isWhole(guiding.remainingS, 1140), "guiding: what is left")
 check(isWhole(guiding.etaMs, 1_794_168_000_000), "guiding: the arrival time")
 check(!guiding.arrived && !guiding.rerouting && guiding.voiceOn, "guiding: not arrived, not rerouting, the voice on")
+
+// ---- the route alert's lifetime, with a stand-in for CarPlay's asynchronous dismissal --------------------------------
+
+func checkRouteChoiceAlerts(_ fixture: [String: Any]) {
+  func choice(_ token: String, revision: Int, expiresAt: Int64) -> CarRouteChoice? {
+    var fields = fixture
+    fields["token"] = token
+    fields["revision"] = revision
+    fields["expiresAt"] = expiresAt
+    return CarRouteChoice.from(fields)
+  }
+  var now: TimeInterval = 1_797_440_405
+  guard let first = CarRouteChoice.from(fixture),
+        let replacement = choice("second", revision: 8, expiresAt: first.expiresAt + 4_000),
+        let last = choice("third", revision: 9, expiresAt: first.expiresAt + 6_000) else {
+    check(false, "lifecycle fixtures decode")
+    return
+  }
+  var hostBusy = true
+  var shown: [CarRouteChoice] = []
+  var durations: [TimeInterval] = []
+  var dismissals = 0
+  var accepted: [CarRouteChoice] = []
+  let alerts = CarRouteChoiceAlerts(now: { now }, present: { offer, duration in
+    guard !hostBusy else { return false }
+    hostBusy = true
+    shown.append(offer)
+    durations.append(duration)
+    return true
+  }, dismiss: {
+    dismissals += 1
+  }, accept: { accepted.append($0) })
+  func hostDismissed() {
+    hostBusy = false
+    alerts.didDismiss()
+  }
+
+  alerts.update(first)
+  check(shown.isEmpty, "an existing navigation alert blocks presentation")
+  hostDismissed()
+  check(shown == [first] && durations == [10], "dismissal retries a blocked live offer, capped at ten seconds")
+  alerts.update(replacement)
+  alerts.choose(first, take: true)
+  check(accepted.isEmpty && dismissals == 1 && shown == [first], "replacement blocks stale presses and waits for dismissal")
+  now += 8
+  hostDismissed()
+  check(shown == [first, replacement] && durations == [10, 6], "replacement uses the original phone deadline")
+  alerts.choose(replacement, take: true)
+  alerts.choose(replacement, take: true)
+  check(accepted == [replacement] && accepted.first?.revision == 8, "Take sends the captured token and revision once")
+  hostDismissed()
+  check(shown.count == 2, "host dismissal does not redisplay a consumed token")
+
+  alerts.update(last)
+  alerts.choose(last, take: false)
+  hostDismissed()
+  check(accepted == [replacement] && shown == [first, replacement, last], "Not now dismisses without accepting or redisplaying")
+
+  let expiring = choice("fourth", revision: 10, expiresAt: first.expiresAt + 5_000)
+  alerts.update(expiring)
+  now += 7
+  if let expired = expiring { alerts.choose(expired, take: true) }
+  alerts.refresh()
+  check(dismissals == 2 && accepted == [replacement], "the original expiry dismisses and blocks a late press")
+  hostDismissed()
+  alerts.update(expiring)
+  check(shown.count == 4, "expiry through the host does not revive the same token")
+
+  let active = choice("fifth", revision: 11, expiresAt: first.expiresAt + 10_000)
+  alerts.update(active)
+  alerts.update(nil)
+  if let ended = active { alerts.choose(ended, take: true) }
+  hostDismissed()
+  check(dismissals == 3 && shown.count == 5 && accepted == [replacement], "clearing guidance dismisses and invalidates the alert")
+
+  let returning = choice("returning", revision: 12, expiresAt: first.expiresAt + 15_000)
+  alerts.update(returning)
+  alerts.setVisible(false)
+  hostDismissed()
+  check(dismissals == 4 && shown.count == 6, "hiding guidance dismisses the alert and keeps it hidden")
+  alerts.setVisible(true)
+  check(shown.count == 7 && shown.last == returning, "returning to guidance presents the same live token")
+}
+
+checkRouteChoiceAlerts(choiceBlock)
 
 // The Android rules for values of the wrong kind.
 check(!CarTrip.from(["available": 1]).available, "a number is not a yes")
@@ -517,7 +615,7 @@ link.link(send: { method, arguments, done in
 }, release: { released += 1 })
 
 // Before Dart says hello nothing is sent to it, and a call is answered with nothing.
-link.setCarConnected(true)
+link.setCarConnected(true, supportsRouteChoiceAlerts: true)
 check(sent.isEmpty && link.carConnected, "connected is not sent before Dart is ready")
 var early: [Any?] = []
 link.call("saved") { early.append($0) }
@@ -534,6 +632,7 @@ check(helloKnown, "hello is one of the channel's methods")
 let helloAnswer: [String: Any] = (reply.first ?? nil) as? [String: Any] ?? [:]
 let helloConnected: Bool = helloAnswer["connected"] as? Bool ?? false
 check(helloConnected, "hello is answered with the car being connected")
+check((helloAnswer["routeChoiceAlerts"] as? Bool) == true, "hello advertises navigation alerts")
 check(link.dartReady && heard.ready == 1, "Dart is ready, and the listener (added twice) heard once")
 
 // the trip
@@ -614,6 +713,7 @@ let goneArguments: [String: Any] = (sent.last?.1 ?? nil) as? [String: Any] ?? [:
 let goneOn: Bool = goneArguments["on"] as? Bool ?? true
 check(sent.count == 2 && sent.last?.0 == "connected", "Dart is told when the car goes")
 check(!goneOn, "Dart is told the car has gone")
+check(goneArguments["routeChoiceAlerts"] == nil, "disconnect clears the alert capability")
 
 // a stand-in for Dart, as the Android tests have
 link.dartForTests = { method, _, done in done(method == "start" ? true : nil) }

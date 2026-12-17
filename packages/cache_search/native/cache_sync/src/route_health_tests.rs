@@ -29,6 +29,7 @@ fn bluetooth_status_reports_degraded_parts_with_the_same_handle_and_two_peers() 
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
 struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
+    failed_peers: Mutex<HashSet<String>>,
     measure_hold:AtomicBool,measure_calls:AtomicU64,measure_completed:AtomicU64,measure_active:AtomicU64,measure_fresh:AtomicBool,interface_gen:AtomicU64,measure_release:tokio::sync::Notify,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
@@ -37,6 +38,12 @@ pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
     CONTROL.with(|slot|slot.borrow().clone().map(|control|{let override_net=control.override_net.lock().unwrap().clone();override_net.unwrap_or_else(||Arc::new(Network{base,control}) as Arc<dyn Transport>)}))
 }
 struct Network {base:Arc<dyn Transport>,control:Arc<Control>}
+#[derive(Debug)]
+struct TestContactLost;
+impl std::fmt::Display for TestContactLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("test peer did not answer") }
+}
+impl std::error::Error for TestContactLost {}
 struct ActiveMeasurement<'a>(&'a AtomicU64);
 impl Drop for ActiveMeasurement<'_> {fn drop(&mut self){self.0.fetch_sub(1,Ordering::Relaxed);}}
 impl Transport for Network {
@@ -65,8 +72,12 @@ impl Transport for Network {
     }
 
     fn id(&self)->String{self.base.id()}
-    fn ask<'a>(&'a self,_:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
+    fn is_contact_failure(&self, error: &anyhow::Error) -> bool {
+        error.is::<TestContactLost>()
+    }
+    fn ask<'a>(&'a self,peer:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
         self.control.whole_calls.fetch_add(1,Ordering::Relaxed);Box::pin(async move {if self.control.hold.load(Ordering::Relaxed){std::future::pending::<()>().await;}
+            if self.control.failed_peers.lock().unwrap().contains(peer) { return Err(TestContactLost.into()); }
             if self.control.fast.load(Ordering::Relaxed){return Ok((if self.control.malformed.load(Ordering::Relaxed){b"not json".to_vec()}else{br#"{"name":"peer","shares":[]}"#.to_vec()},"direct".into()));}
             bail!("whole request on slow route must not be used")})
     }
@@ -141,6 +152,187 @@ fn engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine) {
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(control));
     let opened=SyncEngine::open(serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600})).unwrap());
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);(dir,e)
+}
+
+#[test]
+fn sync_now_reports_fresh_answers_failures_and_skips_despite_cached_connections() {
+    let control = Arc::new(Control::default());
+    control.fast.store(true, Ordering::Relaxed);
+    control.failed_peers.lock().unwrap().extend(["failed".into(), "lost".into()]);
+    let (_dir, e) = engine(control);
+    wait_for_initial_round(&e);
+    for peer in ["answered", "failed", "skipped", "lost"] {
+        add_peer(&e.inner, peer, peer, peer == "skipped");
+        if peer != "lost" {
+            e.inner.contact(peer, Some("direct".into()));
+        }
+    }
+    e.inner.saved.lock().unwrap().peers.iter_mut().find(|p| p.id == "skipped").unwrap().rns =
+        Some(RnsPeer { dest: "00".repeat(16) });
+    e.inner.network.store(true, Ordering::Relaxed);
+    let result = e.call("sync_now", &json!({})).unwrap();
+    assert_eq!(result["round"], json!({
+        "complete": true,
+        "contacts": {"answered": "answered", "failed": "failed", "skipped": "skipped", "lost": "unreachable"},
+        "pending_shares": [],
+    }));
+    e.close();
+}
+
+fn wait_for_initial_round(e: &SyncEngine) {
+    e.rt.block_on(async {
+        // The startup round can finish before the fixture disables networking.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let completed = {
+                    let run = e.inner.run.lock().unwrap();
+                    run.last_round.is_some() || run.paused.is_some()
+                };
+                if completed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            drop(e.inner.round.lock().await);
+        }).await.unwrap();
+    });
+}
+
+#[test]
+fn sync_now_reports_a_slow_link_without_calling_it_unreachable() {
+    let control = Arc::new(Control::default());
+    let (_dir, e) = engine(control.clone());
+    wait_for_initial_round(&e);
+    add_peer(&e.inner, "peer", "peer", false);
+    e.inner.network.store(true, Ordering::Relaxed);
+    let result = e.call("sync_now", &json!({})).unwrap();
+    assert_eq!(result["round"]["contacts"], json!({"peer": "failed"}));
+    assert_eq!(control.whole_calls.load(Ordering::Relaxed), 0, "the too-slow carrier was not asked for a full index");
+    e.close();
+}
+
+#[test]
+fn sync_now_reports_why_no_peer_was_asked() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    wait_for_initial_round(&e);
+    // Cover a startup round that finished online before the fixture disabled networking.
+    e.inner.network.store(true, Ordering::Relaxed);
+    e.rt.block_on(e.inner.round_with(&Scope::default(), None, false));
+    e.inner.network.store(false, Ordering::Relaxed);
+    assert!(e.inner.run.lock().unwrap().paused.is_none());
+    wait_for_initial_round(&e);
+    add_peer(&e.inner, "peer", "peer", false);
+    for (ready, stopped, reason) in [
+        (false, false, "store_converting"),
+        (true, false, "no_network"),
+        (true, true, "stopping"),
+    ] {
+        e.inner.store_ready.store(ready, Ordering::SeqCst);
+        e.inner.stop.store(stopped, Ordering::Relaxed);
+        let result = e.call("sync_now", &json!({"peer": "peer"})).unwrap();
+        assert_eq!(result["round"]["blocked"], reason);
+        assert_eq!(result["round"]["contacts"], json!({"peer": "skipped"}));
+    }
+    e.close();
+}
+
+#[test]
+fn index_file_io_leaves_the_global_saved_lock_available() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    let root = e.inner.dir.join("folder");
+    std::fs::create_dir(&root).unwrap();
+    let round = e.rt.block_on(e.inner.round.lock());
+    e.inner.upsert_share("files", "Files".into(), root).unwrap();
+    let share = e.inner.saved.lock().unwrap().shares[0].clone();
+    let hold = e.inner.dir.join("hold-index-write");
+    std::fs::write(&hold, b"").unwrap();
+    std::thread::scope(|threads| {
+        let writer = threads.spawn(|| e.inner.store_index(&share, &Index::default(), &Seen::default()));
+        let held = e.inner.dir.join("hold-index-write.held");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !held.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (writing, available) = (held.exists(), e.inner.saved.try_lock().is_ok());
+        std::fs::remove_file(&hold).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(writing, "the writer must be inside its write fence");
+        assert!(available, "other shares and peers can still read saved state");
+    });
+    drop(round);
+    e.close();
+}
+
+#[test]
+fn share_remove_succeeds_and_continues_after_a_tag_delete_fails() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    let root = e.inner.dir.join("folder");
+    std::fs::create_dir(&root).unwrap();
+    let round = e.rt.block_on(e.inner.round.lock());
+    e.inner.upsert_share("files", "Files".into(), root).unwrap();
+    let share = e.inner.saved.lock().unwrap().shares[0].clone();
+    e.inner.store_index(&share, &Index::default(), &Seen::default()).unwrap();
+    let store = e.inner.store.raw();
+    let added = store.add_bytes(b"file").unwrap();
+    let failed = b"f/files/a-failed";
+    store.set_tag(failed, &added.hash).unwrap();
+    store.set_tag(b"f/files/b-cleaned", &added.hash).unwrap();
+    std::fs::write(e.inner.dir.join("fail-share-tag-delete"), failed).unwrap();
+
+    let reply = e.call("share_remove", &json!({"id": "files"})).unwrap();
+
+    assert_eq!(reply, json!({"ok": true}));
+    let saved: Saved = read_json(&e.inner.saved_path()).unwrap();
+    assert!(saved.shares.is_empty());
+    assert!(!e.inner.index_path("files").exists() && !e.inner.seen_path("files").exists());
+    assert_eq!(store.tags_with_prefix(b"f/files/").unwrap(), vec![(failed.to_vec(), added.hash)]);
+    assert!(e.inner.run.lock().unwrap().log.iter().any(|(_, msg)|
+        msg.contains("f/files/a-failed") && msg.contains("injected tag delete failure")));
+    drop(round);
+    e.close();
+}
+
+#[test]
+fn sync_now_receipt_times_out_even_if_a_round_cannot_take_the_transfer_lock() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    add_peer(&e.inner, "peer", "peer", false);
+    let held = e.rt.block_on(e.inner.round.lock());
+    let scoped = Scope { peer: Some("peer".into()), ..Scope::default() };
+    let started = Instant::now();
+    let receipt = e.request_sync(&scoped, Duration::from_millis(50));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(receipt["round"]["complete"], false);
+    assert_eq!(receipt["round"]["contacts"], json!({"peer": "pending"}));
+    drop(held);
+    e.close();
+}
+
+#[test]
+fn sync_now_cannot_report_current_with_work_in_either_direction_or_a_held_index() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    let root = e.inner.dir.join("folder");
+    std::fs::create_dir(&root).unwrap();
+    let held = e.rt.block_on(e.inner.round.lock());
+    e.inner.upsert_share("files", "Files".into(), root).unwrap();
+    let shares = e.inner.saved.lock().unwrap().shares.clone();
+    let mut remote = e.inner.our_index_for("peer");
+    let mut file_index = Index::default();
+    file_index.files.insert("note".into(), Entry {
+        hash: "content".into(), size: 1, deleted: false,
+        ver: Ver { at: 1, by: "device".into() }, hist: vec![], ctr: 0,
+    });
+    let pending = |remote: &RemoteIndex| e.inner.pending_round_shares(&Scope::default(), &shares, "peer", remote);
+    remote.shares[0].index = file_index.clone();
+    assert!(pending(&remote).contains("files"), "the file still needs fetching locally");
+    e.inner.store_index(&shares[0], &file_index, &Seen::default()).unwrap();
+    assert!(pending(&remote).is_empty(), "both indexes already contain the file");
+    remote.shares[0].index = Index::default();
+    assert!(pending(&remote).contains("files"), "the other device still needs to fetch the file");
+    e.inner.store_index(&shares[0], &Index::default(), &Seen::default()).unwrap();
+    remote.held_shares.push("files".into());
+    assert!(pending(&remote).contains("files"), "a summary skipped on a slow link cannot prove the folder is current");
+    drop(held);
+    e.close();
 }
 #[test]
 fn authenticated_inbound_contact_fences_old_probe_failure_and_unknown_route_stays_unknown() {
@@ -245,7 +437,7 @@ fn queued_old_authenticated_packet_cannot_relabel_new_connector_or_newer_contact
 fn malformed_index_is_work_failure_after_authenticated_receipt() {
     let c=Arc::new(Control::default());c.fast.store(true,Ordering::Relaxed);c.ip.store(true,Ordering::Relaxed);c.malformed.store(true,Ordering::Relaxed);
     let (_dir,e)=engine(c);let ticket=e.inner.contact_ticket("peer");
-    let result=e.rt.block_on(e.inner.fetch_current_metadata("peer",&AtomicU32::new(0))).unwrap().1;
+    let result=e.rt.block_on(e.inner.fetch_current_metadata("peer",&AtomicU32::new(0))).unwrap().response;
     assert!(result.is_err());
     // The production late-error health path must not undo the authenticated response.
     e.inner.recheck_failed_peer("peer",&ticket);
@@ -362,7 +554,7 @@ fn actual_ensure_blob_requeues_stalled_stream_after_authenticated_upgrade_and_ke
     let source_dir=tempfile::tempdir().unwrap();let source=Store::open(source_dir.path(),Default::default()).unwrap();let added=source.add_bytes(&data).unwrap();
     let first=cache_store::ChunkRanges::from(cache_store::ChunkNum(0)..cache_store::ChunkNum(16));let encoded=source.encode_ranges_to_vec(&added.hash,&first).unwrap();
     e.inner.store.raw().import_ranges(&added.hash,&first,&encoded).unwrap();
-    let share=Share{id:"s".into(),name:"s".into(),path:e.inner.dir.clone()};let full=e.inner.dir.join("p");
+    let share=Share::new("s".into(),"s".into(),e.inner.dir.clone());let full=e.inner.dir.join("p");
     e.rt.block_on(async{
         let _long_round=e.inner.round.lock().await;
         e.inner.network.store(true,Ordering::Relaxed);e.inner.contact("peer",Some("bluetooth".into()));let loss=tokio::time::Instant::now();
@@ -416,7 +608,7 @@ fn healthy_medium_verified_windows_continue_beyond_120_seconds_without_false_sta
     let source_dir=tempfile::tempdir().unwrap();let source=Store::open(source_dir.path(),Default::default()).unwrap();let data=vec![0x6b;3*1024*1024];let added=source.add_bytes(&data).unwrap();*c.window_source.lock().unwrap()=Some(source);
     let (_dir,e)=paused_engine(c.clone());add_peer(&e.inner,"peer","Display name",false);let hash=added.hash.to_hex().to_string();
     let entry:Entry=serde_json::from_value(json!({"hash":hash,"size":data.len(),"ver":{"at":1,"by":"peer"}})).unwrap();let remote:RemoteIndex=serde_json::from_value(json!({"name":"peer","shares":[{"id":"s","name":"s","index":{"files":{"p":entry.clone()}}}]})).unwrap();e.inner.run.lock().unwrap().peers.entry("peer".into()).or_default().index=Some(remote);
-    let share=Share{id:"s".into(),name:"s".into(),path:e.inner.dir.clone()};let full=e.inner.dir.join("p");
+    let share=Share::new("s".into(),"s".into(),e.inner.dir.clone());let full=e.inner.dir.join("p");
     e.rt.block_on(async{
         let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);e.inner.contact("peer",Some("bluetooth".into()));let began=tokio::time::Instant::now();
         let inner=e.inner.clone();let work=tokio::spawn(async move{inner.ensure_blob(&share,"p",&full,&entry).await});
@@ -552,13 +744,18 @@ pub(super) fn verified_progress_consumer_fixture() {
     let entry:Entry=serde_json::from_value(json!({"hash":added.hash.to_hex().to_string(),"size":data.len(),"ver":{"at":1,"by":"PRIVATE_PROVIDER"}})).unwrap();
     let remote:RemoteIndex=serde_json::from_value(json!({"name":"PRIVATE_PROVIDER","shares":[{"id":"PRIVATE_SHARE","name":"PRIVATE_NAME","index":{"files":{"PRIVATE_FILE":entry.clone()}}}]})).unwrap();
     e.inner.run.lock().unwrap().peers.entry("PRIVATE_PROVIDER".into()).or_default().index=Some(remote);
-    let share=Share{id:"PRIVATE_SHARE".into(),name:"PRIVATE_NAME".into(),path:e.inner.dir.join("PRIVATE_FOLDER")};std::fs::create_dir(&share.path).unwrap();
+    let folder = e.inner.dir.join("PRIVATE_FOLDER");
+    std::fs::create_dir(&folder).unwrap();
+    let destination = folder.join("PRIVATE_FILE");
     e.rt.block_on(async {
-        let _round=e.inner.round.lock().await;e.inner.network.store(true,Ordering::Relaxed);
+        let _round = e.inner.round.lock().await;
+        e.inner.upsert_share("PRIVATE_SHARE", "PRIVATE_NAME".into(), folder).unwrap();
+        let share = e.inner.saved.lock().unwrap().shares[0].clone();
+        e.inner.network.store(true, Ordering::Relaxed);
         assert!(e.inner.fetch(&share,"PRIVATE_FILE",entry,false,"PRIVATE_PROVIDER").await.unwrap());
         assert!(e.inner.store.is_complete(added.hash).await);
     });
-    assert_eq!(std::fs::read(share.path.join("PRIVATE_FILE")).unwrap(),data);
+    assert_eq!(std::fs::read(destination).unwrap(),data);
     assert_eq!(control.fetch_calls.load(Ordering::Relaxed),2,"retired epoch requeues without discarding verified chunks");
     e.close();
 }

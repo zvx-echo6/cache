@@ -754,13 +754,21 @@ void main() {
     final values = RegExp(
       r'ErrorCode::[A-Za-z]+ => "([a-z_]+)"',
     ).allMatches(source).map((m) => m[1]!).toSet();
-    expect(values, hasLength(24));
+    expect(values, hasLength(26));
     final mapped = values.map(diagnosticCoreFailureReason).toSet();
-    expect(mapped, hasLength(24));
+    expect(mapped, hasLength(26));
     expect(mapped, isNot(contains(DiagnosticReason.unknown)));
     expect(
       diagnosticCoreFailureReason('unauthorized'),
       DiagnosticReason.coreUnauthorized,
+    );
+    expect(
+      diagnosticCoreFailureReason('conflict'),
+      DiagnosticReason.coreConflict,
+    );
+    expect(
+      diagnosticCoreFailureReason('expired'),
+      DiagnosticReason.coreExpired,
     );
     expect(
       diagnosticCoreFailureReason('private user exception'),

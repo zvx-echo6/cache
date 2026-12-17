@@ -419,7 +419,7 @@ impl Transport for MultiTransport {
                 let Some((node,key))=self.node().zip(peer.parse::<PublicKey>().ok()) else {return (RouteProbe::Unknown,None);};
                 match node.contact_with_owner_until(&key,bound).await {
                     Ok(receipt)=>(RouteProbe::observed(receipt.via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty())),Some(receipt.owner)),
-                    Err(e) if cache_rns::is_contact_failure(&e)=>(RouteProbe::Failed,None),
+                    Err(e) if self.is_contact_failure(&e)=>(RouteProbe::Failed,None),
                     Err(_)=>(RouteProbe::Unknown,None),
                 }
             };
@@ -470,6 +470,10 @@ impl Transport for MultiTransport {
 
     fn id(&self) -> String {
         self.id.clone()
+    }
+
+    fn is_contact_failure(&self, error: &anyhow::Error) -> bool {
+        cache_rns::is_contact_failure(error)
     }
 
     fn ask<'a>(&'a self, peer: &'a str, ask: Ask, closed: &'a AtomicU32) -> BoxFut<'a, Result<(Vec<u8>, String)>> {

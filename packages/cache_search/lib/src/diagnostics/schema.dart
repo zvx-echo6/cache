@@ -420,6 +420,8 @@ enum DiagnosticPhase {
 enum DiagnosticReason {
   coreBadJson,
   coreNotFound,
+  coreConflict,
+  coreExpired,
   coreIndexMissing,
   coreIndexStale,
   coreBusy,
@@ -1232,7 +1234,7 @@ DiagnosticSuboperation diagnosticCoreSuboperation(String machineOperation) =>
       'open' => DiagnosticSuboperation.coreOpen,
       'version' => DiagnosticSuboperation.coreVersion,
       'mapSearch' => DiagnosticSuboperation.coreMapSearch,
-      'mapRoute' => DiagnosticSuboperation.coreMapRoute,
+      'mapRoute' || 'mapChoiceStart' => DiagnosticSuboperation.coreMapRoute,
       'mapProgress' => DiagnosticSuboperation.coreMapProgress,
       'mapVoiceNotes' => DiagnosticSuboperation.coreMapVoiceNotes,
       'placesRefresh' => DiagnosticSuboperation.corePlacesRefresh,
@@ -1312,6 +1314,8 @@ DiagnosticReason diagnosticCoreFailureReason(String machineCode) =>
     switch (machineCode) {
       'bad_json' => DiagnosticReason.coreBadJson,
       'not_found' => DiagnosticReason.coreNotFound,
+      'conflict' => DiagnosticReason.coreConflict,
+      'expired' => DiagnosticReason.coreExpired,
       'index_missing' => DiagnosticReason.coreIndexMissing,
       'index_stale' => DiagnosticReason.coreIndexStale,
       'busy' => DiagnosticReason.coreBusy,

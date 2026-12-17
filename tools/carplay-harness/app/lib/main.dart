@@ -209,6 +209,10 @@ class _HarnessAppState extends State<HarnessApp> {
         final Object? a = call.arguments;
         await _carConnected(a is Map && a['on'] == true);
         return null;
+      case 'routeChoiceVisibility':
+        final Object? a = call.arguments;
+        await _steps.invokeMethod<void>('say', 'route choice visible: ${a is Map && a['visible'] == true}');
+        return null;
       case 'extras':
         // How the car screen carries the two extras, for the phone's drive screen (the phone's own side of this is not on
         // this branch): said in the app's log, where the job reads it.

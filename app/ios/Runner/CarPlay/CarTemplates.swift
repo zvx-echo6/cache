@@ -25,7 +25,7 @@ import UIKit
 /// - The search screen has no line for "nothing found": the words are shown as one row that cannot be chosen.
 /// - A list shows its "nothing here" words as a title and a line under it: Android's one line is split at its full stop.
 /// - A list that is still waiting for the phone shows a spinner from iOS 18.4, and is plain before that.
-final class CarTemplates: NSObject, CPInterfaceControllerDelegate, CPSearchTemplateDelegate, CPSessionConfigurationDelegate, CarLinkListener {
+final class CarTemplates: NSObject, CPSearchTemplateDelegate, CPSessionConfigurationDelegate, CarLinkListener {
   private static let log = Logger(subsystem: "co.cache.car", category: "lists")
 
   // The words of the Android car screens.
@@ -88,7 +88,6 @@ final class CarTemplates: NSObject, CPInterfaceControllerDelegate, CPSearchTempl
   init(interface: CPInterfaceController) {
     self.interface = interface
     super.init()
-    interface.delegate = self
     let session = CPSessionConfiguration(delegate: self)
     self.session = session
     searchAllowed = !session.limitedUserInterfaces.contains(.keyboard)
@@ -118,7 +117,6 @@ final class CarTemplates: NSObject, CPInterfaceControllerDelegate, CPSearchTempl
     shownRoutes = nil
     shownError = nil
     mapTemplate = nil
-    interface?.delegate = nil
     interface = nil
   }
 
@@ -615,7 +613,7 @@ final class CarTemplates: NSObject, CPInterfaceControllerDelegate, CPSearchTempl
   }
 
   /// A list or the search screen was left (CarPlay's own Back or close button): it is let go.
-  func templateDidDisappear(_ aTemplate: CPTemplate, animated: Bool) {
+  func templateDidDisappear(_ aTemplate: CPTemplate) {
     if let template = searchTemplate, aTemplate === template, !isShown(template) {
       searchTemplate = nil
       searchSeq += 1
