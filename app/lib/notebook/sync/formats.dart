@@ -621,6 +621,17 @@ String? withCacheId(String text, String id) {
   return '---\ncache_id: $id\n${t.substring(4)}';
 }
 
+/// Reattach a released note using the same ID property as the first import.
+String? readoptObsidian(String text, String id) {
+  final t = text.replaceAll('\r\n', '\n');
+  if (!obsidianSyncOff(t) || parseObsidian(t, fallbackId: '', fallbackNotebook: '', fieldProps: const {})?.id != '') {
+    return null;
+  }
+  final end = t.indexOf('\n---', 3);
+  final off = RegExp(r'^cachesync:[^\n]*(?:\n|$)', multiLine: true, caseSensitive: false);
+  return withCacheId(t.substring(0, end + 1).replaceFirst(off, '') + t.substring(end + 1), id);
+}
+
 /// An Obsidian note Cache stops syncing: its `cache_id` line replaced by `cachesync: off`; everything else byte for byte. Null
 /// when its properties cannot be read.
 String? releasedObsidian(String text) {
@@ -844,6 +855,23 @@ List<String> _keepEnds(String text) => RegExp(r'[^\n]*\n|[^\n]+$').allMatches(te
 String lsPageReleased(String text) {
   final p = splitPage(text);
   return lsReleased(_keepEnds(p.head)).join() + p.blocks.map((b) => b.text).join();
+}
+
+String? readoptLsPage(String text, String id) {
+  final page = splitPage(text);
+  final props = lsProps(_lines(page.head));
+  if (!lsSyncOff(props) || props.containsKey('cache-id')) return null;
+  return 'cache-id:: $id\n${_keepEnds(page.head).where((line) => !_lsOffLine.hasMatch(line)).join()}${page.blocks.map((b) => b.text).join()}';
+}
+
+final _lsOffLine = RegExp(r'^\s*cachesync::', caseSensitive: false);
+
+String readoptLsBlock(LsBlock block, String id) {
+  final end = _ownEnd(block);
+  return lsBlockWithId(LsBlock([
+    ...block.lines.take(end).where((line) => !_lsOffLine.hasMatch(line)),
+    ...block.lines.skip(end),
+  ]), id);
 }
 
 /// An imported Logseq block Cache stops syncing (see [lsPageReleased]).

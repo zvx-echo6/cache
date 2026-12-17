@@ -198,6 +198,22 @@ void main() {
     await tearDownRig(tester);
   });
 
+  testWidgets('held chats alone enable the permanent Ask wipe', (tester) async {
+    await setUpRig(tester);
+    final c = r.store.create(title: 'Held');
+    await r.store.delete(c.id);
+    expect(r.store.list(), isEmpty);
+    await showModules(tester);
+    await tester.tap(find.byKey(const ValueKey('delete-ask-data')));
+    await settle(tester);
+    expect(find.textContaining('Recently deleted chats are deleted too.'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('ask-delete-go')));
+    await settle(tester);
+    expect(r.store.conversationCountForWipe, 0);
+    expect(find.byKey(const ValueKey('delete-ask-data')), findsNothing);
+    await tearDownRig(tester);
+  });
+
   testWidgets('Delete Ask data hides raw model file errors and gives a plain reason', (tester) async {
     await setUpRig(tester);
     await addModel(tester);

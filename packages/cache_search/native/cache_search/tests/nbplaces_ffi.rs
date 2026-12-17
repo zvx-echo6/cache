@@ -48,18 +48,27 @@ struct H {
 }
 
 impl H {
+    fn config(root: &Path) -> Value {
+        json!({"sources": [], "places": {"packs": [root.join("places.sqlite")]}, "user": {"db_path": root.join("user.sqlite")},
+            "notebook": {"db_path": root.join("notebook/notebook.sqlite"), "media_dir": root.join("notebook")}})
+    }
+
     fn open(name: &str) -> H {
         let t = Tmp(std::env::temp_dir().join(format!("cs-nbplaces-{}-{name}", std::process::id())));
         let _ = std::fs::remove_dir_all(&t.0);
         std::fs::create_dir_all(&t.0).unwrap();
         let pack = t.0.join("places.sqlite");
         write_fixture_pack(&pack);
-        let cfg = json!({"sources": [], "places": {"packs": [pack]}, "user": {"db_path": t.0.join("user.sqlite")},
-            "notebook": {"db_path": t.0.join("notebook/notebook.sqlite"), "media_dir": t.0.join("notebook")}});
+        let cfg = Self::config(&t.0);
         let h = unsafe { cs_open(cstr(&cfg.to_string()).as_ptr()) };
         assert!(!h.is_null());
         assert_eq!(unsafe { cs_set_location(h, 42.5357, -113.7928, 12.0, cstr(NOW).as_ptr()) }, 0);
         H { h, c: cs_conversation_new(), t }
+    }
+    fn reopen(&mut self) {
+        unsafe { cs_close(self.h) };
+        self.h = unsafe { cs_open(cstr(&Self::config(&self.t.0).to_string()).as_ptr()) };
+        assert!(!self.h.is_null());
     }
     fn err(&self) -> Value {
         serde_json::from_str(&take(unsafe { cs_last_error(self.h) }).unwrap()).unwrap()
@@ -305,6 +314,180 @@ fn a_file_imported_into_a_notebook_is_its_places_and_layer() {
     assert_eq!(b.nb("import", json!({"path": fixture("missing.kml")})).unwrap_err()["code"], "io");
     let journal = b.nb_ok("notebooks", json!({}))["notebooks"].as_array().unwrap().iter().find(|n| n["template"] == "journal").unwrap()["id"].clone();
     assert_eq!(b.nb("import", json!({"path": fixture("trip.gpx"), "notebook_id": journal})).unwrap_err()["code"], "bad_json");
+}
+
+#[test]
+fn recovery_replays_a_pending_saved_place_delete_before_reconciliation() {
+    let mut h = H::open("recovery-replay");
+    let book = h.nb_ok("saved_places", json!({}))["id"].clone();
+    let place = h.nb_ok("entry_save", json!({"notebook_id":book, "occurred_at":NOW,
+        "title":"Workshop", "body":"Keep the notes", "place":{"lat":42.1,"lon":-115.2}}));
+    let user = rusqlite::Connection::open(h.t.0.join("user.sqlite")).unwrap();
+    user.execute_batch("CREATE TRIGGER interrupt BEFORE DELETE ON places WHEN OLD.key='workshop' BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    assert_eq!(h.nb("entry_delete", json!({"id":place["id"],"effects":{"place_key":"workshop","watched":true}})).unwrap_err()["code"], "io");
+    let notebook = rusqlite::Connection::open(h.t.0.join("notebook/notebook.sqlite")).unwrap();
+    let (batch, pending): (String, String) = notebook.query_row("SELECT id,pending FROM recovery_batches", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(pending, "delete");
+    assert_eq!(user.query_row("SELECT count(*) FROM places", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    h.reopen();
+    assert_eq!(h.places()["places"], json!([]));
+    assert_eq!(h.nb_ok("entries", json!({"notebook_id":book}))["entries"], json!([]));
+    assert_eq!(h.nb_ok("recovery_list", json!({}))["batches"][0]["id"], batch);
+    assert_eq!(h.nb("place_delete", json!({"id":"workshop"})).unwrap_err()["code"], "busy");
+    let car_cfg = json!({"sources":[],"user":{
+        "db_path":h.t.0.join("user.sqlite"),"read_only":true,
+        "notebook_db_path":h.t.0.join("notebook/notebook.sqlite"),
+    }});
+    let car = unsafe { cs_open(cstr(&car_cfg.to_string()).as_ptr()) };
+    assert!(!car.is_null());
+    let car_places = take(unsafe { cs_places_list(car) });
+    unsafe { cs_close(car) };
+    assert_eq!(serde_json::from_str::<Value>(&car_places.unwrap()).unwrap()["places"], json!([]));
+    let mut ask = cache_user::UserStore::new(h.t.0.join("user.sqlite"));
+    ask.set_notebook_db(Some(h.t.0.join("notebook/notebook.sqlite").to_str().unwrap()));
+    assert!(cache_tool::SavedPlaces::resolve(&ask, "workshop").is_none());
+    h.place_save(json!({"key":"home","name":"Home","lat":42.3,"lon":-115.3}));
+    assert_eq!(h.places()["places"][0]["key"], "home");
+    let other = h.nb_ok("place_delete", json!({"id":"home"}));
+    h.nb_ok("recovery_purge", json!({"id":other["batch"]["id"]}));
+    user.execute_batch("DROP TRIGGER interrupt;").unwrap();
+    h.reopen();
+    assert_eq!(h.places()["places"], json!([]));
+    assert_eq!(h.nb_ok("entries", json!({"notebook_id":book}))["entries"], json!([]));
+    assert_eq!(h.nb_ok("recovery_place_keys", json!({}))["keys"], json!(["workshop"]));
+    let retried = h.nb_ok("entry_delete", json!({"id":place["id"],"retention_days":90}));
+    assert_eq!(retried["batch"]["id"], batch);
+    let restored = h.nb_ok("recovery_restore", json!({"id":batch}));
+    assert_eq!(restored["effects"], json!({"place_key":"workshop","watched":true}));
+    assert_eq!(h.nb_ok("entry", json!({"id":place["id"]})), place);
+    assert_eq!(h.places()["places"][0]["key"], "workshop");
+    assert_eq!(h.nb_ok("recovery_list", json!({}))["batches"], json!([]));
+}
+
+#[test]
+fn reconciliation_failure_does_not_block_notebook_calls() {
+    let mut h = H::open("failed-reconciliation");
+    h.place_save(json!({"key":"home","name":"Home","lat":42.3,"lon":-115.3}));
+    let user = rusqlite::Connection::open(h.t.0.join("user.sqlite")).unwrap();
+    user.execute_batch("UPDATE places SET name='Stale'; CREATE TRIGGER interrupt BEFORE UPDATE ON places
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    h.reopen();
+    let book = h.nb_ok("notebook_save", json!({"template":"notes","def":{"name":"Independent notes","fields":[]}}));
+    let entry = h.nb_ok("entry_save", json!({"notebook_id":book["id"],"occurred_at":NOW,"title":"Independent"}));
+    h.nb_ok("entry_delete", json!({"id":entry["id"]}));
+    assert_eq!(h.places()["places"][0]["name"], "Stale");
+    user.execute_batch("DROP TRIGGER interrupt;").unwrap();
+    assert_eq!(h.places()["places"][0]["name"], "Home");
+}
+
+#[test]
+fn places_notebook_with_a_recreated_layer_merges_held_shapes_and_remaining_entries() {
+    let h = H::open("recovery-merge-layer");
+    let imported = h.nb_ok("import", json!({"path":fixture("rally-points.geojson"),"now":NOW}));
+    let book = &imported["notebook"]["id"];
+    let entries = h.nb_ok("entries", json!({"notebook_id":book}));
+    let first = h.nb_ok("entry_delete", json!({"id":entries["entries"][0]["id"]}));
+    let whole = h.nb_ok("notebook_delete", json!({"id":book}));
+    h.nb_ok("recovery_restore", json!({"id":first["batch"]["id"]}));
+    let layers = || h.ok(unsafe { cs_userlayers_list(h.h) });
+    assert_eq!(layers()["layers"][0]["points"], 1);
+    assert_eq!(layers()["layers"][0]["lines"], 0);
+    h.nb_ok("recovery_restore", json!({"id":whole["batch"]["id"]}));
+    let merged = layers();
+    assert_eq!(merged["layers"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["layers"][0]["points"], 2);
+    assert_eq!(merged["layers"][0]["lines"], 1);
+    assert_eq!(merged["layers"][0]["areas"], 1);
+}
+
+#[test]
+fn a_reused_saved_place_key_conflicts_and_both_delete_paths_restore_original_ids() {
+    let h = H::open("recovery-key");
+    let saved = h.place_save(json!({"key":"cabin","name":"Cabin","lat":42.0,"lon":-115.0}));
+    let book = h.nb_ok("saved_places", json!({}))["id"].clone();
+    let entries = || h.nb_ok("entries", json!({"notebook_id":book}))["entries"].clone();
+    let original = entries()[0].clone();
+    let old = h.nb_ok("place_delete", json!({"id":"cabin"}))["batch"].clone();
+    assert_eq!(old["kind"], "place");
+    assert_eq!(h.places()["places"], json!([]));
+    assert_eq!(entries(), json!([]));
+    h.place_save(json!({"key":"cabin","name":"New cabin","lat":43.0,"lon":-115.0}));
+    let stale = h.nb("entry_save", json!({"id":original["id"],"notebook_id":book,"occurred_at":NOW,
+        "title":"Stale cabin","place":{"key":"cabin","lat":42.0,"lon":-115.0}})).unwrap_err();
+    assert_eq!(stale["code"], "conflict");
+    assert_eq!(h.nb("recovery_restore", json!({"id":old["id"]})).unwrap_err()["code"], "conflict");
+    assert_eq!(h.places()["places"][0]["name"], "New cabin");
+    assert_eq!(h.nb_ok("recovery_list", json!({}))["batches"][0]["id"], old["id"]);
+    h.nb_ok("entry_delete", json!({"id":entries()[0]["id"]}));
+    h.nb_ok("recovery_restore", json!({"id":old["id"]}));
+    assert_eq!(entries(), json!([original]));
+    assert_eq!(h.places()["places"], json!([saved]));
+}
+
+#[test]
+fn recovery_replays_a_restore_after_the_place_write_already_committed() {
+    let mut h = H::open("recovery-restore-replay");
+    let book = h.nb_ok("saved_places", json!({}))["id"].clone();
+    let place = h.nb_ok("entry_save", json!({"notebook_id":book, "occurred_at":NOW,
+        "title":"Cabin", "body":"Original notes", "place":{"lat":42.1,"lon":-115.2}}));
+    let deleted = h.nb_ok("place_delete", json!({"id":"cabin"}));
+    let batch = deleted["batch"]["id"].as_str().unwrap();
+    let notebook = rusqlite::Connection::open(h.t.0.join("notebook/notebook.sqlite")).unwrap();
+    notebook.execute("UPDATE recovery_batches SET pending='restore' WHERE id=?1", [batch]).unwrap();
+    let external: String = notebook.query_row("SELECT external FROM recovery_batches WHERE id=?1", [batch], |r| r.get(0)).unwrap();
+    let external: Value = serde_json::from_str(&external).unwrap();
+    let snapshot = serde_json::from_value(external["place"].clone()).unwrap();
+    cache_user::UserStore::new(h.t.0.join("user.sqlite")).apply_recovery(batch, true, &snapshot).unwrap();
+    h.reopen();
+    assert_eq!(h.places()["places"].as_array().unwrap().len(), 1);
+    assert_eq!(h.nb_ok("entry", json!({"id":place["id"]})), place);
+    assert_eq!(h.nb_ok("recovery_list", json!({}))["batches"], json!([]));
+}
+
+#[test]
+fn a_saved_place_conflict_copy_keeps_its_location_without_creating_a_second_saved_place() {
+    let mut h = H::open("recovery-place-other-version");
+    let book = h.nb_ok("saved_places", json!({}))["id"].clone();
+    let old = h.nb_ok("entry_save", json!({"notebook_id":book, "occurred_at":NOW,
+        "title":"Cabin", "body":"Original notes", "place":{"lat":42.1,"lon":-115.2}}));
+    let deleted = h.nb_ok("place_delete", json!({"id":"cabin"}));
+    let batch = deleted["batch"]["id"].as_str().unwrap();
+    h.nb_ok("entry_save", json!({"id":"later-draft","notebook_id":book,"occurred_at":NOW,
+        "title":"Later notes","body":"Received later","draft":true,"private":true,
+        "place":{"lat":42.2,"lon":-115.3},
+        "held_sync_edit":{"id":old["id"],"batch_id":batch,"title":"New cabin","full_content":true,"complete_photos":true},
+    }));
+    let out = h.nb_ok("recovery_restore", json!({"id":batch}));
+    assert_eq!(out["restored"]["with_later_edit"], true);
+    assert_eq!(h.nb_ok("entry", json!({"id":old["id"]}))["body"], "Received later");
+    let all = h.nb_ok("entries", json!({"notebook_id":book}));
+    let copy = all["entries"].as_array().unwrap().iter().find(|e| e["title"] == "Cabin (other version)").unwrap();
+    assert_eq!(copy["body"], "Original notes");
+    assert_eq!(copy["place"]["lat"], 42.1);
+    assert!(copy["place"]["key"].is_null());
+    h.reopen();
+    let saved = h.places();
+    assert_eq!(saved["places"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["places"][0]["key"], "cabin");
+    assert_eq!(saved["places"][0]["name"], "New cabin");
+    assert_eq!(saved["places"][0]["lat"], 42.2);
+}
+
+#[test]
+fn a_held_places_notebook_restores_its_original_map_list_and_shapes() {
+    let h = H::open("recovery-geometry");
+    let imported = h.nb_ok("import", json!({"path":fixture("rally-points.geojson"), "now":NOW}));
+    let book = &imported["notebook"]["id"];
+    let layers = h.ok(unsafe { cs_userlayers_list(h.h) });
+    let id = cstr(layers["layers"][0]["id"].as_str().unwrap());
+    let geometry = h.ok(unsafe { cs_userlayer_get(h.h, id.as_ptr()) });
+    let batch = h.nb_ok("notebook_delete", json!({"id":book}))["batch"].clone();
+    assert_eq!(batch["private"], true);
+    assert_eq!(h.ok(unsafe { cs_userlayers_list(h.h) })["layers"], json!([]));
+    assert!(take(unsafe { cs_userlayer_get(h.h, id.as_ptr()) }).is_none());
+    h.nb_ok("recovery_restore", json!({"id":batch["id"]}));
+    assert_eq!(h.ok(unsafe { cs_userlayers_list(h.h) }), layers);
+    assert_eq!(h.ok(unsafe { cs_userlayer_get(h.h, id.as_ptr()) }), geometry);
 }
 
 #[test]
