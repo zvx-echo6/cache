@@ -61,13 +61,13 @@ pub struct UserCfg {
     pub db_path: String,
     #[serde(default)]
     pub read_only: bool,
+    /// Read-only handles can check recovery intents without opening a notebook for writing.
+    pub notebook_db_path: Option<String>,
 }
 
 #[derive(Default)]
 pub struct Ext {
     pub user: Option<UserStore>,
-    /// The user.sqlite of [`Ext::user`], for a live fetch on a thread of its own (`cs_live_fetch_start`).
-    pub user_db: Option<String>,
     /// The user's map layers and imported repeater lists, in the same user.sqlite (`cs_userlayer*`).
     pub map_data: Option<std::sync::Arc<cache_user::mapdata::MapStore>>,
     /// The same store as the tools see it: `nearby` (repeater and layer categories), `navigate` and `locate` (layer points).
@@ -180,21 +180,23 @@ impl crate::handle::Handle {
         routing: Option<cache_navigate::NavigateCfg>,
         video: Option<VideoCfg>,
         places: Option<cache_places::PlacesCfg>,
+        notebook_db: Option<&str>,
     ) {
         if let Some(u) = user {
-            if u.read_only {
-                // no live data and no map layers on such a handle, so nothing else opens the file
-                self.ext.user = Some(UserStore::read_only(&u.db_path));
-                self.set_saved_places(Box::new(UserStore::read_only(&u.db_path)));
-            } else {
-                self.ext.user = Some(UserStore::new(&u.db_path));
-                self.ext.user_db = Some(u.db_path.clone());
-                self.set_saved_places(Box::new(UserStore::new(&u.db_path)));
+            let mut store = if u.read_only { UserStore::read_only(&u.db_path) } else { UserStore::new(&u.db_path) };
+            store.set_notebook_db(notebook_db.or(u.notebook_db_path.as_deref()));
+            self.set_saved_places(Box::new(store.clone()));
+            self.ext.user = Some(store);
+            if !u.read_only {
                 let store = std::sync::Arc::new(cache_user::mapdata::MapStore::new(&u.db_path));
                 *self.ext.user_points.write().unwrap_or_else(|e| e.into_inner()) = Some(store.clone());
                 self.ext.map_data = Some(store);
                 self.ext.plug_repeater_points();
             }
+        } else if let (Some(store), Some(db)) = (&mut self.ext.user, notebook_db) {
+            store.set_notebook_db(Some(db));
+            let store = store.clone();
+            self.set_saved_places(Box::new(store));
         }
         if let Some(l) = live {
             // the handle's own engine reads the keys the host pushed (cs_live_set_key) for a fetch whose request has none
@@ -416,12 +418,14 @@ impl Ext {
     }
 
     pub fn userlayers_list(&self) -> Result<String> {
-        self.migrate_repeaters_once();
-        self.map_data()?.list_json().map_err(user_err)
+        self.with_places(|| {
+            self.migrate_repeaters_once();
+            self.map_data()?.list_json().map_err(user_err)
+        })
     }
 
     pub fn userlayer_get(&self, id: &str) -> Result<String> {
-        self.map_data()?.get(id).map_err(user_err)
+        self.with_places(|| self.map_data()?.get(id).map_err(user_err))
     }
 
     pub fn userlayer_set_visible(&self, json: &str) -> Result<String> {
@@ -433,7 +437,7 @@ impl Ext {
     }
 
     pub fn userlayer_export(&self, json: &str) -> Result<String> {
-        self.map_data()?.export(json).map_err(user_err)
+        self.with_places(|| self.map_data()?.export(json).map_err(user_err))
     }
 
     fn live(&self) -> Result<&Live> {
@@ -454,24 +458,24 @@ impl Ext {
     }
 
     pub fn places_list(&self) -> Result<String> {
-        self.user()?.list_json().map_err(user_err)
+        self.with_places(|| self.user()?.list_json().map_err(user_err))
     }
 
     /// Saves the place; its entry in the saved-places notebook follows (nbplaces.rs).
     pub fn place_save(&self, json: &str) -> Result<String> {
-        let out = self.user()?.save(json).map_err(user_err)?;
-        self.place_saved(&out);
-        Ok(out)
+        self.with_places(|| {
+            let out = self.user()?.save(json).map_err(user_err)?;
+            self.place_saved(&out);
+            Ok(out)
+        })
     }
 
     /// Deletes the place, the live data downloaded for it and its entry in the saved-places notebook.
     pub fn place_delete(&self, key: &str) -> Result<String> {
-        let out = self.user()?.delete(key).map_err(user_err)?;
-        if let Some(l) = &self.live {
-            l.forget_place(key);
-        }
-        self.place_deleted(key);
-        Ok(out)
+        self.with_places(|| {
+            self.delete_place(&serde_json::json!({"id": key}))?;
+            Ok(serde_json::json!({"deleted": key}).to_string())
+        })
     }
 
     pub fn live_sources(&self) -> Result<String> {
@@ -491,9 +495,8 @@ impl Ext {
     pub fn live_fetch_job(&self, req: &str) -> Result<crate::job::Job> {
         // a copy of the handle's engine, with the same keys
         let live = self.live()?.clone();
-        let (user_db, slot, req) = (self.user_db.clone(), self.places.clone(), req.to_string());
+        let (user, slot, req) = (self.user.clone(), self.places.clone(), req.to_string());
         crate::job::Job::spawn_result("cs-live-fetch", move |_cancelled| {
-            let user = user_db.as_deref().map(UserStore::new);
             let places: &dyn cache_tool::SavedPlaces = match &user {
                 Some(u) => u,
                 None => &cache_tool::NoSavedPlaces,

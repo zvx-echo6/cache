@@ -2051,7 +2051,7 @@ void main() {
       };
       expect(carPlacesConfig(extra).keys.toSet(), {'user', 'places', 'regions'});
       // The car only reads the saved places: its handle opens user.sqlite read-only.
-      expect(carPlacesConfig(extra)['user'], {'db_path': '/u.sqlite', 'read_only': true});
+      expect(carPlacesConfig(extra)['user'], {'db_path': '/u.sqlite', 'read_only': true, 'notebook_db_path': '/n.sqlite'});
       expect(extra['user'], {'db_path': '/u.sqlite'}, reason: 'the main core\'s config is left as it is');
     });
 

@@ -94,6 +94,7 @@ import 'maps/ui/place_map.dart';
 import 'notebook/media.dart' show storePhoto;
 import 'notebook/sync/connections.dart';
 import 'notebook/sync/connections_web.dart';
+import 'notebook/sync/sync_engine.dart' show NotebookSync;
 import 'screens/notebooks/icon_picker.dart' show MapIconSetup;
 import 'screens/pin_screen.dart';
 import 'settings/app_pin.dart';
@@ -118,6 +119,7 @@ import 'settings/data_kinds.dart';
 import 'settings/data_policy.dart';
 import 'settings/hub.dart';
 import 'settings/storage_usage.dart';
+import 'settings/recently_deleted.dart';
 import 'settings/token_store_open.dart';
 import 'settings/web_search_setup.dart';
 import 'platform/connection_keep.dart';
@@ -358,6 +360,11 @@ class _CacheAppState extends State<CacheApp> {
     settings: settings,
     policy: policy,
     core: SearchLiveCore(sources.whenCoreReady),
+    heldPlaceKeys: () async {
+      final result = await notebooks.backend.call('recovery_place_keys');
+      return (result['keys'] as List).cast<String>();
+    },
+    deleteSavedPlace: (key) async { await notebooks.deleteSavedPlaceToBatch(key); },
     secrets: platformTokenStore(),
     // A browser keeps these on Cache Server: the catalogues in the support folder, and the core's source folder (the server opens its
     // core with `<docs>/live-defs`) in the documents folder.
@@ -403,8 +410,7 @@ class _CacheAppState extends State<CacheApp> {
   /// The app's files on Cache Server (a browser only; a phone reaches its own folders directly).
   late final AppFs _appFs = createAppFs();
   /// Each place's own alert rule (Places notebook, the place's gear).
-  late final PlaceAlerts placeAlerts =
-      plat.isWeb ? PlaceAlerts.appFs(_appFs) : PlaceAlerts(() async => File('${await appSupportPath()}/$kPlaceAlertsFile'));
+  late final PlaceAlerts placeAlerts = PlaceAlerts.appFs(_appFs);
   /// The app's support folder, read at start (the alert memory and the last place live there).
   String? _supportPath;
 
@@ -490,6 +496,15 @@ class _CacheAppState extends State<CacheApp> {
       gated: const {'notebooks': 'photos'},
       allowed: (share, off) => notebookPhotosToSend(notebooks, off),
       setPrivate: (it, on) => setNotebookShared(notebooks, it, on),
+    ),
+    DataKind(
+      id: 'history',
+      label: 'Ask history',
+      icon: Icons.chat_bubble_outline,
+      localFiles: () => [
+        if (_supportPath case final path?)
+          for (final suffix in ['', '-wal', '-shm', '-journal']) File('$path/conversations.db$suffix'),
+      ],
     ),
     // The Shared folder of 1.0 is gone: SharingState stops sharing it at start (retiredShares), and its files stay where they are.
   ];
@@ -983,6 +998,9 @@ class _CacheAppState extends State<CacheApp> {
       kinds: [for (final k in dataKinds) if (k.inStorage) k],
       // In a browser: the figures come from the server (its Library and its disk), not from folders.
       device: device,
+      deviceCleanupDetails: readServerCleanupDetails,
+      deviceCleanUpDetails: () => runServerCleanupDetails(throwOnFailure: true),
+      recentlyDeleted: recentlyDeleted,
       freeIn: () => app.modelsDir ?? sources.zimsDir,
       // Unfinished downloads (ZIMs, libraries, models) and the temporary folder.
       leftovers: () => [
@@ -1093,7 +1111,85 @@ class _CacheAppState extends State<CacheApp> {
   late final NotebookState notebooks = NotebookState(
     backend: CoreNotebookBackend(sources.whenCoreReady),
     mediaDir: () async => Directory('${await appSupportPath()}/notebook'),
+    retention: () => settings.deletedItemRetention,
+    refreshRetention: plat.isWeb ? settings.reload : null,
+    hostedRecovery: plat.isWeb,
+    sharedDelete: _notebookDeleteIsShared,
+    captureRecoveryEffects: plat.isWeb ? null : _captureNotebookRecoveryEffects,
+    capturePendingRecoveryEffect: plat.isWeb ? null : (id) async {
+      await _layoutRead;
+      return layout.capturePendingRecoveryShortcuts(id);
+    },
+    applyRecoveryEffect: plat.isWeb ? null : _applyNotebookRecoveryEffect,
+    reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
+    reloadRecoveryLayers: () => userLayers.reload(),
   );
+  late final RecentlyDeleted recentlyDeleted = RecentlyDeleted(
+    notebooks: notebooks,
+    history: () => _store,
+    restoreChat: chat.restoreDeletedConversation,
+    onNotebookRestored: (item) {
+      if (item.kind == 'Saved place') unawaited(placeNotebookDeps.placesChanged?.call());
+    },
+    hosted: plat.isWeb,
+    beforeExpiry: plat.isWeb ? null : connections.syncAllAndWait,
+    onPurged: () {
+      if (!plat.isWeb) connections.changed();
+      chat.historyRevision.value++;
+      if (hub.storage.measured) {
+        unawaited(hub.storage.measure());
+      } else {
+        hub.storage.readFree();
+      }
+    },
+    log: (error) => logError('Recently deleted could not be checked', error: error.runtimeType),
+  );
+  bool _recoveryReady = false;
+
+  bool _notebookDeleteIsShared(Notebook book, NbEntry? entry) {
+    if (entry?.draft == true || sharing.peers.isEmpty) return false;
+    final included = notebooks.privateSharing?.included(book.id) ?? false;
+    if (entry?.private == true && !included) return false;
+    return sharing.itemOn(dataKinds.firstWhere((k) => k.id == 'notebooks'), ShareItem(
+      share: 'notebooks', path: NotebookSync.folderNameOf(book), name: book.name, private: book.private, on: included,
+    ));
+  }
+
+  void _recoveryChanged() {
+    if (mounted && _recoveryReady) unawaited(recentlyDeleted.refresh());
+  }
+
+  Future<Map<String, dynamic>?> _captureNotebookRecoveryEffects(String op, String id) async {
+    if (op == 'notebook_delete') {
+      return layout.recoveryShortcuts(id);
+    }
+    String? key = op == 'place_delete' ? id : null;
+    if (op == 'entry_delete') {
+      final entry = await notebooks.entry(id);
+      if (entry != null && !entry.draft && entry.place?.key != null &&
+          (await notebooks.storedNotebook(entry.notebookId))?.savedPlaces == true) {
+        key = entry.place!.key;
+      }
+    }
+    if (key == null) return null;
+    final watched = settings.recoveryWatch(key);
+    if (watched == null) logError('Notebook recovery could not capture the watch from preferences.json');
+    return {'place_key': key, 'watched': watched, 'alert_rule': await placeAlerts.recoveryRule(key)};
+  }
+
+  Future<void> _applyNotebookRecoveryEffect(Map payload, bool restore) async {
+    if (payload['notebook_id'] is String) {
+      layout.applyRecoveryShortcuts(payload, restore: restore);
+    }
+    if (payload['place_key'] case final String key) {
+      settings.applyRecoveryWatch(key, watched: restore && payload['watched'] == true);
+      await placeAlerts.applyRecoveryRule(key, restore ? PlaceAlertRule.fromJson(payload['alert_rule']) : PlaceAlertRule.same);
+    }
+  }
+
+  Future<void> _reloadNotebookRecoveryPreferences() async {
+    await Future.wait([layout.reload(), settings.reload(), placeAlerts.reload()]);
+  }
   late final NotebookPublisher notebookActions = NotebookPublisher(registry: actionRegistry, notebook: notebooks);
   late final PlaceChoices notebookPlaces = PlaceChoices(
     here: () async => switch (location.fix) {
@@ -1124,8 +1220,10 @@ class _CacheAppState extends State<CacheApp> {
     shareFolder: () => _supportPath == null ? null : Directory('$_supportPath/$kNotebookShareDir'),
     shareOn: () => sharing.running && sharing.shareOf('notebooks') != null,
     onActivity: (line) => sharing.addActivity(line),
+    onHeldDelete: (line, key) => sharing.addActivity(line, recentlyDeletedKey: key),
     // Before notebook sync writes photos out, the engine is told which may go (nothing leaves for an entry not shared).
     prepareShare: () => sharing.refreshGate(),
+    readShareVersions: () => sharing.callQuiet('share_file_versions', {'id': 'notebooks'}),
     storePhoto: (id, bytes) async {
       await storePhoto(notebooks, bytes, id: id);
     },
@@ -1181,6 +1279,9 @@ class _CacheAppState extends State<CacheApp> {
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
     diagnostics: _diagnostics,
+    placeRecovery: notebooks,
+    onPlaceRestored: () async { await placeNotebookDeps.placesChanged?.call(); },
+    savedPlacesShared: () => notebooks.notebooks.any((book) => book.savedPlaces && _notebookDeleteIsShared(book, null)),
     supportsLiveNavigation: plat.isAndroid || plat.isIOS,
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
@@ -1275,6 +1376,7 @@ class _CacheAppState extends State<CacheApp> {
     _lifecycle = AppLifecycleListener(
       onResume: () {
         device?.onFocus();
+        if (!plat.isWeb && _recoveryReady) recentlyDeleted.resume();
         unawaited(regions.resumeInstalledChecks());
         unawaited(weather.updateIfDue(kBackgroundEvery));
         _foregroundUpdates.front();
@@ -1295,6 +1397,7 @@ class _CacheAppState extends State<CacheApp> {
         switch (state) {
           case AppLifecycleState.hidden:
           case AppLifecycleState.paused:
+            if (!plat.isWeb && _recoveryReady) recentlyDeleted.pause();
             promptReadAhead.toBackground();
             _modelRelease.toBackground();
             // A join request or change that came while Cache was in front and was not answered: told in the notifications now.
@@ -1448,6 +1551,17 @@ class _CacheAppState extends State<CacheApp> {
     unawaited(weatherStart.then((_) {}, onError: (Object _) {}));
     // Once the core is open: at the first start, or after Try again in Ask started it again.
     settingsRead.then((_) => supportRead).then((_) => sources.whenCoreOpen()).then((core) async {
+      await _soft('notebook recovery', () async {
+        await _layoutRead;
+        await notebooks.replayRecoveryEffects();
+        if (!mounted) return;
+        _recoveryReady = true;
+        chat.historyRevision.addListener(_recoveryChanged);
+        final state = WidgetsBinding.instance.lifecycleState;
+        if (!plat.isWeb && (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive)) {
+          recentlyDeleted.resume();
+        }
+      });
       // In a browser a part that cannot start (it needs a phone feature) is logged and the rest still starts; on a phone nothing changes.
       await _soft('web search', webSearch.apply);
       await _soft('alert notifier', LocalAlertNotifier.instance.init);
@@ -1486,6 +1600,7 @@ class _CacheAppState extends State<CacheApp> {
       final before = notebooks.onChanged;
       notebooks.onChanged = () {
         before?.call();
+        _recoveryChanged();
         if (!plat.isWeb) connections.changed();
       };
       // A browser's switches are the server's (its notebook sync keeps them); a phone's are NotebookConnections'.
@@ -1506,8 +1621,10 @@ class _CacheAppState extends State<CacheApp> {
       }
       // A place removed from its card is no longer watched; the core deleted its entry in the Places notebook.
       if (e is PlaceRemoved) {
-        settings.forgetWatched(['place:${e.key}']);
-        unawaited(placeAlerts.forget('place:${e.key}'));
+        if (!e.recoveryManaged) {
+          settings.forgetWatched(['place:${e.key}']);
+          unawaited(placeAlerts.forget('place:${e.key}'));
+        }
         appActions.publishWatch();
         unawaited(notebooks.reload());
       }
@@ -1623,7 +1740,7 @@ class _CacheAppState extends State<CacheApp> {
       // The phone's maps rest while the phone's window is not on its screen (platform/phone_window.dart).
       unawaited(phoneWindow.start());
     }
-    _openHistory();
+    unawaited(_openHistory(settingsRead));
   }
 
   /// The car screen's link to the phone's guidance (Android Auto; CarPlay in an iPhone build made with it).
@@ -1776,10 +1893,32 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   /// The conversations live in the app's private storage.
-  Future<void> _openHistory() async {
+  Future<void> _openHistory(Future<void> settingsRead) async {
+    if (!plat.isWeb) {
+      try {
+        await settingsRead;
+      } catch (e) {
+        logError('Chat history could not load the retention preference', error: e);
+      }
+    }
+    if (!mounted) return;
     try {
-      _store = await openHistoryStore(onChanged: () => chat.historyRevision.value++);
-      chat.attachStore(_store!);
+      final store = await openHistoryStore(
+        onChanged: () {
+          if (mounted) chat.historyRevision.value++;
+        },
+        onInvalidated: (id) {
+          if (mounted) chat.historyInvalidated(id);
+        },
+        retention: () => settings.deletedItemRetention,
+      );
+      if (!mounted) {
+        store.close();
+        return;
+      }
+      _store = store;
+      chat.attachStore(store);
+      _recoveryChanged();
     } catch (_) {
       // Without the database the app still answers; it just keeps no history.
     }
@@ -1889,6 +2028,8 @@ class _CacheAppState extends State<CacheApp> {
     groupsController.dispose();
     sharing.dispose();
     notebookActions.dispose();
+    chat.historyRevision.removeListener(_recoveryChanged);
+    recentlyDeleted.dispose();
     notebooks.dispose();
     settings.dispose();
     _store?.close();

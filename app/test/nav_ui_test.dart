@@ -321,7 +321,7 @@ void main() {
         expect(tester.takeException(), isNull);
       });
 
-      testWidgets('place card: a saved place offers Remove place, which asks first', (tester) async {
+      testWidgets('place card: Remove place updates the card and emits the remove event directly', (tester) async {
         await tester.pumpWidget(host(theme, ListenableBuilder(
           listenable: nav,
           builder: (context, child) => PlaceCard(nav: nav, place: hospital, fmt: fmt, onClose: () {}),
@@ -335,14 +335,7 @@ void main() {
         expect(find.text('Save place'), findsNothing);
         await tester.tap(find.byKey(const ValueKey('place-remove')));
         await tester.pumpAndSettle();
-        expect(find.text('Remove Cassia Regional Hospital?'), findsOneWidget);
-        await tester.tap(find.text('Cancel'));
-        await tester.pumpAndSettle();
-        expect(backend.deleted, isEmpty);
-        await tester.tap(find.byKey(const ValueKey('place-remove')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('confirm-remove-place')));
-        await tester.pumpAndSettle();
+        expect(find.byType(AlertDialog), findsNothing);
         expect(backend.deleted, ['k0']);
         expect(events.whereType<PlaceRemoved>().single.key, 'k0');
         expect(find.text('Save place'), findsOneWidget);

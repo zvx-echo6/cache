@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache/chat/chat_controller.dart';
 import 'package:cache/history/conversation_store.dart';
 import 'package:cache/history/date_groups.dart';
@@ -6,6 +8,18 @@ import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'support/act_core_stand_in.dart';
+
+class _DelaysDeletion extends ChatController {
+  _DelaysDeletion() : super(actCore: const ActCoreStandIn(), tools: const []);
+
+  final finishDelete = Completer<void>();
+
+  @override
+  Future<DeletedConversation?> deleteConversation(int id) async {
+    await finishDelete.future;
+    return super.deleteConversation(id);
+  }
+}
 
 Conversation conv(int id, String title, DateTime updated, {bool pinned = false}) => Conversation(
       id: id,
@@ -85,6 +99,35 @@ void main() {
       chat = ChatController(actCore: const ActCoreStandIn(), tools: const [])..attachStore(store);
     });
     tearDown(() => store.close());
+
+    testWidgets('shows Undo after the drawer unmounts during a delete', (tester) async {
+      final controller = _DelaysDeletion()..attachStore(store);
+      final shown = ValueNotifier(true);
+      addTearDown(shown.dispose);
+      final id = seed('Pending deletion', now);
+      await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(CacheThemeId.dark),
+        home: Scaffold(body: ValueListenableBuilder(
+          valueListenable: shown,
+          builder: (_, visible, _) => visible
+              ? HistoryDrawer(chat: controller, now: () => now, docked: true, share: (_, _) async {})
+              : const SizedBox(),
+        )),
+      ));
+      await tester.longPress(find.text('Pending deletion'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete'));
+      await tester.pumpAndSettle();
+      shown.value = false;
+      await tester.pumpAndSettle();
+      expect(find.byType(HistoryDrawer), findsNothing);
+      controller.finishDelete.complete();
+      await tester.pumpAndSettle();
+      expect(find.text('Undo'), findsOneWidget);
+      await tester.tap(find.text('Undo'));
+      await tester.pumpAndSettle();
+      expect(store.get(id), isNotNull);
+    });
 
     testWidgets('shows New chat, search, pinned and date groups in order', (tester) async {
       seed('Water from a stream', DateTime(2026, 10, 26, 9));
@@ -183,8 +226,6 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Delete'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('delete-confirm-button')));
-      await tester.pumpAndSettle();
       expect(store.list(), isEmpty);
       expect(find.text('Chat deleted'), findsOneWidget);
       await tester.tap(find.text('Undo'));
@@ -192,49 +233,38 @@ void main() {
       expect(store.list().length, 1);
     });
 
-    testWidgets('delete without undo removes the chat for good', (tester) async {
+    testWidgets('the six-second Undo closes while the chat stays held', (tester) async {
       final id = seed('Snake bite', DateTime(2026, 10, 26, 8), text: 'bite?');
       await openDrawer(tester);
       await tester.longPress(find.text('Snake bite'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('delete-confirm-button')));
       await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 10)); // the snack bar times out
       await tester.pumpAndSettle();
+      expect(find.text('Chat deleted'), findsNothing);
       expect(store.messages(id), isEmpty);
+      final held = store.listDeletedConversations().single;
+      expect(held.id, id);
+      expect(await chat.restoreDeletedConversation(id, held.operationId), isTrue);
+      expect(store.messages(id).single.content, 'bite?');
     });
 
-    // Owner-approved (build 53): every chat delete asks "Delete this chat?" first. Chats never sync (no chats kind in Sharing), so no synced line.
-    testWidgets('delete asks first: Cancel keeps the chat, Delete removes it', (tester) async {
+    testWidgets('single delete removes the chat without asking and offers Undo', (tester) async {
       final id = seed('Snake bite', DateTime(2026, 10, 26, 8), text: 'bite?');
       await openDrawer(tester);
       await tester.longPress(find.text('Snake bite'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Delete'));
       await tester.pumpAndSettle();
-      expect(find.text('Delete this chat?'), findsOneWidget);
-      expect(find.text('Deleting this will delete this from all synced devices.'), findsNothing);
-      expect(store.get(id), isNotNull);
-
-      await tester.tap(find.byKey(const ValueKey('delete-cancel')));
-      await tester.pumpAndSettle();
-      expect(find.text('Delete this chat?'), findsNothing);
-      expect(store.list().length, 1);
-      expect(find.text('Chat deleted'), findsNothing);
-
-      await tester.longPress(find.text('Snake bite'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Delete'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('delete-confirm-button')));
-      await tester.pumpAndSettle();
+      expect(find.byType(AlertDialog), findsNothing);
       expect(store.list(), isEmpty);
+      expect(store.listDeletedConversations().single.id, id);
       expect(find.text('Chat deleted'), findsOneWidget);
+      expect(find.text('Undo'), findsOneWidget);
     });
 
-    testWidgets('delete asks first in the docked list too', (tester) async {
+    testWidgets('the docked list deletes in place and Undo restores it', (tester) async {
       seed('Snake bite', DateTime(2026, 10, 26, 8), text: 'bite?');
       await tester.pumpWidget(MaterialApp(
         theme: buildTheme(CacheThemeId.dark),
@@ -245,8 +275,10 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('Delete'));
       await tester.pumpAndSettle();
-      expect(find.text('Delete this chat?'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('delete-cancel')));
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(find.byType(HistoryDrawer), findsOneWidget);
+      expect(find.text('Snake bite'), findsNothing);
+      await tester.tap(find.text('Undo'));
       await tester.pumpAndSettle();
       expect(store.list().length, 1);
     });

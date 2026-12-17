@@ -12,6 +12,7 @@ import '../location/location_service.dart';
 import '../location/position_source.dart';
 import '../maps/geo.dart';
 import '../maps/maps_state.dart';
+import '../notebook/notebook_store.dart';
 import '../platform/app_log.dart';
 import '../roads/road_event.dart';
 import '../roads/road_route_match.dart';
@@ -80,8 +81,9 @@ class PlaceSaved extends NavEvent {
 
 /// A saved place was removed from its place card (the app stops watching it).
 class PlaceRemoved extends NavEvent {
-  const PlaceRemoved(this.key);
+  const PlaceRemoved(this.key, {this.recoveryManaged = false});
   final String key;
+  final bool recoveryManaged;
 }
 
 /// Something outside the map (the assistant's navigation.start) wants the Maps tab on screen.
@@ -128,6 +130,9 @@ class NavState extends ChangeNotifier {
     this.voiceLevel,
     this.hiddenPlaces,
     this.placesBuild,
+    this.placeRecovery,
+    this.onPlaceRestored,
+    this.savedPlacesShared,
     this.automaticRouteChoices = true,
     this.routeChoicePowerLimited,
     RouteChoicePolicy routeChoicePolicy = const RouteChoicePolicy(),
@@ -153,6 +158,10 @@ class NavState extends ChangeNotifier {
 
   /// The name of the places build on the phone, so a hidden place is forgotten when the places are updated; null: not known.
   final String? Function()? placesBuild;
+
+  final NotebookRecovery? placeRecovery;
+  final Future<void> Function()? onPlaceRestored;
+  final bool Function()? savedPlacesShared;
 
   final bool automaticRouteChoices;
   final bool Function()? routeChoicePowerLimited;
@@ -802,6 +811,9 @@ class NavState extends ChangeNotifier {
   }
 
   List<SavedPlaceRecord> _saved = const [];
+  final _removingPlaces = <String>{};
+
+  bool removingPlace(String key) => _removingPlaces.contains(key);
 
   /// Reads the saved places again, so a place card knows whether its place is saved.
   Future<void> refreshSaved() async {
@@ -822,10 +834,45 @@ class NavState extends ChangeNotifier {
   /// Removes a saved place; the app stops watching it (see [PlaceRemoved]).
   Future<void> removePlace(SavedPlaceRecord s) async {
     try {
+      if (placeRecovery != null) {
+        await removePlaceToBatch(s);
+        return;
+      }
       await backend.deletePlace(s.key);
       _events.add(PlaceRemoved(s.key));
     } catch (_) {
       _events.add(const NavNotice('Could not remove the place'));
+    }
+    await refreshSaved();
+  }
+
+  Future<DeletedNotebookBatch> removePlaceToBatch(SavedPlaceRecord place) async {
+    if (!_removingPlaces.add(place.key)) {
+      throw const CacheSearchException('busy', 'This place is already being deleted.');
+    }
+    notifyListeners();
+    try {
+      final batch = await placeRecovery!.deleteSavedPlaceToBatch(place.key);
+      _saved = _saved.where((saved) => saved.key != place.key).toList();
+      if (!_disposed) _events.add(PlaceRemoved(place.key, recoveryManaged: true));
+      await refreshSaved();
+      return batch;
+    } finally {
+      _removingPlaces.remove(place.key);
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> restorePlace(DeletedNotebookBatch batch) async {
+    await placeRecovery!.restoreDeletedBatch(batch.id);
+    final refresh = onPlaceRestored;
+    if (refresh != null) {
+      try {
+        await refresh();
+        return;
+      } catch (error) {
+        logError('Could not refresh weather after restoring a saved place', error: error.runtimeType);
+      }
     }
     await refreshSaved();
   }

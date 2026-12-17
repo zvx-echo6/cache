@@ -159,6 +159,8 @@ class ChatController extends ChangeNotifier {
   int _epoch = 0;
   Object? _turn;
   bool _preparing = false;
+  Future<void>? _historyWipe;
+  bool get _wipingHistory => _historyWipe != null;
   bool busy = false;
   bool _voice = false;
   List<Map<String, dynamic>> _definitions = const [];
@@ -171,9 +173,9 @@ class ChatController extends ChangeNotifier {
   /// The stored conversation on screen; null for a new chat that has no question yet.
   int? get activeId => _activeId;
 
-  /// Starts keeping conversations in [store]. Conversations deleted but not undone last time are removed.
+  /// Starts keeping conversations in [store].
   void attachStore(ConversationStore store) {
-    _store = store..purgeDeleted();
+    _store = store;
     _bump();
   }
 
@@ -194,7 +196,7 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool get canSend => _backend != null && !busy;
+  bool get canSend => _backend != null && !busy && !_wipingHistory;
 
   /// Counts the chats started ([newChat]); a request held for a chat is meant for the one it was held in.
   int get chatEpoch => _epoch;
@@ -250,13 +252,13 @@ class ChatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Whether the stored chat [id] still exists (a deleted chat is gone for good).
+  /// Whether the stored chat [id] is available to open.
   bool hasConversation(int id) => _store?.get(id) != null;
 
   /// Shows a stored conversation as it was. Sending continues it.
   void openConversation(int id) {
     final store = _store;
-    if (store == null || id == _activeId || store.get(id) == null) return;
+    if (_wipingHistory || store == null || id == _activeId || store.get(id) == null) return;
     newChat();
     _activeId = id;
     _voice = store.get(id)!.voice;
@@ -306,24 +308,46 @@ class ChatController extends ChangeNotifier {
     _bump();
   }
 
-  /// Hides a conversation so it can be undone; call [purgeConversation] when it can no longer be.
-  void deleteConversation(int id) {
+  /// Clears an open chat when another browser tab invalidates its contents.
+  void historyInvalidated(int id) {
     if (id == _activeId) newChat();
-    _store?.delete(id);
-    _bump();
   }
 
-  void undoDelete(int id) {
-    _store?.undelete(id);
+  Future<DeletedConversation?> deleteConversation(int id) async {
+    final deleted = await _store?.delete(id);
+    if (deleted == null) return null;
+    historyInvalidated(id);
     _bump();
+    return deleted;
   }
 
-  void purgeConversation(int id) => _store?.purge(id);
+  Future<bool> restoreDeletedConversation(int id, String operationId) async {
+    final restored = await _store?.restoreDeletedConversation(id, operationId) ?? false;
+    if (restored) _bump();
+    return restored;
+  }
 
-  void deleteAllConversations() {
-    newChat();
-    _store?.deleteAll();
-    _bump();
+  Future<void> deleteAllConversations() {
+    final running = _historyWipe;
+    if (running != null) return running;
+    final completion = Completer<void>();
+    _historyWipe = completion.future;
+    unawaited(_deleteAllConversations(completion));
+    return completion.future;
+  }
+
+  Future<void> _deleteAllConversations(Completer<void> completion) async {
+    try {
+      newChat();
+      await _store?.deleteAll();
+      _bump();
+      completion.complete();
+    } catch (error, stack) {
+      completion.completeError(error, stack);
+    } finally {
+      _historyWipe = null;
+      notifyListeners();
+    }
   }
 
   /// The conversation as Markdown, or null if it does not exist.
@@ -412,7 +436,7 @@ class ChatController extends ChangeNotifier {
   Future<void> send(String text, {AskAbout? seed}) async {
     text = text.trim();
     final backend = _backend;
-    if (text.isEmpty || backend == null || busy) return;
+    if (text.isEmpty || backend == null || !canSend) return;
     logContent('Ask: $text');
     busy = true;
     final epoch = _epoch;
@@ -426,6 +450,7 @@ class ChatController extends ChangeNotifier {
 
     ToolLoop? loop;
     int? convId;
+    String? generation;
     int? actionDraft;
     var start = 0;
     final clock = Stopwatch()..start();
@@ -462,6 +487,7 @@ class ChatController extends ChangeNotifier {
           // Keeping the history must never break answering.
         }
       }
+      if (convId != null) generation = store?.writeGeneration(convId);
       // The loop reads the stored transcript, so it is made before this question is stored.
       var made = _loop;
       if (made == null) {
@@ -476,7 +502,7 @@ class ChatController extends ChangeNotifier {
       await _installActions();
       // The question as the model reads it (its time line first), stored as sent so a reopened chat renders it the same.
       final question = loop.userMessage(text);
-      if (store != null && convId != null) {
+      if (store != null && convId != null && generation != null && store.writeGeneration(convId) == generation) {
         try {
           store.addMessage(convId, role: 'user', content: text, message: question, model: _modelName);
         } catch (_) {}
@@ -494,7 +520,8 @@ class ChatController extends ChangeNotifier {
           ...reply.navigationActions.where((a) => !actions.any((b) => a.address == b.address)),
           ...actions,
         ];
-        if (store != null && actionConversation != null) {
+        if (store != null && actionConversation != null && generation != null &&
+            store.writeGeneration(actionConversation) == generation) {
           try {
             store.atomic(() {
               actionDraft ??= store.addMessage(actionConversation, role: 'assistant', content: '',
@@ -523,7 +550,7 @@ class ChatController extends ChangeNotifier {
       reply.phase = TurnPhase.done;
       reply.queuePosition = null;
       if (loop != null && convId != null) {
-        await _saveTurn(convId, loop, start, reply, last, clock.elapsedMilliseconds, actionDraft);
+        await _saveTurn(convId, generation, loop, start, reply, last, clock.elapsedMilliseconds, actionDraft);
       }
       if (loop != null) {
         loop.onNavigationActions = null;
@@ -534,7 +561,7 @@ class ChatController extends ChangeNotifier {
       notifyListeners();
     }
     if (epoch == _epoch && identical(_loop, loop) && start == 1 && loop != null && convId != null && reply.error == null && reply.text.isNotEmpty) {
-      _titleJob = _writeTitle(convId, loop, backend);
+      _titleJob = _writeTitle(convId, generation, loop, backend);
     }
   }
 
@@ -585,13 +612,14 @@ class ChatController extends ChangeNotifier {
   /// lets the model write a short follow-up. Only taps decide; nothing typed confirms a card.
   Future<void> resolveConfirm(ConfirmCard card, {required bool confirm}) async {
     final backend = _backend;
-    if (card.state != ConfirmState.open || busy || backend == null) return;
+    if (card.state != ConfirmState.open || !canSend || backend == null) return;
     card.state = ConfirmState.running;
     busy = true;
     final epoch = _epoch;
     final turn = _turn = Object();
     bool cancelled() => epoch != _epoch || !identical(_turn, turn);
     final convId = _activeId;
+    final generation = convId == null ? null : _store?.writeGeneration(convId);
     notifyListeners();
     await _cancelTitle(backend);
 
@@ -626,7 +654,7 @@ class ChatController extends ChangeNotifier {
         ? {'role': 'system', 'content': await _outcomeContent(live?.numbering, outcome)}
         : card.outcomeMessage(outcome, form: outcomeForm);
     final store = _store;
-    if (store != null && convId != null) {
+    if (store != null && convId != null && generation != null && store.writeGeneration(convId) == generation) {
       try {
         store.addMessage(convId, role: message['role'] as String, content: message['content'] as String, message: message, model: _modelName);
       } catch (_) {}
@@ -688,7 +716,7 @@ class ChatController extends ChangeNotifier {
       reply.phase = TurnPhase.done;
       reply.queuePosition = null;
       if (loop != null && convId != null) {
-        await _saveTurn(convId, loop, start, reply, last, clock.elapsedMilliseconds, null);
+        await _saveTurn(convId, generation, loop, start, reply, last, clock.elapsedMilliseconds, null);
       }
       if (loop != null) {
         loop.onNavigationActions = null;
@@ -731,9 +759,9 @@ class ChatController extends ChangeNotifier {
   }
 
   /// Stores what the turn added to the transcript from [start], with the shown answer, its citations and its stats.
-  Future<void> _saveTurn(int convId, ToolLoop loop, int start, ChatMessage reply, TurnUpdate? last, int ms, int? actionDraft) async {
+  Future<void> _saveTurn(int convId, String? generation, ToolLoop loop, int start, ChatMessage reply, TurnUpdate? last, int ms, int? actionDraft) async {
     final store = _store;
-    if (store == null) return;
+    if (store == null || generation == null || store.writeGeneration(convId) != generation) return;
     try {
       final added = loop.messages.skip(start).toList();
       final stats = GenerationStats(
@@ -778,7 +806,7 @@ class ChatController extends ChangeNotifier {
       final numbering = loop.numbering;
       if (numbering != null && numberingState != null) {
         final state = await numberingState!.save(numbering);
-        if (state != null) store.setNumbering(convId, state);
+        if (state != null && store.writeGeneration(convId) == generation) store.setNumbering(convId, state);
       }
       _bump();
     } catch (_) {
@@ -787,12 +815,16 @@ class ChatController extends ChangeNotifier {
   }
 
   /// Replaces the question-title with one the model writes, when the model is idle.
-  Future<void> _writeTitle(int convId, ToolLoop loop, ModelBackend backend) async {
+  Future<void> _writeTitle(int convId, String? generation, ToolLoop loop, ModelBackend backend) async {
     _titleCancelled = false;
     try {
       final title = await generateTitle(backend, loop, isCancelled: () => _titleCancelled);
       if (title == null || _titleCancelled) return;
-      if (_store?.setGeneratedTitle(convId, title) ?? false) _bump();
+      final store = _store;
+      if (store != null && generation != null && store.writeGeneration(convId) == generation &&
+          store.setGeneratedTitle(convId, title)) {
+        _bump();
+      }
     } catch (_) {
       // The question stays as the title.
     } finally {
