@@ -51,7 +51,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -922,6 +922,12 @@ tokio::task_local! { static CONTACT_EPOCH: Arc<()>; static CONTACT_PEER_EPOCH:Ar
 #[derive(Debug, Clone)]
 struct ContactTicket { epoch:Arc<()>, proof:Option<Arc<()>>,peer:String,peer_epoch:Arc<()> }
 
+struct MetadataResult {
+    ticket: ContactTicket,
+    response: Result<(RemoteIndex, String)>,
+    contact_failed: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct PeerState {
     connection_state:ConnectionState,
@@ -997,6 +1003,8 @@ struct Inner {
     net: Arc<dyn Transport>,
     store: Blobs,
     saved: Mutex<Saved>,
+    /// The same fence serves one ID across every generation, including removal and re-addition.
+    share_writes: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     /// Devices whose Gate refused the last check-in with 403 "not linked", and when the first of those was (see
     /// [`Inner::refused_by`]). In memory only: a restart starts the count again, which can only keep a link longer.
     refused: Mutex<HashMap<String, Instant>>,
@@ -1536,6 +1544,16 @@ impl Inner {
         ContactTicket{epoch,proof:state.contact.clone(),peer:peer.into(),peer_epoch:state.metadata_epoch.clone()}
     }
     fn ticket_current(run:&Run,ticket:&ContactTicket)->bool {Arc::ptr_eq(&run.connector,&ticket.epoch)&&run.peers.get(&ticket.peer).is_some_and(|p|Arc::ptr_eq(&p.metadata_epoch,&ticket.peer_epoch))}
+    fn same_contact(st: &PeerState, ticket: &ContactTicket) -> bool {
+        match (&st.contact, &ticket.proof) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    fn contact_is_fresh(st: &PeerState, now: tokio::time::Instant) -> bool {
+        st.contact_observed.is_some_and(|at| now.saturating_duration_since(at) < CONTACT_FRESH)
+    }
     fn contact(&self,peer:&str,via:Option<String>) {self.contact_at(peer,via,tokio::time::Instant::now().into_std());}
     fn contact_at(&self,peer:&str,via:Option<String>,observed:Instant) {
         let observed=tokio::time::Instant::from_std(observed);
@@ -1564,7 +1582,7 @@ impl Inner {
             if !Self::ticket_current(&run,ticket){return;}
             let active_file=run.transfer.as_ref().is_some_and(|t|t.provider_ids.iter().any(|p|p==peer));
             let st=run.peers.entry(peer.into()).or_default();
-            let same_proof=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+            let same_proof = Self::same_contact(st, ticket);
             let promoted=matches!(result,transport::RouteProbe::Authenticated{file_changed:true,..})&&self.net.accept_probe(peer,&result);
             if promoted {
                 st.file_epoch=Arc::new(());changed=true;
@@ -1593,7 +1611,7 @@ impl Inner {
                 if !same_proof{return;}
                 // A failed candidate must not hide a still-fresh authenticated working carrier.
                 let origin=*st.recovery_origin.get_or_insert(st.contact_observed.unwrap_or(now));
-                let fresh=st.contact_observed.is_some_and(|at|now.saturating_duration_since(at)<CONTACT_FRESH);
+                let fresh = Self::contact_is_fresh(st, now);
                 if !fresh {
                     st.connection_state=match result {transport::RouteProbe::Failed if active_file=>ConnectionState::Checking,transport::RouteProbe::Failed=>ConnectionState::Unreachable,transport::RouteProbe::Idle=>ConnectionState::Idle,_=>ConnectionState::Checking};
                     st.via=None;
@@ -1618,7 +1636,7 @@ impl Inner {
         let epoch={let mut run=self.run.lock().unwrap();
             if !Self::ticket_current(&run,ticket){return;}
             let st=run.peers.entry(peer.into()).or_default();
-            let same=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+            let same = Self::same_contact(st, ticket);
             if !same{return;}
             st.recovery_origin.get_or_insert(st.contact_observed.unwrap_or_else(tokio::time::Instant::now));
             if st.contact_observed.is_none_or(|at|at.elapsed()>=CONTACT_FRESH){st.connection_state=ConnectionState::Checking;st.via=None;}
@@ -1714,10 +1732,31 @@ impl Inner {
         std::fs::read_to_string(self.moved_path(share)).ok().map(PathBuf::from)
     }
 
+    fn share_write_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.share_writes.lock().unwrap();
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn with_share_write<T>(&self, share: &Share, write: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        let lock = self.share_write_lock(&share.id);
+        let _write = lock.lock().unwrap();
+        let current = self.saved.lock().unwrap().shares.iter()
+            .any(|s| s.id == share.id && Arc::ptr_eq(&s.generation, &share.generation));
+        if current { write().map(Some) } else { Ok(None) }
+    }
+
     /// Adds a share, or re-points one this device already has (same id) at `path`: the folder's absolute path changes when the
     /// app's container moves (an iOS update). The name stays; the share is marked so its first scan never records deletes.
     /// The same folder under another id is refused. Returns whether the share was already there.
     fn upsert_share(&self, id: &str, name: String, path: PathBuf) -> Result<bool> {
+        let lock = self.share_write_lock(id);
+        let _write = lock.lock().unwrap();
         let existed;
         let moved;
         let share_name;
@@ -1855,22 +1894,63 @@ impl Inner {
     /// The only writer of the index, and so the one place that counts changes: every entry that differs from the saved one
     /// takes the folder's next counter, and an entry gone from the index starts a new epoch ([`delta::stamp`]).
     fn store_index(&self, share: &Share, idx: &Index, seen: &Seen) -> Result<()> {
-        // Serialize the membership check and both writes with removal, without holding a lock while scanning or transferring.
-        let saved = self.saved.lock().unwrap();
-        if !saved.shares.iter().any(|s| s.id == share.id && Arc::ptr_eq(&s.generation, &share.generation)) {
-            return Ok(());
-        }
-        let old = self.load_index(&share.id);
-        let stamped = delta::stamp(&old, idx);
-        write_json(&self.index_path(&share.id), &stamped)?;
-        write_json(&self.seen_path(&share.id), seen)?;
-        drop(saved);
-        if (stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter) {
+        let changed = self.with_share_write(share, || {
+            #[cfg(test)]
+            self.hold_index_write();
+            let old = self.load_index(&share.id);
+            let stamped = delta::stamp(&old, idx);
+            write_json(&self.index_path(&share.id), &stamped)?;
+            write_json(&self.seen_path(&share.id), seen)?;
+            Ok((stamped.epoch.as_str(), stamped.counter) != (old.epoch.as_str(), old.counter))
+        })?;
+        if changed == Some(true) {
             // Never blocks or fails the write: the linked devices are told by a task of their own.
             self.notice_dirty.lock().unwrap().insert(share.id.clone());
             self.notice_wake.notify_one();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn hold_index_write(&self) {
+        let hold = self.dir.join("hold-index-write");
+        if hold.exists() {
+            let held = self.dir.join("hold-index-write.held");
+            let _ = std::fs::write(&held, b"");
+            while hold.exists() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_file(held);
+        }
+    }
+
+    /// Hashing can run while a folder is removed. Only the tag publication needs the fence.
+    async fn tag_scanned_file(self: &Arc<Self>, share: &Share, path: &str, full: PathBuf) -> Result<Option<Hash>> {
+        let (inner, share, tag) = (self.clone(), share.clone(), Self::tag_name(&share.id, path));
+        tokio::task::spawn_blocking(move || {
+            let store = inner.store.raw();
+            let added = store.add_path(&full, cache_store::ImportMode::Reference)
+                .map_err(|e| anyhow!("could not read {}: {e}", full.display()))?;
+            inner.with_share_write(&share, || {
+                store.set_tag(tag.as_bytes(), &added.hash)?;
+                Ok(added.hash)
+            })
+        }).await?
+    }
+
+    /// Fence tag mutations on the blocking worker itself so cancellation cannot release the fence early.
+    async fn change_file_tag(self: &Arc<Self>, share: &Share, path: &str, hash: Option<Hash>) -> Result<bool> {
+        let (inner, share, tag) = (self.clone(), share.clone(), Self::tag_name(&share.id, path));
+        tokio::task::spawn_blocking(move || {
+            inner.with_share_write(&share, || {
+                let store = inner.store.raw();
+                match hash {
+                    Some(hash) => store.set_tag(tag.as_bytes(), &hash)?,
+                    None => { store.delete_tag(tag.as_bytes())?; }
+                }
+                Ok(())
+            }).map(|applied| applied.is_some())
+        }).await?
     }
 
     fn writes_path(&self, share: &str) -> PathBuf {
@@ -1904,9 +1984,11 @@ impl Inner {
     }
 
     /// A file now whole at `full`: the store keeps it under its name, the index takes `entry`, and it is no longer being written.
-    async fn written(&self, sh: &Share, path: &str, full: &Path, entry: Entry) -> Result<()> {
+    async fn written(self: &Arc<Self>, sh: &Share, path: &str, full: &Path, entry: Entry) -> Result<()> {
         let hash: Hash = entry.hash.parse().map_err(|_| anyhow!("bad hash for {path}"))?;
-        self.store.set_tag(Self::tag_name(&sh.id, path).as_bytes(), hash).await.map_err(|e| anyhow!("{e}"))?;
+        if !self.change_file_tag(sh, path, Some(hash)).await? {
+            return Ok(());
+        }
         let mut idx = self.load_index(&sh.id);
         let mut seen = self.load_seen(&sh.id);
         let m = std::fs::metadata(full)?;
@@ -1917,7 +1999,7 @@ impl Inner {
     }
 
     /// After a start, before anything scans a shared folder: puts right what a write that was cut off left there.
-    async fn recover(&self, sh: &Share) {
+    async fn recover(self: &Arc<Self>, sh: &Share) {
         if !sh.path.is_dir() {
             return;
         }
@@ -2085,7 +2167,7 @@ impl Inner {
 
     /// Brings a shared folder's index up to date with what is on disk: new and changed files are hashed (and referenced by the
     /// store, not copied), vanished files become deletes. Returns whether the scan finished with no files held back.
-    async fn rescan(&self, share: &Share) -> Result<bool> {
+    async fn rescan(self: &Arc<Self>, share: &Share) -> Result<bool> {
         let mut idx = self.load_index(&share.id);
         let mut seen = self.load_seen(&share.id);
         // Deletes made fetchable again since the last round ([`Inner::refetch`]): forgotten, so the merge below fetches them.
@@ -2148,7 +2230,7 @@ impl Inner {
         for p in forget {
             idx.files.remove(&p);
             seen.remove(&p);
-            let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
+            let _ = self.change_file_tag(share, &p, None).await;
         }
         // Whether this scan holds back a file as still being written: then its deletes wait too (below).
         let mut unsettled = false;
@@ -2185,12 +2267,9 @@ impl Inner {
                     continue;
                 }
             }
-            let tag = Self::tag_name(&share.id, &rel);
-            let added = self
-                .store
-                .add_path_ref_tagged(full.clone(), tag.as_bytes())
-                .await
-                .map_err(|e| anyhow!("could not read {}: {e}", full.display()))?;
+            let Some(added) = self.tag_scanned_file(share, &rel, full).await? else {
+                return Ok(true); // This generation was removed or re-pointed while the file was being read.
+            };
             let hash = added.to_hex().to_string();
             let entry = match idx.files.get(&rel) {
                 Some(old) if !old.deleted && old.hash == hash => None,
@@ -2224,7 +2303,7 @@ impl Inner {
                 stale.push(idx.files[&p].hash.clone());
                 idx.files.remove(&p);
                 seen.remove(&p);
-                let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
+                let _ = self.change_file_tag(share, &p, None).await;
                 continue;
             }
             let old = idx.files[&p].clone();
@@ -2240,7 +2319,7 @@ impl Inner {
             stale.push(old.hash.clone());
             idx.files.insert(p.clone(), old.next(&self.me, now_ms(), old.hash.clone(), old.size, true));
             seen.remove(&p);
-            let _ = self.store.delete_tag(Self::tag_name(&share.id, &p).as_bytes()).await;
+            let _ = self.change_file_tag(share, &p, None).await;
         }
         self.store_index(share, &idx, &seen)?;
         // Files this device stopped offering because it could not read them come back once they can be read.
@@ -2792,12 +2871,15 @@ impl Inner {
             }
         }
     }
-    async fn fetch_current_metadata(&self,peer:&str,closed:&AtomicU32)->Option<(ContactTicket,Result<(RemoteIndex,String)>)> {
-        let ticket=self.contact_ticket(peer);
-        self.current_metadata_step(&ticket,self.fetch_remote(peer,closed)).await.map(|result|(ticket,result))
+    async fn fetch_current_metadata(&self, peer: &str, closed: &AtomicU32) -> Option<MetadataResult> {
+        let ticket = self.contact_ticket(peer);
+        let mut only_contact_errors = true;
+        let response = self.current_metadata_step(&ticket, self.fetch_remote(peer, closed, &mut only_contact_errors)).await?;
+        let contact_failed = only_contact_errors && response.as_ref().is_err_and(|e| self.net.is_contact_failure(e));
+        Some(MetadataResult { ticket, response, contact_failed })
     }
 
-    async fn fetch_remote(&self, peer: &str, closed: &AtomicU32) -> Result<(RemoteIndex, String)> {
+    async fn fetch_remote(&self, peer: &str, closed: &AtomicU32, only_contact_errors: &mut bool) -> Result<(RemoteIndex, String)> {
         if self.peer_has_summary(peer) {
             match self.fetch_by_summary(peer, closed).await {
                 Ok(v) => return Ok(v),
@@ -2805,7 +2887,8 @@ impl Inner {
                 Err(e) if format!("{e:#}").starts_with("test: killed") => return Err(e),
                 // Not the whole list over a slow link, which is what a failed summary would fall back to.
                 Err(e) if self.class_of(peer) == Speed::Slow => return Err(e),
-                Err(_) => {}
+                // A fallback may then lose its link. It cannot turn an earlier work/protocol error into proof of no contact.
+                Err(e) => *only_contact_errors = self.net.is_contact_failure(&e),
             }
         }
         if self.class_of(peer) == Speed::Slow {
@@ -3346,7 +3429,7 @@ impl Inner {
     /// Scan the requested shares, exchange metadata, then apply file work. Publish the contact result before file transfers.
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
     async fn round_with(self: &Arc<Self>, scope: &Scope, requested: Option<Arc<sync_request::RoundReport>>, from_loop: bool) {
-        use sync_request::Contact;
+        use sync_request::{Blocked, Contact};
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
         let _one = self.round.lock().await;
@@ -3355,12 +3438,14 @@ impl Inner {
         let active = sync_request::Active::start(&self.round_reports, scope, requested, from_loop);
         let report = &active.report;
         if self.stop.load(Ordering::Relaxed) {
+            report.blocked(Blocked::Stopping);
             return;
         }
         if !self.store_ready.load(Ordering::SeqCst) {
             // The file store is being moved to its new format; nothing is scanned or fetched until it is done.
             #[cfg(feature="diagnostics")]
             tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=94u64);
+            report.blocked(Blocked::StoreConverting);
             return;
         }
         let all = self.saved.lock().unwrap().shares.clone();
@@ -3382,10 +3467,15 @@ impl Inner {
             }
         }
         report.scanned(scan_pending);
+        if self.stop.load(Ordering::Relaxed) {
+            report.blocked(Blocked::Stopping);
+            return;
+        }
         if !self.network.load(Ordering::Relaxed) {
             self.run.lock().unwrap().paused = Some("Sync is paused: no network it may use".into());
             #[cfg(feature="diagnostics")]
             tracing::info!(target:"cache::diagnostics",operationCode=17u64,phaseCode=6u64,outcomeCode=6u64,reasonCode=95u64);
+            report.blocked(Blocked::NoNetwork);
             return;
         }
         self.drop_unconfirmed();
@@ -3410,8 +3500,13 @@ impl Inner {
             }
         }
         // First every reachable peer's index, so each file can be fetched from every peer that has it.
+        let mut asked = false;
         for p in &peers {
             if !self.may_use_network() {
+                if !asked {
+                    report.blocked(if self.stop.load(Ordering::Relaxed) { Blocked::Stopping } else { Blocked::NoNetwork });
+                    return;
+                }
                 break;
             }
             if !self.saved.lock().unwrap().peers.iter().any(|x| x.id == p.id) {
@@ -3420,7 +3515,8 @@ impl Inner {
                 continue;
             }
             let closed = AtomicU32::new(0);
-            let Some((ticket,res))=self.fetch_current_metadata(&p.id,&closed).await else {
+            asked = true;
+            let Some(MetadataResult { ticket, response: res, contact_failed }) = self.fetch_current_metadata(&p.id, &closed).await else {
                 report.contact(&p.id, Contact::Skipped, Default::default());
                 continue;
             };
@@ -3433,6 +3529,7 @@ impl Inner {
             let mut asks = None;
             let mut learned = None;
             let mut needs_check=false;
+            let mut unreachable = false;
             // The device unlinked others and says so (signed): this one unlinks them too.
             if let Some(list) = res.as_ref().ok().map(|(idx, _)| idx.removed.clone()).filter(|l| !l.is_empty()) {
                 self.apply_removals(&list);
@@ -3454,6 +3551,7 @@ impl Inner {
                     report.contact(&p.id, Contact::Skipped, Default::default());
                     continue;
                 }
+                let active_file = run.transfer.as_ref().is_some_and(|t| t.provider_ids.contains(&p.id));
                 let st = run.peers.entry(p.id.clone()).or_default();
                 match res {
                     Ok((idx, via)) => {
@@ -3468,7 +3566,9 @@ impl Inner {
                     Err(e) => {
                         // Work failure does not undo transport-authenticated contact.
                         st.error = Some(format!("{e:#}"));
-                        needs_check=match (&st.contact,&ticket.proof){(None,None)=>true,(Some(a),Some(b))=>Arc::ptr_eq(a,b),_=>false};
+                        needs_check = Self::same_contact(st, &ticket);
+                        unreachable = contact_failed && needs_check && !active_file &&
+                            !Self::contact_is_fresh(st, tokio::time::Instant::now());
                     }
                 }
             }
@@ -3484,7 +3584,7 @@ impl Inner {
                 }
             }
             let Some((link, secrets, entries_v)) = asks else {
-                report.contact(&p.id, Contact::Failed, Default::default());
+                report.contact(&p.id, if unreachable { Contact::Unreachable } else { Contact::Failed }, Default::default());
                 continue;
             };
             if let Some(l) = link {
@@ -3786,7 +3886,7 @@ impl Inner {
                             std::fs::remove_file(&full).with_context(|| format!("could not delete {path}"))?;
                             prune_empty(&sh.path, &full, self.skip(&sh.id));
                         }
-                        let _ = self.store.delete_tag(Self::tag_name(&sh.id, &path).as_bytes()).await;
+                        let _ = self.change_file_tag(sh, &path, None).await;
                         seen.remove(&path);
                         let gone = idx.files.get(&path).filter(|e| !e.deleted).map(|e| e.hash.clone());
                         idx.files.insert(path.clone(), entry);
@@ -4738,6 +4838,7 @@ impl SyncEngine {
                 if inner4.stop.swap(true, Ordering::Relaxed) {
                     return;
                 }
+                inner4.round_reports.lock().unwrap().stopped();
                 inner4.note("Stopped: the time limit of this run was reached");
                 inner4.wake.notify_one();
                 let _ = tokio::time::timeout(Duration::from_secs(5), net4.shutdown()).await;
@@ -4816,6 +4917,7 @@ impl SyncEngine {
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
+            share_writes: Mutex::new(HashMap::new()),
             refused: Mutex::new(HashMap::new()),
             refused_removals: Mutex::new(Default::default()),
             short: Mutex::new(None),
@@ -5041,23 +5143,26 @@ impl SyncEngine {
         let inner = &self.inner;
         let expected: Vec<String> = inner.saved.lock().unwrap().peers.iter()
             .filter(|p| scope.has_peer(&p.id)).map(|p| p.id.clone()).collect();
-        let report = if inner.stop.load(Ordering::Relaxed) {
-            let report = sync_request::RoundReport::new(scope.clone());
-            report.finish();
-            report
-        } else {
-            let (report, start) = inner.round_reports.lock().unwrap().request(scope);
-            if start {
-                if scope.whole() {
-                    inner.wake_for("Sync now");
-                } else {
-                    inner.say_round(&["Sync now".into()], expected.len());
-                    let (inner, scope, report) = (inner.clone(), scope.clone(), report.clone());
-                    self.rt.spawn(async move { inner.round_with(&scope, Some(report), false).await });
-                }
+        let (report, start) = {
+            // Check stop while admitting the request so shutdown cannot drain the queue just before this request enters it.
+            let mut reports = inner.round_reports.lock().unwrap();
+            if inner.stop.load(Ordering::Relaxed) {
+                let report = sync_request::RoundReport::new(scope.clone());
+                report.blocked(sync_request::Blocked::Stopping);
+                (report, false)
+            } else {
+                reports.request(scope)
             }
-            report
         };
+        if start {
+            if scope.whole() {
+                inner.wake_for("Sync now");
+            } else {
+                inner.say_round(&["Sync now".into()], expected.len());
+                let (inner, scope, report) = (inner.clone(), scope.clone(), report.clone());
+                self.rt.spawn(async move { inner.round_with(&scope, Some(report), false).await });
+            }
+        }
         self.rt.block_on(report.reply(scope, expected, deadline))
     }
 
@@ -5120,6 +5225,12 @@ impl SyncEngine {
                 }
                 self.rt.block_on(async move { inner2.round_with(&scope, None, false).await });
                 Ok(json!({}))
+            }
+            #[cfg(feature = "test-hooks")]
+            "test_file_tags" => {
+                let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
+                let tags = inner.store.raw().tags_with_prefix(format!("f/{id}/").as_bytes())?;
+                Ok(json!({"count": tags.len()}))
             }
             #[cfg(feature = "test-hooks")]
             "test_view" => {
@@ -5411,27 +5522,23 @@ impl SyncEngine {
                 // for good) all of that is deleted.
                 let id = s("id").ok_or_else(|| anyhow!("id is required"))?;
                 let keep = args.get("keep_history").and_then(|v| v.as_bool()).unwrap_or(false);
+                let lock = inner.share_write_lock(&id);
+                let _write = lock.lock().unwrap();
                 {
                     let mut saved = inner.saved.lock().unwrap();
                     saved.shares.retain(|x| x.id != id);
                     write_saved(&inner.saved_path(), &saved)?;
-                    if !keep {
-                        let _ = std::fs::remove_file(inner.index_path(&id));
-                        let _ = std::fs::remove_file(inner.seen_path(&id));
-                    }
                 }
                 if keep {
                     return Ok(json!({"ok": true}));
                 }
-                let store = inner.store.clone();
+                let _ = std::fs::remove_file(inner.index_path(&id));
+                let _ = std::fs::remove_file(inner.seen_path(&id));
+                let store = inner.store.raw();
                 let prefix = format!("f/{id}/");
-                self.rt.block_on(async move {
-                    if let Ok(names) = store.tag_names(prefix.as_bytes()).await {
-                        for n in names {
-                            let _ = store.delete_tag(&n).await;
-                        }
-                    }
-                });
+                for (tag, _) in store.tags_with_prefix(prefix.as_bytes())? {
+                    store.delete_tag(&tag)?;
+                }
                 Ok(json!({"ok": true}))
             }
             "sync_now" => {
@@ -5889,6 +5996,7 @@ impl SyncEngine {
     pub fn close(self) {
         self.inner.positions_flush(true);
         self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.round_reports.lock().unwrap().stopped();
         if let Some(task)=self.inner.route_task.lock().unwrap().take(){task.abort();}
         self.inner.connector_changed.notify_waiters();
         self.inner.connector_wake.notify_one();

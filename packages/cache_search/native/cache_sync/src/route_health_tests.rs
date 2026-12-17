@@ -29,7 +29,7 @@ fn bluetooth_status_reports_degraded_parts_with_the_same_handle_and_two_peers() 
 thread_local! {static CONTROL:RefCell<Option<Arc<Control>>>=const{RefCell::new(None)};}
 #[derive(Default)]
 struct Control {override_net:Mutex<Option<Arc<dyn Transport>>>,fast:AtomicBool,ip:AtomicBool,whole_calls:AtomicU64,probe_calls:AtomicU64,probe_result:AtomicU32,successful_probes:AtomicU64,hold:AtomicBool,malformed:AtomicBool,window_source:Mutex<Option<Store>>,fetch_payload:Mutex<Option<Vec<u8>>>,fetch_calls:AtomicU64,fetch_drops:AtomicU64,
-    failed_peer: Mutex<Option<String>>,
+    failed_peers: Mutex<HashSet<String>>,
     measure_hold:AtomicBool,measure_calls:AtomicU64,measure_completed:AtomicU64,measure_active:AtomicU64,measure_fresh:AtomicBool,interface_gen:AtomicU64,measure_release:tokio::sync::Notify,
     #[cfg(feature="diagnostics")] diagnostic_verified:AtomicBool,
     #[cfg(feature="diagnostics")] diagnostic_owner:Mutex<std::sync::Weak<Inner>>,
@@ -38,6 +38,12 @@ pub(super) fn inject(base:Arc<dyn Transport>)->Option<Arc<dyn Transport>> {
     CONTROL.with(|slot|slot.borrow().clone().map(|control|{let override_net=control.override_net.lock().unwrap().clone();override_net.unwrap_or_else(||Arc::new(Network{base,control}) as Arc<dyn Transport>)}))
 }
 struct Network {base:Arc<dyn Transport>,control:Arc<Control>}
+#[derive(Debug)]
+struct TestContactLost;
+impl std::fmt::Display for TestContactLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("test peer did not answer") }
+}
+impl std::error::Error for TestContactLost {}
 struct ActiveMeasurement<'a>(&'a AtomicU64);
 impl Drop for ActiveMeasurement<'_> {fn drop(&mut self){self.0.fetch_sub(1,Ordering::Relaxed);}}
 impl Transport for Network {
@@ -66,9 +72,12 @@ impl Transport for Network {
     }
 
     fn id(&self)->String{self.base.id()}
+    fn is_contact_failure(&self, error: &anyhow::Error) -> bool {
+        error.is::<TestContactLost>()
+    }
     fn ask<'a>(&'a self,peer:&'a str,_:Ask,_:&'a AtomicU32)->BoxFut<'a,Result<(Vec<u8>,String)>> {
         self.control.whole_calls.fetch_add(1,Ordering::Relaxed);Box::pin(async move {if self.control.hold.load(Ordering::Relaxed){std::future::pending::<()>().await;}
-            if self.control.failed_peer.lock().unwrap().as_deref() == Some(peer) { bail!("test peer did not answer"); }
+            if self.control.failed_peers.lock().unwrap().contains(peer) { return Err(TestContactLost.into()); }
             if self.control.fast.load(Ordering::Relaxed){return Ok((if self.control.malformed.load(Ordering::Relaxed){b"not json".to_vec()}else{br#"{"name":"peer","shares":[]}"#.to_vec()},"direct".into()));}
             bail!("whole request on slow route must not be used")})
     }
@@ -149,8 +158,28 @@ fn engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine) {
 fn sync_now_reports_fresh_answers_failures_and_skips_despite_cached_connections() {
     let control = Arc::new(Control::default());
     control.fast.store(true, Ordering::Relaxed);
-    *control.failed_peer.lock().unwrap() = Some("failed".into());
+    control.failed_peers.lock().unwrap().extend(["failed".into(), "lost".into()]);
     let (_dir, e) = engine(control);
+    wait_for_initial_offline_round(&e);
+    for peer in ["answered", "failed", "skipped", "lost"] {
+        add_peer(&e.inner, peer, peer, peer == "skipped");
+        if peer != "lost" {
+            e.inner.contact(peer, Some("direct".into()));
+        }
+    }
+    e.inner.saved.lock().unwrap().peers.iter_mut().find(|p| p.id == "skipped").unwrap().rns =
+        Some(RnsPeer { dest: "00".repeat(16) });
+    e.inner.network.store(true, Ordering::Relaxed);
+    let result = e.call("sync_now", &json!({})).unwrap();
+    assert_eq!(result["round"], json!({
+        "complete": true,
+        "contacts": {"answered": "answered", "failed": "failed", "skipped": "skipped", "lost": "unreachable"},
+        "pending_shares": [],
+    }));
+    e.close();
+}
+
+fn wait_for_initial_offline_round(e: &SyncEngine) {
     e.rt.block_on(async {
         // Let the initial offline round end before admitting this request.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -160,19 +189,64 @@ fn sync_now_reports_fresh_answers_failures_and_skips_despite_cached_connections(
             drop(e.inner.round.lock().await);
         }).await.unwrap();
     });
-    for peer in ["answered", "failed", "skipped"] {
-        add_peer(&e.inner, peer, peer, peer == "skipped");
-        e.inner.contact(peer, Some("direct".into()));
-    }
-    e.inner.saved.lock().unwrap().peers.iter_mut().find(|p| p.id == "skipped").unwrap().rns =
-        Some(RnsPeer { dest: "00".repeat(16) });
+}
+
+#[test]
+fn sync_now_reports_a_slow_link_without_calling_it_unreachable() {
+    let control = Arc::new(Control::default());
+    let (_dir, e) = engine(control.clone());
+    wait_for_initial_offline_round(&e);
+    add_peer(&e.inner, "peer", "peer", false);
     e.inner.network.store(true, Ordering::Relaxed);
     let result = e.call("sync_now", &json!({})).unwrap();
-    assert_eq!(result["round"], json!({
-        "complete": true,
-        "contacts": {"answered": "answered", "failed": "failed", "skipped": "skipped"},
-        "pending_shares": [],
-    }));
+    assert_eq!(result["round"]["contacts"], json!({"peer": "failed"}));
+    assert_eq!(control.whole_calls.load(Ordering::Relaxed), 0, "the too-slow carrier was not asked for a full index");
+    e.close();
+}
+
+#[test]
+fn sync_now_reports_why_no_peer_was_asked() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    wait_for_initial_offline_round(&e);
+    add_peer(&e.inner, "peer", "peer", false);
+    for (ready, stopped, reason) in [
+        (false, false, "store_converting"),
+        (true, false, "no_network"),
+        (true, true, "stopping"),
+    ] {
+        e.inner.store_ready.store(ready, Ordering::SeqCst);
+        e.inner.stop.store(stopped, Ordering::Relaxed);
+        let result = e.call("sync_now", &json!({"peer": "peer"})).unwrap();
+        assert_eq!(result["round"]["blocked"], reason);
+        assert_eq!(result["round"]["contacts"], json!({"peer": "skipped"}));
+    }
+    e.close();
+}
+
+#[test]
+fn index_file_io_leaves_the_global_saved_lock_available() {
+    let (_dir, e) = engine(Arc::new(Control::default()));
+    let root = e.inner.dir.join("folder");
+    std::fs::create_dir(&root).unwrap();
+    let round = e.rt.block_on(e.inner.round.lock());
+    e.inner.upsert_share("files", "Files".into(), root).unwrap();
+    let share = e.inner.saved.lock().unwrap().shares[0].clone();
+    let hold = e.inner.dir.join("hold-index-write");
+    std::fs::write(&hold, b"").unwrap();
+    std::thread::scope(|threads| {
+        let writer = threads.spawn(|| e.inner.store_index(&share, &Index::default(), &Seen::default()));
+        let held = e.inner.dir.join("hold-index-write.held");
+        let end = Instant::now() + Duration::from_secs(5);
+        while !held.exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (writing, available) = (held.exists(), e.inner.saved.try_lock().is_ok());
+        std::fs::remove_file(&hold).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(writing, "the writer must be inside its write fence");
+        assert!(available, "other shares and peers can still read saved state");
+    });
+    drop(round);
     e.close();
 }
 
@@ -321,7 +395,7 @@ fn queued_old_authenticated_packet_cannot_relabel_new_connector_or_newer_contact
 fn malformed_index_is_work_failure_after_authenticated_receipt() {
     let c=Arc::new(Control::default());c.fast.store(true,Ordering::Relaxed);c.ip.store(true,Ordering::Relaxed);c.malformed.store(true,Ordering::Relaxed);
     let (_dir,e)=engine(c);let ticket=e.inner.contact_ticket("peer");
-    let result=e.rt.block_on(e.inner.fetch_current_metadata("peer",&AtomicU32::new(0))).unwrap().1;
+    let result=e.rt.block_on(e.inner.fetch_current_metadata("peer",&AtomicU32::new(0))).unwrap().response;
     assert!(result.is_err());
     // The production late-error health path must not undo the authenticated response.
     e.inner.recheck_failed_peer("peer",&ticket);

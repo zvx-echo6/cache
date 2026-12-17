@@ -730,13 +730,39 @@ void main() {
 
     String result(Map<String, String> contacts, {bool complete = true, List<String> pending = const []}) =>
         s.syncResult(reply: _round(contacts, complete: complete, pending: pending), working: 'Syncing');
-    expect(result({'p1': 'answered', 'p2': 'failed'}), '1 device not reachable',
-        reason: 'the receipt records the failure while the card is still checking');
+    expect(result({'p1': 'answered', 'p2': 'unreachable'}), '1 device not reachable',
+        reason: 'the receipt records the contact failure while the card is still checking');
     expect(result({'p1': 'answered', 'p2': 'answered'}), 'Up to date');
-    expect(result({'p1': 'failed', 'p2': 'skipped'}), '2 devices not reachable');
-    expect(result({'p1': 'failed', 'p2': 'pending'}, complete: false), 'Sync requested · 1 device not reachable');
+    expect(result({'p1': 'unreachable', 'p2': 'unreachable'}), '2 devices not reachable');
+    expect(result({'p1': 'failed', 'p2': 'unreachable'}), 'Sync requested · 1 device not reachable');
+    expect(result({'p1': 'unreachable', 'p2': 'pending'}, complete: false), 'Sync requested · 1 device not reachable');
     expect(result({'p1': 'answered', 'p2': 'pending'}, complete: false), 'Sync requested');
-    expect(result({'p1': 'answered', 'p2': 'failed'}, pending: ['models']), 'Syncing · 1 device not reachable');
+    expect(result({'p1': 'answered', 'p2': 'unreachable'}, pending: ['models']), 'Syncing · 1 device not reachable');
+
+    s.dispose();
+    await r.dir.delete(recursive: true);
+  });
+
+  test('Sync now distinguishes unreachable devices from skipped rounds and work failures', () async {
+    final r = await _rig();
+    final s = r.make();
+    await s.setUp();
+    await s.setShared(r.kind('models'), true);
+    r.sync.peers.add({'id': 'p1', 'name': 'Shed', 'linked': 1, 'connection_state': 'unreachable'});
+    await s.refresh();
+
+    String result(String contact, {String? blocked}) {
+      final reply = _round({'p1': contact});
+      if (blocked != null) (reply['round'] as Map)['blocked'] = blocked;
+      return s.syncResult(reply: reply, working: 'Sync requested');
+    }
+
+    expect(result('skipped'), 'Sync requested', reason: 'an unconfirmed Reticulum link was skipped');
+    expect(result('failed'), 'Sync requested', reason: 'a slow link without summaries could not do the work');
+    expect(result('skipped', blocked: 'store_converting'), 'Moving the file store to its new format');
+    expect(result('skipped', blocked: 'no_network'), 'Sync is paused: no network it may use');
+    expect(result('skipped', blocked: 'stopping'), 'Sharing is stopping');
+    expect(result('unreachable'), '1 device not reachable');
 
     s.dispose();
     await r.dir.delete(recursive: true);
@@ -754,7 +780,7 @@ void main() {
     ]);
     await s.refresh();
 
-    expect(s.syncResult(shareIds: ['models'], reply: _round({'p1': 'answered', 'p2': 'failed'}), working: 'Syncing'),
+    expect(s.syncResult(shareIds: ['models'], reply: _round({'p1': 'answered', 'p2': 'unreachable'}), working: 'Syncing'),
         '1 device not reachable');
 
     s.dispose();

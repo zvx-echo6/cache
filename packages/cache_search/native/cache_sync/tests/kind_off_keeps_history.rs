@@ -114,7 +114,9 @@ fn share_remove_without_keep_history_deletes_index_and_seen() {
     wait("the index and seen files", 30, || index.exists() && seen.exists());
     let hold = da.join("hold-rescan");
     std::fs::write(&hold, b"").unwrap();
-    std::fs::write(fa.join("new.txt"), "the stale scan would write the index again").unwrap();
+    let new = fa.join("new.txt");
+    std::fs::write(&new, "the stale scan would publish a tag for this file").unwrap();
+    std::fs::File::open(&new).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
     std::thread::scope(|threads| {
         struct ReleaseScan<'a>(&'a Path);
         impl Drop for ReleaseScan<'_> {
@@ -131,5 +133,7 @@ fn share_remove_without_keep_history_deletes_index_and_seen() {
         scan.join().unwrap();
     });
     assert!(!index.exists() && !seen.exists());
+    assert_eq!(call(&a, "test_file_tags", json!({"id": id}))["count"], 0,
+        "the old scan cannot publish a tag after removal");
     a.close();
 }

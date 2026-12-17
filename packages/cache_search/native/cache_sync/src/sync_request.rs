@@ -10,8 +10,17 @@ pub(super) const WAIT: Duration = Duration::from_secs(20);
 pub(super) enum Contact {
     Pending,
     Answered,
+    Unreachable,
     Failed,
     Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Blocked {
+    StoreConverting,
+    NoNetwork,
+    Stopping,
 }
 
 #[derive(Default)]
@@ -20,6 +29,7 @@ struct Progress {
     work: BTreeMap<String, BTreeSet<String>>,
     scan_pending: BTreeSet<String>,
     complete: bool,
+    blocked: Option<Blocked>,
 }
 
 pub(super) struct RoundReport {
@@ -52,6 +62,14 @@ impl RoundReport {
     }
 
     pub(super) fn finish(&self) {
+        self.complete(None);
+    }
+
+    pub(super) fn blocked(&self, reason: Blocked) {
+        self.complete(Some(reason));
+    }
+
+    fn complete(&self, blocked: Option<Blocked>) {
         self.progress.send_if_modified(|p| {
             if p.complete {
                 return false;
@@ -62,6 +80,7 @@ impl RoundReport {
                 }
             }
             p.complete = true;
+            p.blocked = blocked;
             true
         });
     }
@@ -83,7 +102,11 @@ impl RoundReport {
             .filter(|id| scope.has_share(id))
             .map(String::as_str)
             .collect();
-        json!({"ok": true, "round": {"complete": complete, "contacts": contacts, "pending_shares": pending_shares}})
+        let mut round = json!({"complete": complete, "contacts": contacts, "pending_shares": pending_shares});
+        if let Some(reason) = p.blocked.filter(|_| complete) {
+            round["blocked"] = json!(reason);
+        }
+        json!({"ok": true, "round": round})
     }
 }
 
@@ -98,8 +121,15 @@ impl Reports {
         self.queued.iter().any(|r| r.scope.whole())
     }
 
+    pub(super) fn stopped(&mut self) {
+        for report in self.queued.drain(..) {
+            report.blocked(Blocked::Stopping);
+        }
+    }
+
     pub(super) fn request(&mut self, scope: &Scope) -> (Arc<RoundReport>, bool) {
-        if let Some(report) = self.active.iter().chain(&self.queued).find(|r| r.scope.covers(scope)) {
+        let fresh_active = self.active.iter().filter(|r| !r.progress.borrow().complete);
+        if let Some(report) = fresh_active.chain(&self.queued).find(|r| r.scope.covers(scope)) {
             return (report.clone(), false);
         }
         let report = RoundReport::new(scope.clone());
@@ -165,16 +195,48 @@ mod tests {
         assert!(reports.queued.is_empty());
     }
 
+    #[test]
+    fn a_finished_contact_phase_does_not_answer_whole_peer_or_kind_taps() {
+        let whole = Scope::default();
+        for scope in [
+            whole.clone(),
+            Scope { peer: Some("phone".into()), ..Scope::default() },
+            Scope { shares: Some(vec!["notes".into()]), ..Scope::default() },
+        ] {
+            let mut reports = Reports::default();
+            let active = reports.start(&whole, None, true);
+            active.finish();
+            let (queued, start) = reports.request(&scope);
+            assert!(start && !Arc::ptr_eq(&active, &queued));
+            let (same, start) = reports.request(&scope);
+            assert!(!start && Arc::ptr_eq(&queued, &same));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn deadline_keeps_known_failures_and_leaves_unfinished_contacts_pending() {
         let scope = Scope::default();
         let report = RoundReport::new(scope.clone());
-        report.contact("one", Contact::Failed, BTreeSet::new());
+        report.contact("one", Contact::Unreachable, BTreeSet::new());
         let started = tokio::time::Instant::now();
         let expected = vec!["one".into(), "two".into()];
         let reply = report.reply(&scope, expected, started + WAIT).await;
         assert_eq!(started.elapsed(), WAIT);
         assert_eq!(reply["round"]["complete"], false);
-        assert_eq!(reply["round"]["contacts"], json!({"one": "failed", "two": "pending"}));
+        assert_eq!(reply["round"]["contacts"], json!({"one": "unreachable", "two": "pending"}));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_replies_to_requests_that_will_never_get_a_round() {
+        let scope = Scope::default();
+        let mut reports = Reports::default();
+        let (queued, _) = reports.request(&scope);
+        reports.stopped();
+        let started = tokio::time::Instant::now();
+        let reply = queued.reply(&scope, vec!["peer".into()], started + WAIT).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert_eq!(reply["round"]["blocked"], "stopping");
+        assert_eq!(reply["round"]["contacts"], json!({"peer": "skipped"}));
+        assert!(!reports.has_whole_request());
     }
 }

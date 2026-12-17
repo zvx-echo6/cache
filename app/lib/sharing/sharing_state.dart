@@ -803,14 +803,23 @@ class SharingState extends ChangeNotifier {
     if (scoped.isEmpty) return 'Nothing is shared yet';
     final round = reply['round'];
     if (round is! Map || round['contacts'] is! Map) return 'Sync requested';
+    if (round['complete'] == true) {
+      switch (round['blocked']) {
+        case 'store_converting': return 'Moving the file store to its new format';
+        case 'no_network': return 'Sync is paused: no network it may use';
+        case 'stopping': return 'Sharing is stopping';
+      }
+    }
     final contacts = (round['contacts'] as Map).values;
-    final failed = contacts.where((contact) => contact == 'failed' || contact == 'skipped').length;
-    final unavailable = '$failed device${failed == 1 ? '' : 's'} not reachable';
-    if (round['complete'] != true) return failed == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
+    final unreachable = contacts.where((contact) => contact == 'unreachable').length;
+    final unavailable = '$unreachable device${unreachable == 1 ? '' : 's'} not reachable';
+    if (round['complete'] != true) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
     final pending = round['pending_shares'];
-    if (pending is! List) return failed == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
-    if (pending.any(scoped.contains)) return failed == 0 ? working : '$working · $unavailable';
-    if (failed > 0) return unavailable;
+    if (pending is! List) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
+    final unfinished = contacts.any((contact) => contact != 'answered' && contact != 'unreachable');
+    if (unfinished) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
+    if (unreachable > 0) return pending.any(scoped.contains) ? '$working · $unavailable' : unavailable;
+    if (pending.any(scoped.contains)) return working;
     return contacts.isNotEmpty && contacts.every((contact) => contact == 'answered') ? 'Up to date' : 'Sync requested';
   }
 
