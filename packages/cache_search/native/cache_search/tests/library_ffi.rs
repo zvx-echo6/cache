@@ -1165,6 +1165,25 @@ fn set_sources_also_returns_at_once_and_keeps_an_open_library() {
 }
 
 #[test]
+fn set_sources_reopens_a_published_version_at_the_same_path() {
+    let f = make_fixture("same-path-published");
+    let mut settings = settings(default_leave_out(), true);
+    settings["version"] = json!("1");
+    let h = open(&f.dir, Some(settings.clone()));
+    let before = status(h)["sources"][0]["docs"].clone();
+    std::fs::rename(&f.dir, f.dir.with_extension("old")).unwrap();
+    build_own_shard(&f.dir, false);
+    settings["version"] = json!("2");
+    let cfg = cstr(&json!({"sources":[{"kind":"library","path":f.dir,"settings":settings}]}).to_string());
+    assert_eq!(unsafe { cs_set_sources(h, cfg.as_ptr()) }, 0);
+    let source = &wait_ready(h)["sources"][0];
+    assert!(source["error"].is_null(), "{source}");
+    assert_eq!(source["settings"]["version"], "2");
+    assert_ne!(source["docs"], before, "{source}");
+    unsafe { cs_close(h) };
+}
+
+#[test]
 fn closing_the_handle_while_a_library_is_still_opening_is_safe() {
     let f = shared();
     for _ in 0..3 {

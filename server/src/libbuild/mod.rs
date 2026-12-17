@@ -973,6 +973,21 @@ impl BuildService {
         h.block_on(self.lib.rescan()).map(|_| ()).map_err(|e| format!("rescan after a library change failed: {e}"))
     }
 
+    fn rescan_after_switch(&self, switch: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        let switch = || {
+            switch()?;
+            if let Some(hook) = &self.cfg.on_rescan {
+                hook();
+            }
+            Ok(())
+        };
+        if !self.lib.has_helper() {
+            return switch();
+        }
+        let runtime = lock(&self.rt).clone().ok_or("no runtime for the library rescan")?;
+        runtime.block_on(self.lib.rescan_after(switch))
+    }
+
     // ---- the worker
 
     fn worker_loop(self: Arc<Self>) {
@@ -2069,6 +2084,7 @@ impl BuildService {
     pub fn delete_library(&self, id: &str) -> Result<Value, ApiErr> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
+        let live = self.live_dir(id);
         let removed = {
             let mut st = lock(&self.st);
             if !st.libs.iter().any(|l| l.id == id) {
@@ -2077,6 +2093,7 @@ impl BuildService {
             if st.items.iter().any(|i| i.library_id == id && i.state.working()) {
                 return Err(err(409, "busy", "A book of this library is being built right now. Stop building first."));
             }
+            cache_sync::mark_library_removed(&live).map_err(|e| err(500, "server_error", format!("could not record the library removal: {e}")))?;
             let mut gone = vec![];
             st.items.retain(|i| {
                 if i.library_id == id {
@@ -2098,7 +2115,6 @@ impl BuildService {
         let _ = std::fs::remove_file(self.meta_path(id));
         self.forget_drop_library(id);
         // Out of the core's sight first (a rename), then deleted.
-        let live = self.live_dir(id);
         let gone = self.libs_dir().join(format!(".{id}.deleted"));
         if std::fs::rename(&live, &gone).is_ok() {
             self.rescan();

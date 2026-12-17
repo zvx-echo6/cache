@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 const GENERATION: &str = ".local/publish-sequence";
 const PACK_CHECKSUMS: &str = ".local/publish-pack-checksums.json";
@@ -19,6 +18,8 @@ const PACK_CHECKSUMS: &str = ".local/publish-pack-checksums.json";
 pub(super) struct Commit {
     pub seq: u32,
     pub published_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rejection: Option<String>,
 }
 
 pub(super) struct Bundle {
@@ -34,6 +35,39 @@ fn absent<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+/// Neither name can disappear, even if a sync scan runs across the switch.
+fn exchange_directories(a: &Path, b: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let name = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+        let (a, b) = (name(a)?, name(b)?);
+        // SAFETY: both names are NUL-terminated and kept alive for the call.
+        let result = unsafe { libc::renameat2(libc::AT_FDCWD, a.as_ptr(), libc::AT_FDCWD, b.as_ptr(), libc::RENAME_EXCHANGE) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let name = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(io::Error::other);
+        let (a, b) = (name(a)?, name(b)?);
+        // SAFETY: both names are NUL-terminated and kept alive for the call.
+        let result = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (a, b);
+        Err(io::Error::new(ErrorKind::Unsupported, "this filesystem needs an atomic library exchange"))
     }
 }
 
@@ -97,6 +131,24 @@ impl Bundle {
         sync_dir(self.parent())
     }
 
+    fn retain_exchanged_generation(&self) -> io::Result<()> {
+        if self.stage.try_exists()? {
+            fs::rename(&self.stage, &self.previous)?;
+            sync_dir(self.parent())?;
+        }
+        Ok(())
+    }
+
+    fn switch(&self) -> io::Result<()> {
+        if self.live.try_exists()? {
+            exchange_directories(&self.stage, &self.live)?;
+            sync_dir(self.parent())?;
+            return self.retain_exchanged_generation();
+        }
+        fs::rename(&self.stage, &self.live)?;
+        sync_dir(self.parent())
+    }
+
     /// Bring back the old directory before touching the staged copy. A crash
     /// during cleanup is safe because the same record can be read again.
     fn restore_previous(&self) -> io::Result<()> {
@@ -119,23 +171,48 @@ impl Bundle {
     /// Run before opening search. Only a complete installed generation may
     /// need finalization; every earlier cut restores the previous directory.
     pub(super) fn recover(&self, rejected: impl FnOnce(u32, &str) -> io::Result<()>) -> io::Result<()> {
-        if let Some(commit) = self.record()? {
-            let error = if self.rejected.try_exists()? {
-                "the installed publication did not pass recovery validation".to_string()
-            } else if self.installed(&commit)? {
-                let Err(error) = verify_generation(&self.live) else { return Ok(()) };
-                fs::rename(&self.live, &self.rejected)?;
-                sync_dir(self.parent())?;
-                error
-            } else {
-                return self.restore();
-            };
-            // A cut during cleanup may have left only part of the old bundle.
-            if self.previous.try_exists()? && verify_generation(&self.previous).is_err() {
-                self.clear_previous()?;
+        if let Some(mut commit) = self.record()? {
+            if commit.rejection.is_none() && self.rejected.try_exists()? {
+                commit.rejection = Some("the installed publication did not pass recovery validation".to_string());
+                self.write_record(&commit)?;
             }
-            self.restore_previous()?;
+            let installed = self.installed(&commit)?;
+            if commit.rejection.is_none() {
+                if !installed {
+                    return self.restore();
+                }
+                // If the process died immediately after the exchange, the
+                // old directory still has the staging name.
+                self.retain_exchanged_generation()?;
+                let Err(error) = verify_generation(&self.live) else { return Ok(()) };
+                commit.rejection = Some(error);
+                self.write_record(&commit)?;
+            }
+            if installed {
+                if self.previous.try_exists()? && verify_generation(&self.previous).is_ok() {
+                    exchange_directories(&self.live, &self.previous)?;
+                } else {
+                    self.clear_previous()?;
+                    // Keep the public directory present even if no usable
+                    // generation can be restored.
+                    fs::create_dir_all(self.rejected.join(".local"))?;
+                    write_bytes_atomic(&self.rejected.join(".local/publish-unavailable"), b"recovery")?;
+                    sync_dir(&self.rejected.join(".local"))?;
+                    sync_dir(&self.rejected)?;
+                    exchange_directories(&self.live, &self.rejected)?;
+                }
+                sync_dir(self.parent())?;
+            }
+            // Older recovery protocols parked the old generation directly.
+            if !self.live.try_exists()? {
+                if self.previous.try_exists()? && verify_generation(&self.previous).is_err() {
+                    self.clear_previous()?;
+                }
+                self.restore_previous()?;
+            }
+            let error = commit.rejection.expect("rejected generation has a reason");
             rejected(commit.seq, &error)?;
+            self.clear_previous()?;
             self.clear_stage()?;
             absent(fs::remove_dir_all(&self.rejected))?;
             self.clear_record()?;
@@ -158,12 +235,13 @@ impl Bundle {
         let old_seq = old_settings.as_ref().and_then(|v| v["version"].as_str()?.parse::<u32>().ok()).unwrap_or(0);
         let seq = meta.publish_seq.max(old_seq).checked_add(1).ok_or("library publication sequence exhausted")?;
         let version = seq.to_string();
-        let commit = Commit { seq, published_at: crate::library::now_rfc3339() };
+        let commit = Commit { seq, published_at: crate::library::now_rfc3339(), rejection: None };
         let io = |error: io::Error| format!("staging publication of {id}: {error}");
         self.require_stage_space(shard_bytes, source_packs, measure)?;
         fs::create_dir(&self.stage).map_err(io)?;
         let staging = (|| -> Result<(), String> {
             self.copy_library_files().map_err(io)?;
+            absent(fs::remove_file(self.stage.join(".local/publish-unavailable"))).map_err(io)?;
             let packs = self.stage.join("packs");
             fs::create_dir(&packs).map_err(io)?;
             for book in &meta.books {
@@ -248,10 +326,7 @@ impl Bundle {
             Ok(meta.books.iter().map(|book| book.pieces as usize).sum())
         }, &|| false, &available)?;
         self.write_record(&record).map_err(io)?;
-        fs::rename(&self.live, &self.previous).map_err(io)?;
-        sync_dir(self.parent()).map_err(io)?;
-        fs::rename(&self.stage, &self.live).map_err(io)?;
-        sync_dir(self.parent()).map_err(io)
+        self.switch().map_err(io)
     }
 }
 
@@ -382,19 +457,7 @@ impl BuildService {
     pub(super) fn install_bundle(&self, bundle: &Bundle, commit: &Commit) -> Result<(), String> {
         let io = |error: io::Error| format!("switching the published library: {error}");
         bundle.write_record(commit).map_err(io)?;
-        let install = (|| -> Result<(), String> {
-            let had_shard = bundle.live.join("shard").is_dir();
-            if bundle.live.try_exists().map_err(io)? {
-                fs::rename(&bundle.live, &bundle.previous).map_err(io)?;
-                sync_dir(bundle.parent()).map_err(io)?;
-            }
-            if had_shard {
-                // Release the old search handles before reusing the path.
-                self.rescan_checked()?;
-            }
-            fs::rename(&bundle.stage, &bundle.live).map_err(io)?;
-            sync_dir(bundle.parent()).map_err(io)
-        })();
+        let install = self.rescan_after_switch(|| bundle.switch().map_err(io));
         if let Err(error) = install {
             if bundle.installed(commit).map_err(io)? {
                 return Err(error);
@@ -404,7 +467,6 @@ impl BuildService {
                 Err(rollback) => Err(format!("{error}; restoring the previous publication: {rollback}")),
             };
         }
-        self.rescan_checked()?;
         Ok(())
     }
 
@@ -462,6 +524,11 @@ mod tests {
         if cut == "record" {
             std::process::exit(92);
         }
+        if cut == "exchanged" {
+            exchange_directories(&bundle.stage, &bundle.live).unwrap();
+            sync_dir(bundle.parent()).unwrap();
+            std::process::exit(92);
+        }
         fs::rename(&bundle.live, &bundle.previous).unwrap();
         if cut == "old-moved" {
             std::process::exit(92);
@@ -505,7 +572,7 @@ mod tests {
 
     #[test]
     fn bundle_crash_cuts_never_pair_different_generations() {
-        for cut in ["partial", "checked", "record", "old-moved", "switched", "old-cleaned", "shelves-refreshed", "metadata-saved", "record-cleared"] {
+        for cut in ["partial", "checked", "record", "old-moved", "exchanged", "switched", "old-cleaned", "shelves-refreshed", "metadata-saved", "record-cleared"] {
             let d = TempDir::new(cut);
             let (svc, _) = rig_with(&d, Default::default());
             let id = new_lib(&svc, "Bundle");

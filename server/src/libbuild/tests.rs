@@ -721,14 +721,59 @@ fn the_core_only_ever_sees_a_whole_shard() {
     add(&svc, &lib, "b.pdf", &book("two", 3, None));
     drain(&svc);
     let all = passages(&svc, &lib);
-    // the second: the old shard is moved away (no shard seen), then the new, whole one is in place
-    assert_eq!(*lock(&seen), vec![(false, None), (true, Some(all as usize))]);
+    assert_eq!(*lock(&seen), vec![(true, Some(all as usize))]);
     // nothing of the swap is left behind
     let names: Vec<String> = std::fs::read_dir(svc.live_dir(&lib)).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     // `.local/` is the local view (made on purpose, never synced); any other dot name would be a swap leftover
     for n in names.iter().filter(|n| *n != ".local") {
         assert!(!n.starts_with('.'), "left behind: {names:?}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sync_scanning_during_publication_never_deletes_the_library() {
+    let d = TempDir::new("publish-while-sync-scans");
+    let root = d.0.join("app/docs/libraries");
+    let engine = Arc::new(cache_sync::SyncEngine::open(serde_json::from_value(json!({
+        "dir": d.0.join("test-sync"), "name": "Offline fixture", "reticulum": false
+    })).unwrap()).unwrap());
+    let indexes = Arc::new(Mutex::new(Vec::new()));
+    let (scan, scans, share) = (engine.clone(), indexes.clone(), root.clone());
+    let hook = Arc::new(move || {
+        lock(&scans).push(scan.test_scan_share("libraries", &share).unwrap());
+    });
+    let (svc, _) = rig_with(&d, BuildConfig { on_rescan: Some(hook), ..cfg() });
+    let id = new_lib(&svc, "Sync library");
+    let first = add(&svc, &id, "old.pdf", &book("alpine bearings", 3, Some("Old")));
+    drain(&svc);
+    let doc_id = item(&svc, &first).doc_id.unwrap();
+    let pack = format!("{id}/packs/{doc_id}@1.cdoc");
+    std::thread::sleep(Duration::from_secs(6));
+    let initial = engine.test_scan_share("libraries", &root).unwrap();
+    let published = |index: &Value, name: &str| {
+        let entry = &index["files"][name];
+        entry["hash"].is_string() && entry["deleted"] != true
+    };
+    assert!(published(&initial, &pack), "initial sync scan did not index {pack}");
+    lock(&indexes).clear();
+    add(&svc, &id, "new.pdf", &book("another river route", 4, Some("New")));
+    drain(&svc);
+    let scans = lock(&indexes);
+    assert!(!scans.is_empty());
+    for index in scans.iter() {
+        assert!(published(index, &pack), "sync declared the published pack deleted: {}", index["files"][&pack]);
+        assert!(published(index, &format!("{id}/documents.tsv")));
+    }
+    drop(scans);
+    let live = svc.live_dir(&id);
+    let hidden = root.join(".temporarily-unavailable");
+    std::fs::rename(&live, &hidden).unwrap();
+    let missing = engine.test_scan_share("libraries", &root).unwrap();
+    assert!(published(&missing, &pack), "sync declared the absent library deleted");
+    cache_sync::mark_library_removed(&live).unwrap();
+    let removed = engine.test_scan_share("libraries", &root).unwrap();
+    assert_eq!(removed["files"][&pack]["deleted"], true, "{removed}");
 }
 
 /// A built library has a catalogue, as the one-shot builder's libraries do: `documents.tsv` lists the books (a browser reads them

@@ -22,7 +22,8 @@ after the first unpublished addition. That time is saved across restarts. Small 
 and work blocked on the search model follow the usual five-minute interval. A failed publication is retried after five minutes.
 
 The previous generation remains searchable while the builder prepares the next one. The shard, versioned keyword snapshot,
-`documents.tsv`, `copies.jsonl`, and the packs named in the catalogue are checked and switched together. Working packs stay in
+`documents.tsv`, `copies.jsonl`, and the packs named in the catalogue are checked and exchanged at the same public path in one
+filesystem operation. The helper refreshes the search source before it answers another request. Working packs stay in
 `<data>/build/work/<library_id>/packs` until publication. A device uses the pack version in its catalogue as files arrive through
 sync. `dirty` stays true until the switch and its metadata have been saved. On restart the pending record lets Cache keep the
 complete generation selected by the switch or restore the previous one.

@@ -590,7 +590,7 @@ impl Handle {
                         crate::libupdate::recover_if_leftovers(&path)?;
                     }
                     let existing = self.sources.iter().position(|s| match s {
-                        Source::Library(l) => l.path == path,
+                        Source::Library(l) => l.path == path && l.settings.version.as_ref() == parsed.as_ref().and_then(|s| s.version.as_ref()),
                         Source::Opening(o) | Source::Updating(o) => o.path == path && o.given == sc.settings,
                         _ => false,
                     });

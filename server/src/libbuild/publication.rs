@@ -391,37 +391,33 @@ impl BuildService {
         let swap = Swap::new(live.clone());
         let bundle = Bundle::new(live);
         let io = |e: io::Error| format!("publication files for {id}: {e}");
-        let was_pending = bundle.has_pending();
         // Validate an interrupted installation before reopening it, and free
         // abandoned staging before preparing another bundle.
-        let recovered = bundle.recover(|seq, reason| {
-            let mut st = lock(&self.st);
-            let meta = st.libs.iter_mut().find(|m| m.id == id).ok_or_else(|| io::Error::other("no such library"))?;
-            let mut updated = meta.clone();
-            mark_rejected(&mut updated, seq, reason);
-            self.save_meta(&updated)?;
-            *meta = updated;
-            Ok(())
-        }).map_err(io);
-        if recovered.is_err() && was_pending {
-            self.rescan_checked()?;
+        let recover = || {
+            bundle.recover(|seq, reason| {
+                let mut st = lock(&self.st);
+                let meta = st.libs.iter_mut().find(|m| m.id == id).ok_or_else(|| io::Error::other("no such library"))?;
+                let mut updated = meta.clone();
+                mark_rejected(&mut updated, seq, reason);
+                self.save_meta(&updated)?;
+                *meta = updated;
+                Ok(())
+            }).map_err(io)
+        };
+        if bundle.has_pending() {
+            self.rescan_after_switch(recover)?;
+        } else {
+            recover()?;
         }
-        recovered?;
         if let Some(commit) = bundle.record().map_err(io)? {
-            self.rescan_checked()?;
             return self.finish_bundle(id, &bundle, &commit);
-        }
-        if was_pending {
-            self.rescan_checked()?;
         }
         if swap.pending().map_err(io)?.is_some() {
             let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
-            swap.recover(&meta).map_err(io)?;
+            self.rescan_after_switch(|| swap.recover(&meta).map_err(io))?;
             if let Some(commit) = bundle.record().map_err(io)? {
-                self.rescan_checked()?;
                 return self.finish_bundle(id, &bundle, &commit);
             }
-            self.rescan_checked()?;
         }
         self.ensure_work_packs(id)?;
         self.apply_pending_deletes(id)?;
@@ -680,22 +676,18 @@ mod tests {
     #[test]
     fn failed_promotion_restores_the_byte_identical_settings_and_index() {
         let d = TempDir::new("failed-promotion");
-        let ready_copy: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::default();
-        let remove_ready = ready_copy.clone();
-        let hook = Arc::new(move || {
-            if let Some(path) = lock(&remove_ready).take() {
-                fs::remove_dir_all(path).unwrap();
-            }
-        });
-        let (svc, _) = rig_with(&d, BuildConfig { on_rescan: Some(hook), ..BuildConfig::default() });
+        let (svc, _) = rig_with(&d, BuildConfig::default());
         let (id, old, _) = generations(&svc);
         let swap = Swap::new(svc.live_dir(&id));
         let settings = swap.settings().unwrap();
         let index = swap.live.join("index");
         fs::create_dir(&index).unwrap();
         fs::write(index.join("previous"), b"keyword snapshot").unwrap();
-        *lock(&ready_copy) = Some(Bundle::new(swap.live.clone()).stage);
-        let error = svc.publish(&id).unwrap_err();
+        let bundle = Bundle::new(swap.live.clone());
+        let meta = lock(&svc.st).libs[0].clone();
+        let commit = svc.prepare_bundle(&meta, &bundle).unwrap();
+        fs::remove_dir_all(&bundle.stage).unwrap();
+        let error = svc.install_bundle(&bundle, &commit).unwrap_err();
         assert!(error.contains("switching the published library"), "{error}");
         assert_eq!(live_docs(&svc, &id), old);
         assert_eq!(swap.settings().unwrap(), settings);

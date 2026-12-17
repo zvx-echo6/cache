@@ -220,6 +220,52 @@ impl Helper {
         self.call_locked(&mut st, op, args).await
     }
 
+    /// Keep RPCs on the old generation until the atomic switch, then on the
+    /// refreshed source list. A failed rescan must not leave old handles in use.
+    pub(crate) async fn rescan_after(self: &Arc<Self>, switch: impl FnOnce() -> Result<(), String>) -> Result<u64, String> {
+        let mut st = self.state.lock().await;
+        let switched = switch();
+        let result = async {
+            let sources = self.current_sources()?;
+            let reply = self.call_locked(&mut st, "sources.rescan", json!({"sources": sources})).await?;
+            if reply["ok"] != json!(true) {
+                return Err(reply["error"]["message"].as_str().unwrap_or("the helper refused").to_string());
+            }
+            Ok(reply["result"]["sources"].as_u64().unwrap_or(0))
+        }.await;
+        if let Err(reason) = &result {
+            if st.run.is_some() {
+                self.retire(&mut st, reason.clone());
+            }
+        }
+        switched.and(result)
+    }
+
+    fn current_sources(&self) -> Result<Value, String> {
+        let mut sources = read_sources(&self.cfg.sources_file)?;
+        let (Value::Array(sources), Some((_, docs))) = (&mut sources, &self.cfg.app_dirs) else { return Ok(sources) };
+        let libraries = docs.join("libraries");
+        sources.retain_mut(|source| {
+            if source["kind"] != "library" {
+                return true;
+            }
+            let Some(path) = source["path"].as_str().map(Path::new) else { return true };
+            let Some(root) = path.parent() else { return true };
+            if path.file_name().is_none_or(|name| name != "shard") || root.parent() != Some(libraries.as_path()) {
+                return true;
+            }
+            let marker = root.join(".local/publish-sequence");
+            if !marker.is_file() {
+                return true;
+            }
+            let Ok(text) = std::fs::read(root.join("cache-library.json")) else { return false };
+            let Ok(settings) = serde_json::from_slice::<Value>(&text) else { return false };
+            source["settings"] = settings;
+            true
+        });
+        Ok(Value::Array(std::mem::take(sources)))
+    }
+
     async fn call_locked(self: &Arc<Self>, st: &mut State, op: &str, args: Value) -> Result<Value, String> {
         let mut stopping = self.stopping.subscribe();
         if *stopping.borrow() {
@@ -352,7 +398,7 @@ impl Helper {
 
     /// Spawn the child, wait for ready, send open.
     async fn launch(&self) -> Result<Running, String> {
-        let sources = read_sources(&self.cfg.sources_file)?;
+        let sources = self.current_sources()?;
         let mut cmd = Command::new(&self.cfg.exe);
         cmd.env("CACHE_CORE_LIB", &self.cfg.core_lib).env("CACHE_VALHALLA_SHIM", &self.cfg.shim);
         // This program, which the helper re-runs as `pdf-text` to read the PDFs inside ZIMs for indexing (MuPDF is here, not in Dart).
