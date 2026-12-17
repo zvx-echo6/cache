@@ -68,6 +68,12 @@ fn checked_pack(packs: &Path, doc: &str, version: u32, pieces: usize) -> Result<
     Ok(header)
 }
 
+fn checked_rollback_pack(packs: &Path, doc: &str, version: u32, pieces: usize) -> Result<(), String> {
+    let header = checked_pack(packs, doc, version, pieces)?;
+    let path = packs.join(cache_builder::pack::pack_file_name(doc, version));
+    super::generation::checked_pack_bytes(&path, &header).map(drop)
+}
+
 pub(super) fn published_headers(live: &Path, packs: &Path) -> Result<BTreeMap<String, cache_builder::pack::Header>, String> {
     incremental::published_documents(&live.join("shard")).map_err(|e| e.to_string())?.into_iter()
         .map(|(doc, (version, pieces))| checked_pack(packs, &doc, version, pieces).map(|header| (doc, header)))
@@ -303,9 +309,7 @@ impl Swap {
         let packs = self.live.join("packs");
         let documents = incremental::published_documents(shard).map_err(|e| e.to_string())?;
         for (doc, (version, pieces)) in documents {
-            checked_pack(&packs, &doc, version, pieces)?;
-            let name = cache_builder::pack::pack_file_name(&doc, version);
-            cache_builder::read_pack(&packs.join(name)).map_err(|e| e.to_string())?;
+            checked_rollback_pack(&packs, &doc, version, pieces)?;
         }
         Ok(())
     }
@@ -363,7 +367,7 @@ impl Swap {
         }).collect::<Option<BTreeMap<_, _>>>() else { return false };
         let Ok(actual) = incremental::published_documents(shard) else { return false };
         actual == catalogue && actual.into_iter().all(|(id, (version, pieces))| {
-            checked_pack(&self.live.join("packs"), &id, version, pieces).is_ok()
+            checked_rollback_pack(&self.live.join("packs"), &id, version, pieces).is_ok()
         })
     }
 }
@@ -773,6 +777,40 @@ mod tests {
             assert!(rows.contains("\t2\tUpdated\t"), "{rows}");
             assert_eq!(live_docs(&svc, &id), old.pieces as usize);
             assert!(!swap.has_pending());
+        }
+    }
+
+    #[test]
+    fn interrupted_legacy_swaps_do_not_restore_a_pack_with_a_truncated_payload() {
+        for journaled in [true, false] {
+            let d = TempDir::new("legacy-rollback-truncated-pack");
+            let (svc, _) = rig_with(&d, BuildConfig::default());
+            let (id, _, _) = generations(&svc);
+            let meta = lock(&svc.st).libs[0].clone();
+            let swap = Swap::new(svc.live_dir(&id));
+            let pending = svc.prepare_publication(&meta, &swap).unwrap();
+            if journaled {
+                swap.install_record(&pending).unwrap();
+            }
+            swap.rename(COPYING, READY).unwrap();
+            swap.take_old_out(&pending).unwrap();
+            swap.set_settings(pending.new_settings.as_deref()).unwrap();
+            swap.rename(READY, "shard").unwrap();
+            let packs = swap.live.join("packs");
+            for book in &meta.books {
+                let path = packs.join(cache_builder::pack::pack_file_name(&book.doc_id, book.doc_version));
+                let bytes = fs::read(&path).unwrap();
+                write_bytes_atomic(&path, &bytes[..bytes.len() - 9]).unwrap();
+                assert!(cache_builder::pack::read_header(&path).is_ok());
+                assert!(cache_builder::read_pack(&path).is_err());
+            }
+            drop(svc);
+            for _ in 0..2 {
+                let recovered = BuildService::recover_shards(&d.0).unwrap();
+                assert!(recovered.unavailable.contains(&id), "{journaled}");
+                assert!(!swap.live.join("shard").exists(), "{journaled}");
+                assert!(swap.live.join(UNAVAILABLE_MARKER).is_file(), "{journaled}");
+            }
         }
     }
 

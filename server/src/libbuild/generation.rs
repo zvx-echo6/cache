@@ -416,7 +416,7 @@ impl Bundle {
     }
 }
 
-fn checked_pack_bytes(path: &Path, header: &Header) -> Result<Vec<u8>, String> {
+pub(super) fn checked_pack_bytes(path: &Path, header: &Header) -> Result<Vec<u8>, String> {
     let name = path.display();
     let bytes = fs::read(path).map_err(|e| format!("reading pack {name}: {e}"))?;
     let pack = cache_builder::pack::read_pack_bytes(&bytes).map_err(|e| format!("checking pack {name}: {e}"))?;
