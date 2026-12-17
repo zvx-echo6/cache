@@ -173,6 +173,36 @@ fn publication_rejects_same_passage_count_with_the_wrong_version() {
     assert_eq!(live_docs(&svc, &id), old.pieces_done as usize);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_startup_failure_leaves_other_libraries_available() {
+    let d = TempDir::new("publication-startup-isolation");
+    let (svc, _) = rig(&d);
+    let affected = new_lib(&svc, "Retrying library");
+    let healthy = new_lib(&svc, "Other library");
+    add(&svc, &affected, "old.pdf", &book("previous publication", 3, Some("Previous")));
+    add(&svc, &healthy, "other.pdf", &book("healthy vectors", 2, Some("Healthy")));
+    drain(&svc);
+    let healthy_points = live_docs(&svc, &healthy);
+    add(&svc, &affected, "new.pdf", &book("updated publication", 3, Some("Updated")));
+    add(&svc, &affected, "waiting.pdf", &book("unbuilt request", 2, None));
+    assert!(matches!(svc.run_one(), Run::Ran));
+    let tmp = svc.meta_path(&affected).with_extension("tmp");
+    std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+    assert!(svc.publish(&affected).unwrap_err().contains("No space left"));
+    let last_good = live_docs(&svc, &affected);
+    drop(svc);
+
+    let (svc, _) = rig(&d);
+    let view = svc.libraries();
+    assert!(view.as_array().unwrap().iter().find(|row| row["id"] == affected).unwrap()["publish_error"].is_string());
+    assert_eq!(live_docs(&svc, &healthy), healthy_points);
+    assert_eq!(live_docs(&svc, &affected), last_good);
+    std::fs::remove_file(tmp).unwrap();
+    svc.publish(&affected).unwrap();
+    assert_eq!(live_docs(&svc, &affected), last_good);
+}
+
 #[test]
 fn books_are_built_one_at_a_time_into_a_library_the_core_can_open() {
     let d = TempDir::new("b1");

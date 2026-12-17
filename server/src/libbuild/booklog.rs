@@ -203,16 +203,28 @@ impl BuildService {
     fn write_catalogue(&self, lib: &str) -> Result<(), String> {
         let (live, packs) = (self.live_dir(lib), self.packs_dir(lib));
         let headers = super::publication::published_headers(&live, &packs)?;
+        Self::write_catalogue_from_headers(&live, &headers)
+    }
+
+    pub(super) fn write_catalogue_from_headers(live: &Path, headers: &BTreeMap<String, cache_builder::pack::Header>) -> Result<(), String> {
         let mut tsv = String::from("doc_id\tversion\ttitle\tsource_blake3\tpieces\tpages\n");
         for h in headers.values() {
             let title: String = h.title.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }).collect();
             tsv.push_str(&format!("{}\t{}\t{}\t{}\t{}\t{}\n", h.doc_id, h.doc_version, title, h.source.blake3, h.pieces, h.page_count));
         }
         write_bytes_atomic(&live.join(cache_builder::library::DOCUMENTS_FILE), tsv.as_bytes()).map_err(|e| format!("writing documents.tsv: {e}"))?;
-        if packs.is_dir() {
-            cache_builder::view::rebuild_view_from_headers(&live, &headers).map_err(|e| format!("writing .local/docs.json: {e}"))?;
+        if live.join("packs").is_dir() {
+            cache_builder::view::rebuild_view_from_headers(live, headers).map_err(|e| format!("writing .local/docs.json: {e}"))?;
         }
         Ok(())
+    }
+
+    pub(super) fn stage_copies(live: &Path, id: &str) -> Result<(), String> {
+        let packs = live.join("packs");
+        let reference = LibraryRef { library_id: id.to_string(), dir: packs.clone(), packs_dir: Some(packs) };
+        let input = load_library(&reference, &header_line).map_err(|e| e.to_string())?;
+        write_bytes_atomic(&live.join(COPIES_FILE), cache_builder::library::copies_text(&input.copies).as_bytes())
+            .map_err(|e| format!("writing {COPIES_FILE}: {e}"))
     }
 
     /// Changes one book's line of `<library>/copies.jsonl`: its other versions' lines go, and the line of `version` (read from its
@@ -454,6 +466,10 @@ impl BuildService {
     /// the view made again.
     pub(crate) fn catch_up(&self, lib: &str) -> Result<(), String> {
         self.write_copies(lib)?;
+        self.catch_up_bookshelves(lib)
+    }
+
+    pub(super) fn catch_up_bookshelves(&self, lib: &str) -> Result<(), String> {
         self.shelve_missing(lib)?;
         self.refresh_calls(lib)?;
         self.rebuild_view()

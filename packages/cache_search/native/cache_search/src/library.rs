@@ -757,10 +757,16 @@ pub fn open_library(path: &Path, index_dir: Option<PathBuf>, settings: Option<&V
     let docs = EdgeShardRead::count(&shard, CountRequest::new()).map_err(|e| op_internal("counting points", e))?;
     let own_scoring = detect_own_scoring(&shard, &settings);
     let whole = whole_library_only(&shard);
+    let mut snap = new_snap_slot();
+    let indexes_dir = path.parent().map(|parent| parent.join(idxsnap::PUBLISHED_KEYWORDS)).filter(|dir| dir.is_dir());
+    if let Some(root) = &indexes_dir {
+        let sid = idxsnap::library_source_id(&settings.library_id, settings.version.as_deref());
+        snap.open_bundled(root, &sid)?;
+    }
     let shard = Arc::new(ShardCell::new(Arc::new(shard), vector));
     entry.register(&shard);
     Ok(LibSlot {
-        path: path.to_path_buf(), index_dir, settings, shard, entry, seen_gen, given: None, docs, kw: None, indexes_dir: None, snap: new_snap_slot(), own_scoring,
+        path: path.to_path_buf(), index_dir, settings, shard, entry, seen_gen, given: None, docs, kw: None, indexes_dir, snap, own_scoring,
         whole_library_only: whole,
     })
 }

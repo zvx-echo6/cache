@@ -1,10 +1,12 @@
 //! The pending record bridges the shard swap and the managed library metadata.
 
 use super::{lock, write_bytes_atomic, write_json, BuildService, LibMeta};
+use super::generation::Bundle;
+#[cfg(test)]
 use crate::library::{dir_bytes, now_rfc3339};
 use cache_builder::{incremental, library::SETTINGS_FILE};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -37,7 +39,7 @@ fn if_missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(super) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(path)?.sync_all()?;
     #[cfg(not(unix))]
@@ -63,7 +65,7 @@ pub(super) fn published_headers(live: &Path, packs: &Path) -> Result<BTreeMap<St
         .collect()
 }
 
-fn check_publication_documents(shard: &Path, packs: &Path, meta: &LibMeta) -> Result<(), String> {
+pub(super) fn check_publication_documents(shard: &Path, packs: &Path, meta: &LibMeta) -> Result<(), String> {
     let documents = incremental::published_documents(shard).map_err(|e| e.to_string())?;
     for book in &meta.books {
         let (doc, version, pieces) = (&book.doc_id, book.doc_version, book.pieces as usize);
@@ -87,7 +89,7 @@ impl Swap {
     }
 
     pub(super) fn has_pending(&self) -> bool {
-        self.live.join(RECORD).try_exists().unwrap_or(true)
+        self.live.join(RECORD).try_exists().unwrap_or(true) || Bundle::new(self.live.clone()).has_pending()
     }
 
     fn pending(&self) -> io::Result<Option<Pending>> {
@@ -114,6 +116,7 @@ impl Swap {
         fs::rename(self.live.join(from), self.live.join(to)).map_err(|e| io::Error::new(e.kind(), format!("{from} to {to}: {e}")))
     }
 
+    #[cfg(test)]
     fn install_record(&self, pending: &Pending) -> io::Result<()> {
         write_json(&self.live.join(RECORD), pending)?;
         sync_dir(&self.live)
@@ -143,6 +146,7 @@ impl Swap {
             && self.settings()? == pending.new_settings)
     }
 
+    #[cfg(test)]
     fn take_old_out(&self, pending: &Pending) -> io::Result<()> {
         if pending.had_shard {
             self.rename("shard", PREVIOUS)?;
@@ -197,39 +201,73 @@ impl Swap {
 }
 
 impl BuildService {
-    /// Run before the helper opens the search directories. On an I/O failure,
-    /// keep the record and fail startup rather than let search open a mixed pair.
-    pub fn recover_shards(data: &Path) -> Result<(), String> {
+    /// Recover the on-disk selection before search opens it. A failed library
+    /// keeps its record, and healthy libraries can still start.
+    pub fn recover_shards(data: &Path) -> Result<HashMap<String, String>, String> {
         let Some(entries) = if_missing(fs::read_dir(data.join("build/libs"))).map_err(|e| format!("reading library metadata: {e}"))? else {
-            return Ok(());
+            return Ok(HashMap::new());
         };
+        let mut errors = HashMap::new();
         for entry in entries {
-            let path = entry.map_err(|e| format!("reading library metadata: {e}"))?.path();
-            if path.extension().is_some_and(|ext| ext == "json") {
-                let id = path.file_stem().expect("metadata file has a stem");
-                let swap = Swap::new(data.join("app/docs/libraries").join(id));
+            let path = match entry {
+                Ok(entry) => entry.path(),
+                Err(e) => {
+                    eprintln!("cache: reading library metadata: {e}");
+                    continue;
+                }
+            };
+            if !path.extension().is_some_and(|ext| ext == "json") {
+                continue;
+            }
+            let id = path.file_stem().expect("metadata file has a stem").to_string_lossy();
+            let live = data.join("app/docs/libraries").join(id.as_ref());
+            let result = (|| -> io::Result<()> {
+                let swap = Swap::new(live.clone());
                 if swap.has_pending() {
-                    let meta: LibMeta = fs::read(&path).and_then(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))
-                        .map_err(|e| format!("reading metadata for pending publication of {}: {e}", id.to_string_lossy()))?;
-                    if meta.id.as_str() != id.to_string_lossy().as_ref() {
-                        return Err(format!("invalid metadata id for pending publication of {}", id.to_string_lossy()));
+                    let meta: LibMeta = serde_json::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+                    if meta.id != id {
+                        return Err(io::Error::other("invalid metadata ID for pending publication"));
                     }
                 }
-                swap.recover().map_err(|e| format!("recovering library {}: {e}", id.to_string_lossy()))?;
+                Bundle::new(live).recover()?;
+                swap.recover()
+            })();
+            if let Err(e) = result {
+                let error = format!("recovering library {id}: {e}");
+                eprintln!("cache: {error}");
+                errors.insert(id.into_owned(), error);
             }
         }
-        Ok(())
+        Ok(errors)
     }
 
-    pub(super) fn finish_recovered_publications(&self) -> Result<(), String> {
+    pub(super) fn finish_recovered_publications(&self, recovery_errors: &HashMap<String, String>) {
         let ids: Vec<_> = lock(&self.st).libs.iter().map(|l| l.id.clone()).collect();
         for id in ids {
-            let swap = Swap::new(self.live_dir(&id));
-            if let Some(pending) = swap.pending().map_err(|e| format!("reading pending publication of {id}: {e}"))? {
-                self.finish_publication(&id, &swap, &pending)?;
+            if recovery_errors.contains_key(&id) {
+                continue;
+            }
+            let result = (|| -> Result<(), String> {
+                let live = self.live_dir(&id);
+                let bundle = Bundle::new(live.clone());
+                if let Some(commit) = bundle.record().map_err(|e| format!("reading pending publication of {id}: {e}"))? {
+                    return self.finish_bundle(&id, &bundle, &commit);
+                }
+                let swap = Swap::new(live);
+                if let Some(pending) = swap.pending().map_err(|e| format!("reading pending publication of {id}: {e}"))? {
+                    self.finish_publication(&id, &swap, &pending)?;
+                }
+                Ok(())
+            })();
+            if let Err(e) = result {
+                eprintln!("cache: finalizing the publication of {id}: {e}");
+                let mut state = lock(&self.st);
+                state.retry_after.insert(id.clone(), Instant::now() + self.cfg.publish_every);
+                if let Some(meta) = state.libs.iter_mut().find(|m| m.id == id) {
+                    meta.publish_error = Some(e);
+                }
             }
         }
-        Ok(())
     }
 
     pub(super) fn require_no_pending_publication(&self, id: &str) -> Result<(), String> {
@@ -241,10 +279,24 @@ impl BuildService {
 
     /// Make the core's copy of a library match the work shard, under the writer lock.
     pub fn publish(&self, id: &str) -> Result<(), String> {
+        let live = self.live_dir(id);
+        // Linked-folder controls take this lock before going through the
+        // writer. Hold it across the bundle switch to preserve its sidecar.
+        let linked = super::linked_api::op_lock(&live);
+        let _linked = lock(&linked);
         let _ops = lock(&self.ops);
         let started = Instant::now();
-        let swap = Swap::new(self.live_dir(id));
+        let swap = Swap::new(live.clone());
+        let bundle = Bundle::new(live);
         let io = |e: io::Error| format!("publication files for {id}: {e}");
+        if let Some(commit) = bundle.record().map_err(io)? {
+            if bundle.installed(&commit).map_err(io)? {
+                self.rescan_checked()?;
+                return self.finish_bundle(id, &bundle, &commit);
+            }
+            bundle.recover().map_err(io)?;
+            self.rescan_checked()?;
+        }
         if let Some(pending) = swap.pending().map_err(io)? {
             if swap.installed(&pending).map_err(io)? {
                 self.rescan_checked()?;
@@ -255,42 +307,17 @@ impl BuildService {
         }
         self.apply_pending_deletes(id)?;
         let meta = lock(&self.st).libs.iter().find(|l| l.id == id).cloned().ok_or("no such library")?;
-        fs::create_dir_all(&swap.live).map_err(io)?;
+        // Discard interrupted preparations before spending space on a new copy.
+        bundle.recover().map_err(io)?;
         swap.clean_staging().map_err(io)?;
-        let pending = self.prepare_publication(&meta, &swap)?;
-        swap.install_record(&pending).map_err(io)?;
-        let install = (|| -> Result<(), String> {
-            if pending.new_settings.is_some() {
-                swap.rename(COPYING, READY).map_err(io)?;
-            }
-            swap.take_old_out(&pending).map_err(io)?;
-            if pending.had_shard {
-                self.rescan_checked()?;
-            }
-            swap.set_settings(pending.new_settings.as_deref()).map_err(io)?;
-            if pending.new_settings.is_some() {
-                swap.rename(READY, "shard").map_err(io)?;
-            }
-            Ok(())
-        })();
-        if let Err(e) = install {
-            return match swap.restore(&pending).map_err(io).and_then(|()| self.rescan_checked()) {
-                Ok(()) => Err(e),
-                Err(restore) => Err(format!("{e}; restoring the previous generation: {restore}")),
-            };
-        }
-        sync_dir(&swap.live).map_err(io)?;
-        let scan = Instant::now();
-        // The first rescan already removed the library when publishing an empty generation.
-        if pending.new_settings.is_some() {
-            self.rescan_checked()?;
-        }
-        eprintln!("cache: published vector generation {id} {} at {:.3} s (opening rescan {:.3} s)", pending.seq, started.elapsed().as_secs_f64(), scan.elapsed().as_secs_f64());
-        self.finish_publication(id, &swap, &pending)?;
-        eprintln!("cache: finished publication {id} {} in {:.3} s", pending.seq, started.elapsed().as_secs_f64());
+        let commit = self.prepare_bundle(&meta, &bundle)?;
+        self.install_bundle(&bundle, &commit)?;
+        self.finish_bundle(id, &bundle, &commit)?;
+        eprintln!("cache: finished publication {id} {} in {:.3} s", commit.seq, started.elapsed().as_secs_f64());
         Ok(())
     }
 
+    #[cfg(test)]
     fn prepare_publication(&self, meta: &LibMeta, swap: &Swap) -> Result<Pending, String> {
         let id = &meta.id;
         let old_settings = swap.settings().map_err(|e| format!("reading settings of {id}: {e}"))?;
@@ -323,20 +350,25 @@ impl BuildService {
         let started = Instant::now();
         self.catch_up(id).map_err(|e| format!("refreshing the catalogue of {id}: {e}"))?;
         swap.clean_staging().map_err(|e| format!("cleaning up the previous generation of {id}: {e}"))?;
+        self.finish_publication_metadata(id, pending.seq, &pending.published_at)?;
+        swap.clear_record().map_err(|e| format!("clearing the pending publication of {id}: {e}"))?;
+        eprintln!("cache: refreshed publication catalogue {id} in {:.3} s", started.elapsed().as_secs_f64());
+        Ok(())
+    }
+
+    pub(super) fn finish_publication_metadata(&self, id: &str, seq: u32, published_at: &str) -> Result<(), String> {
         let mut st = lock(&self.st);
         let m = st.libs.iter_mut().find(|l| l.id == id).ok_or("no such library")?;
         let mut updated = m.clone();
         updated.dirty = false;
         updated.first_unpublished_addition = None;
-        updated.published_at = Some(pending.published_at.clone());
-        updated.publish_seq = pending.seq;
+        updated.published_at = Some(published_at.to_string());
+        updated.publish_seq = seq;
         updated.publish_error = None;
         self.save_meta(&updated).and_then(|()| sync_dir(&self.data.join("build/libs"))).map_err(|e| format!("saving publication metadata of {id}: {e}"))?;
         *m = updated;
-        swap.clear_record().map_err(|e| format!("clearing the pending publication of {id}: {e}"))?;
         st.last_publish.insert(id.to_string(), Instant::now());
         st.retry_after.remove(id);
-        eprintln!("cache: refreshed publication catalogue {id} in {:.3} s", started.elapsed().as_secs_f64());
         Ok(())
     }
 }
@@ -475,9 +507,9 @@ mod tests {
         let index = swap.live.join("index");
         fs::create_dir(&index).unwrap();
         fs::write(index.join("previous"), b"keyword snapshot").unwrap();
-        *lock(&ready_copy) = Some(swap.live.join(READY));
+        *lock(&ready_copy) = Some(Bundle::new(swap.live.clone()).stage);
         let error = svc.publish(&id).unwrap_err();
-        assert!(error.contains(".shard.new to shard"), "{error}");
+        assert!(error.contains("switching the published library"), "{error}");
         assert_eq!(live_docs(&svc, &id), old);
         assert_eq!(swap.settings().unwrap(), settings);
         assert!(index.join("previous").is_file());

@@ -12,6 +12,7 @@ use crate::pack::Pack;
 use edge::{Distance, EdgeConfig, EdgeShard, EdgeShardRead, EdgeVectorParamsBuilder, PointId, PointInsertOperations, PointOperations, PointStruct, ScrollRequest, UpdateOperation, WithPayloadInterface, WithVector};
 use std::collections::BTreeMap;
 use std::path::Path;
+pub use cache_search::idxsnap::PUBLISHED_KEYWORDS;
 
 /// The text of a library's `cache-library.json` (pretty JSON and a final newline).
 pub fn library_settings_json(id: &str, title: &str, version: &str) -> String {
@@ -147,6 +148,54 @@ pub fn published_documents(dir: &Path) -> Result<BTreeMap<String, (u32, usize)>>
         }
         offset = next;
     }
+}
+
+/// Prepare the same versioned keyword snapshot the search core opens, then check
+/// that its stored point IDs match the checked vector shard in both directions.
+pub fn stage_publication_keywords(library: &Path, settings: &serde_json::Value, id: &str, version: &str, points: usize, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    use cache_search::{idxsnap, index, libindex, snapshot};
+    let shard = library.join("shard");
+    let source_id = idxsnap::library_source_id(id, Some(version));
+    let source = idxsnap::dir_for(&library.join(PUBLISHED_KEYWORDS), idxsnap::KIND_LIBRARY, &source_id);
+    let hooks = idxsnap::Hooks {
+        progress: Box::new(|_, _| {}),
+        phase: Box::new(|_, _, _| {}),
+        cancelled: Box::new(cancelled),
+        pace: Box::new(|| {}),
+        threads: None,
+        set_result: Box::new(|_| {}),
+    };
+    {
+        let _lock = index::Lock::acquire(&snapshot::build_dir(&source)).map_err(|e| Error::ctx("locking the staged keywords", e.message))?;
+        let params = libindex::LibBuildParams {
+            library_path: &shard,
+            index_dir: &source,
+            settings: Some(settings),
+            heap_mb: 200,
+            checkpoint_docs: libindex::DEFAULT_CHECKPOINT_DOCS,
+            threads: None,
+            pace: None,
+        };
+        let outcome = idxsnap::run_library(&params, &source, &source_id, id, Some(version), &hooks)
+            .map_err(|e| Error::ctx("building the staged keywords", e.message))?;
+        if outcome != index::Outcome::Done {
+            return Err(Error::new("keyword publication was cancelled"));
+        }
+    }
+    let picked = snapshot::pick(&source, idxsnap::KIND_LIBRARY, &source_id, idxsnap::compat_library)
+        .ok_or_else(|| Error::new("the staged keyword snapshot did not verify"))?;
+    let keywords = libindex::LibOpenIndex::open(&picked.dir, libindex::TOKENIZER)
+        .map_err(|e| Error::ctx("opening the staged keywords", e.message))?;
+    let delta = libindex::missing_documents(&shard, Some(settings), &keywords, 0, &|_, _| {}, cancelled, &|| {})
+        .map_err(|e| Error::ctx("checking published keyword IDs", e.message))?;
+    if keywords.docs != points as u64 || !matches!(delta, Some(Ok(d)) if d.total == points as u64 && d.missing.is_empty() && d.stale.is_empty()) {
+        return Err(Error::new("the staged keyword snapshot disagrees with the vector passage IDs"));
+    }
+    // The snapshot is immutable. The resumable job's build directory is private.
+    if snapshot::build_dir(&source).exists() {
+        std::fs::remove_dir_all(snapshot::build_dir(&source)).map_err(|e| Error::ctx("retiring the keyword build directory", e))?;
+    }
+    Ok(())
 }
 
 /// A folder copied with every file synced to disk.

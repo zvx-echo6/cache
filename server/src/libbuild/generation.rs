@@ -1,0 +1,326 @@
+//! A publication owns one whole library directory. A durable record beside it
+//! lets recovery identify the selected directory without rebuilding its files.
+
+use super::{write_bytes_atomic, write_json, BuildService, LibMeta};
+use super::publication::{check_publication_documents, published_headers, sync_dir};
+use cache_builder::{incremental, library::SETTINGS_FILE, pack::pack_file_name};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const GENERATION: &str = ".local/publish-sequence";
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct Commit {
+    pub seq: u32,
+    pub published_at: String,
+}
+
+pub(super) struct Bundle {
+    pub live: PathBuf,
+    pub stage: PathBuf,
+    pub previous: PathBuf,
+    record: PathBuf,
+}
+
+fn absent<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+impl Bundle {
+    pub(super) fn new(live: PathBuf) -> Self {
+        let id = live.file_name().expect("library directory has a name").to_string_lossy();
+        let stage = live.with_file_name(format!(".{id}.publish-new"));
+        let previous = live.with_file_name(format!(".{id}.publish-old"));
+        let record = live.with_file_name(format!(".{id}.publish-pending.json"));
+        Self { live, stage, previous, record }
+    }
+
+    fn parent(&self) -> &Path {
+        self.live.parent().expect("library directory has a parent")
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.record.try_exists().unwrap_or(true)
+    }
+
+    pub(super) fn record(&self) -> io::Result<Option<Commit>> {
+        absent(fs::read(&self.record))?.map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other)).transpose()
+    }
+
+    fn write_record(&self, commit: &Commit) -> io::Result<()> {
+        write_json(&self.record, commit)?;
+        sync_dir(self.parent())
+    }
+
+    fn clear_record(&self) -> io::Result<()> {
+        absent(fs::remove_file(&self.record))?;
+        sync_dir(self.parent())
+    }
+
+    pub(super) fn installed(&self, commit: &Commit) -> io::Result<bool> {
+        Ok(absent(fs::read_to_string(self.live.join(GENERATION)))?
+            .is_some_and(|text| text.trim().parse::<u32>() == Ok(commit.seq)))
+    }
+
+    fn clear_stage(&self) -> io::Result<()> {
+        absent(fs::remove_dir_all(&self.stage))?;
+        Ok(())
+    }
+
+    fn clear_previous(&self) -> io::Result<()> {
+        absent(fs::remove_dir_all(&self.previous))?;
+        sync_dir(self.parent())
+    }
+
+    /// Bring back the old directory before touching the staged copy. A crash
+    /// during cleanup is safe because the same record can be read again.
+    fn restore(&self) -> io::Result<()> {
+        if self.previous.try_exists()? {
+            if self.live.try_exists()? {
+                return Err(io::Error::other("both old publication directories are present"));
+            }
+            fs::rename(&self.previous, &self.live)?;
+            sync_dir(self.parent())?;
+        }
+        self.clear_stage()?;
+        self.clear_record()
+    }
+
+    /// Run before opening search. Only a complete installed generation may
+    /// need finalization; every earlier cut restores the previous directory.
+    pub(super) fn recover(&self) -> io::Result<()> {
+        if let Some(commit) = self.record()? {
+            if self.installed(&commit)? {
+                return Ok(());
+            }
+            return self.restore();
+        }
+        if self.previous.try_exists()? {
+            return Err(io::Error::other("a previous publication exists without its record"));
+        }
+        self.clear_stage()
+    }
+}
+
+fn write_pack_link(source: &Path, dest: &Path) -> io::Result<()> {
+    if fs::hard_link(source, dest).is_err() {
+        fs::copy(source, dest)?;
+        fs::File::open(dest)?.sync_all()?;
+    }
+    Ok(())
+}
+
+impl BuildService {
+    pub(super) fn prepare_bundle(&self, meta: &LibMeta, bundle: &Bundle) -> Result<Commit, String> {
+        let id = &meta.id;
+        let old_settings = fs::read(bundle.live.join(SETTINGS_FILE)).ok().and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let old_seq = old_settings.as_ref().and_then(|v| v["version"].as_str()?.parse::<u32>().ok()).unwrap_or(0);
+        let seq = meta.publish_seq.max(old_seq).checked_add(1).ok_or("library publication sequence exhausted")?;
+        let version = seq.to_string();
+        let commit = Commit { seq, published_at: crate::library::now_rfc3339() };
+        let io = |error: io::Error| format!("staging publication of {id}: {error}");
+        fs::create_dir(&bundle.stage).map_err(io)?;
+        let staging = (|| -> Result<(), String> {
+            self.copy_library_files(bundle).map_err(io)?;
+            let packs = bundle.stage.join("packs");
+            fs::create_dir(&packs).map_err(io)?;
+            for book in &meta.books {
+                let name = pack_file_name(&book.doc_id, book.doc_version);
+                write_pack_link(&self.packs_dir(id).join(&name), &packs.join(name)).map_err(io)?;
+            }
+            sync_dir(&packs).map_err(io)?;
+            if !meta.books.is_empty() {
+                {
+                    let work = self.open_work(id)?;
+                    work.optimize().and_then(|()| work.flush()).map_err(|e| e.to_string())?;
+                }
+                let shard = bundle.stage.join("shard");
+                let points = incremental::publish_copy(&self.work_dir(id), &shard).map_err(|e| e.to_string())?;
+                check_publication_documents(&shard, &packs, meta)?;
+                let settings = incremental::library_settings_json(id, &meta.title, &version);
+                write_bytes_atomic(&bundle.stage.join(SETTINGS_FILE), settings.as_bytes()).map_err(io)?;
+                let value = serde_json::from_str(&settings).map_err(|e| e.to_string())?;
+                incremental::stage_publication_keywords(&bundle.stage, &value, id, &version, points, &|| self.is_stopping())
+                    .map_err(|e| e.to_string())?;
+            }
+            let headers = published_headers(&bundle.stage, &packs)?;
+            Self::write_catalogue_from_headers(&bundle.stage, &headers)?;
+            Self::stage_copies(&bundle.stage, id)?;
+            write_bytes_atomic(&bundle.stage.join(GENERATION), version.as_bytes()).map_err(io)?;
+            sync_tree(&bundle.stage).map_err(io)
+        })();
+        if let Err(error) = staging {
+            bundle.clear_stage().map_err(|e| format!("{error}; discarding the staged library: {e}"))?;
+            return Err(error);
+        }
+        Ok(commit)
+    }
+
+    fn copy_library_files(&self, bundle: &Bundle) -> io::Result<()> {
+        let Some(entries) = absent(fs::read_dir(&bundle.live))? else { return Ok(()) };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with(".shard.") || matches!(name_str.as_ref(),
+                "shard" | "packs" | "index" | "index-snapshots" | incremental::PUBLISHED_KEYWORDS | SETTINGS_FILE |
+                "documents.tsv" | "copies.jsonl" | "SHA256SUMS" | ".index.old" | ".publish.pending.json"
+            ) {
+                continue;
+            }
+            let to = bundle.stage.join(&name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                incremental::copy_dir_synced(&entry.path(), &to).map_err(io::Error::other)?;
+            } else if kind.is_file() {
+                write_pack_link(&entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_bundle(&self, bundle: &Bundle, commit: &Commit) -> Result<(), String> {
+        let io = |error: io::Error| format!("switching the published library: {error}");
+        bundle.write_record(commit).map_err(io)?;
+        let install = (|| -> Result<(), String> {
+            let had_shard = bundle.live.join("shard").is_dir();
+            if bundle.live.try_exists().map_err(io)? {
+                fs::rename(&bundle.live, &bundle.previous).map_err(io)?;
+                sync_dir(bundle.parent()).map_err(io)?;
+            }
+            if had_shard {
+                // Release the old search handles before reusing the path.
+                self.rescan_checked()?;
+            }
+            fs::rename(&bundle.stage, &bundle.live).map_err(io)?;
+            sync_dir(bundle.parent()).map_err(io)
+        })();
+        if let Err(error) = install {
+            if bundle.installed(commit).map_err(io)? {
+                return Err(error);
+            }
+            return match bundle.restore().map_err(io).and_then(|()| self.rescan_checked()) {
+                Ok(()) => Err(error),
+                Err(rollback) => Err(format!("{error}; restoring the previous publication: {rollback}")),
+            };
+        }
+        self.rescan_checked()?;
+        Ok(())
+    }
+
+    pub(super) fn finish_bundle(&self, id: &str, bundle: &Bundle, commit: &Commit) -> Result<(), String> {
+        bundle.clear_previous().map_err(|e| format!("cleaning up the previous publication of {id}: {e}"))?;
+        self.catch_up_bookshelves(id).map_err(|e| format!("refreshing Bookshelves for {id}: {e}"))?;
+        self.finish_publication_metadata(id, commit.seq, &commit.published_at)?;
+        bundle.clear_record().map_err(|e| format!("clearing the pending publication of {id}: {e}"))
+    }
+}
+
+/// Sync the complete staged tree, including Tantivy's own subdirectories and manifest.
+fn sync_tree(root: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            sync_tree(&entry.path())?;
+        } else {
+            fs::File::open(entry.path())?.sync_all()?;
+        }
+    }
+    sync_dir(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testpdf::book;
+    use super::super::tests::{add, live_docs, new_lib, rig_with, FakeEmbed};
+    use super::*;
+    use crate::{library::Library, TempDir};
+    use std::process::Command;
+    use std::sync::Arc;
+
+    fn open(data: PathBuf) -> Arc<BuildService> {
+        BuildService::new(data.clone(), Library::new(data, None), FakeEmbed::new(true), Default::default()).unwrap()
+    }
+
+    #[test]
+    fn bundle_crash_child() {
+        let Some(path) = std::env::var_os("CACHE_BUNDLE_TEST_DATA") else { return };
+        let svc = open(path.into());
+        let meta = super::super::lock(&svc.st).libs[0].clone();
+        let bundle = Bundle::new(svc.live_dir(&meta.id));
+        let cut = std::env::var("CACHE_BUNDLE_TEST_CUT").unwrap();
+        if cut == "partial" {
+            fs::create_dir(&bundle.stage).unwrap();
+            fs::write(bundle.stage.join("documents.tsv"), b"unfinished").unwrap();
+            std::process::exit(92);
+        }
+        let record = svc.prepare_bundle(&meta, &bundle).unwrap();
+        if cut == "checked" {
+            std::process::exit(92);
+        }
+        bundle.write_record(&record).unwrap();
+        if cut == "record" {
+            std::process::exit(92);
+        }
+        fs::rename(&bundle.live, &bundle.previous).unwrap();
+        if cut == "old-moved" {
+            std::process::exit(92);
+        }
+        fs::rename(&bundle.stage, &bundle.live).unwrap();
+        if cut == "switched" {
+            std::process::exit(92);
+        }
+        assert_eq!(cut, "old-cleaned");
+        bundle.clear_previous().unwrap();
+        std::process::exit(92);
+    }
+
+    #[test]
+    fn bundle_crash_cuts_never_pair_different_generations() {
+        for cut in ["partial", "checked", "record", "old-moved", "switched", "old-cleaned"] {
+            let d = TempDir::new(cut);
+            let (svc, _) = rig_with(&d, Default::default());
+            let id = new_lib(&svc, "Bundle");
+            add(&svc, &id, "old.pdf", &book("old bearings", 2, Some("Old")));
+            svc.run_one();
+            let old_points = live_docs(&svc, &id);
+            add(&svc, &id, "new.pdf", &book("new altitudes", 3, Some("New")));
+            add(&svc, &id, "waiting.pdf", &book("waiting", 2, None));
+            svc.run_one();
+            let new_points: usize = super::super::lock(&svc.st).libs[0].books.iter().map(|book| book.pieces as usize).sum();
+            let bundle = Bundle::new(svc.live_dir(&id));
+            let old_catalogue = fs::read(bundle.live.join("documents.tsv")).unwrap();
+            drop(svc);
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "libbuild::generation::tests::bundle_crash_child"])
+                .env("CACHE_BUNDLE_TEST_DATA", &d.0)
+                .env("CACHE_BUNDLE_TEST_CUT", cut)
+                .status().unwrap();
+            assert_eq!(status.code(), Some(92), "{cut}");
+
+            let new = matches!(cut, "switched" | "old-cleaned");
+            for _ in 0..2 {
+                let svc = open(d.0.clone());
+                let version = if new { 2 } else { 1 };
+                let settings: serde_json::Value = serde_json::from_slice(&fs::read(bundle.live.join(SETTINGS_FILE)).unwrap()).unwrap();
+                assert_eq!(settings["version"], version.to_string(), "{cut}");
+                assert_eq!(live_docs(&svc, &id), if new { new_points } else { old_points }, "{cut}");
+                let catalogue = fs::read(bundle.live.join("documents.tsv")).unwrap();
+                assert_eq!(catalogue != old_catalogue, new, "{cut}");
+                let keywords = bundle.live.join(incremental::PUBLISHED_KEYWORDS).join("library");
+                assert_eq!(fs::read_dir(keywords).unwrap().count(), 1, "{cut}");
+                let meta = &super::super::lock(&svc.st).libs[0];
+                assert_eq!(meta.publish_seq, version, "{cut}");
+                assert_eq!(meta.dirty, !new, "{cut}");
+                assert!(!bundle.has_pending() && !bundle.stage.exists() && !bundle.previous.exists(), "{cut}");
+            }
+        }
+    }
+}

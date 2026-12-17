@@ -65,6 +65,7 @@ pub mod booklog;
 pub mod classify;
 pub mod dropdir;
 pub mod filing;
+mod generation;
 pub mod linked_source;
 pub mod linked_registry;
 pub mod linked_api;
@@ -676,7 +677,7 @@ impl BuildService {
     /// Open the service on `data`: read the queue and the libraries, put interrupted books back in the queue, and finish any
     /// library swap a crash cut short. No thread is started (see [`BuildService::start`]).
     pub fn new(data: PathBuf, lib: Arc<Library>, embed: Arc<dyn Embed>, cfg: BuildConfig) -> Result<Arc<BuildService>, String> {
-        Self::recover_shards(&data)?;
+        let recovery_errors = Self::recover_shards(&data)?;
         for d in ["build/libs", "build/pending", "build/work", "build/removed/files", "app/docs/libraries", "app/docs/sources"] {
             let _ = std::fs::create_dir_all(data.join(d));
         }
@@ -685,7 +686,10 @@ impl BuildService {
         if let Ok(rd) = std::fs::read_dir(data.join("build/libs")) {
             for e in rd.flatten() {
                 if e.path().extension().is_some_and(|x| x == "json") {
-                    if let Some(m) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<LibMeta>(&t).ok()) {
+                    if let Some(mut m) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<LibMeta>(&t).ok()) {
+                        if let Some(error) = recovery_errors.get(&m.id) {
+                            m.publish_error = Some(error.clone());
+                        }
                         libs.push(m);
                     }
                 }
@@ -755,7 +759,7 @@ impl BuildService {
             device,
         });
         svc.import_library_logs();
-        svc.finish_recovered_publications()?;
+        svc.finish_recovered_publications(&recovery_errors);
         svc.save_queue();
         svc.classes();
         svc.purge_removed(epoch());
