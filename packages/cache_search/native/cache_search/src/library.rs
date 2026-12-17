@@ -20,6 +20,7 @@ use edge::{
     TextIndexParams, TextQueryBuilder, VectorInternal, WithPayloadInterface, WithVector,
 };
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
@@ -234,6 +235,9 @@ impl LibrarySettings {
         }
         for r in &self.leave_out {
             v.push(r.field().to_string());
+        }
+        if f.page.as_deref() == Some("page") {
+            v.push("page_end".to_string());
         }
         v.push(PIECE_FIELD.to_string());
         v.sort();
@@ -886,7 +890,9 @@ pub struct LibKwHit {
     pub address: String,
     pub point_id: String,
     pub raw: f32,
-    pub coverage: f32,
+    /// Coverage measured by the device index. The shard's own BM25 index does not provide it.
+    pub coverage: Option<f32>,
+    pub(crate) body_match: libindex::PassageMatch,
     pub hit: Option<LibHit>,
 }
 
@@ -959,13 +965,20 @@ impl LibSlot {
         self.settings.base_title(p)
     }
 
-    /// The result title: the mapped title (else the fallback), with ", p. <page>" when a page is mapped and set.
+    /// Show the page of the passage, or the stored page range of a legacy Cache pack.
     fn hit_title(&self, p: &Map<String, Value>) -> String {
         let t = self.base_title(p);
-        match self.page_text(p) {
-            Some(pg) if t.is_empty() => format!("p. {pg}"),
-            Some(pg) => format!("{t}, p. {pg}"),
-            None => t,
+        let Some(start) = self.page_text(p) else { return t };
+        let end = p.get("page_end").and_then(scalar_text)
+            .filter(|end| self.settings.fields.page.as_deref() == Some("page") && *end != start);
+        let label = match end {
+            Some(end) => format!("pp. {start}–{end}"),
+            None => format!("p. {start}"),
+        };
+        if t.is_empty() {
+            label
+        } else {
+            format!("{t}, {label}")
         }
     }
 
@@ -1230,9 +1243,9 @@ impl LibSlot {
         }
     }
 
-    /// The library's keyword list for `query`, best first, and the number of matches; `None` when it has no
-    /// keyword source (off, or the device index is missing, stale or building).
-    pub fn keyword_list(&mut self, query: &str, candidates: usize, snippet_chars: usize) -> Result<Option<(Vec<LibKwHit>, usize)>> {
+    /// The library's keyword candidates for `query` and the number of matches. A ready device index can also score
+    /// passages returned by vector retrieval. Returns `None` when the library has no ready keyword source.
+    pub(crate) fn keyword_list(&mut self, query: &str, candidates: usize, snippet_chars: usize, dense_hits: &[LibHit], min_rel: f32) -> Result<Option<(Vec<LibKwHit>, usize)>> {
         let lib_id = self.id().to_string();
         let addr = |pid: &str| format!("lib:{lib_id}/{pid}");
         match self.keyword_source() {
@@ -1243,8 +1256,7 @@ impl LibSlot {
                     .into_iter()
                     .map(|h| {
                         let point_id = h.address.rsplit('/').next().unwrap_or("").to_string();
-                        // BM25 only: there is no term list to measure coverage with
-                        LibKwHit { address: h.address.clone(), point_id, raw: h.score, coverage: 1.0, hit: Some(h) }
+                        LibKwHit { address: h.address.clone(), point_id, raw: h.score, coverage: None, body_match: Default::default(), hit: Some(h) }
                     })
                     .collect();
                 Ok(Some((out, n)))
@@ -1258,15 +1270,57 @@ impl LibSlot {
                     return Ok(None);
                 }
                 let Some(oi) = self.device_index()? else { return Ok(None) };
-                let (hits, count) = libindex::keyword_hits(oi, query, candidates)?;
+                let dense_ids: Vec<_> = dense_hits.iter().filter_map(|h| h.address.rsplit_once('/').map(|(_, id)| id)).collect();
+                let (hits, count) = libindex::keyword_candidates(oi, query, candidates, &dense_ids)?;
+                let proximity = libindex::PassageProximity::new(oi, query);
+                let mut measured = proximity.map(|p| self.measure_passage_proximity(p, &hits, min_rel, snippet_chars))
+                    .unwrap_or_default();
                 let out = hits
                     .into_iter()
-                    .map(|h| LibKwHit { address: addr(&h.point_id), point_id: h.point_id, raw: h.raw, coverage: h.coverage, hit: None })
+                    .map(|h| {
+                        let (body_match, hit) = match measured.remove(&h.point_id) {
+                            Some((body_match, hit)) => (body_match, Some(hit)),
+                            None => (Default::default(), None),
+                        };
+                        LibKwHit { address: addr(&h.point_id), point_id: h.point_id, raw: h.raw, coverage: Some(h.coverage), body_match, hit }
+                    })
                     .collect();
                 Ok(Some((out, count)))
             }
             _ => Ok(None),
         }
+    }
+
+    fn measure_passage_proximity(
+        &self, mut proximity: libindex::PassageProximity, hits: &[libindex::KwHit], min_rel: f32, snippet_chars: usize,
+    ) -> HashMap<String, (libindex::PassageMatch, LibHit)> {
+        let best = hits.iter().filter_map(|h| h.body_raw).fold(0.0, f32::max);
+        if best <= 0.0 {
+            return HashMap::new();
+        }
+        let candidates: HashMap<PointId, (f32, f32)> = hits.iter().filter_map(|h| {
+            let rel = h.body_raw? / best;
+            (rel >= min_rel).then_some((h.point_id.parse().ok()?, (h.raw, rel)))
+        }).collect();
+        if candidates.is_empty() {
+            return HashMap::new();
+        }
+        let mut req = RetrieveRequest::new(candidates.keys().cloned().collect());
+        req.with_payload = Some(self.payload_selector());
+        req.with_vector = Some(WithVector::Bool(false));
+        let Ok(shard) = self.shard.get() else { return HashMap::new() };
+        let Ok(records) = EdgeShardRead::retrieve(&*shard, req) else { return HashMap::new() };
+        records.into_iter().filter_map(|rec| {
+            let payload = &rec.payload.as_ref()?.0;
+            if self.left_out(payload) {
+                return None;
+            }
+            let (raw, rel) = candidates[&rec.id];
+            let proximity = proximity.measure(&self.settings.main_text(payload)?);
+            let body_match = libindex::PassageMatch { relevance: f64::from(rel) * proximity, proximity };
+            let hit = self.make_hit(&rec.id, raw, payload, snippet_chars);
+            Some((rec.id.to_string(), (body_match, hit)))
+        }).collect()
     }
 
     /// Read a point by its id as given in an address.

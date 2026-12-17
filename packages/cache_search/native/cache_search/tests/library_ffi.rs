@@ -859,6 +859,144 @@ fn keyword_and_vector_together_put_the_point_found_by_both_first() {
     unsafe { cs_close(h) };
 }
 
+#[test]
+fn a_single_word_in_book_titles_cannot_hide_the_best_semantic_passage() {
+    let tmp = TempDir::new("title-only-fusion");
+    let dir = tmp.0.join("shard");
+    let idx = tmp.0.join("index");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&dir, cfg).unwrap();
+    let point = |id, vector, title: String, content: &str| PointStruct::new(id, vector, json!({
+        "title": title, "content": content, "doc_hash": title, "_start_page": 1, "source_type": "book",
+    }));
+    let vector = cluster_vec(0);
+    let opposite: Vec<_> = vector.iter().map(|v| -*v).collect();
+    let mut points = vec![point(1u64, vector.clone(), "Emergency field manual".into(),
+        "Purifying drinking supplies requires heat or a suitable disinfectant.")];
+    for id in 2..=15 {
+        points.push(point(id, opposite.clone(), format!("Water Works Ledger {id}"), "Financial statements and accounts."));
+    }
+    for id in 16..=75 {
+        points.push(point(id, cluster_vec(1), format!("Field log {id}"), "Keep the equipment dry during transport."));
+    }
+    upsert(&shard, points);
+    shard.flush().unwrap();
+    drop(shard);
+    assert_eq!(build_index(&dir, &idx, 100)["state"], "done");
+
+    let h = open_idx(&dir, Some(settings(default_leave_out(), true)), idx.to_str().unwrap());
+    assert!(!addrs(&ksearch(h, "water", 12)).contains(&"lib:t/1".to_string()));
+    let opts = json!({"k":12,"query_vector":{"model":MODEL,"vector":vector}});
+    let response: Value = serde_json::from_str(
+        &take(unsafe { cs_search(h, cstr("water").as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap(),
+    ).unwrap();
+    unsafe { cs_close(h) };
+    assert!(addrs(&response).iter().take(2).any(|id| id == "lib:t/1"), "{response}");
+}
+
+#[test]
+fn a_books_exact_line_outranks_scattered_matches_with_a_higher_vector_rank() {
+    let tmp = TempDir::new("line-fusion");
+    let dir = tmp.0.join("shard");
+    let idx = tmp.0.join("index");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&dir, cfg).unwrap();
+    let query = "alignment screws on the finder scope until its crosshairs rest on the same";
+    let point = |id, vector, title, content, page| PointStruct::new(id, vector, json!({
+        "title": title, "content": content, "doc_hash": title, "_start_page": page, "source_type": "book",
+    }));
+    let mut opposite = cluster_vec(0);
+    opposite.iter_mut().for_each(|x| *x = -*x);
+    let scattered = query.split_whitespace().collect::<Vec<_>>().join(" at each stage of setup ");
+    upsert(&shard, vec![
+        point(1u64, opposite, "The telescope handbook", query, 2),
+        point(2u64, cluster_vec(0), "Alignment screws and finder scope", &scattered, 1),
+        point(3u64, cluster_vec(1), "Stargazing notes", "Look at bright objects in the night sky.", 1),
+    ]);
+    shard.flush().unwrap();
+    drop(shard);
+    assert_eq!(build_index(&dir, &idx, 100)["state"], "done");
+    let oi = cache_search::libindex::LibOpenIndex::open(&idx, cache_search::libindex::TOKENIZER).unwrap();
+    let (hits, _) = cache_search::libindex::keyword_hits(&oi, query, 50).unwrap();
+    assert!(hits.iter().any(|h| h.point_id == "2" && h.coverage == 1.0));
+    assert_eq!(hits.iter().filter(|h| h.coverage == 1.0).count(), 2);
+    let h = open_idx(&dir, Some(settings(default_leave_out(), true)), idx.to_str().unwrap());
+    assert_eq!(addrs(&ksearch(h, query, 3))[0], "lib:t/1");
+    let opts = json!({"k":3, "query_vector":{"model": MODEL, "vector":cluster_vec(0)}});
+    let response: Value = serde_json::from_str(
+        &take(unsafe { cs_search(h, cstr(query).as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap(),
+    ).unwrap();
+    unsafe { cs_close(h) };
+    assert_eq!(response["results"][0]["address"], "lib:t/1", "{response}");
+    assert_eq!(response["results"][0]["page"], 2, "{response}");
+}
+
+#[test]
+fn a_dense_library_hit_gets_keyword_credit_beyond_the_bm25_window() {
+    let tmp = TempDir::new("lexical-evidence-for-dense-hit");
+    let dir = tmp.0.join("shard");
+    let idx = tmp.0.join("index");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&dir, cfg).unwrap();
+    let point = |id, vector, title: String, content: &str| PointStruct::new(id, vector, json!({
+        "title": title, "content": content, "doc_hash": title, "_start_page": 2, "source_type": "book",
+    }));
+    let query_vector = cluster_vec(0);
+    let opposite: Vec<_> = query_vector.iter().map(|v| -*v).collect();
+    let text = "The ceramic filter keeps sediment out of the drinking water.";
+    let mut points = vec![point(1u64, query_vector.clone(), "Field Notes".into(), text)];
+    for id in 2..=60 {
+        points.push(point(id, opposite.clone(), format!("Equipment Catalog {id}"), "A ceramic filter and ceramic filter assembly."));
+    }
+    for id in 61..=120 {
+        points.push(point(id, cluster_vec(id), format!("Similar guide {id}"), "Inspect the equipment before the trip."));
+    }
+    upsert(&shard, points);
+    shard.flush().unwrap();
+    drop(shard);
+    assert_eq!(build_index(&dir, &idx, 200)["state"], "done");
+
+    let opts = json!({"k":12, "query_vector":{"model":MODEL,"vector":query_vector}});
+    let h = open_idx(&dir, Some(settings(default_leave_out(), true)), idx.to_str().unwrap());
+    let oi = cache_search::libindex::LibOpenIndex::open(&idx, cache_search::libindex::TOKENIZER).unwrap();
+    let (hits, _) = cache_search::libindex::keyword_hits(&oi, "ceramic filter", 50).unwrap();
+    assert_eq!(hits.len(), 50);
+    assert!(hits.iter().all(|hit| hit.coverage == 1.0 && hit.point_id != "1"));
+    let dense: Value = serde_json::from_str(
+        &take(unsafe { cs_search(h, cstr("").as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap(),
+    ).unwrap();
+    assert_eq!(dense["results"][0]["address"], "lib:t/1");
+    let r: Value = serde_json::from_str(
+        &take(unsafe { cs_search(h, cstr("ceramic filter").as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap(),
+    ).unwrap();
+    unsafe { cs_close(h) };
+    assert_eq!(r["results"][0]["address"], "lib:t/1", "{r}");
+}
+
+#[test]
+fn an_older_passage_with_a_page_range_displays_both_labels() {
+    let tmp = TempDir::new("page-range");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&tmp.0, cfg).unwrap();
+    let vector = random_vec(1);
+    upsert(&shard, vec![PointStruct::new(1u64, vector.clone(), json!({
+        "title": "Scanned handbook", "content": "The passage spans two scanned pages.", "page": "iv", "page_end": "v",
+    }))]);
+    shard.flush().unwrap();
+    drop(shard);
+    let mut mapping = settings(json!([]), false);
+    mapping["fields"]["page"] = json!("page");
+    let h = open(&tmp.0, Some(mapping));
+    let response = search(h, &vector, MODEL, 1, 0);
+    assert_eq!(response["results"][0]["title"], "Scanned handbook, pp. iv–v");
+    assert_eq!(response["results"][0]["page"], "iv");
+    unsafe { cs_close(h) };
+}
+
 /// Home's search gives the meaning part of a library search a time limit (`meaning_ms`): a library whose vectors cannot be searched
 /// in time (an unindexed segment of gigabytes, read from disk on a phone or a small box) is searched by its keywords only for that
 /// query, and the response names it in `meaning_timed_out`. With no limit (Ask's tool calls) nothing changes.

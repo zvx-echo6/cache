@@ -6,7 +6,7 @@ mod common;
 use cache_builder::build::{build_pack, pages_of, BuildOptions};
 use cache_builder::embed::FakeEmbedder;
 use cache_builder::extract::extract_pdf;
-use cache_builder::layout::{layout, LAYOUT_VERSION};
+use cache_builder::layout::{layout_for_library, LAYOUT_VERSION};
 use cache_builder::pack::{pack_bytes, read_header, read_pack, read_pack_bytes, write_pack, Pack, Tool};
 use cache_builder::pagewriter::{build_pack_from_pages, normalize_pages, pages_json, parse_pages, BlockKind, PageBlock, PageIn, PagesSource, TextSource};
 use common::*;
@@ -65,10 +65,28 @@ fn pdf_pack(pdf: &[u8]) -> Pack {
     build_pack(pdf, &BuildOptions::new("book.pdf", STAMP), &FakeEmbedder).expect("build").0
 }
 
+#[test]
+fn pdf_builder_keeps_split_words_and_sparse_heading_pages() {
+    let mut a = Page::new();
+    a.line(45.0, 50.0, 10.0, Font::Regular, "Wear the suit during decon-");
+    let mut b = Page::new();
+    b.line(45.0, 50.0, 10.0, Font::Regular, "tamination. Then check all equipment for damage.");
+    let mut c = Page::new();
+    c.line(45.0, 50.0, 22.0, Font::Bold, "Inspection");
+    let mut d = Page::new();
+    d.line(45.0, 50.0, 10.0, Font::Regular, "Check the straps before the next use.");
+    let pdf = make_pdf(&[a, b, c, d], Some("Field handbook"));
+    let pack = pdf_pack(&pdf);
+    assert!(pack.pieces.iter().any(|p| p.pdf_page == Some(1) && p.text.contains("decontamination")), "{:?}", pack.pieces);
+    assert!(pack.pieces.iter().any(|p| p.pdf_page == Some(3) && p.text == "Inspection"), "{:?}", pack.pieces);
+    assert!(pack.pieces.iter().all(|p| p.pdf_page_end.is_none() || p.pdf_page == p.pdf_page_end));
+    same_pack_from_pages(&pdf);
+}
+
 /// The pages the layout step makes of the PDF, through JSON and back (what `cache-build pages` writes and `pack` reads).
 fn dumped(pdf: &[u8]) -> (PagesSource, Vec<PageIn>) {
     let ext = extract_pdf(pdf).unwrap();
-    let lay = layout(&ext);
+    let lay = layout_for_library(&ext);
     let (src, pages) = pages_of(&ext, &lay, pdf, "book.pdf");
     let mut back = parse_pages(&pages_json(&pages).unwrap()).unwrap();
     assert_eq!(back, pages, "pages.json round-trips");
@@ -162,7 +180,7 @@ fn plain_source() -> PagesSource {
 }
 
 #[test]
-fn one_body_block_per_page_is_the_simplest_input_and_chunks_like_the_phones_plain_text() {
+fn one_body_block_per_page_produces_single_page_pieces() {
     let texts: Vec<String> = (1..=4).map(sentence_page).collect();
     let pages: Vec<PageIn> = texts.iter().enumerate().map(|(i, t)| page(i + 1, t, TextSource::Ocr)).collect();
     let mut o = BuildOptions::new("scan.pdf", STAMP);
@@ -177,10 +195,14 @@ fn one_body_block_per_page_is_the_simplest_input_and_chunks_like_the_phones_plai
     assert_eq!((pack.header.extractor.name.as_str(), pack.header.extractor.layout_version), ("vision", None));
     // the shared chunker's plain-text path (what a phone uses) cuts the same passages
     let input: Vec<cache_chunk::PageInput> = texts.iter().enumerate().map(|(i, t)| cache_chunk::PageInput { index: i, label: (i + 1).to_string(), text: t.clone() }).collect();
-    let chunked = cache_chunk::chunk_pages(&input);
-    assert_eq!(chunked.pieces.len(), pack.pieces.len());
-    for (a, b) in chunked.pieces.iter().zip(&pack.pieces) {
-        assert_eq!((a.text.as_str(), a.page.as_str(), Some(a.pdf_page as u32)), (b.text.as_str(), b.page.as_str(), b.pdf_page));
+    for page in &input {
+        let chunked = cache_chunk::chunk_pages(std::slice::from_ref(page));
+        let pieces = pack.pieces.iter().filter(|p| p.pdf_page == Some((page.index + 1) as u32)).collect::<Vec<_>>();
+        assert_eq!(chunked.pieces.len(), pieces.len());
+        for (a, b) in chunked.pieces.iter().zip(pieces) {
+            assert_eq!((a.text.as_str(), a.page.as_str(), Some(a.pdf_page as u32)), (b.text.as_str(), b.page.as_str(), b.pdf_page));
+            assert_eq!(b.pdf_page_end, None);
+        }
     }
     // a written pack reads back equal, with text_source in the header (absent when every page is the text layer)
     let bytes = pack_bytes(&pack).unwrap();

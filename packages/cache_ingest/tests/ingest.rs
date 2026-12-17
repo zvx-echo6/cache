@@ -364,6 +364,36 @@ fn killed_while_embedding_it_resumes_and_gives_the_same_book() {
 }
 
 #[test]
+fn resumed_ingest_keeps_pages_but_regenerates_vectors_from_an_old_chunker() {
+    let rig = Rig::new();
+    let lib = rig.lib("mine");
+    let pdf = rig.pdf_file("resume.pdf", None, Kind::Ok, &book("harbor", 5));
+    let jd = rig.job_dir("resume-old");
+    let params = start_params(&lib, &pdf, &jd, json!({"embed_batch": 1}));
+    let svc = rig.service();
+    let job = ok(svc.start(&params))["job"].as_u64().unwrap();
+    run(&svc, job, &["embedding"]);
+    let status = step(&svc, job, 0);
+    assert_eq!(status["progress"]["pieces_done"], 1);
+    drop(svc);
+
+    let state_file = jd.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    state.as_object_mut().unwrap().remove("chunker");
+    std::fs::write(&state_file, state.to_string()).unwrap();
+
+    let resumed = rig.service();
+    let started = ok(resumed.start(&params));
+    assert_eq!(started["resumed"], true);
+    assert!(!jd.join("vectors.bin").exists());
+    let job = started["job"].as_u64().unwrap();
+    let status = step(&resumed, job, 0);
+    assert_eq!(status["progress"]["pages_done"], 5);
+    assert_eq!(status["progress"]["pieces_done"], 1);
+    assert_eq!(run(&resumed, job, &[]).0["state"], "done");
+}
+
+#[test]
 fn a_checkpoint_of_another_file_is_discarded() {
     let rig = Rig::new();
     let lib = rig.lib("mine");
@@ -861,6 +891,36 @@ fn a_text_page_and_a_scanned_page_make_one_book() {
     let ocr = pack.header.book.as_ref().unwrap().ocr.clone().unwrap();
     assert_eq!(ocr.pages_ocrd, 1);
     assert_eq!(ocr.confidence, None, "no confidence was given");
+}
+
+#[test]
+fn each_short_pdf_page_keeps_its_own_search_passage() {
+    let first = "A laminated checklist is inside the lid";
+    let second = "Adjust the alignment screws until the crosshairs rest on the same star.";
+    for scanned in [true, false] {
+        let rig = Rig::new();
+        let lib = rig.lib("mine");
+        let svc = rig.service();
+        let pages = [first, second].map(|text| FakePage {
+            text: (!scanned).then(|| text.into()),
+            label: None,
+        });
+        let pdf = rig.pdf_file("two-pages.pdf", None, Kind::Ok, &pages);
+        let started = ok(svc.start(&start_params(&lib, &pdf, &rig.job_dir("job"), json!({}))));
+        let job = started["job"].as_u64().unwrap();
+        if scanned {
+            assert_eq!(run(&svc, job, &["needs_ocr"]).0["state"], "needs_ocr");
+            ok(ocr_call(&svc, job, "mlkit", "1", json!([
+                {"page": 1, "text": first}, {"page": 2, "text": second},
+            ])));
+        }
+        let (done, _) = run(&svc, job, &[]);
+        assert_eq!(done["state"], "done", "{done}");
+        let pack = read_pack(&lib, done["result"]["copy"].as_str().unwrap());
+        let hit = pack.pieces.iter().find(|p| p.text.contains(second)).unwrap();
+        assert_eq!((hit.page.as_str(), hit.pdf_page, hit.pdf_page_end), ("2", Some(2), None), "scanned={scanned}: {}", hit.text);
+        assert_eq!(hit.text, second);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------

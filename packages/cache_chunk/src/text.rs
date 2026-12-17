@@ -69,6 +69,17 @@ fn is_hyphen(c: char) -> bool {
     matches!(c, '-' | '\u{2010}' | '\u{2011}')
 }
 
+/// The left half with the line-end hyphen removed, when the following text continues the word.
+pub(crate) fn dehyphenated_prefix<'a>(left: &'a str, right: &str) -> Option<&'a str> {
+    let left = left.trim_end();
+    let mut chars = left.char_indices().rev();
+    let (end, hyphen) = chars.next()?;
+    (is_hyphen(hyphen)
+        && chars.next().is_some_and(|(_, c)| c.is_alphabetic())
+        && right.trim_start().starts_with(char::is_lowercase))
+    .then(|| &left[..end])
+}
+
 /// Join `a` and `b` where `a` ends a line and `b` starts the next: a word hyphenated at the line end (a letter, a hyphen,
 /// then a lowercase letter) is made whole, anything else gets one space.
 pub fn join_pair(a: &str, b: &str) -> String {
@@ -80,13 +91,8 @@ pub fn join_pair(a: &str, b: &str) -> String {
     if b.is_empty() {
         return a.to_string();
     }
-    let mut ac = a.chars().rev();
-    let last = ac.next().unwrap();
-    let prev = ac.next();
-    if is_hyphen(last) && prev.is_some_and(|p| p.is_alphabetic()) && b.chars().next().is_some_and(|c| c.is_lowercase()) {
-        let mut s = a[..a.len() - last.len_utf8()].to_string();
-        s.push_str(b);
-        return s;
+    if let Some(prefix) = dehyphenated_prefix(a, b) {
+        return format!("{prefix}{b}");
     }
     format!("{a} {b}")
 }

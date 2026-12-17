@@ -30,13 +30,13 @@ pub struct Layout {
 
 /// The version of the layout step: reading order, furniture stripping, heading detection, paragraph joining and the aside rule.
 /// It is written to every pack (`extractor.layout_version`), beside the extractor and chunker versions, so a pack says which
-/// layout its passages came from. 1 was the layout before the column fix, 2 is the layout with it.
+/// layout its passages came from. Version 2 improved column layout. Version 3 retains sparse text for Library packs.
 ///
 /// Bump it whenever the same extracted pages could give different headings, paragraphs or order: a change to `layout()` or to
 /// anything it calls that changes its output. Do not bump it for a refactor, a comment, speed, or a change to extraction or to
 /// the chunker (those have their own versions: `extract::EXTRACTOR_VERSION`, `chunk::CHUNKER_VERSION`). A pack with a lower
 /// version than the code is not wrong, only older: the build service may rebuild it the next time it has the PDF.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// A page with fewer text characters than this, and pictures, needs OCR.
 pub use cache_pack::pagewriter::MIN_PAGE_CHARS;
@@ -718,6 +718,15 @@ fn paragraphs_of(lines: &[&Line], block_x0: f32) -> Vec<(String, bool)> {
 
 /// Lay out a whole extracted document.
 pub fn layout(ext: &Extracted) -> Layout {
+    layout_document(ext, false)
+}
+
+/// Library packing keeps extracted text even on pages that fall below the OCR detection threshold.
+pub fn layout_for_library(ext: &Extracted) -> Layout {
+    layout_document(ext, true)
+}
+
+fn layout_document(ext: &Extracted, keep_sparse_text: bool) -> Layout {
     let mut pages: Vec<RawPage> = ext.pages.clone();
     let mut ocr_pages = Vec::new();
     for p in &pages {
@@ -729,7 +738,7 @@ pub fn layout(ext: &Extracted) -> Layout {
     let style = compute_style(&pages);
     let mut elements: Vec<Element> = Vec::new();
     for p in &pages {
-        if p.text_chars() < MIN_PAGE_CHARS {
+        if !keep_sparse_text && p.text_chars() < MIN_PAGE_CHARS {
             continue;
         }
         let order = reading_order_with(&p.blocks, &style);
