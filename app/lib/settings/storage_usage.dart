@@ -6,7 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../browse/web/device_api.dart' show ServerCleanup, ServerCleanupResult, readServerCleanup, readServerStorage, runServerCleanup;
 import '../browse/web/device_library.dart' show DeviceLibrary;
 import '../browse/zim_download.dart' show FreeSpace, freeBytesOnDisk;
-import '../sharing/groups_models.dart' show GroupDeletion, GroupDeleteTarget;
+import '../sharing/groups_models.dart' show GroupDeletion;
 import 'damaged_files.dart';
 import 'data_kinds.dart';
 import 'recently_deleted.dart';
@@ -279,15 +279,14 @@ class StorageUsage extends ChangeNotifier {
       }
     }
     final damaged = await _damaged.find(manifests());
-    // Off-road packs are part of the Regions catalogue and can belong to a
-    // group package. A successful hold owns its files from here on.
+    // Group Regions packages can contain these packs. Leave repair of their
+    // files to the engine instead of holding or removing the whole package.
     final groups = groupDeletion;
-    final held = groups == null || damaged.isEmpty ? const <GroupDeleteTarget>{} : await groups.holdAll([
-      for (final file in damaged) (folder: 'regions', name: 'regions', path: file.path),
-    ]);
-    final heldPaths = held.map((target) => target.path).toSet();
-    for (final m in damaged) {
-      if (heldPaths.contains(m.path)) continue;
+    final ordinary = [
+      for (final file in damaged)
+        if (groups == null || !await groups.protects((folder: 'regions', name: 'regions', path: file.path))) file,
+    ];
+    for (final m in ordinary) {
       try {
         await File(m.path).delete();
       } catch (_) {}

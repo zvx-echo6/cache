@@ -7,19 +7,15 @@ import '../sharing/share_rules.dart';
 /// can be an older library without a settings file, so keep populated shards.
 void cleanHeldLibraryMetadata(GroupSyncUpdate update, Directory root) {
   if (!update.snapshot.enabled || !update.snapshot.available) return;
-  final names = update.removedLibraries;
-  if (update.full && root.existsSync()) {
-    final installed = update.installedLibraries;
-    for (final folder in root.listSync(followLinks: false).whereType<Directory>()) {
-      final name = folder.uri.pathSegments.where((part) => part.isNotEmpty).last;
-      if (!installed.contains(name)) names.add(name);
-    }
-  }
-  for (final name in names) {
+  for (final name in update.removedLibraries) {
     if (name.isEmpty || name.startsWith('.') || name.contains('/') || name.contains(r'\')) continue;
     final folder = '${root.path}/$name';
+    final packs = Directory('$folder/packs');
     if (FileSystemEntity.typeSync(folder, followLinks: false) != FileSystemEntityType.directory ||
         File('$folder/cache-library.json').existsSync() ||
+        // Linked can have started installing a new copy before its settings
+        // arrive. Packs are source data, even when its shard is derived.
+        (packs.existsSync() && packs.listSync(followLinks: false).isNotEmpty) ||
         File('${root.path}/.$name.publish-pending.json').existsSync() ||
         File('$folder/.publish.pending.json').existsSync() ||
         File('$folder/.local/publish-unavailable').existsSync()) {

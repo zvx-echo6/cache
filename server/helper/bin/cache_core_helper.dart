@@ -6,6 +6,7 @@ import '../../../packages/cache_search/lib/src/native_io.dart';
 import '../../../app/lib/library/group_library_metadata.dart';
 import '../../../app/lib/sharing/groups_models.dart';
 import '../../../app/lib/video/video_prefs.dart';
+import '../../../app/lib/sources/zim_sidecar_recovery.dart';
 import 'core_open.dart';
 import 'desktop_alerts.dart';
 import 'own_libraries.dart';
@@ -233,10 +234,20 @@ Future<void> main() async {
       final n = notebookSync;
       if (n != null) unawaited(n.shareChanged(ids));
     };
+    final zimSidecars = ZimSidecarRecovery(
+      stateFile: () async => File('${dirs.support.path}/group-zim-sidecars.json'),
+      root: () => Directory('${dirs.docs.path}/zims'),
+      heldItems: () => ZimSidecarRecovery.readHeld(
+        (method, args) => sharing.call(method, args.cast<String, dynamic>(), trusted: true), null,
+      ),
+      log: log,
+    );
+    sharing.onGroupRecoveryPoll = zimSidecars.sweep;
     sharing.onGroupSyncApplied = (update) async {
       final kinds = update.kinds;
       if (kinds.contains(GroupSyncKind.library)) {
         cleanHeldLibraryMetadata(update, Directory('${dirs.docs.path}/libraries'));
+        await zimSidecars.rememberUpdate(update);
         await own.run();
       }
       if (kinds.contains(GroupSyncKind.videos)) {

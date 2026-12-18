@@ -324,6 +324,39 @@ where
     }
 }
 
+async fn hold_build_library(helper: &Arc<Helper>, id: &str) -> Result<bool, ApiErr> {
+    async fn request(helper: &Arc<Helper>, op: &str, args: Value) -> Result<Value, ApiErr> {
+        let reply = helper.call(op, args).await.map_err(|message| ApiErr {
+            status: 503, code: "core_unavailable", message,
+        })?;
+        if reply["ok"] == true {
+            Ok(reply["result"].clone())
+        } else {
+            Err(ApiErr {
+                status: 409, code: "group_delete_refused",
+                message: reply["error"]["message"].as_str().unwrap_or("Group sharing could not be checked.").to_owned(),
+            })
+        }
+    }
+    let state = request(helper, "sharing.state", json!({})).await?;
+    if state["group_exchange"] == false || state["sharing_configured"] == false {
+        return Ok(false);
+    }
+    let bad_reply = || ApiErr {
+        status: 503, code: "core_unavailable", message: "Group sharing could not be checked.".into(),
+    };
+    let reply = request(helper, "sharing.call", json!({
+        "method": "group_item_for_path", "args": {"unit": {"folder": "libraries", "name": id}},
+    })).await?;
+    if reply["enabled"] != true { return Err(bad_reply()); }
+    let item = reply.get("item").ok_or_else(bad_reply)?;
+    if item.is_null() { return Ok(false); }
+    let item_id = item["id"].as_str().filter(|id| !id.is_empty()).ok_or_else(bad_reply)?;
+    let held = request(helper, "sharing.call", json!({"method": "group_delete_item", "args": {"id": item_id}})).await?;
+    if held["ok"] != true { return Err(bad_reply()); }
+    Ok(true)
+}
+
 /// `/api/build/...` (the caller has checked the session). `None` when the path is not one of these.
 async fn build_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) -> Option<Reply> {
     let rest = path.strip_prefix("/api/build/")?;
@@ -339,7 +372,16 @@ async fn build_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]
         }
         ("DELETE", ["libraries", id]) => {
             let id = id.to_string();
-            if crate::fetch::query_param(query, "held").as_deref() == Some("1") {
+            if crate::fetch::query_param(query, "group").as_deref() == Some("1") {
+                let helper = app.helper.clone();
+                let runtime = tokio::runtime::Handle::current();
+                blocking(move || b.delete_library_with_hold(&id, || {
+                    let helper = helper.as_ref().ok_or_else(|| ApiErr {
+                        status: 503, code: "core_unavailable", message: "Group sharing could not be checked.".into(),
+                    })?;
+                    runtime.block_on(hold_build_library(helper, &id))
+                })).await
+            } else if crate::fetch::query_param(query, "held").as_deref() == Some("1") {
                 blocking(move || b.cleanup_held_library(&id)).await
             } else {
                 blocking(move || b.delete_library(&id)).await
@@ -2177,6 +2219,93 @@ mod tests {
             let r = route(&a, m, p, None, b"{}").await;
             assert_eq!(r.status, 401, "{m} {p}");
         }
+    }
+
+    #[tokio::test]
+    async fn held_libbuild_cleanup_refuses_live_settings() {
+        let d = TempDir::new("route-held-live");
+        let app = file_app(&d);
+        let session = sign_in(&app).await;
+        let (_, created) = json_call(&app, "POST", "/api/build/libraries", &session, r#"{"title":"Live"}"#).await;
+        let id = created["result"]["id"].as_str().unwrap();
+        let live = app.build.live_dir(id);
+        std::fs::create_dir_all(&live).unwrap();
+        let settings = live.join("cache-library.json");
+        std::fs::write(&settings, b"{}").unwrap();
+        let (status, _) = json_call(&app, "DELETE", &format!("/api/build/libraries/{id}?held=1"), &session, "").await;
+        assert_eq!(status, 409);
+        assert!(settings.is_file());
+        assert!(!live.parent().unwrap().join(format!(".delete-library-{id}")).exists());
+        assert_eq!(app.build.libraries()[0]["id"], id);
+    }
+
+    #[test]
+    fn guarded_libbuild_delete_holds_only_after_the_builder_can_delete() {
+        use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
+        use crate::libbuild::{BuildConfig, Run, testpdf::book, tests::rig_with};
+        let d = TempDir::new("route-busy-build-hold");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (build, embed) = rig_with(&d, BuildConfig::default());
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        let release_worker = release.clone();
+        let first = AtomicBool::new(true);
+        *embed.hook.lock().unwrap() = Some(Box::new(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                entered.send(()).unwrap();
+                release_worker.wait();
+            }
+        }));
+        let (app, session, id) = runtime.block_on(async {
+            let mut app = file_app(&d);
+            app.build = build.clone();
+            let session = sign_in(&app).await;
+            let (_, created) = json_call(&app, "POST", "/api/build/libraries", &session, r#"{"title":"Building"}"#).await;
+            let id = created["result"]["id"].as_str().unwrap().to_owned();
+            let upload = format!("/api/build/upload?library_id={id}&name=book.pdf");
+            assert_eq!(route(&app, "POST", &upload, Some(&session), &book("trail", 3, None)).await.status, 200);
+            (app, session, id)
+        });
+        let live = build.live_dir(&id);
+        let held = d.0.join("held-library");
+        let marker = live.parent().unwrap().join(format!(".delete-library-{id}"));
+        let worker = std::thread::spawn({
+            let build = build.clone();
+            move || build.run_one()
+        });
+        wait_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let request = format!("/api/build/libraries/{id}?group=1");
+        let (busy_status, busy) = runtime.block_on(json_call(&app, "DELETE", &request, &session, ""));
+        let mut attempted = false;
+        let refuse_before_hold = build.delete_library_with_hold(&id, || {
+            attempted = true;
+            Ok(true)
+        });
+        let busy_marker = marker.exists();
+        release.wait();
+        assert!(matches!(worker.join().unwrap(), Run::Ran));
+        assert_eq!(busy_status, 409);
+        assert_eq!(busy["error"]["code"], "busy");
+        assert_eq!(refuse_before_hold.unwrap_err().code, "busy");
+        assert!(!attempted);
+        assert!(!busy_marker);
+        assert!(!held.exists());
+
+        let pending = live.parent().unwrap().join(format!(".{id}.publish-pending.json"));
+        std::fs::write(&pending, b"pending").unwrap();
+        let (status, pending_reply) = runtime.block_on(json_call(&app, "DELETE", &request, &session, ""));
+        assert_eq!((status, pending_reply["error"]["code"].as_str()), (503, Some("publish_pending")));
+        assert!(!marker.exists());
+        std::fs::remove_file(pending).unwrap();
+        assert!(live.join("cache-library.json").is_file());
+
+        build.delete_library_with_hold(&id, || {
+            std::fs::rename(&live, &held).unwrap();
+            Ok(true)
+        }).unwrap();
+        assert!(held.join("cache-library.json").is_file());
+        assert!(!marker.exists());
+        assert_eq!(build.queue()["items"], json!([]));
     }
 
     #[cfg(all(target_os = "linux", debug_assertions))]

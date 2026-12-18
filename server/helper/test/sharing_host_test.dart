@@ -828,6 +828,16 @@ void main() {
     }
   });
 
+  test('a Bookshelves identity by itself does not mean Sharing was configured', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    File('${data.path}/sync/identity.key').createSync(recursive: true);
+    await h.init();
+    expect(h.snapshot()['sharing_configured'], isFalse);
+    expect(opened, isEmpty);
+    File('${data.path}/sync/sync.json').writeAsStringSync('{}');
+    expect(h.snapshot()['sharing_configured'], isTrue);
+  });
+
   test('exchange off reports host config and preserves legacy notebook signals', () async {
     final h = host(engineConfig: {'group_exchange': false}, poll: const Duration(milliseconds: 20));
     final signals = <String>[];

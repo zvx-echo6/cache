@@ -203,7 +203,7 @@ void main() {
     expect(videoErrorText(const CacheSearchException('unsupported', 'turned downloads off')), 'turned downloads off');
   });
 
-  test('a full inventory pass drops held video positions and finished rows', () async {
+  test('a full inventory pass with a confirmed hold drops video positions and finished rows', () async {
     const site = 'site';
     DownloadTask task(String uuid, DownloadPhase phase) =>
         DownloadTask(instance: site, uuid: uuid, title: uuid, choice: '360', label: '360p')..phase = phase;
@@ -223,14 +223,20 @@ void main() {
         'files': [{'folder': 'videos', 'relative_path': 'downloads/site/kept/manifest.json', 'path': '${dir.path}/downloads/site/kept/manifest.json'}],
       }],
     });
-    await v.applyGroupChanges(GroupSyncUpdate(snapshot, [], full: true));
+    final hold = GroupSyncChange.fromJson({
+      'epoch': 'reset', 'cursor': 1, 'id': 'removed', 'kind': 'videos', 'type': 'hold',
+      'files': [], 'previous_files': [
+        {'folder': 'videos', 'relative_path': 'downloads/site/removed/manifest.json', 'path': '${dir.path}/downloads/site/removed/manifest.json'},
+      ],
+    });
+    await v.applyGroupChanges(GroupSyncUpdate(snapshot, [hold], full: true));
     expect(v.tasks, [kept, retry]);
     expect(v.prefs.positionOf(key('removed')), isNull);
     expect(v.prefs.positionOf(key('kept')), const Duration(seconds: 25));
     expect(v.prefs.positionOf(key('stream')), const Duration(seconds: 25));
   });
 
-  test('after a restart, group video positions reconcile without clearing stream positions', () async {
+  test('a restart with no proven hold keeps the saved and streamed positions', () async {
     final file = File('${dir.path}/video-prefs.json');
     final before = VideoPrefs(file: file);
     const position = Duration(seconds: 25);
@@ -256,11 +262,72 @@ void main() {
 
     final after = VideoPrefs(file: file);
     await after.applyGroupDeletes(pass('reset', []), videosRoot: dir);
-    expect(after.positionOf(key('held')), isNull);
+    await after.load();
+    expect(after.positionOf(key('held')), position);
     expect(after.positionOf(key('ordinary')), position);
     expect(after.positionOf(key('stream')), position);
     final reloaded = VideoPrefs(file: file);
     await reloaded.load();
-    expect(reloaded.positionOf(key('held')), isNull);
+    expect(reloaded.positionOf(key('held')), position);
+  });
+
+  test('an unready video reader keeps positions and task rows during reconciliation', () async {
+    final state = VideoState(dirOverride: dir, nativeFactory: fakeVideoNative, tokens: tokens);
+    addTearDown(state.dispose);
+    final task = DownloadTask(instance: 'site', uuid: 'held', title: 'Held', choice: '360', label: '360p')..phase = DownloadPhase.done;
+    state.tasks.add(task);
+    const position = Duration(seconds: 25);
+    final key = VideoPrefs.keyOf(instance: 'site', uuid: 'held');
+    state.prefs.setPosition(key, position, const Duration(minutes: 2));
+    final snapshot = GroupSyncSnapshot.fromJson({
+      'enabled': true, 'state': 'ok', 'epoch': 'reset', 'cursor': 1, 'groups': [], 'inventory': [],
+    });
+    await state.applyGroupChanges(GroupSyncUpdate(snapshot, [], full: true));
+    expect(state.tasks, [task]);
+    expect(state.prefs.positionOf(key), position);
+  });
+
+  test('a reset keeps unavailable and Linked-arriving videos and reconciles the confirmed hold', () async {
+    String key(String uuid) => VideoPrefs.keyOf(instance: 'site', uuid: uuid);
+    const position = Duration(seconds: 25);
+    Map<String, dynamic> item(String id) => {
+      'id': id, 'kind': 'videos', 'private': false, 'managed': false, 'active_circles': [],
+      'files': [
+        {'folder': 'videos', 'relative_path': 'downloads/site/$id/manifest.json', 'path': '${dir.path}/downloads/site/$id/manifest.json'},
+      ],
+    };
+    final previous = GroupSyncSnapshot.fromJson({
+      'enabled': true, 'state': 'ok', 'epoch': 'old', 'cursor': 1, 'groups': [],
+      'inventory': [item('held'), item('unavailable'), item('linked')],
+    });
+    // Linked has installed a manifest at the held video's old path before the
+    // video reader picks up the replacement.
+    File('${dir.path}/downloads/site/linked/manifest.json').createSync(recursive: true);
+    for (final id in ['held', 'unavailable', 'linked']) {
+      v.tasks.add(DownloadTask(instance: 'site', uuid: id, title: id, choice: '360', label: '360p')..phase = DownloadPhase.done);
+      v.prefs.setPosition(key(id), position, const Duration(minutes: 2));
+    }
+    final current = {
+      'enabled': true, 'state': 'ok', 'epoch': 'new', 'cursor': 1, 'inventory': [],
+      'groups': [
+        {'group': 'group', 'name': 'Group', 'on': true, 'kinds': [
+          {'kind': 'videos', 'on': true, 'publication': 'received', 'status': 'unavailable', 'selection': [
+            {'id': 'unavailable', 'kind': 'videos', 'selected': true, 'private': false,
+              'publication': 'received', 'status': 'unavailable', 'active_circles': []},
+          ]},
+        ]},
+      ],
+    };
+    final update = await GroupSyncUpdate.read((method, _) async => switch (method) {
+      'group_changes_since' => {'enabled': true, 'state': 'ok', 'epoch': 'new', 'cursor': 1, 'reset': true, 'changes': []},
+      'group_snapshot' => current,
+      'group_recovery_list' => {'items': [{'itemId': 'held'}, {'itemId': 'unavailable'}, {'itemId': 'linked'}]},
+      _ => throw StateError(method),
+    }, previous.checkpoint, current: previous);
+    await v.applyGroupChanges(update!);
+    expect(v.tasks.map((task) => task.uuid), ['unavailable', 'linked']);
+    expect(v.prefs.positionOf(key('held')), isNull);
+    expect(v.prefs.positionOf(key('unavailable')), position);
+    expect(v.prefs.positionOf(key('linked')), position);
   });
 }

@@ -7,7 +7,7 @@ import 'package:cache_search/cache_search.dart';
 import 'package:flutter/foundation.dart';
 
 import '../background/background_lock.dart';
-import '../background/sync_background.dart' show groupAppCheckpointFile, readGroupAppCheckpoint, syncBackgroundDir, writeSyncConfig;
+import '../background/sync_background.dart' show groupAppCheckpointFile, readGroupAppCheckpoint, syncBackgroundDir, syncConfigFile, writeSyncConfig;
 import '../files.dart';
 import '../location/position_source.dart' show Fix;
 import '../settings/data_kinds.dart';
@@ -109,6 +109,7 @@ class SharingState extends ChangeNotifier {
 
   final bool _phoneGroupExchange;
   bool? _hostGroupExchange;
+  bool? _hostSharingConfigured;
   bool get groupExchange => _remote == null ? _phoneGroupExchange : _hostGroupExchange == true;
   final Future<Map<String, String>> Function()? groupInventoryRoots;
   Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
@@ -124,6 +125,7 @@ class SharingState extends ChangeNotifier {
   bool get _groupSyncAllowed => !_disposed && groupExchange && groupsOff != true && groupsOffAtStart?.call() != true;
 
   Future<void>? _readingGroupSync;
+  bool _groupSyncReadAgain = false;
   GroupCheckpoint? _groupApplied;
   String? _groupDevice;
   int? _groupListRevision;
@@ -131,13 +133,20 @@ class SharingState extends ChangeNotifier {
   Future<void> refreshGroupSync() async {
     if (!running || !_groupSyncAllowed) return;
     final pending = _readingGroupSync;
-    if (pending != null) return pending;
-    _readingGroupSync = _refreshGroupSync();
-    try {
-      await _readingGroupSync;
-    } finally {
-      _readingGroupSync = null;
+    if (pending != null) {
+      _groupSyncReadAgain = true;
+      return pending;
     }
+    return _readingGroupSync = Future<void>.microtask(() async {
+      try {
+        do {
+          _groupSyncReadAgain = false;
+          await _refreshGroupSync();
+        } while (_groupSyncReadAgain && running && _groupSyncAllowed);
+      } finally {
+        _readingGroupSync = null;
+      }
+    });
   }
 
   Future<void> _refreshGroupSync() async {
@@ -229,7 +238,10 @@ class SharingState extends ChangeNotifier {
   /// Resolve a confirmed deletion at the file host. False leaves the
   /// existing local operation responsible. A thrown lookup always stops it.
   late final GroupDeletion groupDeletion = GroupDeletion(
-    (method, args) {
+    (method, args) async {
+      if (!_disposed && groupExchange && method == 'group_item_for_path' && !running && await _sharingNeverSetUp()) {
+        if (!_disposed && !enabled && !starting && !running) return {'enabled': true, 'item': null};
+      }
       if (_disposed || !groupExchange || !running ||
           (method == 'group_delete_item' && !_groupSyncAllowed)) {
         throw const CacheSearchException('sync', 'Group sharing could not be checked.');
@@ -239,6 +251,18 @@ class SharingState extends ChangeNotifier {
     enabled: () => groupExchange || (onServer && _hostGroupExchange == null),
     afterHold: refreshGroupSync,
   );
+
+  Future<bool> _sharingNeverSetUp() async {
+    if (enabled || starting) return false;
+    if (onServer) return _hostSharingConfigured == false;
+    final support = (await supportDir()).path;
+    for (final path in [
+      '$support/sharing.json', syncConfigFile(support).path, '$support/sync/sync.json', '$support/sync/.circle-items',
+    ]) {
+      if (await FileSystemEntity.type(path, followLinks: false) != FileSystemEntityType.notFound) return false;
+    }
+    return true;
+  }
   Map<String, Object?>? _groupPackageIndexes;
 
   /// Replace the local plan after changes to sources or their snapshots.
@@ -1879,6 +1903,7 @@ class _WebDriver implements SharingDriver {
   void _apply(Map<String, dynamic> snap) {
     if (_disposed) return;
     s._hostGroupExchange = snap['group_exchange'] == true;
+    s._hostSharingConfigured = snap['sharing_configured'] as bool?;
     _enabled = snap['enabled'] == true;
     _running = snap['running'] == true;
     _starting = snap['starting'] == true;

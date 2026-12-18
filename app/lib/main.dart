@@ -90,6 +90,7 @@ import 'notebook/pin_image.dart' show PinStyle;
 import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
 import 'sharing/groups_models.dart' show FixedLocation, GroupSyncKind, GroupSyncUpdate;
 import 'sharing/group_inventory_roots.dart';
+import 'sources/zim_sidecar_recovery.dart';
 import 'notebook/notebook_state.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
@@ -554,9 +555,30 @@ class _CacheAppState extends State<CacheApp> {
     ],
   );
 
+  late final ZimSidecarRecovery _zimSidecarRecovery = ZimSidecarRecovery(
+    stateFile: () async => File('${await appSupportPath()}/group-zim-sidecars.json'),
+    root: () => sources.zimsDir,
+    heldItems: () async {
+      if (!sharing.groupExchange || !sharing.running) return null;
+      // Recovery is local. It can still finish with Groups switched off,
+      // when the app has no active group checkpoint to replay.
+      return ZimSidecarRecovery.readHeld(sharing.callQuiet, sharing.groupSync?.checkpoint);
+    },
+    log: logInfo,
+  );
+
+  void _sweepZimSidecars() {
+    if (!plat.isWeb && sharing.running && sharing.groupExchange) {
+      unawaited(_zimSidecarRecovery.sweep());
+    }
+  }
+
   void _wireGroupDeletes() {
     final group = sharing.groupDeletion;
-    sources.holdGroupZim = (z) => group.hold('library', z.fileName, path: z.path);
+    sources.holdGroupZim = (z) => group.hold(
+      'library', z.fileName, path: z.path,
+      onHeld: (id) => _zimSidecarRecovery.remember(z.fileName, id),
+    );
     libraries.holdGroupLibrary = (l) => group.hold('libraries', l.folderName, path: l.path);
     app.holdGroupModel = (m) async {
       if (plat.isWeb && group.enabled()) {
@@ -586,7 +608,7 @@ class _CacheAppState extends State<CacheApp> {
       d.holdGroupItem = (kind, name) => _buildGroupOperation(
         () => group.hold(kind == 'zim' ? 'library' : 'libraries', name),
       );
-      d.build?.beforeLibraryDelete = (id) => _buildGroupOperation(() => group.hold('libraries', id));
+      d.build?.guardLibraryDelete = group.enabled;
       d.build?.beforeBookRemove = (id) => _buildGroupOperation(() => group.checkEdit('libraries', id));
     }
   }
@@ -611,6 +633,7 @@ class _CacheAppState extends State<CacheApp> {
       } else if (libraries.dir case final root?) {
         cleanHeldLibraryMetadata(update, root);
       }
+      if (!plat.isWeb) await _zimSidecarRecovery.rememberUpdate(update);
       await libraries.rescan();
     }
     if (kinds.contains(GroupSyncKind.maps)) {
@@ -1800,6 +1823,7 @@ class _CacheAppState extends State<CacheApp> {
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
+      sharing.addListener(_sweepZimSidecars);
       groupsController.addListener(groupsFeed.onSharingChanged);
       groupsController.addListener(groupsBackground.apply);
       groupInviteNotices?.check();
@@ -2121,6 +2145,7 @@ class _CacheAppState extends State<CacheApp> {
     settings.removeListener(_onSettingsForIndexing);
     settings.removeListener(_onSharingForBackground);
     sharing.removeListener(_onSharingForBackground);
+    sharing.removeListener(_sweepZimSidecars);
     indexing.dispose();
     _bgOpenTimer?.cancel();
     watchFolders.removeListener(_onWatchFolders);

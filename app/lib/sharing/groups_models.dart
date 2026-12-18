@@ -766,6 +766,14 @@ class GroupSyncSnapshot {
   final Map<String, GroupInstalledItem> inventory;
   final String _groupsWire;
 
+  Set<String> get knownItems => {
+    ...inventory.keys,
+    for (final group in groups.values)
+      for (final kind in group.kinds.values)
+        for (final item in kind.selections)
+          if (item.publication != GroupPublication.deleted) item.id,
+  };
+
   /// Inventory changes are journaled. Group names and switches can also
   /// change with the roster revision alone.
   bool sameState(GroupSyncSnapshot other) =>
@@ -820,12 +828,13 @@ class GroupSyncDelta {
 /// files. A reset requires a full metadata pass. If a snapshot raced ahead
 /// of its delta, the next pass still replays from the delta's cursor.
 class GroupSyncUpdate {
-  const GroupSyncUpdate(this.snapshot, this.changes, {required this.full, this.through});
+  const GroupSyncUpdate(this.snapshot, this.changes, {required this.full, this.through, this.heldAfterReset = const []});
 
   final GroupSyncSnapshot snapshot;
   final List<GroupSyncChange> changes;
   final bool full;
   final GroupCheckpoint? through;
+  final List<GroupInstalledItem> heldAfterReset;
   GroupCheckpoint? get appliedCheckpoint => through ?? snapshot.checkpoint;
 
   Set<GroupSyncKind> get kinds => full ? GroupSyncKind.values.toSet() : {
@@ -852,13 +861,7 @@ class GroupSyncUpdate {
   };
 
   Set<GroupVideoKey> get removedVideos {
-    final removed = {
-      for (final change in changes)
-        if (change.kind == GroupSyncKind.videos &&
-            (change.type == GroupChangeType.hold || change.type == GroupChangeType.delete) &&
-            !snapshot.inventory.containsKey(change.id))
-          ..._videoKeys(change.previousFiles),
-    };
+    final removed = _videoKeys(_removedFiles(GroupSyncKind.videos)).toSet();
     return removed.isEmpty ? removed : removed.difference(installedVideos);
   }
 
@@ -875,15 +878,49 @@ class GroupSyncUpdate {
   Set<String> get removedLibraries {
     final current = installedLibraries;
     return {
-      for (final change in changes)
-        if (change.kind == GroupSyncKind.library &&
-            (change.type == GroupChangeType.hold || change.type == GroupChangeType.delete) &&
-            !snapshot.inventory.containsKey(change.id))
-          for (final file in change.previousFiles)
-            if (file.folder == 'libraries')
-              if (file.relativePath.split('/') case [final name, _, ...])
-                if (!current.contains(name)) name,
+      for (final file in _removedFiles(GroupSyncKind.library))
+        if (file.folder == 'libraries')
+          if (file.relativePath.split('/') case [final name, _, ...])
+            if (!current.contains(name)) name,
     };
+  }
+
+  Iterable<GroupFile> _removedFiles(GroupSyncKind kind) sync* {
+    final gone = changes.where((change) => change.kind == kind &&
+        (change.type == GroupChangeType.hold || change.type == GroupChangeType.delete));
+    if (gone.isNotEmpty) {
+      final known = snapshot.knownItems;
+      for (final change in gone) {
+        if (!known.contains(change.id)) yield* change.previousFiles;
+      }
+    }
+    for (final item in heldAfterReset) {
+      if (item.kind == kind) yield* item.files;
+    }
+  }
+
+  /// A reset loses the delete records. Only reconcile a missing unit when
+  /// recovery still identifies it as held and the new catalogue has no
+  /// live, unavailable or incoming entry for it.
+  static Future<List<GroupInstalledItem>> _heldAfterReset(
+    GroupSyncCall call,
+    GroupSyncSnapshot? previous,
+    GroupSyncSnapshot current,
+    void Function(String)? log,
+  ) async {
+    if (previous == null || !current.enabled) return const [];
+    final known = current.knownItems;
+    final missing = previous.inventory.values.where((item) =>
+        (item.kind == GroupSyncKind.library || item.kind == GroupSyncKind.videos) && !known.contains(item.id));
+    if (missing.isEmpty) return const [];
+    try {
+      final recovery = await call('group_recovery_list', {'includeExpired': true});
+      final held = {for (final row in recovery['items'] as List) (row as Map)['itemId'] as String};
+      return missing.where((item) => held.contains(item.id)).toList();
+    } catch (error) {
+      log?.call('Group recovery could not be checked (${error.runtimeType})');
+      return const [];
+    }
   }
 
   static Future<GroupSyncUpdate?> read(
@@ -911,6 +948,7 @@ class GroupSyncUpdate {
         (through != null && through.epoch != snapshot.checkpoint?.epoch);
     return GroupSyncUpdate(snapshot, reset ? const [] : delta?.changes ?? const [],
         full: current == null || since == null || reset,
+        heldAfterReset: reset ? await _heldAfterReset(call, current, snapshot, log) : const [],
         through: reset ? null : through);
   }
 }
@@ -947,12 +985,16 @@ class GroupDeletion {
     if (enabled()) await _itemId((folder: folder, name: name, path: path));
   }
 
-  Future<bool> hold(String folder, String name, {String? path}) async =>
-      (await holdAll([(folder: folder, name: name, path: path)])).isNotEmpty;
+  /// Files within a group package must be repaired by the engine. An
+  /// unreadable lookup leaves the caller's file untouched.
+  Future<bool> protects(GroupDeleteTarget target) async => enabled() && await _itemId(target) != null;
+
+  Future<bool> hold(String folder, String name, {String? path, Future<void> Function(String id)? onHeld}) async =>
+      (await holdAll([(folder: folder, name: name, path: path)], onHeld: onHeld)).isNotEmpty;
 
   /// Read every target before changing any of them, including operations
   /// which also delete ordinary items. Duplicate native IDs are held once.
-  Future<Set<GroupDeleteTarget>> holdAll(List<GroupDeleteTarget> targets) async {
+  Future<Set<GroupDeleteTarget>> holdAll(List<GroupDeleteTarget> targets, {Future<void> Function(String id)? onHeld}) async {
     if (!enabled()) return {};
     final active = <GroupDeleteTarget, String>{};
     for (final target in targets) {
@@ -963,6 +1005,7 @@ class GroupDeletion {
         await (_holding[id] ??= _hold(id).whenComplete(() {
           _holding.remove(id);
         }));
+        await onHeld?.call(id);
       }
     } finally {
       if (active.isNotEmpty) await afterHold?.call();

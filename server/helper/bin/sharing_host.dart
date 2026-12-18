@@ -134,6 +134,7 @@ class SharingHost {
   GroupCheckpoint? _groupApplied;
   GroupSyncSnapshot? _groupSnapshot;
   Object? _groupSnapshotRevision;
+  Future<void> Function()? onGroupRecoveryPoll;
 
   /// For each share id, how many times it has settled with other contents; a tab that sees the number move reads that folder again.
   final Map<String, int> _changed = {};
@@ -498,6 +499,7 @@ class SharingHost {
     try {
       await _refresh();
       if (identical(core, _core)) await _refreshGroupSync(core);
+      if (engineConfig['group_exchange'] == true && identical(core, _core)) await onGroupRecoveryPoll?.call();
       await _reportFixed();
       // The photos an entry refers to change with the notebooks: the gate is kept current (the phone's every 30 s).
       if (++_ticks % 15 == 0) await refreshGate();
@@ -776,6 +778,11 @@ class SharingHost {
   Map<String, dynamic> snapshot() => {
         'enabled': _enabled,
         'group_exchange': engineConfig['group_exchange'] == true,
+        // Bookshelves creates the device identity even before Sharing is set up.
+        'sharing_configured': _enabled || _starting ||
+            FileSystemEntity.typeSync(flagFile.path, followLinks: false) != FileSystemEntityType.notFound ||
+            FileSystemEntity.typeSync('${syncDir.path}/sync.json', followLinks: false) != FileSystemEntityType.notFound ||
+            FileSystemEntity.typeSync('${syncDir.path}/.circle-items', followLinks: false) != FileSystemEntityType.notFound,
         'running': running,
         'starting': _starting,
         'error': error,
@@ -1107,7 +1114,7 @@ class SharingHost {
   };
 
   static const Set<String> groupInventoryReads = {
-    'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status',
+    'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status', 'group_recovery_list',
   };
 
   /// This server's fixed location (a Linux machine has no GPS): read, set from a browser and cleared. The host keeps it with its settings

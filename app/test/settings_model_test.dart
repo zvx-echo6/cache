@@ -642,11 +642,10 @@ void main() {
     expect(await DamagedFiles().find(manifests), isEmpty);
   });
 
-  test('Clean up holds a damaged group pack and preserves packs on lookup failure', () async {
+  test('Clean up leaves a damaged group pack for repair and preserves packs on lookup failure', () async {
     final pack = File('${dir.path}/regions/offroad/build/id/offroad.sqlite')
       ..createSync(recursive: true)
       ..writeAsStringSync('broken');
-    final held = File('${dir.path}/recently-deleted.sqlite');
     final calls = <String>[];
     var fail = true;
     final deletion = GroupDeletion((method, args) async {
@@ -656,10 +655,7 @@ void main() {
         if (fail) throw StateError('unreadable catalogue');
         return {'enabled': true, 'item': {'id': 'region-pack', 'active_circles': [{'group': 'g', 'kind': 'maps'}]}};
       }
-      expect(args, {'id': 'region-pack'});
-      await pack.rename(held.path);
-      await pack.writeAsString('replacement');
-      return {'ok': true};
+      throw StateError('A damaged file must not hold the containing group item');
     }, enabled: () => true);
     final usage = StorageUsage(
       kinds: const [], freeIn: () => dir,
@@ -672,9 +668,8 @@ void main() {
     expect(pack.readAsStringSync(), 'broken');
     fail = false;
     await usage.cleanUp();
-    expect(calls, ['group_item_for_path', 'group_item_for_path', 'group_delete_item']);
-    expect(pack.readAsStringSync(), 'replacement');
-    expect(held.readAsStringSync(), 'broken');
+    expect(calls, ['group_item_for_path', 'group_item_for_path']);
+    expect(pack.readAsStringSync(), 'broken');
   });
 
   test('the space kept for the phone: 10% of storage, at least 5 GB, at most 20 GB', () {

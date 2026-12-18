@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,7 +6,9 @@ import 'package:cache/app_state.dart';
 import 'package:cache/background/sync_background.dart';
 import 'package:cache/library/group_library_metadata.dart';
 import 'package:cache/search/core_config.dart';
+import 'package:cache/settings/damaged_files.dart';
 import 'package:cache/settings/data_policy.dart';
+import 'package:cache/settings/storage_usage.dart';
 import 'package:cache/sharing/group_inventory_roots.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/sharing_state.dart';
@@ -40,6 +43,8 @@ class _Catalogue extends FakeSync {
   String memberCompatibility = 'update_required';
   int? nextSnapshotCursor;
   Map<String, dynamic>? lookup;
+  Future<void> Function()? pauseDelta;
+  void Function()? onHold;
   final List<String> bridgeCalls = [];
   final List<int> requestedCursors = [];
 
@@ -106,7 +111,7 @@ class _Catalogue extends FakeSync {
       bridgeCalls.add(method);
       requestedCursors.add(args['cursor'] as int);
       final restart = reset || args['epoch'] != epoch;
-      return {
+      final reply = <String, dynamic>{
         ...availability,
         if (!unreadable) 'reset': restart,
         if (!unreadable) 'changes': [
@@ -118,6 +123,8 @@ class _Catalogue extends FakeSync {
             },
         ],
       };
+      await pauseDelta?.call();
+      return reply;
     }
     if (method == 'group_sync_status') {
       bridgeCalls.add(method);
@@ -127,17 +134,26 @@ class _Catalogue extends FakeSync {
       bridgeCalls.add(method);
       return lookup ?? {'enabled': exchange, 'item': null};
     }
+    if (method == 'group_delete_item') {
+      bridgeCalls.add(method);
+      onHold?.call();
+      return {'ok': true};
+    }
     return super.call(method, args);
   }
 }
 
 class _Web implements CoreTransport {
-  _Web(this.engine);
+  _Web(this.engine, {this.configured = true});
   final _Catalogue engine;
+  final bool configured;
 
   @override
   Future<dynamic> call(String op, Map<String, dynamic> args) async => switch (op) {
-    'sharing.state' => {'enabled': true, 'running': true, 'group_exchange': engine.exchange, 'status': await engine.call('status')},
+    'sharing.state' => {
+      'enabled': configured, 'running': configured, 'group_exchange': engine.exchange,
+      'sharing_configured': configured, 'status': configured ? await engine.call('status') : <String, dynamic>{},
+    },
     'sharing.call' => engine.call(args['method'] as String, (args['args'] as Map).cast<String, Object?>()),
     _ => throw StateError('Unexpected call $op'),
   };
@@ -404,6 +420,38 @@ void main() {
     expect(notices, 0);
   });
 
+  test('a hold during an earlier read runs another pass before acknowledging the hold', () async {
+    final core = _Catalogue();
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    await sharing.setUp();
+    final reading = Completer<void>();
+    final release = Completer<void>();
+    final held = Completer<void>();
+    core
+      ..pauseDelta = () async {
+        core.pauseDelta = null;
+        reading.complete();
+        await release.future;
+      }
+      ..lookup = {'enabled': true, 'item': {'id': 'local-catalogue-id'}}
+      ..onHold = () {
+        core.cursor++;
+        core.action = 'hold';
+        held.complete();
+      };
+    final earlier = sharing.refreshGroupSync();
+    await reading.future;
+    final result = sharing.groupDeletion.hold('models', 'item');
+    await held.future;
+    await Future<void>.delayed(Duration.zero);
+    release.complete();
+    await earlier;
+    expect(await result, isTrue);
+    expect(sharing.groupSync!.inventory, isEmpty);
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 2);
+  });
+
   test('a roster-only state change refreshes compatibility once without a file pass', () async {
     final core = _Catalogue();
     final sharing = make(core);
@@ -662,11 +710,75 @@ void main() {
     expect(held.readAsStringSync(), 'published package');
   });
 
-  test('sharing off refuses a delete when group exchange remains enabled', () async {
+  test('a stopped configured engine refuses a delete when exchange remains enabled', () async {
     final sharing = make(_Catalogue());
     addTearDown(sharing.dispose);
+    await writeSyncConfig(dir.path, {'group_exchange': true});
     await expectLater(sharing.groupDeletion.hold('libraries', 'built'), throwsA(isA<CacheSearchException>()));
   });
+
+  test('a browser allows an ordinary delete when its host has never configured Sharing', () async {
+    final core = _Catalogue();
+    final sharing = SharingState(
+      policy: testPolicy(), kinds: const [], supportDir: () async => dir,
+      remote: _Web(core, configured: false),
+    );
+    addTearDown(sharing.dispose);
+    await sharing.init();
+    expect(await sharing.groupDeletion.hold('library', 'ordinary.zim'), isFalse);
+    expect(core.bridgeCalls, isEmpty);
+  });
+
+  for (final groupsOff in [false, true]) {
+    test(groupsOff
+        ? 'a null catalogue lookup with Groups off preserves ordinary file deletes'
+        : 'without a Sharing configuration ZIMs, libraries, models and damaged packs delete normally', () async {
+      final core = _Catalogue()..groupsOff = groupsOff;
+      final sharing = make(core);
+      addTearDown(sharing.dispose);
+      if (groupsOff) {
+        await sharing.setUp();
+      } else {
+        File('${dir.path}/sync/identity.key').createSync(recursive: true);
+      }
+      final zims = Directory('${dir.path}/zims')..createSync();
+      final zim = File('${zims.path}/ordinary.zim')..writeAsStringSync('zim');
+      final sources = SourcesState(
+        zimsDirOverride: zims, indexesDirOverride: Directory('${dir.path}/indexes'),
+        coreExtras: const {}, nativeFactory: makeLayersNative,
+      )..holdGroupZim = (z) => sharing.groupDeletion.hold('library', z.fileName, path: z.path);
+      addTearDown(sources.dispose);
+      await sources.init();
+      final libraryRoot = Directory('${dir.path}/libraries');
+      final library = Directory('${libraryRoot.path}/ordinary')..createSync(recursive: true);
+      final libraries = LibrariesState(sources: sources)
+        ..dir = libraryRoot
+        ..holdGroupLibrary = (l) => sharing.groupDeletion.hold('libraries', l.folderName, path: l.path);
+      addTearDown(libraries.dispose);
+      final models = Directory('${dir.path}/models')..createSync();
+      final model = File('${models.path}/ordinary.gguf')..writeAsStringSync('model');
+      final app = AppState(settingsDirOverride: dir, modelsDirOverride: models)
+        ..holdGroupModel = (m) => sharing.groupDeletion.hold('models', m.fileName, path: m.path);
+      addTearDown(app.dispose);
+      await app.init();
+      final damaged = File('${dir.path}/regions/offroad/b/id/offroad.sqlite')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('bad pack');
+      final storage = StorageUsage(
+        kinds: const [], freeIn: () => dir, manifests: () => [FileManifest(damaged.path, bytes: 1)],
+        groupDeletion: sharing.groupDeletion, freeSpace: (_) => 1, totalSpace: (_) => 1,
+      );
+      addTearDown(storage.dispose);
+      await sources.remove(sources.zims.single);
+      await libraries.remove(LibraryItem(dir: library));
+      final modelRemoved = await app.deleteModel(app.models.single);
+      await storage.cleanUp();
+      expect([zim.existsSync(), library.existsSync(), model.existsSync(), damaged.existsSync()], [false, false, false, false]);
+      expect(modelRemoved, isTrue);
+      expect(core.bridgeCalls.where((m) => m == 'group_item_for_path'), hasLength(groupsOff ? 4 : 0));
+      expect(core.calls, isNot(contains('group_delete_item')));
+    });
+  }
 
   test('a committed library hold prunes empty shards and obsolete own-library metadata', () {
     final root = Directory('${dir.path}/libraries')..createSync();
@@ -690,7 +802,7 @@ void main() {
     expect(File('${full.path}/new.zip').readAsStringSync(), 'new content');
   });
 
-  test('a reset reconciles orphaned own shards and indexes without a replayed hold', () {
+  test('a cold read keeps ordinary metadata whose deletion has never been confirmed', () {
     final root = Directory('${dir.path}/libraries')..createSync();
     final own = File('${root.path}/my-books/shard/stale')..createSync(recursive: true);
     final index = File('${root.path}/old/index/stale')..createSync(recursive: true);
@@ -702,9 +814,47 @@ void main() {
     row['unit'] = {'folder': 'libraries', 'name': 'kept', 'path': '${root.path}/kept'};
     final update = GroupSyncUpdate(GroupSyncSnapshot.fromJson(snap), [], full: true);
     cleanHeldLibraryMetadata(update, root);
-    expect(own.existsSync(), isFalse);
-    expect(index.existsSync(), isFalse);
+    expect(own.existsSync(), isTrue);
+    expect(index.existsSync(), isTrue);
     expect(kept.existsSync(), isTrue);
     expect(ordinary.existsSync(), isTrue);
+  });
+
+  test('a reset prunes a confirmed hold and preserves an unavailable or Linked-arriving library', () async {
+    final root = Directory('${dir.path}/libraries');
+    File made(String name, String metadata) => File('${root.path}/$name/$metadata/data')..createSync(recursive: true);
+    final heldShard = made('my-books-held', 'shard');
+    final heldIndex = made('my-books-held', 'index');
+    final unavailableShard = made('my-books-unavailable', 'shard');
+    final unavailableIndex = made('my-books-unavailable', 'index');
+    final linkedShard = made('my-books-linked-arriving', 'shard');
+    final linkedIndex = made('my-books-linked-arriving', 'index');
+    made('my-books-linked-arriving', 'packs');
+    Map<String, dynamic> item(String id, String name) => {
+      'id': id, 'kind': 'library', 'private': false, 'managed': false, 'active_circles': [],
+      'unit': {'folder': 'libraries', 'name': name, 'path': '${root.path}/$name'},
+      'files': [
+        {'folder': 'libraries', 'relative_path': '$name/cache-library.json', 'path': '${root.path}/$name/cache-library.json'},
+      ],
+    };
+    final core = _Catalogue()..kind = GroupSyncKind.library..itemStatus = 'unavailable';
+    final previous = GroupSyncSnapshot.fromJson({
+      ...core.snapshot,
+      'inventory': [
+        item('held', 'my-books-held'),
+        item('local-catalogue-id', 'my-books-unavailable'),
+        item('old-linked', 'my-books-linked-arriving'),
+      ],
+    });
+    final current = {...core.snapshot, 'epoch': 'new-epoch', 'inventory': []};
+    final update = await GroupSyncUpdate.read((method, _) async => switch (method) {
+      'group_changes_since' => {...core.availability, 'epoch': 'new-epoch', 'reset': true, 'changes': []},
+      'group_snapshot' => current,
+      'group_recovery_list' => {'items': [{'itemId': 'held'}, {'itemId': 'local-catalogue-id'}, {'itemId': 'old-linked'}]},
+      _ => throw StateError(method),
+    }, previous.checkpoint, current: previous);
+    cleanHeldLibraryMetadata(update!, root);
+    expect([heldShard.existsSync(), heldIndex.existsSync()], [false, false]);
+    expect([unavailableShard, unavailableIndex, linkedShard, linkedIndex].every((f) => f.existsSync()), isTrue);
   });
 }

@@ -27,49 +27,34 @@ class VideoPrefs {
   /// A place this close to the start is not worth resuming.
   static const Duration minResume = Duration(seconds: 5);
 
-  Future<void> applyGroupDeletes(
+  Future<Set<GroupVideoKey>> applyGroupDeletes(
     GroupSyncUpdate update, {
     Set<GroupVideoKey> locallySaved = const {},
-    Iterable<GroupVideoKey> missingFinished = const [],
     Directory? videosRoot,
   }) async {
-    if (!update.snapshot.enabled || !update.snapshot.available) return;
+    if (!update.snapshot.enabled || !update.snapshot.available) return const {};
+    final removed = {
+      for (final video in update.removedVideos.difference(locallySaved))
+        if (!_hasLocalVideo(videosRoot, video.$1, video.$2)) video,
+    };
+    if (removed.isEmpty) return removed;
     await load();
-    String key(GroupVideoKey video) => keyOf(instance: video.$1, uuid: video.$2);
-    _groupInventory = update.installedVideos.map(key).toSet();
-    final retained = {..._groupInventory, ...locallySaved.map(key)};
-    final removed = update.removedVideos.map(key).toSet();
-    if (update.full) {
-      removed.addAll(missingFinished.map(key));
-      // Positions of streams and ZIM videos are independent of the group
-      // catalogue. Only reconcile positions known to have had a saved copy.
-      removed.addAll(_cataloguedPositions.where((k) => !_hasLocalVideo(videosRoot, k)));
+    for (final (instance, uuid) in removed) {
+      clearPosition(keyOf(instance: instance, uuid: uuid));
     }
-    for (final k in removed.difference(retained)) {
-      clearPosition(k);
-    }
-    final before = _cataloguedPositions.length;
-    _cataloguedPositions.addAll(_positions.keys.where(_groupInventory.contains));
-    if (_cataloguedPositions.length != before) _save();
     await _writing;
+    return removed;
   }
 
-  static bool _hasLocalVideo(Directory? root, String key) {
+  static bool _hasLocalVideo(Directory? root, String instance, String uuid) {
     if (root == null) return false;
     if (!root.existsSync()) return true;
-    if (key.split('/') case [final site, final uuid]) {
-      final instance = site.substring(3);
-      bool isSegment(String value) => value.isNotEmpty && value != '.' && value != '..' && !value.contains(r'\');
-      if (isSegment(instance) && isSegment(uuid)) {
-        return File('${root.path}/downloads/$instance/$uuid/manifest.json').existsSync();
-      }
-    }
-    return false;
+    bool isSegment(String value) => value.isNotEmpty && value != '.' && value != '..' && !value.contains(r'\') && !value.contains('/');
+    return isSegment(instance) && isSegment(uuid) &&
+        File('${root.path}/downloads/$instance/$uuid/manifest.json').existsSync();
   }
 
   final Map<String, ({int ms, String at})> _positions = {};
-  Set<String> _groupInventory = const {};
-  final Set<String> _cataloguedPositions = {};
   String? _captions;
   bool _loaded = false;
   Future<void>? _writing;
@@ -90,7 +75,6 @@ class VideoPrefs {
       for (final e in p.entries) {
         final v = (e.value as Map).cast<String, dynamic>();
         _positions[e.key] = (ms: (v['ms'] as num).toInt(), at: (v['at'] ?? '') as String);
-        if (e.key.startsWith('pt:') && v['group_catalogued'] == true) _cataloguedPositions.add(e.key);
       }
       final c = j['captions'];
       _captions = c is String ? c : null;
@@ -117,16 +101,12 @@ class VideoPrefs {
     final had = _positions.remove(key);
     _positions[key] = (ms: position.inMilliseconds, at: DateTime.now().toUtc().toIso8601String());
     while (_positions.length > maxPositions) {
-      final oldest = _positions.keys.first;
-      _positions.remove(oldest);
-      _cataloguedPositions.remove(oldest);
+      _positions.remove(_positions.keys.first);
     }
-    final catalogued = _groupInventory.contains(key) && _cataloguedPositions.add(key);
-    if (had?.ms != position.inMilliseconds || catalogued) _save();
+    if (had?.ms != position.inMilliseconds) _save();
   }
 
   void clearPosition(String key) {
-    _cataloguedPositions.remove(key);
     if (_positions.remove(key) != null) _save();
   }
 
@@ -163,10 +143,7 @@ class VideoPrefs {
           'version': 1,
           'captions': _captions,
           'quality': _qualityChoice,
-          'positions': {
-            for (final e in _positions.entries)
-              e.key: {'ms': e.value.ms, 'at': e.value.at, if (_cataloguedPositions.contains(e.key)) 'group_catalogued': true},
-          },
+          'positions': {for (final e in _positions.entries) e.key: {'ms': e.value.ms, 'at': e.value.at}},
         });
         final fs = this.fs;
         if (file == null && fs != null) {

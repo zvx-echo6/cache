@@ -142,22 +142,12 @@ class VideoState extends ChangeNotifier {
   /// A group hold has already removed the published files. Clean up the
   /// playback position and task row using the last committed unit paths.
   Future<void> applyGroupChanges(GroupSyncUpdate update) async {
-    if (!update.snapshot.enabled || !update.snapshot.available) return;
-    if (ready) await refresh(requireReadable: update.full);
+    if (!ready || !update.snapshot.enabled || !update.snapshot.available) return;
+    await refresh(requireReadable: update.full);
     final locallySaved = {for (final video in saved) (video.instance, video.uuid)};
-    final installed = {...locallySaved, ...update.installedVideos};
-    final removed = update.removedVideos;
-    final missingFinished = <GroupVideoKey>{};
-    if (update.full) {
-      for (final task in tasks.where((t) => t.phase == DownloadPhase.done)) {
-        final key = (task.instance, task.uuid);
-        if (!installed.contains(key)) missingFinished.add(key);
-      }
-    }
-    tasks.removeWhere((t) => !t.isActive &&
-        (removed.contains((t.instance, t.uuid)) || missingFinished.contains((t.instance, t.uuid))));
-    await prefs.applyGroupDeletes(update, locallySaved: locallySaved, missingFinished: missingFinished, videosRoot: dir);
-    if (!_disposed && (removed.isNotEmpty || missingFinished.isNotEmpty)) notifyListeners();
+    final removed = await prefs.applyGroupDeletes(update, locallySaved: locallySaved, videosRoot: dir);
+    tasks.removeWhere((t) => !t.isActive && removed.contains((t.instance, t.uuid)));
+    if (!_disposed && removed.isNotEmpty) notifyListeners();
   }
 
   /// Where each video was left and the captions choice, on this device only (beside the app's other files, never in the shared

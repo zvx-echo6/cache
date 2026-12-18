@@ -4,7 +4,9 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cache/browse/opds.dart';
+import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sources/sources_state.dart';
+import 'package:cache/sources/zim_sidecar_recovery.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -321,6 +323,49 @@ void main() {
     expect(state.originOf(restored)?.catalogId, 'trail-guide');
     expect(state.iconOf(restored)?.path, illustration.path);
     expect(state.iconOf(restored)?.readAsBytesSync(), [3, 4, 5]);
+  });
+
+  test('after recovery purges a ZIM only side files without a live archive are removed', () async {
+    Set<String>? held = {'expired-id', 'restored-id'};
+    var now = DateTime.utc(2026, 12, 18);
+    final ledger = File('${tmp.path}/zim-sidecars.json');
+    ZimSidecarRecovery recovery() => ZimSidecarRecovery(
+      stateFile: () async => ledger, root: () => zims, heldItems: () async => held,
+      now: () => now, log: (_) {},
+    );
+    List<File> sides(String name) => [
+      for (final suffix in ['.origin.json', '.icon.png', '.illustration.png'])
+        File('${zims.path}/$name$suffix')..writeAsStringSync('side'),
+    ];
+    final expired = sides('expired.zim');
+    final restored = sides('restored.zim');
+    final beforeRestart = recovery();
+    await beforeRestart.remember('expired.zim', 'expired-id');
+    final snapshot = GroupSyncSnapshot.fromJson({
+      'enabled': true, 'state': 'ok', 'epoch': 'epoch', 'cursor': 2, 'groups': [], 'inventory': [],
+    });
+    final remoteHold = GroupSyncChange.fromJson({
+      'epoch': 'epoch', 'cursor': 2, 'id': 'restored-id', 'kind': 'library', 'type': 'hold', 'files': [],
+      'previous_files': [
+        {'folder': 'library', 'relative_path': 'restored.zim', 'path': '${zims.path}/restored.zim'},
+      ],
+    });
+    await beforeRestart.rememberUpdate(GroupSyncUpdate(snapshot, [remoteHold], full: false));
+
+    final afterRestart = recovery();
+    await afterRestart.sweep();
+    expect(expired.every((file) => file.existsSync()), isTrue);
+    held = null;
+    now = now.add(const Duration(minutes: 1));
+    await afterRestart.sweep();
+    expect(expired.every((file) => file.existsSync()), isTrue);
+    File('${zims.path}/restored.zim').writeAsStringSync('restored archive');
+    held = {};
+    now = now.add(const Duration(minutes: 1));
+    await afterRestart.sweep();
+    expect(expired.every((file) => !file.existsSync()), isTrue);
+    expect(restored.every((file) => file.existsSync()), isTrue);
+    expect(ledger.existsSync(), isFalse);
   });
 
   test('the core is given the indexes folder again each time its sources are set, and says which source is which', () async {

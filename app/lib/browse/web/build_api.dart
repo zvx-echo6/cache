@@ -446,7 +446,7 @@ abstract interface class BuildCompressionApi implements BuildApi {
 
 /// Optional: deleting a whole built library, so existing BuildApi fakes do not need a new method.
 abstract interface class BuildLibraryDeleteApi implements BuildApi {
-  Future<void> deleteLibrary(String id, {bool held = false});
+  Future<void> deleteLibrary(String id, {bool group = false});
 }
 
 /// What the browser can ask of the device about building libraries from PDFs (`/api/build/...`). A class so tests can answer for it.
@@ -551,8 +551,8 @@ class HttpBuildApi implements BuildFilingApi, BuildCompressionApi, BuildLibraryD
   Future<BuildLibrary> renameLibrary(String id, String title) async => BuildLibrary.fromJson(_map(await _call('PATCH', '/api/build/libraries/${_id(id)}', body: {'title': title})));
 
   @override
-  Future<void> deleteLibrary(String id, {bool held = false}) async {
-    await _call('DELETE', '/api/build/libraries/${_id(id)}${held ? '?held=1' : ''}');
+  Future<void> deleteLibrary(String id, {bool group = false}) async {
+    await _call('DELETE', '/api/build/libraries/${_id(id)}${group ? '?group=1' : ''}');
   }
 
   @override
