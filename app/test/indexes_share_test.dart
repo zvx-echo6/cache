@@ -36,7 +36,7 @@ void main() {
   });
 
   test('group regions plan only uses the actual routing and places builds', () {
-    final index = (String id, String build) => {'source_id': id, 'location': 'snapshot', 'snapshots': [build]};
+    Map<String, Object> index(String id, String build) => {'source_id': id, 'location': 'snapshot', 'snapshots': [build]};
     final choices = groupRegionIndexes({
       'build': 'r5',
       'places': {'build': 'p3'},

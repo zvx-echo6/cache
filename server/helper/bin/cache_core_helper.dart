@@ -3,6 +3,9 @@ import 'dart:ffi';
 import 'dart:io';
 
 import '../../../packages/cache_search/lib/src/native_io.dart';
+import '../../../app/lib/library/group_library_metadata.dart';
+import '../../../app/lib/sharing/groups_models.dart';
+import '../../../app/lib/video/video_prefs.dart';
 import 'core_open.dart';
 import 'desktop_alerts.dart';
 import 'own_libraries.dart';
@@ -229,6 +232,21 @@ Future<void> main() async {
       if (s != null) unawaited(s.shareChanged(ids));
       final n = notebookSync;
       if (n != null) unawaited(n.shareChanged(ids));
+    };
+    sharing.onGroupSyncApplied = (update) async {
+      final kinds = update.kinds;
+      if (kinds.contains(GroupSyncKind.library)) {
+        cleanHeldLibraryMetadata(update, Directory('${dirs.docs.path}/libraries'));
+        await own.run();
+      }
+      if (kinds.contains(GroupSyncKind.videos)) {
+        await VideoPrefs(file: File('${dirs.support.path}/${VideoPrefs.fileName}')).applyGroupDeletes(update);
+      }
+      if (kinds.contains(GroupSyncKind.notebooks)) await notebookSync?.run();
+      if (kinds.any((k) => k == GroupSyncKind.library || k == GroupSyncKind.maps || k == GroupSyncKind.videos)) {
+        rescanOp.handle('sources.rescan', const {});
+        indexer.kick();
+      }
     };
     // The share engine starts first (the notebook pass needs it); the first pass follows, and the core opens a moment after start,
     // so a pass that cannot read the notebooks yet is only logged and the next trigger (a share change, a write) does it again.

@@ -2228,9 +2228,24 @@ class RegionsState extends ChangeNotifier {
   /// A delete is a delete on every linked device that shares Maps: it is noted in this device's shared folder, each device removes the
   /// region from its own copy, and a region downloaded after it stays (regions_share.dart). [everywhere] false is for the repair that
   /// deletes and downloads again ("Delete and start again"), which is not meant to take other devices' copies away.
+  Future<void> Function(String id)? beforeRegionDelete;
+
+  /// Find the writer's region record in preference to looking up the
+  /// aggregate Regions unit, which can contain several writers.
+  Future<String?> groupEditPath(String id) async {
+    final fs = createAppFs();
+    final peer = _peerFor(id);
+    final writer = peer?.device ?? (await fs.readString(AppRoot.support, 'regions/$kShareIdFile'))?.trim();
+    if (writer == null || !safeDevice(writer)) return null;
+    final path = 'regions/$kRegionsShareDir/$writer.json';
+    if (peer == null && !await fs.exists(AppRoot.support, path)) return null;
+    return '${await appSupportPath()}/$path';
+  }
+
   Future<void> remove(String id, {bool everywhere = true}) async {
     if (!_removing.add(id)) return;
     try {
+      if (everywhere) await beforeRegionDelete?.call(id);
       await _removeRegion(id, everywhere: everywhere);
     } finally {
       _removing.remove(id);

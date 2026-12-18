@@ -309,6 +309,11 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     notifyListeners();
   }
 
+  Future<void> refreshFromSync() {
+    _revision++;
+    return reload();
+  }
+
   Future<T> _change<T>(Future<T> Function() f) async {
     final r = await f();
     _revision++;

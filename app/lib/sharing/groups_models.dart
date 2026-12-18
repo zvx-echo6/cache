@@ -592,3 +592,302 @@ class FixedLocation {
   @override
   int get hashCode => Object.hash(lat, lon, label);
 }
+
+/// The seven kinds in the engine's group catalogue.
+enum GroupSyncKind { library, maps, models, videos, notebooks, settings, apiKeys;
+  static GroupSyncKind fromWire(Object? value) =>
+      values.byName(value == 'api_keys' ? 'apiKeys' : value as String);
+}
+
+enum GroupPublication { unpublished, published, received, withdrawn, deleted }
+
+enum GroupSyncStatus {
+  upToDate, downloading, waitingForSpace, updateRequired, unavailable, indexRejected;
+
+  static GroupSyncStatus fromWire(Object? value) => switch (value) {
+    'up_to_date' => upToDate,
+    'waiting_for_space' => waitingForSpace,
+    'update_required' => updateRequired,
+    'index_rejected' => indexRejected,
+    'downloading' => downloading,
+    'unavailable' => unavailable,
+    _ => throw FormatException('Invalid group sync status'),
+  };
+}
+
+typedef GroupCircle = ({String group, GroupSyncKind kind});
+typedef GroupCheckpoint = ({String epoch, int cursor});
+typedef GroupFile = ({String folder, String relativePath, String path, bool dependency});
+typedef GroupUnit = ({String folder, String name, String path});
+typedef GroupSyncCall = Future<Map<String, dynamic>> Function(String method, Map<String, Object?> args);
+
+List<T> _groupRows<T>(Object? value, T Function(Map<String, dynamic>) parse) => List.unmodifiable(
+    (value as List).map((row) => parse((row as Map).cast<String, dynamic>())));
+
+GroupCircle _groupCircle(Map<String, dynamic> row) =>
+    (group: row['group'] as String, kind: GroupSyncKind.fromWire(row['kind']));
+
+GroupFile _groupFile(Map<String, dynamic> row) => (
+  folder: row['folder'] as String, relativePath: row['relative_path'] as String,
+  path: row['path'] as String, dependency: row['dependency'] == true,
+);
+
+GroupCheckpoint _groupCheckpoint(Map<String, dynamic> row) =>
+    (epoch: row['epoch'] as String, cursor: row['cursor'] as int);
+
+class GroupItemSelection {
+  GroupItemSelection.fromJson(Map<String, dynamic> row)
+      : id = row['id'] as String,
+        kind = GroupSyncKind.fromWire(row['kind']),
+        title = row['title'] as String?,
+        isPrivate = row['private'] as bool,
+        selected = row['selected'] as bool,
+        publication = GroupPublication.values.byName(row['publication'] as String),
+        status = GroupSyncStatus.fromWire(row['status']),
+        issue = row['reason'] as String?,
+        activeCircles = _groupRows(row['active_circles'], _groupCircle);
+
+  final String id;
+  final GroupSyncKind kind;
+  final String? title, issue;
+  final bool isPrivate, selected;
+  final GroupPublication publication;
+  final GroupSyncStatus status;
+  final List<GroupCircle> activeCircles;
+}
+
+class GroupKindState {
+  GroupKindState.fromJson(Map<String, dynamic> row)
+      : kind = GroupSyncKind.fromWire(row['kind']),
+        on = row['on'] as bool,
+        selections = _groupRows(row['selection'], GroupItemSelection.fromJson),
+        publication = GroupPublication.values.byName(row['publication'] as String),
+        status = GroupSyncStatus.fromWire(row['status']);
+
+  final GroupSyncKind kind;
+  final bool on;
+  final List<GroupItemSelection> selections;
+  final GroupPublication publication;
+  final GroupSyncStatus status;
+}
+
+enum GroupMemberCompatibility { compatible, updateRequired, unknown }
+
+class GroupSyncGroup {
+  GroupSyncGroup.fromJson(Map<String, dynamic> row)
+      : id = row['group'] as String,
+        name = row['name'] as String,
+        on = row['on'] as bool,
+        kinds = Map.unmodifiable({
+          for (final kind in _groupRows(row['kinds'], GroupKindState.fromJson)) kind.kind: kind,
+        });
+
+  final String id, name;
+  final bool on;
+  final Map<GroupSyncKind, GroupKindState> kinds;
+
+  String? updateMessage(GroupMemberCompatibility? compatibility) =>
+      on && compatibility == GroupMemberCompatibility.updateRequired ? 'Update Cache to sync with $name' : null;
+}
+
+class GroupInstalledItem {
+  GroupInstalledItem.fromJson(Map<String, dynamic> row)
+      : id = row['id'] as String,
+        kind = GroupSyncKind.fromWire(row['kind']),
+        title = row['title'] as String?,
+        isPrivate = row['private'] as bool,
+        managed = row['managed'] as bool,
+        unit = switch (row['unit']) {
+          final Map unit => (folder: unit['folder'] as String, name: unit['name'] as String, path: unit['path'] as String),
+          null => null,
+          _ => throw FormatException('Invalid group inventory unit'),
+        },
+        files = _groupRows(row['files'], _groupFile),
+        activeCircles = _groupRows(row['active_circles'], _groupCircle);
+
+  final String id;
+  final GroupSyncKind kind;
+  final String? title;
+  final bool isPrivate, managed;
+  final GroupUnit? unit;
+  final List<GroupFile> files;
+  final List<GroupCircle> activeCircles;
+}
+
+class GroupSyncSnapshot {
+  GroupSyncSnapshot.fromJson(Map<String, dynamic> row)
+      : enabled = row['enabled'] as bool,
+        available = _available(row),
+        checkpoint = row['enabled'] == true && _available(row) ? _groupCheckpoint(row) : null,
+        groups = row['enabled'] == true && _available(row)
+            ? Map.unmodifiable({for (final g in _groupRows(row['groups'], GroupSyncGroup.fromJson)) g.id: g})
+            : const {},
+        inventory = row['enabled'] == true && _available(row)
+            ? Map.unmodifiable({for (final i in _groupRows(row['inventory'], GroupInstalledItem.fromJson)) i.id: i})
+            : const {};
+
+  final bool enabled, available;
+  final GroupCheckpoint? checkpoint;
+  final Map<String, GroupSyncGroup> groups;
+  final Map<String, GroupInstalledItem> inventory;
+
+  static bool _available(Map<String, dynamic> row) => switch (row['state']) {
+    'ok' => true,
+    'unavailable' => false,
+    _ => throw FormatException('Invalid group catalogue state'),
+  };
+}
+
+enum GroupChangeType { install, update, hold, delete, restore, unavailable, selection, publication }
+
+class GroupSyncChange {
+  GroupSyncChange.fromJson(Map<String, dynamic> row)
+      : checkpoint = _groupCheckpoint(row),
+        kind = GroupSyncKind.fromWire(row['kind']),
+        id = row['id'] as String,
+        type = GroupChangeType.values.byName(row['type'] as String),
+        group = row['group'] as String?,
+        files = _groupRows(row['files'], _groupFile),
+        previousFiles = _groupRows(row['previous_files'], _groupFile);
+
+  final GroupCheckpoint checkpoint;
+  final GroupSyncKind kind;
+  final String id;
+  final GroupChangeType type;
+  final String? group;
+  final List<GroupFile> files, previousFiles;
+}
+
+class GroupSyncDelta {
+  GroupSyncDelta.fromJson(Map<String, dynamic> row)
+      : enabled = row['enabled'] as bool,
+        available = GroupSyncSnapshot._available(row),
+        reset = row['reset'] == true,
+        checkpoint = row['enabled'] == true && GroupSyncSnapshot._available(row) ? _groupCheckpoint(row) : null,
+        changes = GroupSyncSnapshot._available(row) ? _groupRows(row['changes'], GroupSyncChange.fromJson) : const [];
+
+  final bool enabled, available, reset;
+  final GroupCheckpoint? checkpoint;
+  final List<GroupSyncChange> changes;
+
+  static Future<GroupSyncDelta> read(GroupSyncCall call, GroupCheckpoint checkpoint) async =>
+      GroupSyncDelta.fromJson(await call('group_changes_since', {
+        'epoch': checkpoint.epoch, 'cursor': checkpoint.cursor,
+      }));
+}
+
+/// The snapshot supplies current paths even if a replay mentions superseded
+/// files. An epoch reset or a concurrent commit requires a full metadata pass.
+class GroupSyncUpdate {
+  const GroupSyncUpdate(this.snapshot, this.changes, {required this.full, this.through});
+
+  final GroupSyncSnapshot snapshot;
+  final List<GroupSyncChange> changes;
+  final bool full;
+  final GroupCheckpoint? through;
+  GroupCheckpoint? get appliedCheckpoint => through ?? snapshot.checkpoint;
+
+  Set<GroupSyncKind> get kinds => full ? GroupSyncKind.values.toSet() : {
+    for (final c in changes)
+      if (c.type != GroupChangeType.unavailable && (c.group == null || c.kind == GroupSyncKind.notebooks)) c.kind,
+  };
+
+  Set<(String, String)> get removedVideos => {
+    for (final change in changes)
+      if (change.kind == GroupSyncKind.videos &&
+          (change.type == GroupChangeType.hold || change.type == GroupChangeType.delete) &&
+          !snapshot.inventory.containsKey(change.id))
+        for (final file in change.previousFiles)
+          if (file.folder == 'videos')
+            if (file.relativePath.split('/') case ['downloads', final instance, final uuid, _, ...]) (instance, uuid),
+  };
+
+  Set<String> get removedLibraries {
+    final current = {
+      for (final item in snapshot.inventory.values)
+        if (item.unit case (folder: 'libraries', :final name, path: _)) name,
+    };
+    return {
+      for (final change in changes)
+        if (change.kind == GroupSyncKind.library &&
+            (change.type == GroupChangeType.hold || change.type == GroupChangeType.delete) &&
+            !snapshot.inventory.containsKey(change.id))
+          for (final file in change.previousFiles)
+            if (file.folder == 'libraries')
+              if (file.relativePath.split('/') case [final name, _, ...])
+                if (!current.contains(name)) name,
+    };
+  }
+
+  static Future<GroupSyncUpdate?> read(GroupSyncCall call, GroupCheckpoint? since, {bool full = false}) async {
+    final delta = since == null ? null : await GroupSyncDelta.read(call, since);
+    if (delta?.available == false) return null;
+    final snapshot = GroupSyncSnapshot.fromJson(await call('group_snapshot', const {}));
+    if (!snapshot.available) return null;
+    final through = delta?.checkpoint;
+    final reset = delta?.reset == true ||
+        (through != null && through.epoch != snapshot.checkpoint?.epoch);
+    return GroupSyncUpdate(snapshot, reset ? const [] : delta?.changes ?? const [],
+        full: full || since == null || reset || through != snapshot.checkpoint,
+        through: reset ? null : through);
+  }
+}
+
+typedef GroupDeleteTarget = ({String folder, String name, String? path});
+
+/// Only a successful, current lookup can authorize the old local delete.
+class GroupDeletion {
+  GroupDeletion(this.call, {required this.enabled, this.afterHold});
+
+  final GroupSyncCall call;
+  final bool Function() enabled;
+  final Future<void> Function()? afterHold;
+  final Map<String, Future<void>> _holding = {};
+
+  Future<String?> _activeId(GroupDeleteTarget target) async {
+    final result = await call('group_item_for_path', {
+      if (target.path case final path?) 'path': path
+      else 'unit': {'folder': target.folder, 'name': target.name},
+    });
+    final exchange = result['enabled'] as bool;
+    if (!result.containsKey('item')) throw const FormatException('Missing group item lookup');
+    final item = result['item'] as Map?;
+    if (!exchange || item == null) return null;
+    final active = _groupRows(item['active_circles'], _groupCircle);
+    return active.isEmpty ? null : item['id'] as String;
+  }
+
+  /// Validate a user edit inside a catalogue unit. An area, region or book has
+  /// its own deletion record, so editing it cannot hold the containing unit.
+  Future<void> checkEdit(String folder, String name, {String? path}) async {
+    if (enabled()) await _activeId((folder: folder, name: name, path: path));
+  }
+
+  Future<bool> hold(String folder, String name, {String? path}) async =>
+      (await holdAll([(folder: folder, name: name, path: path)])).isNotEmpty;
+
+  /// Read every target before changing any of them, including operations
+  /// which also delete ordinary items. Duplicate native IDs are held once.
+  Future<Set<GroupDeleteTarget>> holdAll(List<GroupDeleteTarget> targets) async {
+    if (!enabled()) return {};
+    final active = <GroupDeleteTarget, String>{};
+    for (final target in targets) {
+      if (await _activeId(target) case final id?) active[target] = id;
+    }
+    try {
+      for (final id in active.values.toSet()) {
+        await (_holding[id] ??= _hold(id).whenComplete(() {
+          _holding.remove(id);
+        }));
+      }
+    } finally {
+      if (active.isNotEmpty) await afterHold?.call();
+    }
+    return active.keys.toSet();
+  }
+
+  Future<void> _hold(String id) async {
+    final reply = await call('group_delete_item', {'id': id});
+    if (reply['ok'] != true) throw StateError('Group item could not be held');
+  }
+}

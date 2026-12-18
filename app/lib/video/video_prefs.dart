@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../app_fs.dart';
+import '../sharing/groups_models.dart';
 
 /// What the player remembers on this device (never synced; kept beside the app's other files, not in the shared videos folder):
 /// where each video was left, and the last captions choice.
@@ -25,6 +26,15 @@ class VideoPrefs {
 
   /// A place this close to the start is not worth resuming.
   static const Duration minResume = Duration(seconds: 5);
+
+  Future<void> applyGroupDeletes(GroupSyncUpdate update) async {
+    if (update.removedVideos.isEmpty) return;
+    await load();
+    for (final (instance, uuid) in update.removedVideos) {
+      clearPosition(keyOf(instance: instance, uuid: uuid));
+    }
+    await _writing;
+  }
 
   final Map<String, ({int ms, String at})> _positions = {};
   String? _captions;

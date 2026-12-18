@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../../app/lib/sharing/share_rules.dart';
+import '../../../app/lib/sharing/groups_models.dart';
 import '../../../app/lib/search/indexes_dir.dart' show kIndexesDirName;
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
@@ -129,6 +130,8 @@ class SharingHost {
   /// Called with the ids of the shared folders whose files a sync added, changed or removed, once the folder has nothing more to
   /// fetch (a library is never read half-way through): what the server reads again after a sync (library rescan, indexes).
   void Function(Set<String> shareIds)? onShareChanged;
+  Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
+  GroupCheckpoint? _groupApplied;
 
   /// For each share id, how many times it has settled with other contents; a tab that sees the number move reads that folder again.
   final Map<String, int> _changed = {};
@@ -256,6 +259,7 @@ class SharingHost {
         if (exchange) 'group_inventory_roots': inventoryRoots,
       }).whenComplete(_drain);
       _core = core;
+      _groupApplied = null;
       // The server is always online: sync uses the network (the phone's rule for Wi-Fi).
       await core.call('set_policy', {'network': true});
       await _refresh();
@@ -484,10 +488,12 @@ class SharingHost {
   // ---- the status cache
 
   Future<void> _tick() async {
-    if (_polling || _core == null) return;
+    final core = _core;
+    if (_polling || core == null) return;
     _polling = true;
     try {
       await _refresh();
+      if (identical(core, _core)) await _refreshGroupSync(core);
       await _reportFixed();
       // The photos an entry refers to change with the notebooks: the gate is kept current (the phone's every 30 s).
       if (++_ticks % 15 == 0) await refreshGate();
@@ -679,18 +685,36 @@ class SharingHost {
   final Map<String, (int, int, String?)> _settled = {};
   String? _groupNotebookRevision;
 
+  Future<void> _refreshGroupSync(SyncCoreLike core) async {
+    if (engineConfig['group_exchange'] != true || status['groups_off'] == true) return;
+    try {
+      final update = await GroupSyncUpdate.read(core.call, _groupApplied);
+      if (update == null || !update.snapshot.enabled || !identical(core, _core) || status['groups_off'] == true) return;
+      if (update.kinds.isNotEmpty || update.changes.isNotEmpty) await onGroupSyncApplied?.call(update);
+      if (identical(core, _core)) {
+        _groupApplied = update.appliedCheckpoint;
+        if (update.kinds.contains(GroupSyncKind.notebooks)) {
+          const name = 'group-notebooks-applied';
+          _changed[name] = (_changed[name] ?? 0) + 1;
+        }
+      }
+    } catch (error) {
+      log?.call('Group sync refresh will retry (${error.runtimeType})');
+    }
+  }
+
   Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
     final core = _core;
-    if (core == null || status['group_notebooks_rev'] == null) return {'circles': const []};
+    if (core == null || status['groups_off'] == true || status['group_notebooks_rev'] == null) return {'circles': const []};
     return core.call(method, args);
   }
 
   void _noteShareChanges() {
     final changed = <String>{};
-    final groupRev = status['group_notebooks_rev'] as String?;
+    final groupRev = status['groups_off'] == true ? null : status['group_notebooks_rev'] as String?;
     if (groupRev != _groupNotebookRevision) {
       _groupNotebookRevision = groupRev;
-      changed.add('group-notebooks');
+      if (groupRev != null) changed.add('group-notebooks');
     }
     for (final sh in shares) {
       final id = sh['id'];

@@ -913,7 +913,7 @@ class BrowseState extends ChangeNotifier {
     () async {
       try {
         for (final z in toRemove) {
-          await sources.remove(z);
+          await sources.remove(z, groupDelete: false);
         }
         for (final k in done) {
           _replacements.remove(k);

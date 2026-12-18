@@ -7,7 +7,7 @@ import 'package:cache_search/cache_search.dart';
 import 'package:flutter/foundation.dart';
 
 import '../background/background_lock.dart';
-import '../background/sync_background.dart' show syncBackgroundDir, writeSyncConfig;
+import '../background/sync_background.dart' show groupAppCheckpointFile, readGroupAppCheckpoint, syncBackgroundDir, writeSyncConfig;
 import '../files.dart';
 import '../location/position_source.dart' show Fix;
 import '../settings/data_kinds.dart';
@@ -71,6 +71,7 @@ class SharingState extends ChangeNotifier {
     this.announceLocation,
     this.groupsOffAtStart,
     this.groupExchange = false,
+    this.groupInventoryRoots,
   }) : _log = log ?? ((l) => logInfo(l)),
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
@@ -106,6 +107,100 @@ class SharingState extends ChangeNotifier {
   final bool? Function()? groupsOffAtStart;
 
   final bool groupExchange;
+  final Future<Map<String, String>> Function()? groupInventoryRoots;
+  Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
+  GroupSyncSnapshot? _groupSync;
+  GroupSyncSnapshot? get groupSync => _groupSyncAllowed ? _groupSync : null;
+  Map<String, Map<String, GroupMemberCompatibility>> _groupCompatibility = const {};
+  bool _disposed = false;
+  GroupMemberCompatibility? groupMemberCompatibility(String group, String member) =>
+      _groupSyncAllowed ? (_groupCompatibility[group]?[member]) : null;
+
+  bool get _groupSyncAllowed => !_disposed && groupsOff != true && groupsOffAtStart?.call() != true &&
+      (groupExchange || status['group_notebooks_rev'] is String);
+
+  Future<void>? _readingGroupSync;
+  GroupCheckpoint? _groupApplied;
+  String? _groupDevice;
+  bool _groupNeedsFull = true;
+
+  Future<void> refreshGroupSync({bool full = false}) async {
+    if (!running || !_groupSyncAllowed) return;
+    final pending = _readingGroupSync;
+    if (pending != null) {
+      await pending;
+      if (full) await refreshGroupSync(full: true);
+      return;
+    }
+    _readingGroupSync = _refreshGroupSync(full: full);
+    try {
+      await _readingGroupSync;
+    } finally {
+      _readingGroupSync = null;
+    }
+  }
+
+  Future<void> _refreshGroupSync({required bool full}) async {
+    full = full || _groupNeedsFull;
+    final device = status['id'];
+    if (device != _groupDevice) {
+      _groupDevice = device as String?;
+      _groupSync = null;
+      _groupApplied = null;
+      _groupCompatibility = const {};
+      full = true;
+      if (!onServer) _groupApplied = await readGroupAppCheckpoint((await supportDir()).path, device);
+    }
+    try {
+      final update = await GroupSyncUpdate.read(callQuiet, _groupApplied, full: full);
+      if (update == null || !running || !_groupSyncAllowed || status['id'] != device) return;
+      _groupSync = update.snapshot.enabled ? update.snapshot : null;
+      if (!update.snapshot.enabled) return;
+      final compat = <String, Map<String, GroupMemberCompatibility>>{};
+      for (final g in update.snapshot.groups.values.where((g) => g.on)) {
+        try {
+          final response = await callQuiet('group_sync_status', {'group': g.id});
+          compat[g.id] = {
+            for (final member in response['members'] as List)
+              member['device'] as String: switch (member['compatibility']['state']) {
+                'compatible' => GroupMemberCompatibility.compatible,
+                'update_required' => GroupMemberCompatibility.updateRequired,
+                'unknown' => GroupMemberCompatibility.unknown,
+                _ => throw const FormatException('Invalid group compatibility'),
+              },
+          };
+        } catch (_) {
+          if (_groupCompatibility[g.id] case final previous?) compat[g.id] = previous;
+        }
+      }
+      if (!running || !_groupSyncAllowed || status['id'] != device) return;
+      _groupCompatibility = compat;
+      if (update.kinds.isNotEmpty || update.changes.isNotEmpty) await onGroupSyncApplied?.call(update);
+      if (running && _groupSyncAllowed && status['id'] == device) {
+        final checkpoint = update.appliedCheckpoint;
+        if (!onServer && checkpoint != null && checkpoint != _groupApplied) {
+          final file = groupAppCheckpointFile((await supportDir()).path);
+          await file.parent.create(recursive: true);
+          await writeStringAtomic(file, jsonEncode({
+            'device': device, 'epoch': checkpoint.epoch, 'cursor': checkpoint.cursor,
+          }));
+        }
+        _groupApplied = checkpoint;
+        _groupNeedsFull = false;
+      }
+      _changed();
+    } catch (error) {
+      _log('Group sync state could not be refreshed (${error.runtimeType})');
+    }
+  }
+
+  /// Resolve a confirmed deletion at the file host. False leaves the
+  /// existing local operation responsible. A thrown lookup always stops it.
+  late final GroupDeletion groupDeletion = GroupDeletion(
+    callQuiet,
+    enabled: () => (enabled || running) && _groupSyncAllowed,
+    afterHold: refreshGroupSync,
+  );
   Map<String, Object?>? _groupPackageIndexes;
 
   /// Replace the local plan after changes to sources or their snapshots.
@@ -261,13 +356,20 @@ class SharingState extends ChangeNotifier {
   /// Cache came back to the front: the engine is told to look at its links now (the same call a change of network makes). Nothing
   /// is stopped when Cache goes to the back; where the system takes the sockets away meanwhile (iOS), this brings them back at once.
   Future<void> onFront() async {
-    if (!running || onServer) return;
+    if (!running) return;
+    if (onServer) {
+      await refreshGroupSync(full: true);
+      return;
+    }
     try {
       await _driver.callQuiet('network_changed');
     } catch (_) {}
+    await refreshGroupSync(full: true);
   }
 
-  void _changed() => notifyListeners();
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
 
   /// The items switched off, by kind id ([ShareItem.key]s), kept in sharing.json beside "enabled" (the server's, in a browser). A
   /// kind with none listed has every item on: what a kind ticked before items existed shares as it did.
@@ -441,14 +543,14 @@ class SharingState extends ChangeNotifier {
   /// whose size stays the same; totals keep older native cores compatible.
   final Map<String, (int, int, String?)> _settled = {};
   String? _groupNotebookRevision;
-  String? get groupNotebookRevision => status['group_notebooks_rev'] as String?;
+  String? get groupNotebookRevision => groupsOff == true ? null : status['group_notebooks_rev'] as String?;
 
   void _noteShareChanges() {
     final changed = <String>{};
     final groupRev = groupNotebookRevision;
     if (groupRev != _groupNotebookRevision) {
       _groupNotebookRevision = groupRev;
-      changed.add('group-notebooks');
+      if (groupRev != null) changed.add('group-notebooks');
     }
     for (final sh in shares) {
       final id = sh['id'];
@@ -853,6 +955,7 @@ class SharingState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     _driver.dispose();
     super.dispose();
   }
@@ -1013,6 +1116,7 @@ class _PhoneDriver implements SharingDriver {
 
   String? _sentGroupPackageIndexes;
   final Map<String, String> _groupRoots = {};
+  Map<String, String> _configuredGroupRoots = const {};
   Future<void>? _sendingGroupIndexes;
 
   Future<void> _sendGroupPackageIndexes() => _sendingGroupIndexes ??= _sendLatestGroupIndexes()
@@ -1020,9 +1124,9 @@ class _PhoneDriver implements SharingDriver {
 
   Future<void> _sendLatestGroupIndexes() async {
     final core = _core;
-    if (core == null) return;
+    if (core == null || !s._groupSyncAllowed) return;
     await _registerGroupRoots(core);
-    while (identical(_core, core)) {
+    while (identical(_core, core) && s._groupSyncAllowed) {
       final plan = s._groupPackageIndexes;
       if (plan == null) return;
       final encoded = jsonEncode(plan);
@@ -1033,11 +1137,13 @@ class _PhoneDriver implements SharingDriver {
   }
 
   Future<void> _registerGroupRoots(SyncCoreLike core) async {
+    if (!s._groupSyncAllowed) return;
     for (final kind in kinds) {
       for (final entry in kind.shared().entries) {
         final dir = entry.value;
         if (!kGroupPackageFolders.contains(entry.key) || dir == null || !await dir.exists()) continue;
         final path = dir.absolute.path;
+        if (_configuredGroupRoots[entry.key] != path) continue;
         if (_groupRoots[entry.key] == path) continue;
         try {
           await core.call('register_circle_root', {'folder': entry.key, 'path': path});
@@ -1102,6 +1208,17 @@ class _PhoneDriver implements SharingDriver {
         if (!await lock.takeOver(kSyncWork)) logInfo('Sync: the background round is still stopping; opening anyway');
       }
       // What each device builds for itself inside a shared folder never syncs (a library's search index).
+      _configuredGroupRoots = s.groupExchange
+          ? await s.groupInventoryRoots?.call() ?? {
+              for (final kind in kinds)
+                for (final entry in kind.shared().entries)
+                  if (kGroupPackageFolders.contains(entry.key) && entry.value != null)
+                    entry.key: entry.value!.absolute.path,
+              for (final share in always)
+                if (share.id == 'indexes')
+                  if (share.dir() case final dir?) share.id: dir.absolute.path,
+            }
+          : const {};
       final config = <String, Object?>{
         'dir': dir.path,
         'name': s.deviceName,
@@ -1112,6 +1229,7 @@ class _PhoneDriver implements SharingDriver {
         // The Groups switch, applied by the engine before anything is shared (an Off made while it was not running included).
         'groups_off': ?s.groupsOffAtStart?.call(),
         if (s.groupExchange) 'group_exchange': true,
+        if (s.groupExchange) 'group_inventory_roots': _configuredGroupRoots,
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),
@@ -1383,6 +1501,7 @@ class _PhoneDriver implements SharingDriver {
       if (!_disposed && dir is String) _diagnostics.observe(s.status, storePath: dir);
       s._drainNow();
       s._noteShareChanges();
+      await s.refreshGroupSync();
       s._changed();
     } catch (e) {
       _diagnostics.endStatus(trace, error: e);
@@ -1689,6 +1808,7 @@ class _PhoneDriver implements SharingDriver {
 /// person's choices as `sharing.*` ops; nothing here opens an engine, reads a folder or keeps `sharing.json`. Only the kinds the
 /// host can share fully so far are listed (Library and Models); the others come with later slices.
 class _WebDriver implements SharingDriver {
+  int? _hostGroupNotebooksApplied;
   _WebDriver(this.s, this.t);
 
   final SharingState s;
@@ -1754,12 +1874,19 @@ class _WebDriver implements SharingDriver {
     s._drainNow();
     s._noteShareChanges();
     s._noteSettingsApplied(snap['settings_applied']);
+    final changed = snap['changed'];
+    final applied = changed is Map ? changed['group-notebooks-applied'] : null;
+    if (s._groupSyncAllowed && applied is int && applied != _hostGroupNotebooksApplied) {
+      _hostGroupNotebooksApplied = applied;
+      s.onShareChanged?.call({'group-notebooks-applied'});
+    }
     s._changed();
   }
 
   Future<Map<String, dynamic>> _state() async {
     final snap = await _op('sharing.state');
     _apply(snap);
+    await s.refreshGroupSync();
     return snap;
   }
 

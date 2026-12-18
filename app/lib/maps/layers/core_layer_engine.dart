@@ -48,6 +48,22 @@ class CoreLayerEngine extends LayerEngine {
 
   /// The "layers" section of the core's config, which a download job takes along.
   final Map<String, dynamic> Function() layersConfig;
+  Future<void> Function(DownloadedArea area)? beforeAreaDelete;
+
+  @override
+  Future<void> refreshInstalled() async {
+    if (_core == null || _disposed) return;
+    await _reload();
+    _dropPlanner();
+    _generation++;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> deleteConfirmed(DownloadedArea area) async {
+    await beforeAreaDelete?.call(area);
+    await delete(area.id);
+  }
 
   final Future<bool> Function() _connected;
   final Duration pollEvery;

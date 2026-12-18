@@ -407,8 +407,13 @@ Future<bool> askDeleteArea(BuildContext context, LayerEngine engine, DownloadedA
     ),
   );
   if (yes != true) return false;
-  await engine.delete(area.id);
-  return true;
+  try {
+    await engine.deleteConfirmed(area);
+    return true;
+  } catch (e) {
+    if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not delete the area: $e')));
+    return false;
+  }
 }
 
 /// Fetches a downloaded map area again; on mobile data with downloads on mobile data off, says so with "Download anyway".
@@ -432,7 +437,7 @@ DlActions areaDlActions(BuildContext context, LayerEngine engine, DownloadedArea
   return DlActions(
     pause: updating ? null : () => engine.pause(area.id),
     resume: () => updateArea(context, engine, area),
-    remove: () => engine.delete(area.id),
+    remove: () => area.fetchedAt == null ? engine.delete(area.id) : engine.deleteConfirmed(area),
   );
 }
 

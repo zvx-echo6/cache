@@ -143,10 +143,22 @@ void main() {
     expect(engine.storageOf('hillshade'), 20000);
     expect(engine.storageTotal, 20000 + 1000, reason: 'downloaded tiles plus the viewed-tile cache');
     expect(engine.areasOf('contours'), hasLength(1), reason: 'hillshade and contours share the elevation store');
-    // Delete goes to the layer that holds the tiles.
-    await engine.delete(a.id);
+    final edits = <String>[];
+    engine.beforeAreaDelete = (area) async {
+      edits.add(area.id);
+      throw const CacheSearchException('contains_group_items', 'contains_group_items');
+    };
+    await expectLater(engine.deleteConfirmed(a), throwsA(isA<CacheSearchException>()));
+    expect(engine.storageOf('hillshade'), 20000, reason: 'a failed lookup leaves the area in place');
+    engine.beforeAreaDelete = (area) async => edits.add(area.id);
+    // A confirmed area edits the layer that holds its tiles.
+    await engine.deleteConfirmed(a);
+    expect(edits, [a.id, a.id]);
     expect(engine.areasOf('hillshade'), isEmpty);
     expect(engine.storageOf('hillshade'), 0);
+    final queued = await engine.download('hillshade', home, label: 'Queued');
+    await engine.delete(queued.id);
+    expect(edits, [a.id, a.id], reason: 'a plain queue removal never checks the group publication');
   });
 
   test('a finished job is shown done at once even when the core\'s list is slow to answer, and the slow list is waited for, not asked again at every look (web-region-progress)', () async {

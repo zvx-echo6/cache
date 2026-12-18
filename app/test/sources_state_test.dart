@@ -272,6 +272,32 @@ void main() {
     expect(left(), ['a.zim.idx', 'notes', 'slow.zim.idx']);
   });
 
+  test('a confirmed ZIM hold owns the archive and icon; replacement cleanup stays local', () async {
+    final archive = File('${zims.path}/group.zim')..writeAsStringSync('group original');
+    final icon = File('${archive.path}.icon.png')..writeAsStringSync('group icon');
+    final repair = File('${zims.path}/replace.zim')..writeAsStringSync('old version');
+    final state = SourcesState(zimsDirOverride: zims, indexesDirOverride: Directory('${tmp.path}/indexes'),
+        nativeFactory: _makeIndexNative, coreExtras: const {});
+    addTearDown(state.dispose);
+    await state.init();
+    var holds = 0;
+    state.holdGroupZim = (z) async {
+      holds++;
+      expect(z.path, archive.path);
+      await archive.rename('${tmp.path}/held.zim');
+      await icon.rename('${tmp.path}/held.icon.png');
+      archive.writeAsStringSync('new file');
+      icon.writeAsStringSync('new icon');
+      return true;
+    };
+    await state.remove(state.zims.firstWhere((z) => z.path == archive.path));
+    await state.remove(state.zims.firstWhere((z) => z.path == repair.path), groupDelete: false);
+    expect(holds, 1);
+    expect(archive.readAsStringSync(), 'new file');
+    expect(icon.readAsStringSync(), 'new icon');
+    expect(repair.existsSync(), isFalse);
+  });
+
   test('the core is given the indexes folder again each time its sources are set, and says which source is which', () async {
     final indexes = Directory('${tmp.path}/shared-indexes')..createSync();
     File('${zims.path}/a.zim').writeAsBytesSync([1]);

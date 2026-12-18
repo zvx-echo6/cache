@@ -65,6 +65,17 @@ void main() {
   BuildLibrary lib({String id = 'lib1', String title = 'Hunting and field guides', int books = 2, int passages = 1124}) =>
       BuildLibrary(id: id, title: title, books: books, passages: passages, pages: 972, createdAt: DateTime(2026, 8, 14));
 
+  test('a built-library delete and a book edit each run their guard before the host operation', () async {
+    api.libs = [lib()];
+    api.bookMap['lib1'] = [bookA, bookB];
+    c.beforeBookRemove = (id) async => api.calls.add('check-book-edit $id');
+    c.beforeLibraryDelete = (id) async => api.calls.add('hold-library $id');
+    await c.removeBook('lib1', bookA.id);
+    await c.deleteLibrary('lib1');
+    expect(api.calls.where((x) => x.startsWith('check-') || x.startsWith('hold-') || x.startsWith('remove-') || x.startsWith('delete-')),
+        ['check-book-edit lib1', 'remove-book a', 'hold-library lib1', 'delete-library lib1']);
+  });
+
   group('Build from your PDFs', () {
     testWidgets('the form asks where the books go, then for the PDFs, and says what building costs', (tester) async {
       api.libs = [lib(books: 214)];

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../app/lib/sharing/groups_models.dart';
 import '../../../app/lib/sharing/share_rules.dart' show kLibraryNotShared;
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
@@ -37,6 +38,8 @@ class FakeCore implements SyncCoreLike {
   bool bluetoothReadyOnStart = false;
   Completer<void>? bluetoothStatusGate;
   Map<String, dynamic> syncReply = const {'ok': true};
+  bool? groupsOff;
+  Map<String, dynamic> Function(String, Map<String, Object?>)? catalogueReply;
 
   /// `groups` rows: {group, location: {state, precision}}.
   List<Map<String, dynamic>> groupRows = [];
@@ -53,7 +56,11 @@ class FakeCore implements SyncCoreLike {
       case 'sync_now':
         return syncReply;
       case 'status':
-        return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})], 'offers': <Object>[]};
+        return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})],
+          'offers': <Object>[], 'groups_off': ?groupsOff};
+      case 'group_snapshot':
+      case 'group_changes_since':
+        return catalogueReply?.call(method, args) ?? {'ok': true};
       case 'share_add':
         disk.shares.add({'id': args['id'], 'name': args['name'], 'path': args['path'], 'files': 0, 'bytes': 0, 'pending_files': 0});
         return {'ok': true, 'id': args['id']};
@@ -818,6 +825,51 @@ void main() {
     for (final m in ['set_secrets', 'take_secrets']) {
       await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
     }
+  });
+
+  test('the helper applies committed group changes without a browser or linked peer', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(milliseconds: 20));
+    final applied = <GroupSyncUpdate>[];
+    h.onGroupSyncApplied = (update) async {
+      // Notebook apply uses this host operation. The group observer cannot
+      // hold the sharing call lock while the metadata pass runs.
+      await h.refreshGate();
+      applied.add(update);
+    };
+    await h.setUp();
+    final core = opened.single;
+    var cursor = 1;
+    var unavailable = false;
+    core.catalogueReply = (method, args) {
+      if (unavailable) return {'enabled': true, 'state': 'unavailable', 'epoch': null, 'cursor': null};
+      final status = {'enabled': true, 'state': 'ok', 'epoch': 'opaque-epoch', 'cursor': cursor};
+      if (method == 'group_snapshot') return {...status, 'groups': [], 'inventory': []};
+      return {
+        ...status, 'reset': false,
+        'changes': [
+          if (args['cursor'] != cursor)
+            {'epoch': 'opaque-epoch', 'cursor': cursor, 'kind': 'models', 'id': 'model',
+             'type': 'install', 'group': null, 'files': [], 'previous_files': []},
+        ],
+      };
+    };
+    await until(() => applied.length == 1);
+    expect(applied.single.full, isTrue);
+    expect(h.peers, isEmpty);
+    unavailable = true;
+    cursor++;
+    final before = core.names('group_changes_since').length;
+    await until(() => core.names('group_changes_since').length > before);
+    expect(applied, hasLength(1));
+    unavailable = false;
+    await until(() => applied.length == 2);
+    expect(applied.last.kinds, {GroupSyncKind.models});
+    expect(applied.last.changes.single.type, GroupChangeType.install);
+    core.groupsOff = true;
+    await until(() => h.status['groups_off'] == true);
+    final off = core.names('group_changes_since').length;
+    await Future<void>.delayed(const Duration(milliseconds: 70));
+    expect(core.names('group_changes_since'), hasLength(off));
   });
 
   test('a browser may make and run groups, send them nothing it should not, and still cannot reach the keys or the engine\'s test hooks', () async {

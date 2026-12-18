@@ -1133,6 +1133,26 @@ void main() {
       expect(folders(), ['.delete-library-manuals']);
     });
 
+    test('a group hold owns the files and leaves a new library at the same path', () async {
+      await setUpLibs();
+      await libs.addFile(libFile('m.cache-library', _lib()), confirmUpdate: never, askSettings: noSettings);
+      final original = libs.libraries.single;
+      final held = Directory('${tmp.path}/held');
+      var calls = 0;
+      libs.holdGroupLibrary = (item) async {
+        calls++;
+        expect(item.path, original.path);
+        await item.dir.rename(held.path);
+        Directory('${original.path}/shard').createSync(recursive: true);
+        return true;
+      };
+      await libs.remove(original);
+      expect(calls, 1);
+      expect(held.existsSync(), isTrue);
+      expect(Directory('${original.path}/shard').existsSync(), isTrue);
+      expect(folders(), ['manuals'], reason: 'the ordinary file delete and linked marker were skipped');
+    });
+
     test('the blank template is made on the device, saved, and adds back as an empty ready library', () async {
       await setUpLibs();
       expect(await libs.saveTemplate(), isTrue);

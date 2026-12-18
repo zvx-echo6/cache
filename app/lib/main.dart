@@ -8,7 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:cache_search/cache_search.dart' show CoreCallTimes, GeoPoint, HttpTransport, MapPlace, SearchCore;
+import 'package:cache_search/cache_search.dart' show CacheSearchException, CoreCallTimes, GeoPoint, HttpTransport, MapPlace, SearchCore;
 import 'package:flutter/foundation.dart' show LicenseEntryWithLineBreaks, LicenseRegistry, debugPrint;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -55,6 +55,7 @@ import 'background/fgs_add.dart';
 import 'background/fgs_refused_note.dart';
 import 'background/sync_background.dart';
 import 'library/cds_shelf_source.dart' show libraryDeviceIdShared;
+import 'library/group_library_metadata.dart';
 import 'library/library_device.dart';
 import 'layout/modules.dart' show OptionalModule;
 import 'layout/layout_state.dart';
@@ -87,7 +88,7 @@ import 'notebook/notebook_publisher.dart';
 import 'notebook/notebook_model.dart';
 import 'notebook/pin_image.dart' show PinStyle;
 import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
-import 'sharing/groups_models.dart' show FixedLocation;
+import 'sharing/groups_models.dart' show FixedLocation, GroupSyncKind, GroupSyncUpdate;
 import 'notebook/notebook_state.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
@@ -267,7 +268,7 @@ class _CacheAppState extends State<CacheApp> {
       onItemsChanged: () => sources.refresh(),
       build: BuildController(api: HttpBuildApi(), uploader: createRawUploader(), fs: fs, linkedFolders: linkedFolders),
     );
-    sources.removeOnDevice = (z) => d.remove('zim', z.fileName);
+    sources.removeOnDevice = (z, {required groupDelete}) => d.remove('zim', z.fileName, groupDelete: groupDelete);
     d.addListener(() => sources.setDeviceSizes({for (final i in d.items) if (i.kind == 'zim') i.name: i.bytes}));
     return d;
   }
@@ -522,6 +523,7 @@ class _CacheAppState extends State<CacheApp> {
     // Ignored in a browser: Cache Server names itself.
     deviceName: plat.isAndroid ? kDefaultAndroidName : (plat.isIOS ? kDefaultIPhoneName : plat.hostName),
     groupExchange: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
+    groupInventoryRoots: _phoneGroupInventoryRoots,
     // In a browser the engine runs on Cache Server and this asks its sharing host; nothing else of the phone's driver applies there
     // (the network rule, the folders, background rounds).
     remote: plat.isWeb ? HttpTransport() : null,
@@ -550,6 +552,109 @@ class _CacheAppState extends State<CacheApp> {
       LinkShare(id: kBookshelvesShareId, name: 'Bookshelves', dir: () => _support(kBookshelvesDir), modes: kBookshelvesShareModes),
     ],
   );
+
+  Future<Map<String, String>> _phoneGroupInventoryRoots() async {
+    final files = await appFilesPath();
+    final support = await appSupportPath();
+    final roots = {
+      'library': sources.zimsDir?.path ?? '$files/zims',
+      'libraries': libraries.dir?.path ?? '$files/libraries',
+      'models': app.modelsDir?.path ?? '$files/models',
+      'videos': video.dir?.path ?? '$files/videos',
+      'maps': sources.layersSection['dir'] as String? ?? '$support/layers',
+      'regions': '$support/regions',
+      'indexes': '$support/$kIndexesDirName',
+    };
+    return {for (final entry in roots.entries) entry.key: Directory(entry.value).absolute.path};
+  }
+
+  void _wireGroupDeletes() {
+    final group = sharing.groupDeletion;
+    sources.holdGroupZim = (z) => group.hold('library', z.fileName, path: z.path);
+    libraries.holdGroupLibrary = (l) => group.hold('libraries', l.folderName, path: l.path);
+    app.holdGroupModel = (m) async {
+      if (plat.isWeb && group.enabled()) {
+        await app.syncServerModel();
+        if (app.active?.path == m.path || app.loading != null) {
+          throw const CacheSearchException('in_use', 'That model is loaded. Unload it first.');
+        }
+      }
+      return group.hold('models', m.fileName, path: plat.isWeb ? null : m.path);
+    };
+    video.groupDeletion = group;
+    (maps.engine as CoreLayerEngine).beforeAreaDelete = (area) {
+      final root = sources.layersSection['dir'];
+      final writer = area.sharedFrom;
+      final path = root is! String ? null : writer == null
+          ? '$root/store/${area.layerId}.sqlite'
+          : '$root/store-share/${area.layerId}/$writer.sqlite';
+      return group.checkEdit('maps', area.layerId, path: path);
+    };
+    regions.beforeRegionDelete = (id) async {
+      if (!group.enabled()) return;
+      final path = await regions.groupEditPath(id);
+      await group.checkEdit('regions', 'regions', path: path);
+    };
+    final d = device;
+    if (d != null) {
+      d.holdGroupItem = (kind, name) => _buildGroupOperation(
+        () => group.hold(kind == 'zim' ? 'library' : 'libraries', name),
+      );
+      d.build?.beforeLibraryDelete = (id) => _buildGroupOperation(() async {
+        await group.hold('libraries', id);
+      });
+      d.build?.beforeBookRemove = (id) => _buildGroupOperation(() => group.checkEdit('libraries', id));
+    }
+  }
+
+  Future<T> _buildGroupOperation<T>(Future<T> Function() action) async {
+    try {
+      return await action();
+    } on CacheSearchException catch (e) {
+      throw DeviceException(e.code, e.message);
+    } catch (e) {
+      throw DeviceException('sync', 'Could not check group sharing: $e');
+    }
+  }
+
+  Future<void> _groupFilesApplied(GroupSyncUpdate update) async {
+    final kinds = update.kinds;
+    if (kinds.contains(GroupSyncKind.library)) {
+      await _librariesRead;
+      if (device case final d?) {
+        await d.rescan();
+        await d.refresh();
+      } else if (libraries.dir case final root?) {
+        cleanHeldLibraryMetadata(update, root);
+      }
+      await libraries.rescan();
+    }
+    if (kinds.contains(GroupSyncKind.maps)) {
+      await Future.wait([_mapsRead, _regionsRead]);
+      await maps.engine.refreshInstalled();
+      await regions.refresh();
+    }
+    if (kinds.contains(GroupSyncKind.models)) {
+      await _appRead;
+      await app.refreshModels();
+    }
+    if (kinds.contains(GroupSyncKind.videos)) {
+      await _videoRead;
+      await video.applyGroupChanges(update);
+    }
+    if (kinds.contains(GroupSyncKind.notebooks)) {
+      if (plat.isWeb) {
+        await notebooks.refreshFromSync();
+      } else if (await sources.whenCoreReady() != null) {
+        await connections.syncAllAndWait();
+      }
+    }
+    if (kinds.any((k) => k == GroupSyncKind.library || k == GroupSyncKind.maps || k == GroupSyncKind.videos)) {
+      await sources.refresh();
+      await indexing.kick();
+    }
+    _recoveryChanged();
+  }
 
 
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
@@ -1404,7 +1509,7 @@ class _CacheAppState extends State<CacheApp> {
         _foregroundUpdates.front();
         if (!plat.isWeb) unawaited(connections.syncAll());
         // Reticulum is not stopped in the back; where the system took its sockets (iOS), its links are looked at now.
-        if (!plat.isWeb) unawaited(sharing.onFront());
+        unawaited(sharing.onFront());
         groupInviteNotices?.onFront();
         groupChangeNotices?.onFront();
         if (!plat.isWeb) unawaited(_backToFront());
@@ -1662,8 +1767,11 @@ class _CacheAppState extends State<CacheApp> {
     location.addListener(weather.positionChanged);
     nav.addListener(_onNav);
     // What a device-to-device sync brings into the Library's folders shows in the Library list at once.
+    _wireGroupDeletes();
+    sharing.onGroupSyncApplied = _groupFilesApplied;
     sharing.onShareChanged = (ids) {
       if (!plat.isWeb && ids.contains('group-notebooks')) unawaited(connections.syncAll());
+      if (plat.isWeb && ids.contains('group-notebooks-applied')) unawaited(notebooks.refreshFromSync());
       if (ids.contains('library') || ids.contains('libraries')) unawaited(libraries.rescan());
       // A video a sync brought shows in the Videos list at once.
       if (ids.contains('videos')) unawaited(video.shareChanged(ids));
@@ -1732,13 +1840,13 @@ class _CacheAppState extends State<CacheApp> {
       unawaited(sharing.init());
     }
     // Regions are the server's in a browser (its engine downloads with no tab open), so they start on both.
-    settingsRead.then((_) => regions.init());
+    _regionsRead = settingsRead.then((_) => regions.init());
     final librarySourcesRead = sources.init();
     if (!plat.isWeb) unawaited(pdfIndex.init());
     if (device != null) unawaited(device!.start());
-    libraries.init();
+    _librariesRead = libraries.init();
     unawaited(Future.wait([settingsRead, librarySourcesRead, browse.init()]).then((_) => browse.startInstalledUpdates()));
-    video.init();
+    _videoRead = video.init();
     location.init();
     _mapsRead = maps.init();
     if (plat.isAndroid) {
@@ -1841,6 +1949,9 @@ class _CacheAppState extends State<CacheApp> {
   Future<void> _appRead = Future.value();
   Future<void> _layoutRead = Future.value();
   Future<void> _mapsRead = Future.value();
+  Future<void> _regionsRead = Future.value();
+  Future<void> _librariesRead = Future.value();
+  Future<void> _videoRead = Future.value();
 
   ConversationStore? _store;
   late final AppLifecycleListener _lifecycle;

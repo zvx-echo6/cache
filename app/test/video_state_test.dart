@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/video/token_store.dart';
 import 'package:cache/video/video_state.dart';
 import 'package:cache_search/cache_search.dart';
@@ -126,6 +127,73 @@ void main() {
     }
     expect(w.saved.single.remuxed, isTrue, reason: 'the repair ran on its own after start and the list was read again');
     w.dispose();
+  });
+
+  test('a repair uses the local video delete, while a confirmed delete uses only the group hold', () async {
+    final saved = savedManifest(uuid: VideoFakeNative.uuid, title: 'Saved video');
+    final repaired = VideoState(dirOverride: dir, nativeFactory: seededVideoNative([saved]), tokens: tokens);
+    final group = VideoState(dirOverride: dir, nativeFactory: seededVideoNative([saved]), tokens: tokens);
+    addTearDown(repaired.dispose);
+    addTearDown(group.dispose);
+    final calls = <String>[];
+    final deletion = GroupDeletion((method, args) async {
+      calls.add(method);
+      if (method == 'group_delete_item') {
+        expect(args['id'], 'catalogue-video');
+        return {'ok': true};
+      }
+      expect(args['path'], saved['path']);
+      return {
+        'enabled': true,
+        'item': {'id': 'catalogue-video', 'active_circles': [{'group': 'g', 'kind': 'videos'}]},
+      };
+    }, enabled: () => true);
+    repaired.groupDeletion = deletion;
+    group.groupDeletion = deletion;
+    await repaired.init();
+    await repaired.deleteSaved(repaired.saved.single, groupDelete: false);
+    expect(repaired.saved, isEmpty);
+    expect(calls, isEmpty);
+    await group.init();
+    await group.deleteSaved(group.saved.single);
+    expect(calls, ['group_item_for_path', 'group_delete_item']);
+    // The fake video core still returns its immutable test manifest. An
+    // ordinary core delete would have removed it.
+    expect(group.saved, hasLength(1));
+  });
+
+  test('partial video removal stays local; installed rows and instance removal hold their catalogue item', () async {
+    final saved = savedManifest(uuid: VideoFakeNative.uuid, title: 'Saved video');
+    final group = VideoState(dirOverride: dir, nativeFactory: seededVideoNative([saved]), tokens: tokens);
+    addTearDown(group.dispose);
+    final held = <Object?>[];
+    group.groupDeletion = GroupDeletion((method, args) async {
+      if (method == 'group_delete_item') {
+        held.add(args['id']);
+        return {'ok': true};
+      }
+      expect(args['path'], saved['path']);
+      return {
+        'enabled': true,
+        'item': {'id': 'catalogue-video', 'active_circles': [{'group': 'g', 'kind': 'videos'}]},
+      };
+    }, enabled: () => true);
+    await group.init();
+    final site = group.saved.single.instance;
+    DownloadTask task(String uuid) => DownloadTask(instance: site, uuid: uuid, title: uuid, choice: '360', label: '360p')
+      ..phase = DownloadPhase.failed;
+    final partial = task('not-installed');
+    group.tasks.add(partial);
+    await group.remove(partial);
+    expect(held, isEmpty);
+    final installed = task(VideoFakeNative.uuid);
+    group.tasks.add(installed);
+    await group.remove(installed);
+    expect(held, ['catalogue-video']);
+    held.clear();
+    await group.removeInstance(site, deleteDownloads: true);
+    expect(held, ['catalogue-video']);
+    expect(group.saved, hasLength(1), reason: 'the fake native list is unchanged when no local delete ran');
   });
 
   test('error texts are for people', () {
