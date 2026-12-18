@@ -77,6 +77,45 @@ impl Received {
     fn active(&self) -> bool {
         self.operation == RecordOperation::Upsert && !self.retired
     }
+
+    fn offered(&self, state: &State, scope: &CircleState) -> bool {
+        self.offer.as_ref().is_none_or(|offer| {
+            let row = offer.first();
+            let stamp = row.stamp();
+            scope.deletes.get(&row.publication.key()).is_none_or(|deleted| *deleted < stamp)
+                && state.item_deletes.get(&self.id).is_none_or(|deleted| *deleted < stamp)
+        })
+    }
+
+    fn needs_download(&self, item: Option<&Item>, linked: &BTreeSet<Folder>, wanted: &Manifest) -> bool {
+        self.offer.as_ref().is_some_and(|offer| {
+            item.is_none_or(|item| !item.has_link(linked) && !item.already_has(offer, wanted))
+        })
+    }
+}
+
+pub(super) struct BridgeOffer<'a> {
+    pub id: &'a ItemId,
+    pub operation: RecordOperation,
+    pub active: bool,
+    pub manifest: Option<Manifest>,
+    pub needs_download: bool,
+}
+
+impl CircleState {
+    pub(super) fn bridge_offers<'a>(
+        &'a self, state: &'a State, linked: &'a BTreeSet<Folder>,
+    ) -> impl Iterator<Item = BridgeOffer<'a>> {
+        self.incoming.values().flat_map(|peer| peer.publications.values()).map(move |row| {
+            let active = self.selection.enabled && !self.retired && row.active()
+                && row.offered(state, self) && self.selection.items.get(&row.id) != Some(&false);
+            let manifest = row.offer.as_ref().and_then(|offer| offer.manifest(self.circle.kind).ok());
+            let needs_download = active && manifest.as_ref().is_some_and(|wanted| {
+                row.needs_download(state.items.get(&row.id), linked, wanted)
+            });
+            BridgeOffer { id: &row.id, operation: row.operation, active, manifest, needs_download }
+        })
+    }
 }
 
 impl Item {
@@ -193,7 +232,7 @@ impl State {
                 && (scope.incoming.values().any(|peer| peer.publications.values().any(|p| {
                     p.id == *id && p.active()
                 })) || self.items.get(id).is_some_and(|item| {
-                    item.available && scope.selected(id, item)
+                    item.kind == scope.circle.kind && item.available && scope.selected(id, item)
                         && (!item.incoming || matches!(&item.origin, Origin::Group(source) if source.circle != scope.circle))
                 }))
         }).map(|scope| scope.circle).collect()
@@ -820,16 +859,11 @@ impl Catalogue {
             for publication in scope.incoming.values().flat_map(|view| view.publications.values()) {
                 let id = &publication.id;
                 known.insert(id.clone());
-                let offered = publication.offer.as_ref().is_none_or(|offer| {
-                    let row = offer.first();
-                    let stamp = row.stamp();
-                    scope.deletes.get(&row.publication.key()).is_none_or(|deleted| *deleted < stamp)
-                        && state.item_deletes.get(id).is_none_or(|deleted| *deleted < stamp)
-                });
-                if enabled && publication.active() && offered && scope.selection.items.get(id) != Some(&false) {
+                if enabled && publication.active() && publication.offered(&state, scope)
+                    && scope.selection.items.get(id) != Some(&false) {
                     active.insert(id.clone());
                     if publication.offer.as_ref().is_some_and(|offer| offer.manifest(scope.circle.kind).is_ok_and(|wanted| {
-                        state.items.get(id).is_none_or(|item| !item.has_link(linked) && !item.already_has(offer, &wanted))
+                        publication.needs_download(state.items.get(id), linked, &wanted)
                     })) {
                         downloading.insert(id.clone());
                     }
@@ -887,7 +921,7 @@ mod tests {
         let local = SecretKey::generate().public();
         let member = SecretKey::generate().public();
         let circle = Circle::group([5; 16], Kind::Models);
-        let catalogue = Catalogue::open(temp.path(), local.to_string()).0;
+        let catalogue = Catalogue::open(temp.path(), local.to_string(), false).0;
         let enabled = Selection { enabled: true, ..Default::default() };
         catalogue.set_selection(circle, enabled.clone()).unwrap();
         let root = temp.path().join("models");
@@ -963,7 +997,7 @@ mod tests {
         let local = SecretKey::generate().public();
         let publisher = SecretKey::generate().public();
         let other_member = SecretKey::generate().public();
-        let catalogue = Catalogue::open(temp.path(), local.to_string()).0;
+        let catalogue = Catalogue::open(temp.path(), local.to_string(), false).0;
         let circle = Circle::group([5; 16], Kind::Models);
         catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
         let selection = catalogue.state.lock().unwrap().get(circle).unwrap().selection_generation;
@@ -989,6 +1023,14 @@ mod tests {
         upsert.publication_version = PublicationVersion { generation: 2, version: 1 };
         upsert.item_revision = 7;
         catalogue.accept_group_view(make_view(publisher, 1, upsert.clone())).unwrap();
+        let groups = [bridge::Group { id: [5; 16], name: "Models".into(), on: true, update_required: false }];
+        let snapshot = |waiting| catalogue.group_snapshot(&groups, &BTreeSet::new(), &waiting);
+        let status = |value: &serde_json::Value| value["groups"][0]["kinds"].as_array().unwrap()
+            .iter().find(|row| row["kind"] == "models").unwrap().clone();
+        let downloading = status(&snapshot(BTreeSet::new()));
+        assert_eq!(downloading["status"], "downloading");
+        let id = downloading["selection"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(status(&snapshot(BTreeSet::from([id])))["status"], "waiting_for_space");
         let mut stale = Record::marker(source.clone(), 2, RecordOperation::Withdraw);
         stale.publication_version = PublicationVersion { generation: 1, version: 100 };
         catalogue.accept_group_view(make_view(publisher, 2, stale.clone())).unwrap();

@@ -5392,7 +5392,7 @@ impl SyncEngine {
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
-        let (circles, mut catalogue_note) = circles::Catalogue::open(&cfg.dir, secret.public().to_string());
+        let (circles, mut catalogue_note) = circles::Catalogue::open(&cfg.dir, secret.public().to_string(), cfg.group_exchange);
         for share in &saved.shares {
             circles.protect_root(&share.path)?;
         }
@@ -5729,9 +5729,14 @@ impl SyncEngine {
     pub fn register_circle_root(&self, folder: circles::Folder, path: &Path) -> Result<()> {
         let saved = self.inner.saved.lock().unwrap();
         let path = std::fs::canonicalize(path)?;
-        if let Some(share) = saved.shares.iter().find(|share| share.id == folder.name()) {
-            if std::fs::canonicalize(&share.path)? != path {
+        for share in &saved.shares {
+            if share.id == folder.name() && std::fs::canonicalize(&share.path)? != path {
                 bail!("registered inventory and linked share use different paths");
+            }
+            if share.id != folder.name() && std::fs::canonicalize(&share.path).is_ok_and(|other| {
+                path.starts_with(&other) || other.starts_with(&path)
+            }) {
+                bail!("group inventory overlaps another linked root");
             }
         }
         self.inner.circles.register_root(folder, &path)?;
@@ -5799,11 +5804,40 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            "group_snapshot" => {
+                if !inner.group_exchange { return Ok(circles::bridge::snapshot_off()); }
+                inner.group_bridge_snapshot()
+            }
+            "group_changes_since" => {
+                if !inner.group_exchange { return Ok(circles::bridge::changes_off()); }
+                if !inner.circles.bridge_available() { return Ok(circles::bridge::unavailable()); }
+                let cursor = args["cursor"].as_u64().context("a group change cursor is required")?;
+                Ok(inner.circles.group_changes_since(cursor))
+            }
+            "group_item_for_path" => {
+                if !inner.group_exchange { return Ok(json!({"enabled": false, "item": null})); }
+                inner.group_bridge_lookup(args)
+            }
+            "register_circle_root" => {
+                if !inner.group_exchange { return Ok(json!({"enabled": false, "ok": false})); }
+                anyhow::ensure!(inner.circles.bridge_available(), "circle catalogue unavailable");
+                let folder = serde_json::from_value(args["folder"].clone()).context("inventory folder is required")?;
+                anyhow::ensure!(circles::bridge::inventory_folder(folder), "unsupported group inventory folder");
+                let path = s("path").context("inventory path is required")?;
+                let path = Path::new(&path);
+                anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
+                let canonical = path.canonicalize()?;
+                let device = inner.dir.canonicalize()?;
+                anyhow::ensure!(!canonical.starts_with(&device) && !device.starts_with(&canonical), "sync storage cannot be a group inventory root");
+                self.register_circle_root(folder, &canonical)?;
+                Ok(json!({"enabled": true, "ok": true, "folder": folder, "path": canonical}))
+            }
             m if m.starts_with("group_notebook_") => groups::notebook_call(inner, m, args),
             "group_item_status" => {
                 if !inner.group_exchange {
                     return Ok(json!({"items": {}}));
                 }
+                if !inner.circles.bridge_available() { return Ok(circles::bridge::unavailable()); }
                 inner.reconcile_group_routes()?;
                 let linked = inner.active_linked_folders();
                 let mut result = inner.circles.group_item_status(&linked);

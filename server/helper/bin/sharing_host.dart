@@ -21,8 +21,7 @@ import 'line_protocol.dart';
 /// (what never syncs, off lists, which links a share is kept with) is given again at every open. Sharing starts at helper start
 /// when `sharing.json` says it is enabled, with no browser open, and not before it is set up.
 ///
-/// Network: the engine's own defaults, as on a phone (n0's relays and lookup, the Mainline DHT, mDNS). [engineConfig] exists for
-/// tests only (the loopback test turns all four off); the helper never passes one.
+/// Network: the engine's own defaults, as on a phone (n0's relays and lookup, the Mainline DHT, mDNS).
 ///
 /// The host is the single owner of the engine, and its operations are plain methods ([invoke] is what the ops call), so later
 /// work inside the host (settings sync, with its keys: [setSecrets] and [takeSecrets]) runs the same way a browser's request does,
@@ -55,7 +54,7 @@ class SharingHost {
   final SyncOpener? opener;
   final String? libraryPath;
 
-  /// Added to the engine's config (tests only; see the class comment).
+  /// Config supplied by the host, including the opt-in for group exchange.
   final Map<String, Object?> engineConfig;
   final Duration pollEvery;
   /// Failed, peerless Bluetooth sessions are retried by the host, never by a browser tab.
@@ -255,6 +254,7 @@ class SharingHost {
       await _keepOwnLog();
       await _retire();
       await _addFolders([...table.always.map((a) => (a.id, a.name, a.dir)), ...table.links.map((l) => (l.id, l.name, l.dir))]);
+      if (engineConfig['group_exchange'] == true) await _registerGroupInventory(core);
       _poll = Timer.periodic(pollEvery, (_) => _tick());
       await _refresh();
     } catch (e) {
@@ -332,6 +332,41 @@ class SharingHost {
         log?.call('sharing: could not share $name: $e');
       }
     }
+  }
+
+  static const _inventoryFolderIds = {'library', 'libraries', 'maps', 'regions', 'models', 'videos'};
+
+  Map<String, String> get _groupInventoryRoots => {
+    for (final kind in table.kinds)
+      for (final entry in kind.shares.entries)
+        if (_inventoryFolderIds.contains(entry.key)) entry.key: entry.value,
+  };
+
+  Future<void> _registerGroupInventory(SyncCoreLike core) async {
+    for (final entry in _groupInventoryRoots.entries) {
+      try {
+        final dir = Directory(entry.value)..createSync(recursive: true);
+        await core.call('register_circle_root', {'folder': entry.key, 'path': dir.absolute.path});
+      } catch (e) {
+        log?.call('sharing: could not register group inventory for ${entry.key}: $e');
+      }
+    }
+  }
+
+  void _checkInventoryLookupPath(Object? path) {
+    if (path is! String) return; // The engine validates the request and also accepts a named unit.
+    final roots = [..._groupInventoryRoots.values, '${syncDir.path}/.circle-items/items'];
+    final inside = !path.split('/').contains('..') && roots.map(Directory.new).any((directory) {
+      final root = directory.absolute.path;
+      if (path == root || path.startsWith('$root/')) return true;
+      try {
+        final canonical = directory.resolveSymbolicLinksSync();
+        return path == canonical || path.startsWith('$canonical/');
+      } on FileSystemException {
+        return false;
+      }
+    });
+    if (!inside) throw const CacheSearchException('bad_args', 'Item path is outside this device’s content folders');
   }
 
   // ---- this server's fixed location
@@ -963,12 +998,12 @@ class SharingHost {
   /// The Groups calls the app makes (the same ones the phones make; the browser is this device's own screen, so it has the device's own
   /// say, as with linking and Nearby). Each was decided on its own:
   ///  - reads: `groups`, `group_members`, `group_invites`, `group_join_requests`, `group_joining`, `group_join_status`,
-  ///    `group_activity`, `group_positions`, `group_place_events`;
+  ///    `group_activity`, `group_positions`, `group_place_events` and [groupInventoryReads];
   ///  - make, join and invite: `group_create`, `group_invite_code`, `group_join_code`, `group_invite_nearby`, `group_invite_confirm`,
   ///    `group_add_linked`, `group_answer` (an invite), `group_join_answer` (a request to join), `group_join_dismiss`;
   ///  - change: `group_rename`, `group_remove`, `group_leave`. The phones ask for the screen lock before a removal; a browser gives the
   ///    password again (`POST /auth/confirm`), and `group_remove` (like `unlink`) is refused without it ([freshMethods]);
-  ///  - Groups on or off on this device: `groups_set_enabled`;
+  ///  - Groups on or off on this device: `groups_set_enabled`. `group_delete_item` moves a publication to recovery.
   ///  - location settings: `group_set_location`, `group_pause_all`, `group_place_settings`. A browser may switch sharing on and off, but it
   ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart); the host gives the engine this server's
   ///    own fixed place itself ([deviceLocationMethods]).
@@ -978,6 +1013,11 @@ class SharingHost {
     'group_positions', 'group_place_events', 'group_create', 'group_invite_code', 'group_join_code', 'group_invite_nearby',
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
     'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled',
+    ...groupInventoryReads, 'group_delete_item',
+  };
+
+  static const Set<String> groupInventoryReads = {
+    'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status',
   };
 
   /// This server's fixed location (a Linux machine has no GPS): read, set from a browser and cleared. The host keeps it with its settings
@@ -1032,6 +1072,15 @@ class SharingHost {
     }
     if (!trusted && !fresh && freshMethods.contains(method)) {
       throw const CacheSearchException('fresh_auth_required', 'Enter your password again to do that');
+    }
+    if (groupInventoryReads.contains(method)) {
+      return _locked(() {
+        _needCore();
+        if (!trusted && method == 'group_item_for_path' && engineConfig['group_exchange'] == true) {
+          _checkInventoryLookupPath(args['path']);
+        }
+        return _core!.call(method, args.cast<String, Object?>());
+      });
     }
     if (method == 'device_location') return {'location': _fixed?.toJson()};
     if (method == 'device_location_set') return _setLocation(args);

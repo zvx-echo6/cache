@@ -377,6 +377,10 @@ impl Inner {
 
     pub(crate) fn reconcile_group_routes(&self) -> Result<crate::circles::CurrentMembers> {
         let saved = self.groups.saved.lock().unwrap();
+        self.reconcile_group_routes_locked(&saved)
+    }
+
+    fn reconcile_group_routes_locked(&self, saved: &Saved) -> Result<crate::circles::CurrentMembers> {
         let me = self.device.public();
         let members = saved.groups.iter().filter(|group| !saved.off && group.chain.head().member(&me).is_some())
             .map(|group| (group.id(), group.chain.head().members.iter().filter(|member| member.dev != me)
@@ -384,6 +388,48 @@ impl Inner {
             .collect();
         self.circles.reconcile_group_members(&members)?;
         Ok(members)
+    }
+
+    pub(crate) fn group_bridge_snapshot(&self) -> Result<Value> {
+        use crate::circles::bridge;
+        if !self.circles.bridge_available() {
+            return Ok(bridge::unavailable());
+        }
+        let saved = self.groups.saved.lock().unwrap();
+        let members = self.reconcile_group_routes_locked(&saved)?;
+        let me = self.device.public();
+        let groups = {
+            let caps = self.groups.sync_capabilities.lock().unwrap();
+            saved.groups.iter().filter(|group| group.chain.head().member(&me).is_some()).map(|group| {
+                let id = group.id();
+                let scope = RosterScope::from(group);
+                let update_required = group.chain.head().members.iter().any(|member| {
+                    member.dev != me && members.contains_key(&id)
+                        && caps.get(id, member.dev, scope) == Compatibility::UpdateRequired
+                });
+                bridge::Group { id, name: group.chain.head().name.clone(), on: !saved.off, update_required }
+            }).collect::<Vec<_>>()
+        };
+        let waiting = self.group_waiting_space.lock().unwrap().clone();
+        Ok(self.circles.group_snapshot(&groups, &self.active_linked_folders(), &waiting))
+    }
+
+    pub(crate) fn group_bridge_lookup(&self, args: &Value) -> Result<Value> {
+        ensure!(self.circles.bridge_available(), "circle catalogue unavailable");
+        let saved = self.groups.saved.lock().unwrap();
+        self.reconcile_group_routes_locked(&saved)?;
+        match (args.get("path"), args.get("unit")) {
+            (Some(path), None) => {
+                let path = path.as_str().context("path must be text")?;
+                self.circles.group_item_for_path(Path::new(path))
+            }
+            (None, Some(unit)) => {
+                let folder = serde_json::from_value(unit["folder"].clone()).context("unit folder is required")?;
+                let name = unit["name"].as_str().context("unit name is required")?;
+                self.circles.group_item_for_unit(folder, name)
+            }
+            _ => bail!("provide exactly one item path or inventory unit"),
+        }
     }
 
     /// Check whether a queued hold still belongs to this roster and selection, even while its author is offline.
@@ -433,6 +479,7 @@ impl Inner {
     ) -> Result<T> {
         let saved = self.groups.saved.lock().unwrap();
         ensure!(self.group_exchange && !saved.off, Refused);
+        ensure!(self.circles.bridge_available(), "circle catalogue unavailable");
         let me = self.device.public();
         let current = saved.groups.iter().filter(|group| group.chain.head().member(&me).is_some())
             .map(|group| (group.id(), group.chain.head().name.clone())).collect();

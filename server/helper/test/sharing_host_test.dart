@@ -131,6 +131,7 @@ void main() {
 
   SharingHost host({
     Duration poll = const Duration(milliseconds: 20),
+    Map<String, Object?> engineConfig = const {},
     Future<SyncCoreLike> Function(Map<String, Object?>)? opener,
     void Function(String)? log,
     List<String> Function()? drainLog,
@@ -143,6 +144,7 @@ void main() {
       supportDir: support,
       docsDir: docs,
       deviceName: 'Test box',
+      engineConfig: engineConfig,
       pollEvery: poll,
       bluetoothNow: bluetoothNow,
       opener: opener ??
@@ -850,6 +852,56 @@ void main() {
     for (final m in ['set_secrets', 'take_secrets', 'group_make_admin', 'group_report_position', 'test_group_beat', 'test_group_remove_now', 'test_group_add_plain']) {
       await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
       expect(c.names(m), isEmpty, reason: '$m never reaches the engine');
+    }
+  });
+
+  test('group inventory is registered by the host and browser calls can only read or delete it', () async {
+    final disabled = host(poll: const Duration(hours: 1));
+    await disabled.setUp();
+    expect(opened.single.argsOf('register_circle_root'), isEmpty);
+    await disabled.stop();
+
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.last;
+    final roots = {for (final args in core.argsOf('register_circle_root')) args['folder']: args['path']};
+    expect(roots, {
+      'library': '${docs.path}/zims',
+      'libraries': '${docs.path}/libraries',
+      'maps': '${support.path}/layers',
+      'regions': '${support.path}/regions',
+      'models': '${data.path}/models',
+      'videos': '${docs.path}/videos',
+    });
+    expect(disk.shares.map((share) => share['id']).toSet().intersection(roots.keys.toSet()), isEmpty);
+
+    final calls = <String, Map<String, Object?>>{
+      'group_snapshot': {},
+      'group_changes_since': {'cursor': 42},
+      'group_item_for_path': {'path': '${docs.path}/zims/test.zim'},
+      'group_item_status': {},
+      'group_sync_status': {'group': 'group-1'},
+      'group_delete_item': {'id': 'item-1'},
+    };
+    for (final entry in calls.entries) {
+      final result = await h.invoke('sharing.call', {'method': entry.key, 'args': entry.value});
+      expect(result, {'ok': true}, reason: entry.key);
+      expect(core.argsOf(entry.key), [entry.value], reason: entry.key);
+    }
+
+    await expectLater(
+      h.invoke('sharing.call', {'method': 'group_item_for_path', 'args': {'path': '${tmp.path}/outside'}}),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')),
+    );
+    expect(core.argsOf('group_item_for_path'), hasLength(1));
+    for (final method in ['register_circle_root', 'group_notebook_select', 'group_select', 'share_add']) {
+      final before = core.names(method).length;
+      await expectLater(
+        h.invoke('sharing.call', {'method': method, 'args': {}, 'fresh_ok': true}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')),
+        reason: method,
+      );
+      expect(core.names(method), hasLength(before), reason: method);
     }
   });
 
