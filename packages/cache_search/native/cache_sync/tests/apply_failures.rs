@@ -108,6 +108,8 @@ fn linked_sync_and_groups_start_without_removable_inventory_storage() {
     let video_root = tmp.path().join("videos");
     scoped::put(&file, b"regular file");
     scoped::put(&video_root.join("downloads/site/clip/clip.mp4"), b"video");
+    scoped::put(&video_root.join("downloads/site/clip/manifest.json"),
+        br#"{"instance":"site","uuid":"clip","file":"clip.mp4"}"#);
     std::fs::create_dir_all(&remote_share).unwrap();
     scoped::put(&local_share.join("before.txt"), b"first linked file");
     let (a, b) = pair(tmp.path(), json!({}), "unused");

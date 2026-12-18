@@ -263,6 +263,7 @@ class SharingHost {
       await _retire();
       await _addFolders([...table.always.map((a) => (a.id, a.name, a.dir)), ...table.links.map((l) => (l.id, l.name, l.dir))]);
       for (final entry in inventoryRoots.entries) {
+        if (entry.key == kIndexesShareId) continue; // Native startup registers this package dependency root.
         try {
           await core.call('register_circle_root', {'folder': entry.key, 'path': entry.value});
         } catch (e) {
@@ -370,7 +371,12 @@ class SharingHost {
 
   Map<String, String> _prepareGroupInventory() {
     final roots = <String, String>{};
-    for (final entry in _groupInventoryRoots.entries) {
+    final localRoots = {
+      ..._groupInventoryRoots,
+      for (final share in table.always)
+        if (share.id == kIndexesShareId) share.id: share.dir.path,
+    };
+    for (final entry in localRoots.entries) {
       try {
         final dir = Directory(entry.value)..createSync(recursive: true);
         roots[entry.key] = dir.resolveSymbolicLinksSync();

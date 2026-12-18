@@ -1073,6 +1073,7 @@ dependencies = [
 name = "cache_search"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "cache_act",
  "cache_calc",
  "cache_chunk",
@@ -1087,8 +1088,10 @@ dependencies = [
  "cache_pack",
  "cache_places",
  "cache_regions",
+ "cache_rns",
  "cache_shelves",
  "cache_snapshot",
+ "cache_store",
  "cache_sync",
  "cache_temp",
  "cache_tool",
@@ -1096,6 +1099,7 @@ dependencies = [
  "cache_video",
  "cc",
  "common",
+ "data-encoding",
  "edge",
  "flate2",
  "html-escape",
@@ -1228,6 +1232,7 @@ dependencies = [
  "chrono",
  "data-encoding",
  "fs4 1.1.0",
+ "libc",
  "n0-future",
  "personal-rns",
  "rand 0.9.5",

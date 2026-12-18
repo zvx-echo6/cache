@@ -208,7 +208,7 @@ pub fn admit_model(provider: &SyncEngine, circle: Circle, publisher: PublicKey, 
                 folder: Folder::Models,
                 path: name.into(),
                 entry: Entry {
-                    hash: Hash::from(blake3::hash(bytes)).to_hex(),
+                    hash: Hash::new(bytes).to_hex(),
                     size: bytes.len() as u64,
                     deleted: false,
                     ver: Ver { at: 1, by: publisher.to_string() },

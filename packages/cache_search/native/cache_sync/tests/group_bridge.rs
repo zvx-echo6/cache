@@ -71,11 +71,11 @@ fn lookup(engine: &SyncEngine, path: &Path) -> Value {
 #[test]
 fn group_empty_projection_has_an_unavailable_reason() {
     let tmp = tempfile::tempdir().unwrap();
-    let engine = engine(&tmp.path().join("sync"), true);
-    let (group_key, group_id) = group(&engine, "Saved videos");
-    enable(&engine, Circle::group(group_id, Kind::Videos));
     let videos = tmp.path().join("videos");
     put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
+    let engine = engine_with_roots(&tmp.path().join("sync"), true, json!({"videos":videos}));
+    let (group_key, group_id) = group(&engine, "Saved videos");
+    enable(&engine, Circle::group(group_id, Kind::Videos));
     register(&engine, "videos", &videos);
     engine.rescan_circle_items().unwrap();
     let item = lookup(&engine, &videos.join("downloads/site/unfinished/video.mp4"));
@@ -94,11 +94,11 @@ fn group_empty_projection_has_an_unavailable_reason() {
 #[test]
 fn unfinished_video_is_absent_from_unselected_group_rows() {
     let tmp = tempfile::tempdir().unwrap();
-    let engine = engine(&tmp.path().join("sync"), true);
-    let (group_key, group_id) = group(&engine, "Saved videos");
-    enable(&engine, Circle::group(group_id, Kind::Videos));
     let videos = tmp.path().join("videos");
     put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
+    let engine = engine_with_roots(&tmp.path().join("sync"), true, json!({"videos":videos}));
+    let (group_key, group_id) = group(&engine, "Saved videos");
+    enable(&engine, Circle::group(group_id, Kind::Videos));
     register(&engine, "videos", &videos);
     engine.rescan_circle_items().unwrap();
     let snapshot = snapshot(&engine);

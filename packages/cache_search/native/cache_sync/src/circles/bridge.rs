@@ -601,6 +601,18 @@ impl Catalogue {
         ensure!(path.is_absolute(), "an absolute item path is required");
         let resolved = path.canonicalize().with_context(|| format!("could not resolve item path {}", path.display()))?;
         let state = self.state.lock().unwrap();
+        let exact = self.lookup_item(&state, |id, item, _| {
+            if !state.rooted_group_items.contains(id) {
+                return Ok(false);
+            }
+            Ok(item.manifest.files.iter().any(|file| {
+                !state.group_borrowed_files.get(id).is_some_and(|paths| paths.contains(&(file.folder, file.path.clone())))
+                    && self.catalogued_file_path(&state, id, item, file.folder, &file.path).as_ref() == Some(&resolved)
+            }))
+        })?;
+        if exact.is_some() {
+            return Ok(json!({"enabled":true, "item":exact}));
+        }
         let items: Vec<_> = state.items.iter().filter(|(_, item)| item.available)
             .filter_map(|(id, item)| {
                 let unit = self.item_unit(&state, id, item).filter(|unit| inventory_folder(unit.folder))?;
@@ -610,7 +622,13 @@ impl Catalogue {
         if !items.is_empty() {
             return Err(ContainsGroupItems { items }.into());
         }
-        let item = self.lookup_item(&state, |unit| {
+        self.check_shared_unit(&state, |unit| unit.path == resolved && resolved.is_dir())?;
+        let item = self.lookup_item(&state, |id, _, unit| {
+            if state.rooted_group_items.contains(id) && matches!(unit.folder, Folder::Maps | Folder::Regions)
+                && !resolved.is_dir()
+            {
+                return Ok(false);
+            }
             let matches = |path: &Path| {
                 if unit.folder == Folder::Library {
                     path == unit.path || [".icon.png", ".origin.json", ".illustration.png"].iter().any(|suffix| {
@@ -643,18 +661,32 @@ impl Catalogue {
         };
         ensure!(valid && safe_join_with(Path::new(""), name, &[]).is_some(), "invalid inventory unit name");
         let state = self.state.lock().unwrap();
-        let item = self.lookup_item(&state, |unit| Ok(unit.folder == folder && unit.name == name))?;
+        self.check_shared_unit(&state, |unit| unit.folder == folder && unit.name == name)?;
+        let item = self.lookup_item(&state, |_, _, unit| Ok(unit.folder == folder && unit.name == name))?;
         Ok(json!({"enabled": true, "item": item}))
     }
 
-    fn lookup_item(&self, state: &State, matches: impl Fn(&UnitLocation) -> Result<bool>) -> Result<Option<Value>> {
+    fn check_shared_unit(&self, state: &State, matches: impl Fn(&UnitLocation) -> bool) -> Result<()> {
+        let mut items = state.items.iter().filter(|(id, item)| {
+            !item.deleted && self.item_unit(state, id, item).is_some_and(|unit| {
+                matches!(unit.folder, Folder::Maps | Folder::Regions) && matches(&unit)
+            })
+        });
+        if items.nth(1).is_some() {
+            return Err(ContainsGroupItems { items: Vec::new() }.into());
+        }
+        Ok(())
+    }
+
+    fn lookup_item(&self, state: &State, matches: impl Fn(&ItemId, &Item, &UnitLocation) -> Result<bool>) -> Result<Option<Value>> {
         let mut found = None;
         for (id, item) in &state.items {
             let Some(unit) = self.item_unit(state, id, item).filter(|unit| inventory_folder(unit.folder)) else { continue };
-            if !matches(&unit)? {
+            if !matches(id, item, &unit)? {
                 continue;
             }
             ensure!(!state.held.values().any(|row| row.locks_item(id)), "item recovery is in progress");
+            ensure!(!state.installing.contains_key(id), "item installation is in progress");
             if item.deleted {
                 continue;
             }

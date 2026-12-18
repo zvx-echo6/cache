@@ -31,6 +31,7 @@ fs4 = "=1.1.0"
 blake3 = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rand = "0.9"
+libc = "0.2"
 
 # Reticulum, the one network: Android, Linux and iOS.
 # The `rnode` feature of cache_rns stays off: it would pull in bluer and dbus.
@@ -56,6 +57,7 @@ linux-bluetooth = ["bluetooth", "cache_rns/linux-bluetooth"]
 test-hooks = ["cache_rns/test-hooks"]
 
 [dev-dependencies]
+cache_layers = { path = "../cache_layers" }
 tokio = { version="1", features=["test-util"] }
 tempfile = "3"
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -72,6 +72,12 @@ pub(super) struct HeldItem {
     member_since: Option<MemberStamp>,
     #[serde(default)]
     storage: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    other_roots: BTreeMap<Folder, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    other_storage: BTreeMap<Folder, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    borrowed: BTreeSet<(Folder, String)>,
     #[serde(default)]
     hold: Option<HoldPeriod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +117,8 @@ struct RestoreTarget {
     root: Option<PathBuf>,
     #[serde(default)]
     in_place: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
 }
 
 impl HeldItem {
@@ -132,12 +140,43 @@ impl HeldItem {
     }
 
     pub(super) fn locks_root(&self, folder: Folder, root: &Path) -> bool {
-        (self.pending_move || self.restoring.is_some()) && self.root.as_deref() == Some(root)
-            && matches!(self.item.location, Location::Root { folder: location, .. } if location == folder)
+        (self.pending_move || self.restoring.is_some()) && self.root_for(folder) == Some(root)
     }
 
-    pub(super) fn manifest_paths(&self) -> impl Iterator<Item = &str> {
-        self.primary_files().map(|file| file.path.as_str())
+    fn root_for(&self, folder: Folder) -> Option<&Path> {
+        if matches!(self.item.location, Location::Root { folder: primary, .. } if primary == folder) {
+            self.root.as_deref()
+        } else {
+            self.other_roots.get(&folder).map(PathBuf::as_path)
+        }
+    }
+
+    fn storage_for(&self, folder: Folder) -> Option<&PathBuf> {
+        self.other_storage.get(&folder).or(self.storage.as_ref())
+    }
+
+    pub(super) fn restoring_group_unit(&self) -> Option<(Folder, &str, &Origin)> {
+        let target = self.restoring.as_ref().filter(|target| target.root.is_some())?;
+        let Location::Root { folder, unit } = &self.item.location else { return None };
+        Some((*folder, target.unit.as_deref().unwrap_or(unit), &self.item.origin))
+    }
+
+    pub(super) fn live_manifest_paths(&self, folder: Folder) -> impl Iterator<Item = String> + '_ {
+        self.item.manifest.files.iter().filter(move |file| file.folder == folder).map(|file| {
+            if let (Some(to), Location::Root { unit, .. }) = (
+                self.restoring.as_ref().and_then(|target| target.unit.as_deref()), &self.item.location,
+            ) {
+                if let Some(remainder) = file.path.strip_prefix(unit) {
+                    return format!("{to}{remainder}");
+                }
+            }
+            file.path.clone()
+        })
+    }
+
+    pub(super) fn restoring_paths(&self) -> impl Iterator<Item = (Folder, String)> + '_ {
+        let folders: BTreeSet<_> = self.item.manifest.files.iter().map(|file| file.folder).collect();
+        folders.into_iter().flat_map(move |folder| self.live_manifest_paths(folder).map(move |path| (folder, path)))
     }
 
     fn kind(&self) -> &'static str {
@@ -187,7 +226,8 @@ impl HeldItem {
     }
 
     fn was_held(&self, file: &ManifestFile) -> bool {
-        self.interrupted.as_ref().is_none_or(|moved| moved.contains(&(file.folder, file.path.clone())))
+        let key = (file.folder, file.path.clone());
+        !self.borrowed.contains(&key) && self.interrupted.as_ref().is_none_or(|moved| moved.contains(&key))
     }
 
     fn purge_due(&self, now: u64) -> bool {
@@ -263,6 +303,7 @@ struct VerifiedPiece {
     key: RecoveryFileKey,
     already_held: bool,
     keep_original: bool,
+    folder: Folder,
 }
 
 impl AppliedDeletion {
@@ -307,8 +348,36 @@ impl Catalogue {
 
     pub(super) fn held_overlaps(&self, path: &Path) -> bool {
         self.state.lock().unwrap().held.values().any(|row| {
-            row.storage.as_ref().is_some_and(|storage| storage.starts_with(path) || path.starts_with(storage))
+            row.storage.iter().chain(row.other_storage.values()).any(|storage| storage.starts_with(path) || path.starts_with(storage))
         })
+    }
+
+    fn recovery_components(state: &State, id: &ItemId, item: &Item) -> (BTreeMap<Folder, PathBuf>, BTreeSet<(Folder, String)>) {
+        let Location::Root { folder, .. } = item.location else { return (BTreeMap::new(), BTreeSet::new()) };
+        let mut roots = BTreeMap::new();
+        let mut borrowed = state.group_borrowed_files.get(id).cloned().unwrap_or_default();
+        for file in &item.manifest.files {
+            if file.folder != folder {
+                if let Some(root) = state.roots.get(&file.folder) {
+                    roots.insert(file.folder, root.path.clone());
+                }
+            }
+            if state.rooted_group_items.contains(id) && state.items.iter().any(|(other_id, other)| {
+                other_id != id && other.available && !other.deleted && matches!(other.location, Location::Root { .. })
+                    && other.manifest.files.iter().any(|other| other.folder == file.folder && other.path == file.path)
+            }) {
+                borrowed.insert((file.folder, file.path.clone()));
+            }
+        }
+        (roots, borrowed)
+    }
+
+    fn assign_held_storage(&self, row: &mut HeldItem, roots: &[PathBuf]) -> Result<()> {
+        row.storage = Some(self.storage_for(row.root.as_deref(), roots.iter().cloned())?);
+        for (&folder, path) in &row.other_roots {
+            row.other_storage.insert(folder, self.storage_for(Some(path), roots.iter().cloned())?);
+        }
+        Ok(())
     }
 
     /// Read the receiving device's setting when its file enters recovery.
@@ -338,9 +407,11 @@ impl Catalogue {
             Location::Private => None,
         };
         let dependencies = self.hold_dependencies(state, item);
+        let (other_roots, borrowed) = Self::recovery_components(state, id, item);
         let held = state.held.entry(deletion.id.clone()).or_insert_with(|| HeldItem {
             item_id: id.clone(), item: item.clone(), publication: deletion.target.clone(), change: change.clone(), deletion: deletion.clone(), actor,
             root, dependencies, linked_share: None, linked_delete: None, pending_move: true, local_delete: false, binding: Some(binding), member_since: Some(member_since), storage: None, hold: None,
+            other_roots, other_storage: BTreeMap::new(), borrowed,
             interrupted: None, announced: false, private: false,
             ties: LocalTies::default(), retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
         });
@@ -367,7 +438,7 @@ impl Catalogue {
 
     fn hold_dependencies(&self, state: &State, item: &Item) -> BTreeMap<Folder, BTreeMap<String, PathBuf>> {
         let mut out = BTreeMap::<_, BTreeMap<_, _>>::new();
-        if item.location != Location::Private {
+        if item.location != Location::Private && item.projection.is_some() {
             for file in item.group_files().iter().filter(|file| packages::detached_dependency(file.folder, &file.path)) {
                 if let Some(path) = self.projection_location(state, item, file) {
                     out.entry(file.folder).or_default().insert(file.path.clone(), path);
@@ -380,7 +451,7 @@ impl Catalogue {
     fn settle_interrupted_hold(&self, state: &mut State, row: &HeldItem) {
         let mut moved: BTreeSet<_> = row.primary_files().filter(|file| {
             self.held_file(row, file).is_ok_and(|path| {
-                check_file_parents(self.held_anchor(row), &path).is_ok() && file_key(&path).is_ok()
+                check_file_parents(self.held_anchor(row, file.folder), &path).is_ok() && file_key(&path).is_ok()
             })
         }).map(|file| (file.folder, file.path.clone())).collect();
         if moved.is_empty() {
@@ -392,7 +463,7 @@ impl Catalogue {
         }
         moved.extend(row.extra_files().filter(|file| {
             self.held_file(row, file).is_ok_and(|path| {
-                check_file_parents(self.held_anchor(row), &path).is_ok() && file_key(&path).is_ok()
+                check_file_parents(self.held_anchor(row, file.folder), &path).is_ok() && file_key(&path).is_ok()
             })
         }).map(|file| (file.folder, file.path.clone())));
         let saved = state.held.get_mut(&row.deletion.id).expect("queued hold");
@@ -430,12 +501,17 @@ impl Catalogue {
         });
         let attached_root = match (&row.root, &row.item.location) {
             (Some(path), Location::Root { folder, .. }) => attached.get(folder) == Some(path)
+                || state.rooted_group_items.contains(&row.item_id) && self.approved_root(state, *folder).as_ref() == Some(path)
                 || row.publication.publisher == self.me
-                    && state.roots.get(folder).is_some_and(|root| root.path == *path && root.standalone),
+                    && state.roots.get(folder).is_some_and(|root| root.path == *path && root.standalone && !root.inventory_disabled),
             (None, Location::Private) => true,
             _ => false,
         };
-        allowed && attached_root && state.items.get(&row.item_id).is_some_and(|item| item.available && Self::same_installation(item, row))
+        let components_attached = row.other_roots.iter().all(|(folder, root)| {
+            attached.get(folder) == Some(root) || self.approved_root(state, *folder).as_ref() == Some(root)
+        });
+        allowed && attached_root && components_attached && !state.installing.contains_key(&row.item_id)
+            && state.items.get(&row.item_id).is_some_and(|item| item.available && Self::same_installation(item, row))
     }
 
     pub(crate) fn settle_disallowed_hold(
@@ -493,7 +569,7 @@ impl Catalogue {
     pub(crate) fn pending_linked_paths(&self, folder: Folder, root: &Path) -> BTreeSet<String> {
         let Ok(root) = fs::canonicalize(root) else { return BTreeSet::new() };
         self.state.lock().unwrap().held.values().filter(|row| row.locks_root(folder, &root) && self.recovery_in_progress(row))
-            .flat_map(HeldItem::manifest_paths).map(str::to_owned).collect()
+            .flat_map(|row| row.live_manifest_paths(folder)).collect()
     }
 
     pub(super) fn recovery_in_progress(&self, row: &HeldItem) -> bool {
@@ -508,6 +584,7 @@ impl Catalogue {
         let at = now_ms();
         let expires_at = fixed_deadline(at, None);
         self.change(|state| {
+            ensure!(!state.installing.contains_key(id), Refused);
             let records = state.group_delete_records(id, &self.me, at, expires_at, Some(current_groups), |_| token());
             let record = records.first().ok_or(Refused)?;
             let item = state.items.get(id).ok_or(Refused)?;
@@ -518,25 +595,27 @@ impl Catalogue {
                 Location::Root { folder, .. } => Some(state.roots.get(&folder).ok_or(Refused)?.path.clone()),
                 Location::Private => None,
             };
+            let (other_roots, borrowed) = Self::recovery_components(state, id, item);
             let mut row = HeldItem {
                 item_id: id.clone(), item: item.clone(), publication: deletion.target.clone(),
                 change: record.change.clone().expect("planned deletion stamp"), deletion,
                 actor: DeleteActor { member, group: current_groups[&group].clone() },
                 root, dependencies: self.hold_dependencies(state, item), linked_share: None, linked_delete: None, pending_move: true, local_delete: true,
                 binding: None, member_since: None, storage: None, hold: None, interrupted: None, announced: false, private: false,
+                other_roots, other_storage: BTreeMap::new(), borrowed,
                 ties: LocalTies::default(), retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
             };
             ensure!(Self::local_delete_root_attached(state, &row, shares), Refused);
             let mut has_files = false;
-            for file in row.files() {
+            for file in row.files().filter(|file| row.was_held(file)) {
                 if path_exists(&self.original_path(&row, file)?)? {
                     has_files = true;
                     break;
                 }
             }
             if has_files {
-                let roots = state.roots.values().map(|root| root.path.clone()).chain(shares.values().cloned());
-                row.storage = Some(self.storage_for(row.root.as_deref(), roots)?);
+                let roots: Vec<_> = state.roots.values().map(|root| root.path.clone()).chain(shares.values().cloned()).collect();
+                self.assign_held_storage(&mut row, &roots)?;
             }
             row.ties = self.capture_local_ties(&row, shares.get("indexes").map(PathBuf::as_path));
             state.held.insert(row.deletion.id.clone(), row.clone());
@@ -547,8 +626,10 @@ impl Catalogue {
     fn local_delete_root_attached(state: &State, row: &HeldItem, shares: &BTreeMap<String, PathBuf>) -> bool {
         match (&row.item.location, &row.root) {
             (Location::Root { folder, .. }, Some(path)) => state.roots.get(folder).is_some_and(|root| {
-                root.path == *path && (root.standalone || shares.get(folder.name()) == Some(path))
-            }),
+                root.path == *path && (root.standalone && !root.inventory_disabled || shares.get(folder.name()) == Some(path))
+            }) && row.other_roots.iter().all(|(folder, path)| state.roots.get(folder).is_some_and(|root| {
+                root.path == *path && (root.standalone && !root.inventory_disabled || shares.get(folder.name()) == Some(path))
+            })),
             (Location::Private, None) => true,
             _ => false,
         }
@@ -621,20 +702,24 @@ impl Catalogue {
         if let Some(path) = row.extra_path(file) {
             return Ok(path.to_owned());
         }
-        let root = row.root.clone().unwrap_or_else(|| self.item_directory(&row.item_id, &row.item).join(file.folder.name()));
-        recovery_path(row, &root, &file.path).context("invalid recovery source")
+        if row.root.is_some() {
+            let root = row.root_for(file.folder).context("the component has no recovery root")?;
+            return recovery_location(row, root, file.folder, &file.path).context("invalid recovery source");
+        }
+        let root = self.item_directory(&row.item_id, &row.item).join(file.folder.name());
+        recovery_location(row, &root, file.folder, &file.path).context("invalid recovery source")
     }
 
     fn device_dir(&self) -> &Path {
         self.private.parent().expect("device directory")
     }
 
-    fn original_anchor<'a>(&'a self, row: &'a HeldItem) -> &'a Path {
-        row.root.as_deref().unwrap_or_else(|| self.device_dir())
+    fn original_anchor<'a>(&'a self, row: &'a HeldItem, folder: Folder) -> &'a Path {
+        row.root_for(folder).unwrap_or_else(|| self.device_dir())
     }
 
-    fn held_anchor<'a>(&'a self, row: &'a HeldItem) -> &'a Path {
-        if let Some(storage) = row.storage.as_ref().filter(|storage| **storage != self.held_root()) {
+    fn held_anchor<'a>(&'a self, row: &'a HeldItem, folder: Folder) -> &'a Path {
+        if let Some(storage) = row.storage_for(folder).filter(|storage| **storage != self.held_root()) {
             // The same-volume fallback is <shared root's parent>/.group-recently-deleted/<device>.
             return storage.parent().and_then(Path::parent).unwrap_or_else(|| self.device_dir());
         }
@@ -642,17 +727,31 @@ impl Catalogue {
     }
 
     fn held_file(&self, row: &HeldItem, file: &ManifestFile) -> Result<PathBuf> {
-        let root = self.held_directory(row).join(file.folder.name());
-        recovery_path(row, &root, &file.path).context("invalid held path")
+        let base = row.storage_for(file.folder).cloned().unwrap_or_else(|| self.held_root());
+        let root = base.join(&row.deletion.id).join(file.folder.name());
+        recovery_location(row, &root, file.folder, &file.path).context("invalid held path")
     }
 
     fn restore_destination(&self, row: &HeldItem, file: &ManifestFile, target: &RestoreTarget) -> Option<PathBuf> {
-        let root = target.root.clone().unwrap_or_else(|| self.private.join("items").join(&target.directory.0).join(file.folder.name()));
-        recovery_path(row, &root, &file.path)
+        let root = if target.root.is_some() {
+            row.root_for(file.folder)?.to_owned()
+        } else {
+            self.private.join("items").join(&target.directory.0).join(file.folder.name())
+        };
+        if let (Some(to), Location::Root { folder, unit }) = (&target.unit, &row.item.location) {
+            if *folder == file.folder {
+                return recovery_location(row, &root, file.folder, &format!("{to}{}", file.path.strip_prefix(unit)?));
+            }
+        }
+        recovery_location(row, &root, file.folder, &file.path)
     }
 
     fn held_directory(&self, row: &HeldItem) -> PathBuf {
         row.storage.clone().unwrap_or_else(|| self.held_root()).join(&row.deletion.id)
+    }
+
+    fn held_directories(&self, row: &HeldItem) -> BTreeSet<PathBuf> {
+        std::iter::once(self.held_directory(row)).chain(row.other_storage.values().map(|base| base.join(&row.deletion.id))).collect()
     }
 
     fn storage_for(&self, root: Option<&Path>, mut roots: impl Iterator<Item = PathBuf>) -> Result<PathBuf> {
@@ -675,8 +774,8 @@ impl Catalogue {
                 return Ok(None);
             }
             if row.storage.is_none() {
-                let roots = state.roots.values().map(|root| root.path.clone()).chain(shares.iter().cloned());
-                row.storage = Some(self.storage_for(row.root.as_deref(), roots)?);
+                let roots: Vec<_> = state.roots.values().map(|root| root.path.clone()).chain(shares.iter().cloned()).collect();
+                self.assign_held_storage(&mut row, &roots)?;
                 row.ties = self.capture_local_ties(&row, attached.get(&Folder::Indexes).map(PathBuf::as_path));
                 state.held.insert(id.to_owned(), row.clone());
             }
@@ -750,21 +849,25 @@ impl Catalogue {
             }
         }
         let mut pieces = Vec::new();
-        for file in row.files() {
+        let mut files: Vec<_> = row.files().filter(|file| row.was_held(file)).collect();
+        if row.deletion.circle.is_group() {
+            files.sort_by_key(|file| root_install::hold_order(row.item.group_manifest(), file));
+        }
+        for file in files {
             let keep_original = row.extra_path(file).is_some();
             let original = self.original_path(row, file)?;
             let held = self.held_file(row, file)?;
             let already_held = path_exists(&held)?;
             let key = if already_held {
                 ensure!(keep_original || !path_exists(&original)?, "both the original and held file exist");
-                verify_file(self.held_anchor(row), &held, file)?
+                verify_file(self.held_anchor(row, file.folder), &held, file)?
             } else if row.local_delete && !keep_original && !path_exists(&original)? {
                 absent.insert(original);
                 continue;
             } else {
-                verify_file(self.piece_anchor(row, &original, keep_original), &original, file)?
+                verify_file(self.piece_anchor(row, file.folder, &original, keep_original), &original, file)?
             };
-            pieces.push(VerifiedPiece { original, held, key, already_held, keep_original });
+            pieces.push(VerifiedPiece { original, held, key, already_held, keep_original, folder: file.folder });
         }
         Ok(pieces)
     }
@@ -772,9 +875,9 @@ impl Catalogue {
     fn check_verified_pieces(&self, row: &HeldItem, pieces: &[VerifiedPiece]) -> Result<()> {
         for piece in pieces {
             let (anchor, path, unchanged) = if piece.already_held {
-                (self.held_anchor(row), &piece.held, piece.keep_original || !path_exists(&piece.original)?)
+                (self.held_anchor(row, piece.folder), &piece.held, piece.keep_original || !path_exists(&piece.original)?)
             } else {
-                (self.piece_anchor(row, &piece.original, piece.keep_original), &piece.original, !path_exists(&piece.held)?)
+                (self.piece_anchor(row, piece.folder, &piece.original, piece.keep_original), &piece.original, !path_exists(&piece.held)?)
             };
             ensure!(recovery_file_key(anchor, path)? == piece.key && unchanged,
                 "recovery file changed during the delete");
@@ -782,8 +885,8 @@ impl Catalogue {
         Ok(())
     }
 
-    fn piece_anchor<'a>(&'a self, row: &'a HeldItem, source: &'a Path, extra: bool) -> &'a Path {
-        if extra { source.ancestors().last().expect("absolute dependency path") } else { self.original_anchor(row) }
+    fn piece_anchor<'a>(&'a self, row: &'a HeldItem, folder: Folder, source: &'a Path, extra: bool) -> &'a Path {
+        if extra { source.ancestors().last().expect("absolute dependency path") } else { self.original_anchor(row, folder) }
     }
 
     fn move_verified_hold(&self, row: &HeldItem, pieces: &[VerifiedPiece]) -> Result<()> {
@@ -791,14 +894,18 @@ impl Catalogue {
         for piece in pieces.iter().filter(|piece| !piece.already_held && piece.keep_original)
             .chain(pieces.iter().filter(|piece| !piece.already_held && !piece.keep_original))
         {
-            create_path(self.held_anchor(row), piece.held.parent().expect("held parent"))?;
-            let anchor = self.piece_anchor(row, &piece.original, piece.keep_original);
+            create_path(self.held_anchor(row, piece.folder), piece.held.parent().expect("held parent"))?;
+            let anchor = self.piece_anchor(row, piece.folder, &piece.original, piece.keep_original);
             ensure!(recovery_file_key(anchor, &piece.original)? == piece.key && !path_exists(&piece.held)?,
                 "recovery file changed during the delete");
             if piece.keep_original {
                 retain_dependency(&piece.original, &piece.held)?;
             } else {
                 move_durable(&piece.original, &piece.held).context("could not move synced deletion into held storage on this volume")?;
+                #[cfg(feature = "test-hooks")]
+                if row.deletion.circle.is_group() && self.device_dir().join("fail-group-hold-after-file").exists() {
+                    bail!("test: group hold stopped after moving a file");
+                }
             }
         }
         Ok(())
@@ -810,15 +917,16 @@ impl Catalogue {
             !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
         }).collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.change.at));
-        let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row)).fold(0u64, u64::saturating_add);
+        let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row, None)).fold(0u64, u64::saturating_add);
         json!({"items":rows.iter().map(|row| row.row()).collect::<Vec<_>>(), "held_bytes":held_bytes,
             "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)})
     }
 
-    fn reclaimable_bytes(&self, row: &HeldItem) -> u64 {
+    fn reclaimable_bytes(&self, row: &HeldItem, volume: Option<&Path>) -> u64 {
         row.files().filter(|file| row.was_held(file)).filter_map(|file| {
             let path = self.held_file(row, file).ok()?;
-            check_file_parents(self.held_anchor(row), &path).ok()?;
+            if volume.is_some_and(|volume| !crate::space::same_volume(&path, volume)) { return None; }
+            check_file_parents(self.held_anchor(row, file.folder), &path).ok()?;
             let metadata = fs::symlink_metadata(path).ok()?;
             if !metadata.is_file() { return None; }
             #[cfg(unix)]
@@ -847,7 +955,7 @@ impl Catalogue {
             state.held.retain(|_, row| {
                 if !row.pending_move || row.deletion.circle.is_group() { return true; }
                 let Some(file) = row.item.manifest.files.first() else { return false; };
-                if self.held_file(row, file).is_ok_and(|path| recovery_file_key(self.held_anchor(row), &path).is_ok()) {
+                if self.held_file(row, file).is_ok_and(|path| recovery_file_key(self.held_anchor(row, file.folder), &path).is_ok()) {
                     row.pending_move = false;
                     return true;
                 }
@@ -881,6 +989,7 @@ impl Catalogue {
             change, actor, root: Some(root.to_owned()), dependencies: BTreeMap::new(),
             linked_share: Some(share_id.to_owned()), linked_delete: Some(delete.clone()),
             pending_move: true, local_delete: false, binding: None, member_since: None, storage: None, hold: None,
+            other_roots: BTreeMap::new(), other_storage: BTreeMap::new(), borrowed: BTreeSet::new(),
             interrupted: None, announced: false,
             private, ties: LocalTies::default(),
             retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
@@ -922,29 +1031,37 @@ impl Catalogue {
         let plan = self.change(|state| {
             let Some(row) = state.held.get(id).filter(|row| row.matches_key(key)) else { return Ok(Err("missing")) };
             if row.restoring.is_none() && row.expires_at() <= now { return Ok(Err("expired")); }
-            if row.pending_move { return Ok(Err("pending")); }
+            if row.pending_move || state.installing.contains_key(&row.item_id) { return Ok(Err("pending")); }
+            let projected = state.rooted_group_items.contains(&row.item_id);
+            let occupied = row.restoring.is_none() && row.root.is_some() && row.primary_files().filter(|file| row.was_held(file)).any(|file| {
+                self.original_path(row, file).is_ok_and(|p| fs::symlink_metadata(p).is_ok())
+            });
             if state.items.get(&row.item_id).is_some_and(|item| (item.available || !item.deleted)
-                && !Self::same_interrupted_installation(item, row))
-                || row.restoring.is_none() && row.root.is_some() && row.primary_files().filter(|file| row.was_held(file)).any(|file| {
-                    self.original_path(row, file).is_ok_and(|p| fs::symlink_metadata(p).is_ok())
-                })
+                && !Self::same_interrupted_installation(item, row)) || occupied && (!projected || row.interrupted.is_some())
             {
                 return Ok(Err("conflict"));
             }
             let root = row.root.clone().filter(|path| {
                 let Location::Root { folder, .. } = row.item.location else { return false };
                 let link = row.linked_share.as_deref().unwrap_or(folder.name());
-                attached.get(link) == Some(path) || row.deletion.circle.is_group()
-                    && state.roots.get(&folder).is_some_and(|root| root.standalone && &root.path == path)
+                attached.get(link) == Some(path) || projected && self.approved_root(state, folder).as_ref() == Some(path)
+                    || row.deletion.circle.is_group()
+                    && state.roots.get(&folder).is_some_and(|root| root.standalone && !root.inventory_disabled && &root.path == path)
                     && (row.interrupted.is_some()
                         || state.get(row.deletion.circle).is_some_and(|scope| !scope.retired && scope.selected(&row.item_id, &row.item)))
             });
+            if projected && row.root.is_some() && root.is_none() { return Ok(Err("conflict")); }
+            if root.is_some() && row.other_roots.iter().any(|(folder, path)| {
+                attached.get(folder.name()) != Some(path) && self.approved_root(state, *folder).as_ref() != Some(path)
+            }) {
+                return Ok(Err("conflict"));
+            }
             if !row.deletion.circle.is_group() && root.is_none() { return Ok(Err("conflict")); }
             if row.restoring.as_ref().is_some_and(|target| target.root.is_some() && target.root != root) {
                 return Ok(Err("conflict"));
             }
             let in_place = row.interrupted.is_some() && (root.is_some() || row.item.location == Location::Private);
-            if root.is_none() && !in_place && !same_volume(self.held_anchor(row), self.device_dir())? {
+            if root.is_none() && !in_place && self.held_directories(row).iter().any(|dir| !crate::space::same_volume(dir, self.device_dir())) {
                 return Ok(Err("conflict"));
             }
             let directory = if root.is_none() && in_place {
@@ -952,15 +1069,28 @@ impl Catalogue {
             } else {
                 ItemId(format!("{RESTORE_DIRECTORY}{}", token()))
             };
+            let unit = if let (true, None, Some(root), Location::Root { folder, unit }) =
+                (projected && !in_place, &row.restoring, &root, &row.item.location)
+            {
+                if matches!(folder, Folder::Maps | Folder::Regions) {
+                    if occupied { return Ok(Err("conflict")); }
+                    None
+                } else {
+                    let empty = !occupied && !root_install::unit_occupied(root, unit)?;
+                    let candidate = root_install::unused_unit(state, &row.item_id, *folder, root, unit, empty)?;
+                    (candidate != *unit).then_some(candidate)
+                }
+            } else {
+                None
+            };
             let row = state.held.get_mut(id).expect("known hold");
-            let target = row.restoring.get_or_insert(RestoreTarget { directory, root, in_place }).clone();
+            let target = row.restoring.get_or_insert(RestoreTarget { directory, root, in_place, unit }).clone();
             Ok(Ok((row.clone(), target)))
         })?;
         let (row, target) = match plan {
             Ok(plan) => plan,
             Err(reason) => return Ok(json!({"ok":false,"reason":reason})),
         };
-        let base = self.private.join("items").join(&target.directory.0);
         let mut item = row.item.clone();
         let circle = row.deletion.circle;
         let detached_partial = row.interrupted.is_some() && !target.in_place;
@@ -995,28 +1125,35 @@ impl Catalogue {
             projection.version = projection.version.saturating_add(1);
         }
         let at = now.max(row.change.at.saturating_add(1));
-        let anchor = target.root.as_deref().unwrap_or_else(|| self.device_dir());
+        let anchor_for = |folder| {
+            target.root.as_ref().and_then(|_| row.root_for(folder)).unwrap_or_else(|| self.device_dir())
+        };
         let mut moves = Vec::new();
         let mut copies = Vec::new();
         let mut preserved = BTreeMap::new();
         if target.root.is_some() {
             for file in row.extra_files().filter(|file| row.was_held(file)) {
                 let path = row.extra_path(file).expect("recorded dependency");
-                let extra_anchor = self.piece_anchor(&row, path, true);
+                let extra_anchor = self.piece_anchor(&row, file.folder, path, true);
                 if path_exists(path)? {
                     if verify_file(extra_anchor, path, file).is_err() {
                         return Ok(json!({"ok":false,"reason":"conflict"}));
                     }
                 } else {
                     let held = self.held_file(&row, file)?;
-                    if verify_file(self.held_anchor(&row), &held, file).is_err() {
+                    if verify_file(self.held_anchor(&row, file.folder), &held, file).is_err() {
                         return Ok(json!({"ok":false,"reason":"missing_files"}));
                     }
-                    copies.push((packages::published_last(file.folder, &file.path), held, path));
+                    copies.push((packages::published_last(file.folder, &file.path), held, path, file.folder));
                 }
             }
         }
-        for mut file in std::mem::take(&mut item.manifest.files) {
+        let mut files = std::mem::take(&mut item.manifest.files);
+        if circle.is_group() {
+            files.sort_by_key(|file| root_install::recovery_order(&row.item.manifest, file));
+        }
+        for mut file in files {
+            let anchor = anchor_for(file.folder);
             let from = self.held_file(&row, &file)?;
             let Some(to) = self.restore_destination(&row, &file, &target) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
             if !row.was_held(&file) {
@@ -1025,34 +1162,43 @@ impl Catalogue {
                 let key = recovery_file_key(anchor, &to)?;
                 file.entry.hash = hash_file(&to)?;
                 file.entry.size = key.size;
-                preserved.insert(to, key);
+                preserved.insert(to, (key, file.folder));
             } else if path_exists(&from)? {
                 if path_exists(&to)? { return Ok(json!({"ok":false,"reason":"conflict"})); }
-                let Ok(key) = verify_file(self.held_anchor(&row), &from, &file) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
-                moves.push((from, to, key));
+                let Ok(key) = verify_file(self.held_anchor(&row, file.folder), &from, &file) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
+                moves.push((from, to, key, file.folder));
             } else if verify_file(anchor, &to, &file).is_err() {
                 return Ok(json!({"ok":false,"reason":"missing_files"}));
             }
             item.manifest.files.push(file);
         }
-        for (path, key) in &preserved {
-            ensure!(recovery_file_key(anchor, path)? == *key, "an unmoved file changed during restore");
+        for (path, (key, folder)) in &preserved {
+            ensure!(recovery_file_key(anchor_for(*folder), path)? == *key, "an unmoved file changed during restore");
         }
-        copies.sort_by_key(|(last, _, _)| *last);
-        for (_, held, path) in copies {
-            create_path(self.piece_anchor(&row, path, true), path.parent().expect("dependency parent"))?;
+        copies.sort_by_key(|(last, _, _, _)| *last);
+        for (_, held, path, folder) in copies {
+            create_path(self.piece_anchor(&row, folder, path, true), path.parent().expect("dependency parent"))?;
             retain_dependency(&held, path)?;
         }
-        for (from, to, key) in moves {
-            create_path(anchor, to.parent().expect("restore parent"))?;
+        for (from, to, key, folder) in moves {
+            create_path(anchor_for(folder), to.parent().expect("restore parent"))?;
             if path_exists(&to)? { return Ok(json!({"ok":false,"reason":"conflict"})); }
-            ensure!(recovery_file_key(self.held_anchor(&row), &from)? == key, "held file changed during restore");
+            ensure!(recovery_file_key(self.held_anchor(&row, folder), &from)? == key, "held file changed during restore");
             move_durable(&from, &to).context("could not restore held file on this volume")?;
         }
         for file in &mut item.manifest.files {
-            let path = if target.root.is_some() { self.original_path(&row, file)? } else { managed_path(&base, file.folder, &file.path)? };
+            let path = self.restore_destination(&row, file, &target).context("invalid restore destination")?;
             item.seen.entry(file.folder).or_default().insert(file.path.clone(), file_key(&path)?);
             file.entry = file.entry.next(&self.me, at, file.entry.hash.clone(), file.entry.size, false);
+        }
+        if let (Some(to), Location::Root { unit, .. }) = (&target.unit, &mut item.location) {
+            root_install::rebase_manifest(&mut item.manifest, &mut item.seen, unit, to)?;
+            unit.clone_from(to);
+        }
+        item.manifest.files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
+        #[cfg(feature = "test-hooks")]
+        if self.device_dir().join("fail-group-root-restore").exists() {
+            bail!("test: group restore stopped after moving files");
         }
         self.change(|state| {
             if circle.is_group() {
@@ -1072,7 +1218,9 @@ impl Catalogue {
             state.held.remove(id);
             Ok(())
         })?;
-        let _ = fs::remove_dir_all(self.held_directory(&row));
+        for directory in self.held_directories(&row) {
+            let _ = fs::remove_dir_all(directory);
+        }
         Ok(json!({"ok":true,"itemId":restored_id,"ties":row.ties}))
     }
 
@@ -1116,11 +1264,10 @@ impl Catalogue {
                         if row.pending_move
                             || row.retry_at != 0
                             || row.purge_due(now)
-                            || !crate::space::same_volume(&self.held_directory(row), volume)
                         {
                             return None;
                         }
-                        let bytes = self.reclaimable_bytes(row);
+                        let bytes = self.reclaimable_bytes(row, Some(volume));
                         (bytes > 0).then_some((row.held_at(), key.clone(), bytes))
                     })
                     .collect();
@@ -1158,14 +1305,14 @@ impl Catalogue {
                     if target.root.is_some() || target.in_place {
                         let moved = row.primary_files().filter(|file| row.was_held(file)).any(|file| {
                             self.held_file(row, file).is_ok_and(|held| !held.exists())
-                                && self.original_path(row, file).is_ok_and(|path| path.exists())
+                                && self.restore_destination(row, file, target).is_some_and(|path| path.exists())
                         });
                         return if moved {
                             Err(std::io::Error::other("restore to the shared folder is in progress"))
                         } else { Ok(()) };
                     }
                     drop_files(self.private.join("items").join(&target.directory.0))
-                }).and_then(|()| drop_files(self.held_directory(row)));
+                }).and_then(|()| self.held_directories(row).into_iter().try_for_each(drop_files));
                 if removed.is_err() {
                     row.retry_delay = (row.retry_delay.saturating_mul(2)).clamp(FIRST_RETRY_MS, MAX_RETRY_MS);
                     row.retry_at = now.saturating_add(row.retry_delay);
@@ -1262,7 +1409,7 @@ fn zim_id(path: &Path) -> Option<String> {
     Some(format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..]))
 }
 
-fn check_file_parents(root: &Path, path: &Path) -> Result<()> {
+pub(super) fn check_file_parents(root: &Path, path: &Path) -> Result<()> {
     let relative = path.strip_prefix(root)?.parent().context("recovery path is its own root")?;
     ensure!(fs::symlink_metadata(root)?.is_dir(), "recovery root is unavailable");
     let mut parent = root.to_path_buf();
@@ -1311,17 +1458,12 @@ fn path_exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn recovery_path(row: &HeldItem, base: &Path, path: &str) -> Option<PathBuf> {
+fn recovery_location(row: &HeldItem, base: &Path, folder: Folder, path: &str) -> Option<PathBuf> {
     if row.linked_share.is_some() {
         // A linked path has already passed that share's hidden-file policy.
         safe_join_with(base, path, &[path.to_owned()])
     } else {
-        let hidden = if base.file_name().is_some_and(|name| name == Folder::Indexes.name()) {
-            packages::hidden(Folder::Indexes)
-        } else {
-            packages::hidden(Folder::Libraries)
-        };
-        safe_join_with(base, path, &hidden)
+        packages::join(base, folder, path)
     }
 }
 
@@ -1350,7 +1492,7 @@ fn retain_dependency(from: &Path, to: &Path) -> Result<()> {
     move_durable(writer.path(), to)
 }
 
-fn create_path(root: &Path, path: &Path) -> Result<()> {
+pub(super) fn create_path(root: &Path, path: &Path) -> Result<()> {
     ensure!(path.starts_with(root), "recovery directory is outside its root");
     if path == root {
         ensure!(fs::symlink_metadata(root)?.is_dir(), "recovery root is unavailable");

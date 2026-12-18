@@ -100,7 +100,8 @@ fn files(item: &Item) -> impl Iterator<Item = (&ManifestFile, Component)> {
     item.group_files().iter().filter_map(|file| {
         let component = Component::from(file.folder);
         (!file.entry.deleted && file.folder.permits(item.kind) && file.folder.valid(&file.path)
-            && (file.folder != Folder::Indexes || item.projection.is_some() || item.directory.is_some()))
+            && (file.folder != Folder::Indexes || item.projection.is_some() || item.directory.is_some()
+                || matches!(item.location, Location::Root { .. }) && item.manifest.declares_dependency(file)))
             .then_some((file, component))
     })
 }
@@ -330,7 +331,7 @@ impl Catalogue {
             Location::Root { .. } if item.projection.is_some() => self.projection_path(&state, item, file).ok_or(Refused)?,
             Location::Root { .. } => {
                 let root = &state.roots.get(&file.folder).ok_or(Refused)?.path;
-                let path = safe_join_with(root, &file.path, &[]).ok_or(Refused)?;
+                let path = root_install::inventory_file(root, file.folder, &file.path).map_err(|_| Refused)?;
                 // A path in an admitted manifest can have been replaced since the scan.
                 if !path.ancestors().skip(1).take_while(|p| *p != root)
                     .all(|p| fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir()))
@@ -342,7 +343,11 @@ impl Catalogue {
             }
             Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path).map_err(|_| Refused)?,
         };
-        let key = file_key(&path).map_err(|_| Refused)?;
+        let key = if state.rooted_group_items.contains(id) && matches!(item.location, Location::Root { .. }) {
+            rooted_file_key(&regular_file(&path).map_err(|_| Refused)?)
+        } else {
+            file_key(&path).map_err(|_| Refused)?
+        };
         let generated = item.projection.is_some() && packages::generated_projection(file.folder, &file.path);
         if key.0 != want.size || (!generated && item.seen.get(&file.folder).and_then(|seen| seen.get(&file.path)).is_some_and(|seen| *seen != key)) {
             return Err(Refused);

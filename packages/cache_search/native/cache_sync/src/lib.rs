@@ -177,6 +177,11 @@ struct ViewInputs {
     /// so no device asks for what this one cannot send ([`Inner::check_unreadable`]).
     unreadable: HashSet<String>,
     publishing_libraries: BTreeSet<String>,
+    group_units: Option<(circles::Folder, Arc<BTreeSet<String>>)>,
+}
+
+fn linked_group_path(units: Option<&(circles::Folder, Arc<BTreeSet<String>>)>, path: &str) -> bool {
+    units.is_some_and(|(_, paths)| paths.contains(path))
 }
 
 impl ViewInputs {
@@ -186,6 +191,7 @@ impl ViewInputs {
 
     fn admits(&self, path: &str, e: &Entry) -> bool {
         !excluded(&self.skip, path)
+            && !linked_group_path(self.group_units.as_ref(), path)
             && !excluded(&self.off, path)
             && !self.gate.as_ref().is_some_and(|g| g.holds_back(path))
             && !(e.deleted && self.holds_delete(path))
@@ -225,6 +231,9 @@ impl ViewInputs {
         }
         if !self.publishing_libraries.is_empty() {
             parts.push(("publishing_libraries", self.publishing_libraries.iter().cloned().collect()));
+        }
+        if let Some((_, units)) = &self.group_units {
+            parts.push(("group_units", units.iter().cloned().collect()));
         }
         delta::fingerprint(&parts)
     }
@@ -1482,7 +1491,7 @@ fn rel_path_with(root: &Path, p: &Path, hidden: &[String]) -> Option<String> {
     let r = p.strip_prefix(root).ok()?;
     let parts: Vec<String> = r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     let rel = parts.join("/");
-    if parts.iter().any(|c| c == circles::PRIVATE_ITEMS || c == circles::HELD_ITEMS)
+    if parts.iter().any(|c| matches!(c.as_str(), circles::PRIVATE_ITEMS | circles::HELD_ITEMS | circles::ROOT_STAGING))
         || (parts.iter().any(|c| c.starts_with('.')) && !excluded(hidden, &rel))
     {
         return None;
@@ -1500,7 +1509,7 @@ fn safe_join_with(root: &Path, rel: &str, hidden: &[String]) -> Option<PathBuf> 
     let mut p = root.to_path_buf();
     let hidden_ok = excluded(hidden, rel);
     for c in rel.split('/') {
-        if c.is_empty() || c == "." || c == ".." || matches!(c, circles::PRIVATE_ITEMS | circles::HELD_ITEMS) || (c.starts_with('.') && !hidden_ok) || c.contains('\\') || c.contains(':') {
+        if c.is_empty() || c == "." || c == ".." || matches!(c, circles::PRIVATE_ITEMS | circles::HELD_ITEMS | circles::ROOT_STAGING) || (c.starts_with('.') && !hidden_ok) || c.contains('\\') || c.contains(':') {
             return None;
         }
         p.push(c);
@@ -2048,11 +2057,13 @@ impl Inner {
     /// that stays on the device it was made on.
     fn remote_view(&self, share: &str, remote: &Index) -> Index {
         let skip = self.skip(share);
+        let group_units = self.linked_group_units(share);
         Index {
             files: remote
                 .files
                 .iter()
-                .filter(|(p, e)| !excluded(skip, p) && self.wants(share, p) && !(e.deleted && self.delete_stays_here(share, p)))
+                .filter(|(p, e)| !excluded(skip, p) && !linked_group_path(group_units.as_ref(), p)
+                    && self.wants(share, p) && !(e.deleted && self.delete_stays_here(share, p)))
                 .map(|(p, e)| (p.clone(), e.clone()))
                 .collect(),
             ..Index::default()
@@ -2075,7 +2086,13 @@ impl Inner {
             local_deletes: self.local_deletes.get(share).cloned().unwrap_or_default(),
             unreadable: self.unreadable.lock().unwrap().clone(),
             publishing_libraries: if share == "libraries" { self.publishing_libraries.lock().unwrap().clone() } else { BTreeSet::new() },
+            group_units: self.linked_group_units(share),
         }
+    }
+
+    fn linked_group_units(&self, share: &str) -> Option<(circles::Folder, Arc<BTreeSet<String>>)> {
+        let folder = circles::Folder::from_share(share)?;
+        Some((folder, self.circles.linked_group_units(folder)?))
     }
 
     /// [`Inner::offered_with`], and the fingerprint of the inputs it was made with. The index carries the epoch and counter it was
@@ -2287,12 +2304,16 @@ impl Inner {
         })
         .await
         .unwrap_or_default();
+        let group_units = self.linked_group_units(&sh.id);
         let mut again = Vec::new();
         for aside in asides {
             let Some(name) = aside.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(ASIDE_SUFFIX)) else {
                 continue;
             };
             let target = aside.with_file_name(name);
+            if rel_path(&sh.path, &target).is_some_and(|path| linked_group_path(group_units.as_ref(), &path)) {
+                continue;
+            }
             let _ = std::fs::remove_file(&target);
             match std::fs::rename(&aside, &target) {
                 Ok(()) => {
@@ -2312,7 +2333,7 @@ impl Inner {
         // A file being fetched: kept if it is whole, else replaced from the store, or left for the next fetch.
         for (path, entry) in self.load_writes(&sh.id) {
             // A write an earlier version started into what never syncs now: whatever is there stays, and it is not finished.
-            if excluded(self.skip(&sh.id), &path) {
+            if excluded(self.skip(&sh.id), &path) || linked_group_path(group_units.as_ref(), &path) {
                 let _ = self.unmark_writing(sh, &path);
                 continue;
             }
@@ -2394,8 +2415,9 @@ impl Inner {
         let shares = self.saved.lock().unwrap().shares.clone();
         let mut out = Vec::new();
         for sh in shares {
+            let group_units = self.linked_group_units(&sh.id);
             for (rel, e) in self.load_index(&sh.id).files {
-                if !e.deleted && e.hash == hash {
+                if !e.deleted && e.hash == hash && !linked_group_path(group_units.as_ref(), &rel) {
                     if let Some(p) = safe_join_with(&sh.path, &rel, self.hidden_ok(&sh.id)) {
                         if p.is_file() {
                             out.push(p);
@@ -2547,9 +2569,11 @@ impl Inner {
             }
         }
         let protected = circles::Folder::from_share(&share.id).map_or_else(BTreeSet::new, |folder| self.circles.pending_linked_paths(folder, &share.path));
+        let group_units = self.linked_group_units(&share.id);
         // What an earlier version listed under a path that never syncs now is forgotten, not marked deleted: a delete would go to
         // the other devices and remove their own copies.
-        let forget: Vec<String> = idx.files.keys().filter(|p| excluded(self.skip(&share.id), p)).cloned().collect();
+        let forget: Vec<String> = idx.files.keys().filter(|p| excluded(self.skip(&share.id), p)
+            || linked_group_path(group_units.as_ref(), p)).cloned().collect();
         for p in forget {
             idx.files.remove(&p);
             seen.remove(&p);
@@ -2566,6 +2590,9 @@ impl Inner {
         let mut stale: Vec<String> = Vec::new();
         let mut present = HashSet::new();
         for (rel, full, m) in files {
+            if linked_group_path(group_units.as_ref(), &rel) {
+                continue;
+            }
             if let (Some(roots), Some((library, _))) = (&roots, rel.split_once('/')) {
                 if !roots.contains_key(library) {
                     continue;
@@ -3469,10 +3496,13 @@ impl Inner {
         let mode = link_mode(saved.peers.iter().find(|p| p.id == peer)?.link.as_ref());
         let offers = self.linked_offers.lock().unwrap();
         for share in &saved.shares {
+            let group_units = self.linked_group_units(&share.id);
             if let Some(result) = offers.get(&share.id)
                 .filter(|view| view.modes.as_ref().is_none_or(|modes| modes.iter().any(|m| m == mode)))
                 .and_then(|view| view.files.get(hash))
-                .and_then(|entries| entries.iter().find_map(|(_, entry)| take(&share.id, entry.size)))
+                .and_then(|entries| entries.iter().find_map(|(path, entry)| {
+                    (!linked_group_path(group_units.as_ref(), path)).then(|| take(&share.id, entry.size)).flatten()
+                }))
             {
                 return Some(result);
             }
@@ -3839,6 +3869,11 @@ impl Inner {
             .filter_map(|share| circles::Folder::from_share(&share.id)).collect();
         let inner = self.clone();
         tokio::task::spawn_blocking(move || {
+            if inner.group_exchange {
+                let _update = inner.linked_offer_updates.lock().unwrap();
+                inner.circles.recover_root_installs()?;
+                inner.circles.migrate_root_installs(&inner.group_space)?;
+            }
             inner.circles.rescan(&active, &inner.exclude, |folder| inner.load_index(folder.name()))
         }).await?
     }
@@ -5416,7 +5451,7 @@ impl SyncEngine {
         if cfg.group_exchange {
             let device = cfg.dir.canonicalize()?;
             for (&folder, path) in &cfg.group_inventory_roots {
-                let checked = if circles::bridge::inventory_folder(folder) {
+                let checked = if circles::bridge::inventory_folder(folder) || folder == circles::Folder::Indexes {
                     inventory_root_path(path, &device).and_then(|path| {
                         circles.protect_root(&path)?;
                         Ok(path)
@@ -5620,6 +5655,9 @@ impl SyncEngine {
             store_ready: AtomicBool::new(false),
             store_move: Mutex::new(None),
         });
+        if let Err(error) = inner.circles.configure_root_installs(&allowed_roots, &inner.group_space) {
+            catalogue_note = Some(format!("Group inventory install recovery could not complete: {error:#}"));
+        }
         let shares = inner.saved.lock().unwrap().shares.clone();
         for share in &shares {
             if share.id == "libraries" {
@@ -5869,6 +5907,10 @@ impl SyncEngine {
                 let device = inner.dir.canonicalize()?;
                 anyhow::ensure!(!root.starts_with(&device) && !device.starts_with(&root),
                     "sync storage cannot be a package index root");
+                if let Some(configured) = inner.group_inventory_roots.lock().unwrap().get(&circles::Folder::Indexes) {
+                    anyhow::ensure!(configured.canonical.as_ref() == Some(&root),
+                        "package indexes must use the app's configured root");
+                }
                 if let Some(share) = inner.canonical_shares().get("indexes") {
                     anyhow::ensure!(*share == root, "package and linked indexes use different roots");
                 }
@@ -5913,6 +5955,7 @@ impl SyncEngine {
                 };
                 anyhow::ensure!(canonical == configured, "inventory path does not match the app's configured root");
                 self.register_circle_root(folder, &canonical)?;
+                inner.circles.allow_registered_root(folder, &canonical);
                 allowed.canonical = Some(canonical.clone());
                 Ok(json!({"enabled": true, "ok": true, "folder": folder, "path": canonical}))
             }

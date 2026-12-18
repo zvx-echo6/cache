@@ -11,6 +11,13 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+#[path = "../../cache_sync/tests/common/mod.rs"]
+mod common;
+#[cfg(target_os = "linux")]
+#[path = "../../cache_sync/tests/support/group_serving.rs"]
+mod group;
+
 const UUID: &str = "0badc0de-0000-4000-8000-00000000cafe";
 const OTHER: &str = "0badc0de-0000-4000-8000-00000000beef";
 
@@ -319,6 +326,111 @@ fn index_zim_publishes_a_snapshot_and_search_uses_it() {
     assert!(search(h, "flood").contains("Flood notes"));
     assert_eq!(listing(&dir), before, "opening and searching wrote into the snapshot");
     unsafe { cs_close(h) };
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn grouped_zim_activates_its_index_in_the_app_before_the_library_opens_it() {
+    use cache_sync::circles::Kind;
+    use std::fs;
+
+    let e = env("group-activation");
+    let publisher_library = e.root.join("publisher/library");
+    let app_library = e.root.join("app/library");
+    let app_indexes = e.root.join("app/shared-indexes");
+    for path in [&publisher_library, &app_library, &app_indexes] {
+        fs::create_dir_all(path).unwrap();
+    }
+    let build = build_snapshot(&e)["snapshot"].as_str().unwrap().to_owned();
+    let seal = format!("zim/{UUID}/snap/{build}/manifest.json");
+    let source_zim = publisher_library.join("tiny.zim");
+    fs::rename(&e.zim, &source_zim).unwrap();
+    let icon = "tiny.zim.icon.png";
+    let icon_bytes = data_encoding::BASE64.decode(
+        b"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jWl8AAAAASUVORK5CYII="
+    ).unwrap();
+    let source_icon = publisher_library.join(icon);
+    fs::write(&source_icon, &icon_bytes).unwrap();
+    for path in [&source_zim, &source_icon] {
+        fs::File::open(path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(60)).unwrap();
+    }
+    let hub = common::hub();
+    let sender_config = json!({
+        "group_inventory_roots":{"library":publisher_library,"indexes":e.idx},
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false}
+    });
+    let receiver_config = json!({
+        "group_inventory_roots":{"library":app_library,"indexes":app_indexes},
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false}
+    });
+    let sender = group::configured_engine(&e.root.join("sender-sync"), "Sender", sender_config);
+    let receiver_dir = e.root.join("receiver-sync");
+    fs::create_dir_all(&receiver_dir).unwrap();
+    let marker = receiver_dir.join("fail-group-root-after-rename");
+    fs::write(&marker, &seal).unwrap();
+    let receiver = group::configured_engine(&receiver_dir, "Receiver", receiver_config);
+    for (engine, library) in [(&sender, &publisher_library), (&receiver, &app_library)] {
+        common::call(engine, "register_circle_root", json!({"folder":"library","path":library}));
+    }
+    common::call(&sender, "group_set_package_indexes", json!({
+        "path":e.idx,"sources":[{"folder":"library","unit":"tiny.zim","kind":"zim","source_id":UUID,"build_id":build}],
+        "rejected":[]
+    }));
+    let circle = group::group(&sender, "Family library");
+    group::join(&sender, &receiver, circle, false);
+    group::negotiate(&sender, &receiver, circle);
+    sender.rescan_circle_items().unwrap();
+    group::enable(&receiver, group::scope(&receiver, circle, Kind::Library));
+    group::enable(&sender, group::scope(&sender, circle, Kind::Library));
+
+    let app_zim = app_library.join("tiny.zim");
+    let app_seal = app_indexes.join(&seal);
+    common::wait_dbg("the sealed index activates while the archive is still staged", 90, || app_seal.is_file(),
+        || fs::read_to_string(receiver_dir.join("cache.log")).unwrap_or_default());
+    assert_eq!(fs::read(&app_seal).unwrap(), fs::read(e.idx.join(&seal)).unwrap());
+    assert!(!app_zim.exists(), "the archive became visible ahead of its index");
+    fs::remove_file(marker).unwrap();
+    receiver.rescan_circle_items().unwrap();
+    assert_eq!(fs::read(&app_zim).unwrap(), fs::read(source_zim).unwrap());
+    assert_eq!(fs::read(app_library.join(icon)).unwrap(), icon_bytes);
+
+    // Rebuilding the receiver's source plan must keep received dependencies,
+    // including their final paths, even without a local plan for this ZIM.
+    common::call(&receiver, "group_set_package_indexes", json!({
+        "path":app_indexes,"sources":[],"rejected":["zim/unrelated/snap/retired"]
+    }));
+    let lookup = common::call(&receiver, "group_item_for_path", json!({"path":app_zim}));
+    let snapshot = common::call(&receiver, "group_snapshot", json!({}));
+    let row = snapshot["inventory"].as_array().unwrap().iter()
+        .find(|row| row["id"] == lookup["item"]["id"]).expect("the app's ZIM inventory row");
+    assert_eq!(row["managed"], false);
+    let files = row["files"].as_array().unwrap();
+    for path in [&app_seal, &app_library.join(icon)] {
+        assert!(files.iter().any(|file| file["dependency"] == true && file["path"] == json!(path)), "{files:?}");
+    }
+
+    let reader = open_handle(&app_zim, None, Some(&app_indexes));
+    assert_eq!(settle(reader, true)["index"]["snapshot"], build);
+    assert!(search(reader, "flood").contains("Flood notes"));
+    let address = cstr(&format!("zim:{UUID}/Flood_notes"));
+    let article = take(unsafe { cs_read(reader, address.as_ptr(), 4096) }).unwrap();
+    assert!(article.contains("Move to higher ground"), "{article}");
+    unsafe { cs_close(reader) };
+
+    // Editing the rooted copy republishes the package with its dependencies.
+    let mut edited_icon = icon_bytes;
+    edited_icon.push(0);
+    group::put(&app_library.join(icon), &edited_icon);
+    let settled = std::time::SystemTime::now() - Duration::from_secs(60);
+    for file in files {
+        fs::File::open(file["path"].as_str().unwrap()).unwrap().set_modified(settled).unwrap();
+    }
+    receiver.rescan_circle_items().unwrap();
+    let request = group::scope(&sender, circle, Kind::Library);
+    let (_, offered) = group::list(&sender, group::key(&receiver), request, None, false).unwrap();
+    assert!(offered.iter().filter_map(|row| row.file.as_ref()).any(|file| file.relative_path == seal), "{offered:?}");
+    receiver.close();
+    sender.close();
 }
 
 #[test]

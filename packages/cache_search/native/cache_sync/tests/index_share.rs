@@ -113,7 +113,7 @@ fn group_rejected_managed_index_leaves_other_items_serving_and_new_seal_recovers
     let (_, rows) = scoped::list(&a, b_key, relay, None, false).unwrap();
     assert!(rows.iter().any(|row| row.file.as_ref().is_some_and(|f| f.relative_path.starts_with(&rejected))));
 
-    let cursor = call(&b, "group_snapshot", json!({}))["cursor"].clone();
+    let position = call(&b, "group_snapshot", json!({}));
     call(&b, "group_set_package_indexes", json!({"path":relay_indexes,"sources":[],"rejected":[rejected]}));
     let (view, rows) = scoped::list(&a, b_key, relay, None, false).expect("a rejected seal must not refuse the group list");
     let row = rows.iter().find(|row| row.file.as_ref().is_some_and(|f| f.relative_path == "atlas/book.pdf")).unwrap();
@@ -126,7 +126,7 @@ fn group_rejected_managed_index_leaves_other_items_serving_and_new_seal_recovers
     let book = files.iter().find(|file| file["relative_path"] == "guide/book.pdf").unwrap();
     assert_eq!(std::fs::read(book["path"].as_str().unwrap()).unwrap(), b"trail guide");
     assert!(files.iter().all(|file| file["folder"] != "indexes"));
-    let journal = call(&b, "group_changes_since", json!({"cursor":cursor}));
+    let journal = call(&b, "group_changes_since", json!({"epoch":position["epoch"],"cursor":position["cursor"]}));
     let change = journal["changes"].as_array().unwrap().iter().find(|row| row["id"] == json!(guide)).unwrap();
     assert_eq!(change["type"], "update", "{change}");
     assert_eq!(change["files"], installed["files"]);
@@ -365,7 +365,7 @@ fn group_packages_bind_sealed_indexes_to_visible_sources_and_commit_together() {
     });
     assert!(scoped::installed(&b, Kind::Library, Folder::Library, "atlas.zim").is_empty());
     assert!(scoped::installed(&b, Kind::Library, Folder::Indexes, &segment).is_empty());
-    let cursor = call(&b, "group_snapshot", json!({}))["cursor"].clone();
+    let position = call(&b, "group_snapshot", json!({}));
     std::fs::remove_file(b_dir.join("group-test-free-bytes")).unwrap();
     common::wait("the ZIM and its verified index install as a package", 90, || {
         scoped::installed(&b, Kind::Library, Folder::Indexes, &manifest).len() == 1
@@ -374,7 +374,7 @@ fn group_packages_bind_sealed_indexes_to_visible_sources_and_commit_together() {
     let snapshot = call(&b, "group_snapshot", json!({}));
     let row = snapshot["inventory"].as_array().unwrap().iter().find(|row| row["id"] == json!(id)).unwrap();
     assert!(row["files"].as_array().unwrap().iter().any(|part| part["relative_path"] == manifest && part["dependency"] == true));
-    let changes = call(&b, "group_changes_since", json!({"cursor":cursor}));
+    let changes = call(&b, "group_changes_since", json!({"epoch":position["epoch"],"cursor":position["cursor"]}));
     assert!(changes["changes"].as_array().unwrap().iter().any(|change| {
         change["id"] == json!(id) && change["type"] == "install" && change["files"].as_array().unwrap()
             .iter().any(|part| part["relative_path"] == "atlas.zim")

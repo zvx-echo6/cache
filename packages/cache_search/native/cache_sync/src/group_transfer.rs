@@ -81,6 +81,13 @@ impl Inner {
     }
 
     async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
+        {
+            let _writer = self.round.lock().await;
+            let engine = self.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.rescan_rooted_groups()).await? {
+                self.note(format!("Group inventory roots could not be refreshed: {error:#}"));
+            }
+        }
         let engine = self.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.refresh_package_indexes()).await? {
             self.note(format!("Group package indexes could not be refreshed: {error:#}"));
@@ -281,11 +288,21 @@ impl Inner {
         let hashes = transfer.offer.rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.hash));
         let _keep = WantedGroupFiles::new(&self.group_wanted, hashes);
         let space_path = self.dir.join("store");
-        let stage_path = self.dir.join(circles::PRIVATE_ITEMS).join("items");
+        let destination = self.circles.group_stage_root(&transfer.manifest);
+        let stage_path = destination.clone().unwrap_or_else(|| self.dir.join(circles::PRIVATE_ITEMS).join("items"));
         let same_volume = space::same_volume(&space_path, &stage_path);
         let (download, staging) = self.group_remaining_bytes(transfer, same_volume)?;
         let mut reservation = self.reserve_group_volume(transfer, &space_path, download)?;
         let mut stage_reservation = self.reserve_group_volume(transfer, &stage_path, staging)?;
+        let mut root_reservations = Vec::new();
+        if let Some(root) = &destination {
+            for (path, bytes) in self.circles.group_stage_sizes(&transfer.manifest, root) {
+                if path != stage_path {
+                    let reservation = self.reserve_group_volume(transfer, &path, bytes)?;
+                    root_reservations.push((path, reservation));
+                }
+            }
+        }
         self.circles.set_group_waiting(transfer, false)?;
         let mut route = view.route;
         for row in &transfer.offer.rows {
@@ -295,7 +312,10 @@ impl Inner {
         self.validate_transfer(view, transfer)?;
         self.check_group_space(transfer)?;
         self.check_group_volume(transfer, &stage_path)?;
-        let stage = self.circles.begin_group_install()?;
+        let stage = match destination {
+            Some(root) => self.circles.begin_group_root_install(&root)?,
+            None => self.circles.begin_group_install()?,
+        };
         let engine = self.clone();
         let transfer = transfer.clone();
         let target = view.target;
@@ -339,12 +359,16 @@ impl Inner {
         tokio::task::spawn_blocking(move || {
             ensure!(engine.may_use_network(), Refused);
             engine.check_group_volume(&transfer, &check_stage)?;
+            for (path, _) in &root_reservations {
+                engine.check_group_volume(&transfer, path)?;
+            }
             engine.check_group_space(&transfer)?;
             engine.with_group_sync(Asker::Member(target.peer), target.request, Operation::Receive(Resource::View), Some(generation), |_| {
                 ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
                 let _update = engine.linked_offer_updates.lock().unwrap();
                 let attached = engine.attached_roots();
-                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)
+                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)?;
+                Ok(())
             })
         }).await??;
         Ok(())

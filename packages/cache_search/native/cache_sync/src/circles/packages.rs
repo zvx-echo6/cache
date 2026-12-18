@@ -350,7 +350,9 @@ fn video_files(unit: &str, mut locate: impl FnMut(&str) -> Option<PathBuf>) -> O
     let value: Value = metadata(&locate(&manifest)?)?;
     let expected = unit.strip_prefix("downloads/")?;
     let id = format!("{}/{}", value["instance"].as_str()?, value["uuid"].as_str()?);
-    if id != expected { return None; }
+    if id != expected && !expected.strip_prefix(&id).is_some_and(root_install::is_collision_suffix) {
+        return None;
+    }
     let primary = value["file"].as_str()?;
     let captions = value["captions"].as_array();
     let mut names = BTreeSet::new();
@@ -499,6 +501,10 @@ impl Catalogue {
             self.refresh_root_packages(state, None);
             if last_inputs.as_ref().is_none_or(|last| last.rejected != inputs.rejected) {
                 for (id, item) in &mut state.items {
+                    if state.rooted_group_items.contains(id) {
+                        item.index_rejected = manifest_rejected(item.group_manifest(), &inputs.rejected);
+                        continue;
+                    }
                     if item.location != Location::Private || item.deleted { continue; }
                     let rejected = manifest_rejected(item.group_manifest(), &inputs.rejected);
                     item.index_rejected = rejected || (item.index_rejected && item.available
@@ -518,7 +524,10 @@ impl Catalogue {
             return;
         }
         let rejected = package_rejections(state);
-        for item in state.items.values_mut().filter(|item| item.available && !item.deleted) {
+        for (id, item) in state.items.iter_mut().filter(|(_, item)| item.available && !item.deleted) {
+            // Rooted imports already own a verified wire manifest across the final roots.
+            // A local source plan only projects items discovered by the local scanner.
+            if state.rooted_group_items.contains(id) { continue; }
             let Location::Root { folder, unit } = &item.location else { continue };
             if only.map_or(*folder == Folder::Maps, |only| only != *folder)
                 || !matches!(folder, Folder::Library | Folder::Libraries | Folder::Maps | Folder::Regions | Folder::Videos)
