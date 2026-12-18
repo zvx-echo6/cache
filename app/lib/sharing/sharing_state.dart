@@ -22,7 +22,7 @@ import 'groups_models.dart';
 import 'identity_keep.dart';
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
-import 'share_rules.dart' show kLibraryHidden, kLibraryLast, kSettingsShareId;
+import 'share_rules.dart' show kGroupPackageFolders, kLibraryHidden, kLibraryLast, kSetGroupPackageIndexes, kSettingsShareId;
 
 /// Whether sync and Reticulum may use IP on this connection: any connection but none. The mobile data setting for downloads
 /// ([AppSettings.mobileForDownloads]) gates the large downloads only.
@@ -70,6 +70,7 @@ class SharingState extends ChangeNotifier {
     this.beforeSync,
     this.announceLocation,
     this.groupsOffAtStart,
+    this.groupExchange = false,
   }) : _log = log ?? ((l) => logInfo(l)),
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
@@ -103,6 +104,17 @@ class SharingState extends ChangeNotifier {
   /// known yet. Given to the engine when it opens (`groups_off`, here and in the background round), which applies it before anything
   /// goes out.
   final bool? Function()? groupsOffAtStart;
+
+  final bool groupExchange;
+  Map<String, Object?>? _groupPackageIndexes;
+
+  /// Replace the local plan after changes to sources or their snapshots.
+  Future<void> setGroupPackageIndexes(Map<String, Object?> plan) async {
+    if (!groupExchange || _remote != null) return;
+    _groupPackageIndexes = plan;
+    final driver = _driver;
+    if (driver is _PhoneDriver) await driver._sendGroupPackageIndexes();
+  }
 
   /// The Groups switch moved: the background round's settings are written again, so its engine starts with the same choice.
   void groupsSwitchChanged() {
@@ -999,6 +1011,56 @@ class _PhoneDriver implements SharingDriver {
     await _start();
   }
 
+  String? _sentGroupPackageIndexes;
+  final Map<String, String> _groupRoots = {};
+  Future<void>? _sendingGroupIndexes;
+
+  Future<void> _sendGroupPackageIndexes() => _sendingGroupIndexes ??= _sendLatestGroupIndexes()
+      .whenComplete(() { _sendingGroupIndexes = null; });
+
+  Future<void> _sendLatestGroupIndexes() async {
+    final core = _core;
+    if (core == null) return;
+    await _registerGroupRoots(core);
+    while (identical(_core, core)) {
+      final plan = s._groupPackageIndexes;
+      if (plan == null) return;
+      final encoded = jsonEncode(plan);
+      if (_sentGroupPackageIndexes == encoded) return;
+      await core.call(kSetGroupPackageIndexes, plan);
+      if (identical(_core, core)) _sentGroupPackageIndexes = encoded;
+    }
+  }
+
+  Future<void> _registerGroupRoots(SyncCoreLike core) async {
+    for (final kind in kinds) {
+      for (final entry in kind.shared().entries) {
+        final dir = entry.value;
+        if (!kGroupPackageFolders.contains(entry.key) || dir == null || !await dir.exists()) continue;
+        final path = dir.absolute.path;
+        if (_groupRoots[entry.key] == path) continue;
+        try {
+          await core.call('register_circle_root', {'folder': entry.key, 'path': path});
+          _groupRoots[entry.key] = path;
+        } catch (error) {
+          s._log('Group package root could not be registered for ${entry.key} (${error.runtimeType})');
+        }
+      }
+    }
+  }
+
+  Future<void> _prepareGroupPackages(SyncCoreLike core) async {
+    if (!s.groupExchange) return;
+    _sentGroupPackageIndexes = null;
+    _groupRoots.clear();
+    await _registerGroupRoots(core);
+    try {
+      await _sendGroupPackageIndexes();
+    } catch (error) {
+      s._log('Group package index selection could not be sent (${error.runtimeType})');
+    }
+  }
+
   Future<void> _start() async {
     if (_core != null || _starting) return;
     _starting = true;
@@ -1049,6 +1111,7 @@ class _PhoneDriver implements SharingDriver {
         'metered': reticulumMetered(await policy.probe.current(), policy.settings.mobileForDownloads),
         // The Groups switch, applied by the engine before anything is shared (an Off made while it was not running included).
         'groups_off': ?s.groupsOffAtStart?.call(),
+        if (s.groupExchange) 'group_exchange': true,
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),
@@ -1080,6 +1143,7 @@ class _PhoneDriver implements SharingDriver {
         if (!await s._multicast!.acquire()) logInfo('Sharing: the multicast lock was not held; Wi-Fi discovery will be quiet');
       }
       _core = await s._opener(config);
+      await _prepareGroupPackages(_core!);
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
       lock.engineStarted(kSyncWork);
       // A key the engine has just made (every copy was gone) is kept now; a copy that cannot be written is tried at the next start.

@@ -254,7 +254,11 @@ class SharingHost {
       await _keepOwnLog();
       await _retire();
       await _addFolders([...table.always.map((a) => (a.id, a.name, a.dir)), ...table.links.map((l) => (l.id, l.name, l.dir))]);
-      if (engineConfig['group_exchange'] == true) await _registerGroupInventory(core);
+      if (engineConfig['group_exchange'] == true) {
+        await _registerGroupInventory(core);
+        final plan = _packageIndexes;
+        if (plan != null) await core.call(kSetGroupPackageIndexes, plan);
+      }
       _poll = Timer.periodic(pollEvery, (_) => _tick());
       await _refresh();
     } catch (e) {
@@ -916,6 +920,14 @@ class SharingHost {
         _neverFetch[id] = sorted;
         if (_core == null) return;
         await _engine('set_never_fetch', {'id': id, 'never_fetch': sorted});
+      });
+
+  Map<String, Object?>? _packageIndexes;
+
+  Future<void> setGroupPackageIndexes(Map<String, Object?> plan) => _locked(() async {
+        if (engineConfig['group_exchange'] != true || jsonEncode(plan) == jsonEncode(_packageIndexes)) return;
+        await _core?.call(kSetGroupPackageIndexes, plan);
+        _packageIndexes = plan;
       });
 
   /// The keys for [peer] ({name: key}), held by the engine in memory and sent only to [peer]. Inside the host only: a browser may not

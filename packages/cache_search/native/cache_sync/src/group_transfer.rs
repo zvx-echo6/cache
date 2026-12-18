@@ -276,43 +276,45 @@ impl Inner {
         }
         let hashes = transfer.offer.rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.hash));
         let _keep = WantedGroupFiles::new(&self.group_wanted, hashes);
-        let required = self.group_remaining_bytes(transfer)?;
         let space_path = self.dir.join("store");
-        let free = Inner::free_bytes(&space_path);
-        let reservation = self.group_space.reserve(&space_path, required, free).or_else(|| {
-            if let Some(free) = free {
-                let available = free.saturating_sub(self.group_space.reserved(&space_path));
-                let need = required.saturating_add(space::GROUP_RESERVE).saturating_sub(available);
-                if let Ok(keys) = self.circles.expire_held_for_space(need, &space_path, now_ms()) {
-                    for key in keys { self.note(circles::early_expiry_log(&key)); }
-                }
-            }
-            self.group_space.reserve(&space_path, required, Inner::free_bytes(&space_path))
-        });
-        let Some(mut reservation) = reservation else {
-            self.group_waiting_space.lock().unwrap().insert(transfer.id.as_str().to_owned());
-            bail!("Waiting for space");
-        };
+        let stage_path = self.dir.join(circles::PRIVATE_ITEMS).join("items");
+        let same_volume = space::same_volume(&space_path, &stage_path);
+        let (download, staging) = self.group_remaining_bytes(transfer, same_volume)?;
+        let item_id = transfer.id.as_str();
+        let mut reservation = self.reserve_group_space(item_id, &space_path, download)?;
+        let mut stage_reservation = self.reserve_group_space(item_id, &stage_path, staging)?;
         let mut route = view.route;
         for row in &transfer.offer.rows {
             self.fetch_group_file(view, transfer, row, &mut route, &mut reservation).await.context("fetching an admitted file")?;
         }
         view.confirm(self).await?;
         self.validate_transfer(view, transfer)?;
-        self.check_group_space(transfer.id.as_str())?;
-        let item_id = transfer.id.as_str().to_owned();
+        self.check_group_space(item_id)?;
+        self.check_group_volume(item_id, &stage_path)?;
+        let item_id = item_id.to_owned();
         let stage = self.circles.begin_group_install()?;
         let engine = self.clone();
         let transfer = transfer.clone();
         let target = view.target;
         let generation = view.generation;
         let notice = view.notice;
+        let check_stage = stage_path.clone();
         let (transfer, stage) = tokio::task::spawn_blocking(move || {
-            for file in &transfer.manifest.files {
+            let files = transfer.manifest.files.iter();
+            let last = |file: &&crate::circles::ManifestFile| {
+                crate::circles::packages::published_last(file.folder, &file.path)
+            };
+            for file in files.clone().filter(|file| !last(file)).chain(files.filter(last)) {
                 target.authorize(&engine, Operation::Receive(Resource::View), Some(generation))?;
                 engine.circles.validate_group_transfer(&transfer)?;
                 ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
-                engine.circles.stage_group_file(&stage, file, file.entry.hash.parse()?, engine.store.raw())?;
+                engine.check_group_volume(transfer.id.as_str(), &stage_path)?;
+                let hash = file.entry.hash.parse()?;
+                let movable = same_volume && engine.store.raw().file_path(&hash).is_some_and(|(_, owned)| owned);
+                engine.circles.stage_group_file(&stage, file, hash, engine.store.raw())?;
+                if !movable {
+                    stage_reservation.consume(file.entry.size);
+                }
                 #[cfg(feature = "test-hooks")]
                 if engine.dir.join("fail-group-install").exists() {
                     std::fs::write(engine.dir.join("group-install-interrupted"), b"staged")?;
@@ -321,6 +323,8 @@ impl Inner {
                     bail!("test: group install stopped during staging");
                 }
             }
+            engine.check_group_volume(transfer.id.as_str(), &stage_path)?;
+            engine.check_group_space(transfer.id.as_str())?;
             let sealed = engine.circles.seal_group_install(&transfer, stage)?;
             Ok((transfer, sealed))
         }).await??;
@@ -331,6 +335,8 @@ impl Inner {
         let _one = self.round.lock().await;
         tokio::task::spawn_blocking(move || {
             ensure!(engine.may_use_network(), Refused);
+            engine.check_group_volume(transfer.id.as_str(), &check_stage)?;
+            engine.check_group_space(transfer.id.as_str())?;
             engine.with_group_sync(Asker::Member(target.peer), target.request, Operation::Receive(Resource::View), Some(generation), |_| {
                 ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
                 let _update = engine.linked_offer_updates.lock().unwrap();
@@ -342,13 +348,19 @@ impl Inner {
         Ok(())
     }
 
-    fn group_remaining_bytes(&self, transfer: &GroupTransfer) -> Result<u64> {
-        let mut unique = BTreeMap::new();
+    fn group_remaining_bytes(&self, transfer: &GroupTransfer, same_volume: bool) -> Result<(u64, u64)> {
+        let mut unique = BTreeMap::<_, (u64, u64, bool, u64)>::new();
         for row in &transfer.offer.rows {
             let Some(file) = &row.file else { continue };
-            let available = match self.store.raw().status(&file.hash)? {
-                Status::Complete { size } if size == file.size => file.size,
-                Status::Partial { size, have } if size == file.size => have.iter().map(|range| {
+            if let Some((_, _, _, copies)) = unique.get_mut(&file.hash) {
+                *copies += 1;
+                continue;
+            }
+            let (available, movable) = match self.store.raw().status(&file.hash)? {
+                Status::Complete { size } if size == file.size => {
+                    (file.size, self.store.raw().file_path(&file.hash).is_some_and(|(_, owned)| owned))
+                }
+                Status::Partial { size, have } if size == file.size => (have.iter().map(|range| {
                     let start = match range.start_bound() {
                         Bound::Included(chunk) => chunk.0,
                         Bound::Excluded(chunk) => chunk.0.saturating_add(1),
@@ -360,18 +372,18 @@ impl Inner {
                         Bound::Unbounded => file.size.div_ceil(CHUNK),
                     };
                     end.saturating_sub(start).saturating_mul(CHUNK)
-                }).sum::<u64>().min(file.size),
-                _ => 0,
+                }).sum::<u64>().min(file.size), file.size > cache_store::INLINE_MAX),
+                _ => (0, file.size > cache_store::INLINE_MAX),
             };
-            unique.entry(file.hash).and_modify(|value: &mut (u64, u64)| {
-                value.0 = value.0.max(file.size);
-                value.1 = value.1.max(available);
-            }).or_insert((file.size, available));
+            unique.insert(file.hash, (file.size, available, movable, 1));
         }
-        Ok(unique.values().fold(0u64, |total, (size, available)| total.saturating_add(space::remaining(*size, *available))))
+        Ok(unique.into_values().fold((0u64, 0u64), |(download, stage), (size, available, movable, copies)| {
+            let copies = copies - u64::from(same_volume && movable);
+            (download.saturating_add(space::remaining(size, available)), stage.saturating_add(size.saturating_mul(copies)))
+        }))
     }
 
-    async fn fetch_group_file(&self, view: &CurrentView, transfer: &GroupTransfer, row: &Record, route: &mut GroupRoute, reservation: &mut space::Reservation<'_>) -> Result<()> {
+    async fn fetch_group_file(&self, view: &CurrentView, transfer: &GroupTransfer, row: &Record, route: &mut GroupRoute, reservation: &mut space::Reservation) -> Result<()> {
         let file = row.file.as_ref().ok_or(Refused)?;
         self.validate_transfer(view, transfer)?;
         let store = self.store.raw();
@@ -403,7 +415,7 @@ impl Inner {
         while start < end {
             self.validate_transfer(view, transfer)?;
             let request_class = crate::rns_transport::speed_of(route.speed);
-            ensure!(self.class_allows(request_class, file.component.folder().name(), file.size),
+            ensure!(self.class_allows(request_class, file.bulk_share(), file.size),
                 "group file held by the {} route class", route.speed.as_str());
             ensure!(route.byte_cap.is_none_or(|cap| file.size <= cap), "group file held by its entry cap");
             ensure!(view.provider_limits.byte_cap.is_none_or(|cap| file.size <= cap), "group file held by the provider's entry cap");
@@ -440,9 +452,39 @@ impl Inner {
     }
 
     fn check_group_space(&self, item_id: &str) -> Result<()> {
-        let path = self.dir.join("store");
-        let free = Inner::free_bytes(&path);
-        if free.is_none_or(|free| free < space::GROUP_RESERVE.saturating_add(self.group_space.reserved(&path))) {
+        self.check_group_volume(item_id, &self.dir.join("store"))
+    }
+
+    fn group_free_bytes(&self, path: &Path) -> Option<u64> {
+        #[cfg(feature = "test-hooks")]
+        if let Ok(value) = std::fs::read_to_string(self.dir.join("group-test-free-bytes")) {
+            return value.trim().parse().ok();
+        }
+        Inner::free_bytes(path)
+    }
+
+    fn reserve_group_space(&self, item_id: &str, path: &Path, required: u64) -> Result<space::Reservation> {
+        let free = self.group_free_bytes(path);
+        if let Some(reservation) = self.group_space.reserve(path, required, free) {
+            return Ok(reservation);
+        }
+        if let Some(free) = free {
+            let available = free.saturating_sub(self.group_space.reserved(path));
+            let need = required.saturating_add(space::GROUP_RESERVE).saturating_sub(available);
+            if let Ok(keys) = self.circles.expire_held_for_space(need, path, now_ms()) {
+                for key in keys { self.note(circles::early_expiry_log(&key)); }
+            }
+            if let Some(reservation) = self.group_space.reserve(path, required, self.group_free_bytes(path)) {
+                return Ok(reservation);
+            }
+        }
+        self.group_waiting_space.lock().unwrap().insert(item_id.to_owned());
+        bail!("Waiting for space");
+    }
+
+    fn check_group_volume(&self, item_id: &str, path: &Path) -> Result<()> {
+        let free = self.group_free_bytes(path);
+        if free.is_none_or(|free| free < space::GROUP_RESERVE.saturating_add(self.group_space.reserved(path))) {
             self.group_waiting_space.lock().unwrap().insert(item_id.to_owned());
             bail!("Waiting for space");
         }

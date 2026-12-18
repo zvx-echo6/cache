@@ -41,13 +41,12 @@ pub enum Component {
     Models,
     Videos,
     Notebooks,
+    Indexes,
 }
 
-impl TryFrom<Folder> for Component {
-    type Error = Refused;
-
-    fn try_from(folder: Folder) -> Result<Self, Refused> {
-        Ok(match folder {
+impl From<Folder> for Component {
+    fn from(folder: Folder) -> Self {
+        match folder {
             Folder::Library => Self::Library,
             Folder::Libraries => Self::Libraries,
             Folder::Maps => Self::Maps,
@@ -55,8 +54,8 @@ impl TryFrom<Folder> for Component {
             Folder::Models => Self::Models,
             Folder::Videos => Self::Videos,
             Folder::Notebooks => Self::Notebooks,
-            _ => return Err(Refused),
-        })
+            Folder::Indexes => Self::Indexes,
+        }
     }
 }
 
@@ -70,11 +69,16 @@ impl Component {
             Self::Models => Folder::Models,
             Self::Videos => Folder::Videos,
             Self::Notebooks => Folder::Notebooks,
+            Self::Indexes => Folder::Indexes,
         }
     }
 
     fn serves(self, kind: Kind) -> bool {
-        self.folder().kind() == Some(kind)
+        self.folder().permits(kind)
+    }
+
+    fn last(self, path: &str) -> bool {
+        crate::circles::packages::published_last(self.folder(), path)
     }
 }
 
@@ -126,6 +130,21 @@ pub struct ScopedFile {
     pub relative_path: String,
     pub hash: Hash,
     pub size: u64,
+}
+
+impl ScopedFile {
+    /// New index components use the connection policy of their parent.
+    pub(crate) fn bulk_share(&self) -> &'static str {
+        if self.component != Component::Indexes {
+            return self.component.folder().name();
+        }
+        match self.relative_path.split('/').next() {
+            Some("library") => "libraries",
+            Some("captions") => "videos",
+            Some("region-index" | "places-index") => "regions",
+            _ => "library",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,8 +202,10 @@ impl Record {
         self.change.clone().unwrap_or_else(|| ChangeStamp { at: self.item_revision, author: self.publication.publisher.clone() })
     }
 
-    fn order(&self) -> (u64, &Publication, Option<Component>, Option<&str>) {
-        (self.revision, &self.publication, self.file.as_ref().map(|f| f.component), self.file.as_ref().map(|f| f.relative_path.as_str()))
+    fn order(&self) -> (u64, &Publication, bool, Option<Component>, Option<&str>) {
+        let file = self.file.as_ref();
+        (self.revision, &self.publication, file.is_some_and(|f| f.component.last(&f.relative_path)),
+            file.map(|f| f.component), file.map(|f| f.relative_path.as_str()))
     }
 
     fn cursor(&self, epoch: Hash) -> Cursor {
@@ -252,9 +273,10 @@ impl Cursor {
     }
 
     fn precedes(&self, record: &Record) -> bool {
-        let (_, source, component, path) = record.order();
+        let (_, source, last, component, path) = record.order();
         record.revision > self.c || (record.revision == self.c && self.p.as_ref().is_some_and(|p| {
-            (&p.publication, p.component, p.relative_path.as_deref()) < (source, component, path)
+            let prior_last = p.component.zip(p.relative_path.as_deref()).is_some_and(|(component, path)| component.last(path));
+            (&p.publication, prior_last, p.component, p.relative_path.as_deref()) < (source, last, component, path)
         }))
     }
 }
@@ -530,7 +552,7 @@ impl ServingView {
     }
 
     fn inline(&self, record: &Record, file: &ScopedFile) -> Option<String> {
-        if !self.admission.engine.group_inline_allowed(self.route, file) {
+        if file.component.last(&file.relative_path) || !self.admission.engine.group_inline_allowed(self.route, file) {
             return None;
         }
         let path = self.file(&record.publication, record.revision, file).ok()?;
@@ -588,7 +610,7 @@ impl ServingView {
         let limits = self.window_limits();
         ensure!(
             want.end_chunk - want.start_chunk <= limits.chunks
-                && crate::class_carries(speed, &self.admission.engine.bulk, want.file.component.folder().name(), want.file.size)
+                && crate::class_carries(speed, &self.admission.engine.bulk, want.file.bulk_share(), want.file.size)
                 && route.byte_cap.is_none_or(|cap| want.file.size <= cap),
             Refused
         );
@@ -674,7 +696,7 @@ impl Inner {
 impl Inner {
     pub(crate) fn group_inline_allowed(&self, route: GroupRoute, file: &ScopedFile) -> bool {
         file.size <= INLINE_MAX && route.byte_cap.is_none_or(|cap| file.size <= cap)
-            && (route.speed == cache_rns::Speed::Fast || !self.bulk.contains(file.component.folder().name()))
+            && (route.speed == cache_rns::Speed::Fast || !self.bulk.contains(file.bulk_share()))
     }
 
     pub(crate) fn sending_view(&self, peer: PublicKey, request: Request) -> Result<(ViewRevision, ScopeGeneration)> {
@@ -696,7 +718,7 @@ impl Inner {
                 let chunks = file.end_chunk - file.start_chunk;
                 route.speed.window_chunks().is_some_and(|max| chunks <= max)
                     && (!route.bluetooth || chunks <= cache_rns::speed::BLE_WINDOW_CHUNKS)
-                    && self.class_allows(speed, file.file.component.folder().name(), file.file.size)
+                    && self.class_allows(speed, file.file.bulk_share(), file.file.size)
                     && route.byte_cap.is_none_or(|cap| file.file.size <= cap)
             }
             _ => true,

@@ -5,6 +5,8 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -62,6 +64,146 @@ fn snapshot(root: &Path, source: &str, build: &str) {
     write(&d.join("seg-1"), &format!("{source} {build} one"));
     write(&d.join("seg-2"), &format!("{source} {build} two"));
     write(&d.join("manifest.json"), &format!("{{\"build\":\"{build}\"}}"));
+}
+
+#[test]
+fn group_packages_bind_sealed_indexes_to_visible_sources_and_commit_together() {
+    use cache_sync::{circles::{Folder, Kind}, group_serving::Query};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a = scoped::auto_engine(&tmp.path().join("sender"), "Index sender", &hub);
+    let b_dir = tmp.path().join("receiver");
+    let b = scoped::auto_engine(&b_dir, "Index receiver", &hub);
+    let root = tmp.path().join("zims");
+    let libraries = tmp.path().join("libraries");
+    let indexes = tmp.path().join("indexes");
+    let b_indexes = tmp.path().join("receiver-indexes");
+    std::fs::create_dir_all(&b_indexes).unwrap();
+    let group = scoped::group(&a, "Packages");
+    scoped::join(&a, &b, group, false);
+    let library = scoped::scope(&a, group, Kind::Library);
+    let uuid = "01010101-0101-0101-0101-010101010101";
+    let mut zim = vec![1; 24 * 1024];
+    zim[..4].copy_from_slice(b"ZIM\x04");
+    scoped::put(&root.join("atlas.zim"), &zim);
+    scoped::put(&root.join("atlas.zim.icon.png"), b"icon");
+    scoped::put(&root.join("atlas.zim.illustration.png"), b"local illustration");
+    scoped::put(&libraries.join("guide/cache-library.json"), br#"{"library_id":"guide","version":2}"#);
+    scoped::put(&libraries.join("guide/shard/data"), b"library payload");
+    scoped::put(&libraries.join("guide/icon.png"), b"library icon");
+    let include = scoped::seal_index(&indexes, "zim", uuid, "b1", &common::random(29 * 1024, 71));
+    let alternate = scoped::seal_index(&indexes, "zim", uuid, "older", b"another build");
+    let rejected = scoped::seal_index(&indexes, "zim-pdf", uuid, "bad", b"rejected");
+    let corrupt = scoped::seal_index(&indexes, "zim-captions", uuid, "bad", b"before corruption");
+    scoped::put(&indexes.join(&corrupt).join("segment"), b"after corruption");
+    let unrelated = scoped::seal_index(&indexes, "zim", "different", "b1", b"unrelated");
+    let lib_index = scoped::seal_index(&indexes, "library", "guide@2", "b2", b"library index");
+    scoped::put(&indexes.join(format!("{include}/work.sqlite-wal")), b"working file");
+    scoped::put(&indexes.join(format!("zim/{uuid}/.build/segment")), b"local build");
+    let plan = |build: &str| json!({
+        "path": indexes,
+        "sources": [
+            {"folder":"library","unit":"atlas.zim","kind":"zim","source_id":uuid,"build_id":build},
+            {"folder":"library","unit":"atlas.zim","kind":"zim-pdf","source_id":uuid,"build_id":"bad"},
+            {"folder":"library","unit":"atlas.zim","kind":"zim-captions","source_id":uuid,"build_id":"bad"},
+            {"folder":"library","unit":"atlas.zim","kind":"zim","source_id":"different","build_id":"b1"},
+            {"folder":"libraries","unit":"guide","kind":"library","source_id":"guide@2","build_id":"b2"}
+        ],
+        "rejected":[rejected],
+    });
+    a.register_circle_root(Folder::Library, &root).unwrap();
+    a.register_circle_root(Folder::Libraries, &libraries).unwrap();
+    call(&a, "group_set_package_indexes", plan("b1"));
+    scoped::enable(&a, library);
+    // There is room for the ZIM itself, but not its index and staged files.
+    scoped::put(&b_dir.join("group-test-free-bytes"), (2u64 * 1024 * 1024 * 1024 + 25 * 1024).to_string().as_bytes());
+    scoped::enable(&b, library);
+    scoped::negotiate(&a, &b, group);
+    a.rescan_circle_items().unwrap();
+    let (view, rows) = scoped::list(&b, scoped::key(&a), library, Some(300), true).unwrap();
+    let filenames: Vec<_> = rows.iter().filter_map(|row| row.file.as_ref().map(|file| file.relative_path.as_str())).collect();
+    let segment = format!("{include}/segment");
+    let manifest = format!("{include}/manifest.json");
+    assert!(filenames.contains(&"atlas.zim.icon.png") && filenames.contains(&"guide/icon.png"), "{filenames:?}");
+    assert!(filenames.contains(&format!("{lib_index}/manifest.json").as_str()));
+    assert!(filenames.iter().all(|file| ![&alternate, &rejected, &corrupt, &unrelated].iter().any(|prefix| file.starts_with(prefix.as_str()))));
+    assert!(filenames.iter().all(|file| !file.ends_with("-wal") && !file.contains(".build") && !file.ends_with(".illustration.png")));
+    let manifest_record = rows.iter().find(|row| row.file.as_ref().is_some_and(|file| file.relative_path == manifest)).unwrap();
+    assert!(manifest_record.inline.is_none());
+    let names_of_zim: Vec<_> = rows.iter().filter(|row| row.publication == manifest_record.publication)
+        .map(|row| row.file.as_ref().unwrap().relative_path.as_str()).collect();
+    assert_eq!(names_of_zim.last(), Some(&manifest.as_str()));
+    assert!(names_of_zim.contains(&segment.as_str()));
+    let want = scoped::window(rows.iter().find(|row| row.file.as_ref().is_some_and(|file| file.relative_path == segment)).unwrap());
+    // The requested blob becomes cached on the provider. Losing the parent
+    // selection must still block it when queried with the new view.
+    assert!(scoped::ask(&b, scoped::key(&a), library, Query::Window { view, file: want.clone() }).is_ok());
+    common::wait("the complete group package is waiting for space", 90, || {
+        call(&b, "group_item_status", json!({}))["items"].as_object().unwrap().values().any(|state| state == "Waiting for space")
+    });
+    assert!(scoped::installed(&b, Kind::Library, Folder::Library, "atlas.zim").is_empty());
+    assert!(scoped::installed(&b, Kind::Library, Folder::Indexes, &segment).is_empty());
+    let cursor = call(&b, "group_snapshot", json!({}))["cursor"].clone();
+    std::fs::remove_file(b_dir.join("group-test-free-bytes")).unwrap();
+    common::wait("the ZIM and its verified index install as a package", 90, || {
+        scoped::installed(&b, Kind::Library, Folder::Indexes, &manifest).len() == 1
+    });
+    let (id, _) = scoped::installed(&b, Kind::Library, Folder::Library, "atlas.zim").remove(0);
+    let snapshot = call(&b, "group_snapshot", json!({}));
+    let row = snapshot["inventory"].as_array().unwrap().iter().find(|row| row["id"] == json!(id)).unwrap();
+    assert!(row["files"].as_array().unwrap().iter().any(|part| part["relative_path"] == manifest && part["dependency"] == true));
+    let changes = call(&b, "group_changes_since", json!({"cursor":cursor}));
+    assert!(changes["changes"].as_array().unwrap().iter().any(|change| {
+        change["id"] == json!(id) && change["type"] == "install" && change["files"].as_array().unwrap()
+            .iter().any(|part| part["relative_path"] == "atlas.zim")
+            && change["files"].as_array().unwrap().iter().any(|part| part["relative_path"] == manifest)
+    }), "{changes}");
+    // The group install stays outside the linked index share even after a scan.
+    call(&b, "share_add", json!({"id":"indexes","name":"Linked indexes","path":b_indexes}));
+    call(&b, "sync_now", json!({}));
+    assert!(std::fs::read_dir(b_indexes).unwrap().next().is_none());
+
+    let publisher_id = scoped::installed(&a, Kind::Library, Folder::Library, "atlas.zim").remove(0).0;
+    let mut selection = a.circles().selection(library.circle);
+    selection.items.insert(publisher_id.clone(), false);
+    a.circles().set_selection(library.circle, selection.clone()).unwrap();
+    let (new_view, filtered) = scoped::list(&b, scoped::key(&a), library, None, false).unwrap();
+    assert!(filtered.iter().all(|row| row.publication != manifest_record.publication));
+    assert!(scoped::ask(&b, scoped::key(&a), library, Query::Window { view: new_view, file: want }).is_err());
+
+    selection.items.insert(publisher_id.clone(), true);
+    a.circles().set_selection(library.circle, selection).unwrap();
+    call(&a, "group_set_package_indexes", plan("older"));
+    let new_manifest = format!("{alternate}/manifest.json");
+    common::wait("the index rebuild replaces the old complete package", 90, || {
+        scoped::installed(&b, Kind::Library, Folder::Indexes, &new_manifest).len() == 1
+    });
+    assert!(scoped::installed(&b, Kind::Library, Folder::Indexes, &manifest).is_empty());
+    assert_eq!(scoped::installed(&b, Kind::Library, Folder::Library, "atlas.zim")[0].0, id);
+    call(&a, "group_delete_item", json!({"id":publisher_id}));
+    common::wait("the receiver holds the entire package", 90, || {
+        call(&b, "group_recovery_list", json!({}))["items"].as_array().unwrap().len() == 1
+    });
+    assert!(scoped::installed(&b, Kind::Library, Folder::Library, "atlas.zim").is_empty());
+    assert!(scoped::installed(&b, Kind::Library, Folder::Indexes, &new_manifest).is_empty());
+    let recovery = call(&b, "group_recovery_list", json!({}));
+    assert!(recovery["held_bytes"].as_u64().unwrap() > zim.len() as u64);
+    b.circles().set_selection(library.circle, Default::default()).unwrap();
+    assert_eq!(call(&b, "group_recovery_restore", json!({"id":recovery["items"][0]["key"]}))["ok"], true, "{recovery}");
+    assert_eq!(scoped::installed(&b, Kind::Library, Folder::Library, "atlas.zim")[0].1, zim);
+    assert_eq!(scoped::installed(&b, Kind::Library, Folder::Indexes, &new_manifest).len(), 1);
+    b.close();
+
+    // An attached author keeps a recovery copy of the cross-root index too,
+    // while the copy already in the linked root remains available to it.
+    let local_hold = call(&a, "group_recovery_list", json!({}));
+    assert!(local_hold["held_bytes"].as_u64().unwrap() > zim.len() as u64);
+    assert!(indexes.join(&new_manifest).is_file());
+    std::fs::remove_dir_all(indexes.join(&alternate)).unwrap();
+    assert_eq!(call(&a, "group_recovery_restore", json!({"id":local_hold["items"][0]["key"]}))["ok"], true, "{local_hold}");
+    assert!(indexes.join(&new_manifest).is_file());
+    assert!(root.join("atlas.zim").is_file());
+    a.close();
 }
 
 #[test]

@@ -13,6 +13,56 @@
 use super::*;
 use cache_places::share::{conflict_live_name, PLACES_SHARE_DIR};
 use cache_places::share::{safe_device, share_id};
+use serde_json::Map;
+
+/// The combined group Regions package contains only published components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupPackageFile<'a> {
+    Routing { build: &'a str },
+    Places { build: &'a str, device: &'a str },
+    Record { device: &'a str, deletes: bool },
+    Offroad,
+}
+
+pub fn group_package_file(path: &str) -> Option<GroupPackageFile<'_>> {
+    if let Some((build, device)) = cache_places::share::group_snapshot(path) {
+        return Some(GroupPackageFile::Places { build, device });
+    }
+    let (dir, relative) = path.split_once('/')?;
+    match dir {
+        "tiles" => {
+            let (build, tile) = relative.split_once('/')?;
+            (crate::index::safe_build(build) && crate::geo::parse_tile_path(tile).is_some())
+                .then_some(GroupPackageFile::Routing { build })
+        }
+        "offroad" => (!relative.is_empty()).then_some(GroupPackageFile::Offroad),
+        "regions-share" => {
+            let device = relative.strip_suffix(".deletes.json").or_else(|| relative.strip_suffix(".json"))?;
+            safe_device(device).then_some(GroupPackageFile::Record { device, deletes: relative.ends_with(".deletes.json") })
+        }
+        _ => None,
+    }
+}
+
+/// The combined Regions choice includes directions, places and off-road.
+/// Areas and their terrain references belong to their individual map layers.
+pub fn group_region_record(value: &Value) -> Option<Value> {
+    if value["v"].as_u64() != Some(1) { return None; }
+    let regions: Map<_, _> = value["regions"].as_object()?.iter().filter_map(|(id, row)| {
+        let row = row.as_object()?;
+        if row.get("routing").and_then(Value::as_bool) != Some(true)
+            && row.get("places").and_then(Value::as_bool) != Some(true)
+            && row.get("offroad").and_then(Value::as_array).is_none_or(Vec::is_empty)
+        {
+            return None;
+        }
+        let projected: Map<_, _> = row.iter().filter(|(key, _)| {
+            matches!(key.as_str(), "added" | "bbox" | "kind" | "name" | "offroad" | "places" | "placesPart" | "routing" | "routingPart")
+        }).map(|(key, value)| (key.clone(), value.clone())).collect();
+        Some((id.clone(), Value::Object(projected)))
+    }).collect();
+    Some(json!({"v": 1, "regions": regions}))
+}
 
 /// A database has to have been quiet this long before it is copied, so a download in progress is not copied over and over.
 pub const QUIET: Duration = Duration::from_secs(20);

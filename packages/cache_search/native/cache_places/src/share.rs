@@ -44,6 +44,14 @@ pub fn read_share_id(dir: &Path) -> Option<String> {
     safe_device(t).then(|| t.to_string())
 }
 
+/// A shared geographic places snapshot, with its exact build and writer.
+pub fn group_snapshot(path: &str) -> Option<(&str, &str)> {
+    let (build, name) = path.strip_prefix("places-share/")?.split_once('/')?;
+    let device = name.strip_suffix(".sqlite")?;
+    (safe_device(&build.replace('.', "-")) && build != "." && build != ".." && safe_device(device))
+        .then_some((build, device))
+}
+
 /// The peers' snapshots of `build`'s places database: every `<regions>/places-share/<build>/<device>.sqlite` but this device's own,
 /// as a plain file name (a sync conflict copy, a hidden temporary file or anything else is never read), in device order.
 pub fn peer_files(regions_dir: &Path, build: &str) -> Vec<PathBuf> {

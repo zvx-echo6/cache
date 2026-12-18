@@ -8,6 +8,8 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
 use cache_sync::{Config, SyncEngine};
 use serde_json::{json, Value};
 use std::{path::Path, time::Duration};
@@ -132,6 +134,105 @@ fn own_files(d: &Dev, id: &str, region: &str) {
     write(&d.regions.join(format!("places-share/2026-10/{id}.sqlite")), &format!("{id} places snapshot"));
     // routing tiles are immutable, one writer, and travel as before
     write(&d.regions.join(format!("tiles/2026-10/1/047/{region}.gph")), &format!("{id} tile"));
+}
+
+#[test]
+fn group_maps_projects_two_writers_and_only_the_selected_layer_metadata() {
+    use cache_sync::circles::{Folder, Kind};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a = scoped::auto_engine(&tmp.path().join("a"), "Group maps A", &hub);
+    let b = scoped::auto_engine(&tmp.path().join("b"), "Group maps B", &hub);
+    let maps = tmp.path().join("maps-a");
+    let maps_b = tmp.path().join("maps-b");
+    let regions = tmp.path().join("regions");
+    let indexes = tmp.path().join("indexes");
+    let group = scoped::group(&a, "Maps");
+    scoped::join(&a, &b, group, false);
+    let request = scoped::scope(&a, group, Kind::Maps);
+    for (root, writer) in [(&maps, "A"), (&maps_b, "B")] {
+        scoped::put(&root.join(".share-id"), writer.as_bytes());
+        scoped::put(&root.join("store/private.sqlite"), b"live database");
+        scoped::put(&root.join(format!("store-share/roads/{writer}.sqlite")), writer.as_bytes());
+    }
+    scoped::put(&maps.join("store-share/roads/Peer.sqlite"), b"linked writer");
+    scoped::put(&maps.join("store-share/private/A.sqlite"), b"unselected layer");
+    scoped::put(&maps.join("store-share/A.deletes.json"), br#"{"deletes":[
+        {"layer":"roads","area":"visible-delete","at":4},
+        {"layer":"private","area":"private-delete","at":5}
+    ]}"#);
+    scoped::put(&maps.join("catalogue.json"), br#"[{"id":"roads","title":"Roads"},{"id":"private","title":"Private"}]"#);
+    scoped::put(&maps.join("latest.json"), br#"{"roads":"v3","private":"v9"}"#);
+    scoped::put(&maps.join("user-defs/mixed.json"), br#"{"layers":[{"id":"roads","url":"included"},{"id":"private","url":"excluded"}]}"#);
+    scoped::put(&regions.join(".share-id"), b"A");
+    scoped::put(&regions.join("regions.sqlite"), b"live regions");
+    scoped::put(&regions.join("regions-share/A.json"), br#"{"v":1,"regions":{
+        "idaho":{"name":"Idaho","routing":true,"areas":["private area"]},
+        "map-only":{"name":"Hidden map area","areas":["private area"]}
+    }}"#);
+    scoped::put(&regions.join("regions-share/A.deletes.json"), br#"{"deletes":[{"id":"utah","at":4}]}"#);
+    scoped::put(&regions.join("regions-share/Peer.json"), b"linked writer");
+    scoped::put(&regions.join("places-share/build/A.sqlite"), b"places snapshot");
+    scoped::put(&regions.join("places/build/common.sqlite"), b"live places");
+    scoped::put(&regions.join("tiles/build/1/047/123.gph"), b"routing tile");
+    scoped::put(&regions.join("offroad/idaho/roads.pmtiles"), b"off-road pack");
+    let routing = scoped::seal_index(&indexes, "region-index", "build", "b1", b"routing index");
+    let places = scoped::seal_index(&indexes, "places-index", "build", "b2", b"places index");
+    let other = scoped::seal_index(&indexes, "region-index", "unused", "b3", b"index without a package");
+    a.register_circle_root(Folder::Maps, &maps).unwrap();
+    a.register_circle_root(Folder::Regions, &regions).unwrap();
+    b.register_circle_root(Folder::Maps, &maps_b).unwrap();
+    call(&a, "group_set_package_indexes", json!({"path":indexes,"sources":[],"rejected":[]}));
+    a.rescan_circle_items().unwrap();
+    let hidden = scoped::installed(&a, Kind::Maps, Folder::Maps, "store-share/private/A.sqlite").remove(0).0;
+    let mut choice = a.circles().selection(request.circle);
+    choice.enabled = true;
+    choice.items.insert(hidden, false);
+    a.circles().set_selection(request.circle, choice).unwrap();
+    scoped::enable(&b, request);
+    scoped::negotiate(&a, &b, group);
+    let installed = |e: &SyncEngine, folder, path: &str| scoped::installed(e, Kind::Maps, folder, path);
+    common::wait("both writers' roads and the Regions package", 90, || {
+        installed(&a, Folder::Maps, "store-share/roads/B.sqlite").len() == 1
+            && installed(&b, Folder::Maps, "store-share/roads/A.sqlite").len() == 1
+            && installed(&b, Folder::Indexes, &format!("{places}/manifest.json")).len() == 1
+    });
+    assert_eq!(installed(&b, Folder::Maps, "store-share/roads/B.sqlite")[0].1, b"B");
+    for (path, wanted, blocked) in [
+        ("store-share/roads/A.deletes.json", "visible-delete", "private-delete"),
+        ("store-share/roads/catalogue.json", "Roads", "Private"),
+        ("store-share/roads/latest.json", "v3", "v9"),
+        ("store-share/roads/user-defs.json", "included", "excluded"),
+    ] {
+        let bytes = installed(&b, Folder::Maps, path).remove(0).1;
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains(wanted) && !text.contains(blocked), "{text}");
+    }
+    for path in ["regions-share/A.json", "regions-share/A.deletes.json", "places-share/build/A.sqlite", "tiles/build/1/047/123.gph", "offroad/idaho/roads.pmtiles"] {
+        assert_eq!(installed(&b, Folder::Regions, path).len(), 1, "{path}");
+    }
+    let projected_regions: Value = serde_json::from_slice(&installed(&b, Folder::Regions, "regions-share/A.json")[0].1).unwrap();
+    assert_eq!(projected_regions["regions"], json!({"idaho":{"name":"Idaho","routing":true}}));
+    for path in ["regions.sqlite", "regions-share/Peer.json", "places/build/common.sqlite"] {
+        assert!(installed(&b, Folder::Regions, path).is_empty(), "{path}");
+    }
+    for path in ["store/private.sqlite", "store-share/private/A.sqlite", "store-share/roads/Peer.sqlite", "store-share/A.deletes.json"] {
+        assert!(installed(&b, Folder::Maps, path).is_empty(), "{path}");
+    }
+    assert_eq!(installed(&b, Folder::Indexes, &format!("{routing}/manifest.json")).len(), 1);
+    assert!(installed(&b, Folder::Indexes, &format!("{other}/manifest.json")).is_empty());
+    assert_eq!(std::fs::read(maps_b.join("store/private.sqlite")).unwrap(), b"live database");
+    let regions_id = installed(&a, Folder::Regions, "tiles/build/1/047/123.gph").remove(0).0;
+    call(&a, "group_delete_item", json!({"id":regions_id}));
+    a.rescan_circle_items().unwrap();
+    assert!(regions.join("regions-share/A.json").is_file(), "the source record remains in the local store");
+    assert!(installed(&a, Folder::Regions, "regions-share/A.json").is_empty(), "metadata alone does not recreate a deleted package");
+    common::wait("the whole Regions package is held after delete", 90, || {
+        installed(&b, Folder::Regions, "regions-share/A.json").is_empty()
+            && installed(&b, Folder::Indexes, &format!("{places}/manifest.json")).is_empty()
+    });
+    a.close();
+    b.close();
 }
 
 #[test]

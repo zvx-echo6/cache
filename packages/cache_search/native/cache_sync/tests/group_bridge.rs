@@ -82,7 +82,7 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     let package = root.join("libraries/imported");
     let built = root.join("libraries/my-books-2");
     let layer = root.join("layers/store-share/topographic");
-    let area = layer.join("areas/area-1.bin");
+    let layer_snapshot = layer.join("writer.sqlite");
     let live_layer = root.join("layers/store/topographic.sqlite");
     let regions = root.join("regions");
     let model = root.join("models/model.gguf");
@@ -90,9 +90,10 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     for (path, bytes) in [
         (&zim, &b"zim"[..]), (&origin, br#"{"title":"Trail guide"}"#), (&icon, b"icon"),
         (&illustration, b"local illustration"), (&package.join("cache-library.json"), br#"{"title":"Imported book"}"#),
-        (&built.join("policies.pdf"), b"built book"), (&area, b"map area"), (&live_layer, b"local map database"),
-        (&regions.join("tiles/build/tile"), b"region"), (&model, b"weights"),
-        (&video.join("video.mp4"), b"video"), (&video.join("manifest.json"), br#"{"title":"Offline video"}"#),
+        (&built.join("policies.pdf"), b"built book"), (&layer_snapshot, b"map snapshot"), (&live_layer, b"local map database"),
+        (&regions.join("tiles/build/1/000/123.gph"), b"region"), (&model, b"weights"),
+        (&video.join("video.mp4"), b"video"),
+        (&video.join("manifest.json"), br#"{"title":"Offline video","instance":"site","uuid":"video-id","file":"video.mp4"}"#),
     ] {
         put(path, bytes);
     }
@@ -185,11 +186,11 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     assert_eq!(lookup(&engine, &built.join("policies.pdf")), lookup(&engine, &built));
     assert_ne!(lookup(&engine, &package)["id"], lookup(&engine, &built)["id"]);
     let map_item = lookup(&engine, &layer);
-    assert_eq!(map_item, lookup(&engine, &area));
+    assert_eq!(map_item, lookup(&engine, &layer_snapshot));
     assert_eq!(map_item, lookup(&engine, &live_layer));
     assert_eq!(map_item, call(&engine, "group_item_for_path", json!({"unit":{"folder":"maps","name":"topographic"}}))["item"]);
     assert_eq!(map_item["active_circles"].as_array().unwrap().len(), 2);
-    assert_eq!(lookup(&engine, &regions), lookup(&engine, &regions.join("tiles/build/tile")));
+    assert_eq!(lookup(&engine, &regions), lookup(&engine, &regions.join("tiles/build/1/000/123.gph")));
     assert_eq!(lookup(&engine, &model)["kind"], "models");
     assert_eq!(lookup(&engine, &video)["kind"], "videos");
     assert_eq!(lookup(&engine, &video), lookup(&engine, &video.join("video.mp4")));

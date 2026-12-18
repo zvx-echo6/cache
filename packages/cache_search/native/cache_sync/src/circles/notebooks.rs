@@ -234,7 +234,7 @@ impl Catalogue {
             state.items.insert(id.clone(), Item {
                 kind: Kind::Notebooks,
                 origin: Origin::Group(GroupPublication { circle, publisher: self.me.clone(), item: id.0.clone() }),
-                manifest, location: Location::Private, available: true, deleted: false, automatic: false,
+                manifest, projection: None, location: Location::Private, available: true, deleted: false, automatic: false,
                 linked: BTreeSet::new(), incoming: false, directory: Some(stage.id.clone()), group_version: None,
                 seen: BTreeMap::from([(Folder::Notebooks, seen)]),
             });

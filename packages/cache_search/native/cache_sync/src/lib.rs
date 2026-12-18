@@ -5804,6 +5804,27 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            "group_set_package_indexes" => {
+                if !inner.group_exchange { return Ok(json!({"enabled": false, "ok": false})); }
+                let root = s("path").context("an index root path is required")?;
+                let root = Path::new(&root);
+                anyhow::ensure!(root.is_absolute(), "an absolute index root is required");
+                let root = root.canonicalize()?;
+                let device = inner.dir.canonicalize()?;
+                anyhow::ensure!(!root.starts_with(&device) && !device.starts_with(&root),
+                    "sync storage cannot be a package index root");
+                if let Some(share) = inner.canonical_shares().get("indexes") {
+                    anyhow::ensure!(*share == root, "package and linked indexes use different roots");
+                }
+                let sources = serde_json::from_value(args["sources"].clone())?;
+                let rejected = serde_json::from_value(args["rejected"].clone())?;
+                self.rt.block_on(async {
+                    let _guard = inner.round.lock().await;
+                    let worker = inner.clone();
+                    tokio::task::spawn_blocking(move || worker.circles.set_package_indexes(&root, sources, rejected)).await??;
+                    Ok(json!({"enabled": true, "ok": true}))
+                })
+            }
             "group_snapshot" => {
                 if !inner.group_exchange { return Ok(circles::bridge::snapshot_off()); }
                 inner.group_bridge_snapshot()

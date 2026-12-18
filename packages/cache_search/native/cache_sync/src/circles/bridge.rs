@@ -71,6 +71,8 @@ struct FileLocation {
     folder: Folder,
     relative_path: String,
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dependency: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -300,9 +302,14 @@ impl Catalogue {
             // Notebook transport files enter the app through the signed notebook inbox.
             return Vec::new();
         }
-        item.manifest.files.iter().filter_map(|file| {
-            let path = self.catalogued_file_path(state, id, item, file.folder, &file.path)?;
-            Some(FileLocation { folder: file.folder, relative_path: file.path.clone(), path })
+        item.group_files().iter().filter_map(|file| {
+            let path = if item.projection.is_some() && item.location != Location::Private {
+                self.projection_location(state, item, file)?
+            } else {
+                self.catalogued_file_path(state, id, item, file.folder, &file.path)?
+            };
+            Some(FileLocation { folder: file.folder, relative_path: file.path.clone(), path,
+                dependency: packages::dependency(file.folder, &file.path) })
         }).collect()
     }
 
@@ -332,6 +339,7 @@ impl Catalogue {
 
     pub(super) fn record_bridge_changes(&self, old: &State, new: &mut State) -> Result<()> {
         let mut changes = Vec::new();
+        let index_root_changed = packages::index_root(old) != packages::index_root(new);
         let holds: BTreeSet<_> = new.held.iter().filter(|(key, row)| {
             row.group_hold_committed() && !old.held.get(*key).is_some_and(recovery::HeldItem::group_hold_committed)
         }).map(|(_, row)| &row.item_id).collect();
@@ -344,8 +352,10 @@ impl Catalogue {
             let was_installed = before.is_some_and(|item| item.available && !item.deleted);
             let installed = after.is_some_and(|item| item.available && !item.deleted);
             let changed = |before: &Item, after: &Item| {
-                before.manifest != after.manifest || before.directory != after.directory
+                before.group_manifest() != after.group_manifest() || before.directory != after.directory
                     || before.location != after.location || self.item_unit(old, id, before) != self.item_unit(new, id, after)
+                    || (index_root_changed && before.projection.is_some()
+                        && before.group_files().iter().any(|file| file.folder == Folder::Indexes))
             };
             let change_type = match (before, after, was_installed, installed) {
                 (_, _, _, _) if holds.contains(id) => ChangeType::Hold,

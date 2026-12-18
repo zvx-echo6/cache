@@ -25,6 +25,8 @@ pub mod index;
 mod snap;
 mod places;
 mod share;
+pub use share::{group_package_file, group_region_record, GroupPackageFile};
+pub use snap::group_index_compatible;
 pub use share::rescue_conflicts;
 
 /// How a route's tile fetch ended.
@@ -1078,7 +1080,7 @@ impl Inner {
 
     // ---- the methods ----
 
-    fn status(&self) -> Value {
+    fn status(&self, group_packages: bool) -> Value {
         let st = self.st();
         let empty = HashSet::new();
         let build = st.build.clone();
@@ -1172,12 +1174,12 @@ impl Inner {
         let routing_builds = builds(&st.build, &st.updating, st.current.as_ref().map(|c| c.build.clone()));
         let mut indexes = serde_json::Map::new();
         if !routing_builds.is_empty() {
-            indexes.insert("routing".into(), Value::Array(routing_builds.iter().map(|b| self.store.status(b)).collect()));
+            indexes.insert("routing".into(), Value::Array(routing_builds.iter().map(|b| self.store.status(b, group_packages)).collect()));
         }
         if let Some(p) = &self.places {
             let pb = builds(&st.p.build, &st.p.updating, st.p.current.as_ref().map(|c| c.build.clone()));
             if !pb.is_empty() {
-                indexes.insert("places".into(), Value::Array(pb.iter().map(|b| p.store.status(b)).collect()));
+                indexes.insert("places".into(), Value::Array(pb.iter().map(|b| p.store.status(b, group_packages)).collect()));
             }
         }
         // Only once a build is known; an engine that knows none reports exactly what it always did.
@@ -1931,7 +1933,7 @@ impl Regions {
             return Err(Error::bad_args(format!("unknown component {c:?}")));
         }
         match method {
-            "status" => Ok(inner.status()),
+            "status" => Ok(inner.status(args["group_packages"].as_bool().unwrap_or(false))),
             "plan" => inner.plan(args),
             "add" => inner.add(args),
             "remove" => inner.remove(args),

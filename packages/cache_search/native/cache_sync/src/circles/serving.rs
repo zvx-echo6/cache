@@ -97,9 +97,10 @@ impl History {
 }
 
 fn files(item: &Item) -> impl Iterator<Item = (&ManifestFile, Component)> {
-    item.manifest.files.iter().filter_map(|file| {
-        let component = Component::try_from(file.folder).ok()?;
-        (!file.entry.deleted && file.folder.kind() == Some(item.kind) && file.folder.valid(&file.path))
+    item.group_files().iter().filter_map(|file| {
+        let component = Component::from(file.folder);
+        (!file.entry.deleted && file.folder.permits(item.kind) && file.folder.valid(&file.path)
+            && (file.folder != Folder::Indexes || item.projection.is_some() || item.directory.is_some()))
             .then_some((file, component))
     })
 }
@@ -144,7 +145,7 @@ impl CircleState {
                 hash.update(file.entry.hash.as_bytes());
                 hash.update(&file.entry.size.to_le_bytes());
             }
-            for dependency in item.manifest.dependencies.iter().filter(|id| visible.contains_key(id)) {
+            for dependency in item.group_manifest().item_dependencies().filter(|id| visible.contains_key(id)) {
                 hash.update(&(dependency.0.len() as u64).to_le_bytes());
                 hash.update(dependency.0.as_bytes());
             }
@@ -176,13 +177,13 @@ impl CircleState {
                 clock.version = 0;
             }
             clock.version += 1;
-            let file_time = item.manifest.files.iter().map(|file| file.entry.ver.at).max().unwrap_or(0);
+            let file_time = item.group_files().iter().map(|file| file.entry.ver.at).max().unwrap_or(0);
             let changed_at = match old {
                 Some(old) if digest.is_none() || old.digest == digest => old.changed_at.max(file_time),
                 _ => crate::now_ms().max(file_time),
             };
             let digest = digest.or_else(|| old.and_then(|old| old.digest));
-            self.serving.publications.insert(id.clone(), Published { clock, operation, digest, item_revision: item.manifest.version, changed_at });
+            self.serving.publications.insert(id.clone(), Published { clock, operation, digest, item_revision: item.group_manifest().version, changed_at });
             changed.insert(id.clone());
         }
         if same_selection {
@@ -255,11 +256,14 @@ impl Catalogue {
                 }
                 continue;
             }
-            let dependencies: Vec<_> = item.manifest.dependencies.iter().filter_map(|id| {
+            let dependencies: Vec<_> = item.group_manifest().item_dependencies().filter_map(|id| {
                 scope.serving.records.get(id)?.digest?;
                 Some(publication(id, state.items.get(id)?, circle, &self.me))
             }).collect();
             for (file, component) in files(item) {
+                if self.rejected_package_index(&state, file) {
+                    return Err(Refused);
+                }
                 let file = ScopedFile {
                     component,
                     relative_path: file.path.clone(),
@@ -310,6 +314,7 @@ impl Catalogue {
                 && file.entry.size == want.size && file.entry.hash == want.hash.to_hex()
         }).ok_or(Refused)?;
         let path = match item.location {
+            Location::Root { .. } if item.projection.is_some() => self.projection_path(&state, item, file).ok_or(Refused)?,
             Location::Root { .. } => {
                 let root = &state.roots.get(&file.folder).ok_or(Refused)?.path;
                 let path = safe_join_with(root, &file.path, &[]).ok_or(Refused)?;
@@ -322,11 +327,16 @@ impl Catalogue {
                 }
                 path
             }
-            Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path)
-                .map_err(|_| Refused)?,
+            Location::Private => {
+                if self.rejected_package_index(&state, file) {
+                    return Err(Refused);
+                }
+                managed_path(&self.item_directory(id, item), file.folder, &file.path).map_err(|_| Refused)?
+            }
         };
         let key = file_key(&path).map_err(|_| Refused)?;
-        if key.0 != want.size || item.seen.get(&file.folder).and_then(|seen| seen.get(&file.path)).is_some_and(|seen| *seen != key) {
+        let generated = item.projection.is_some() && packages::generated_projection(file.folder, &file.path);
+        if key.0 != want.size || (!generated && item.seen.get(&file.folder).and_then(|seen| seen.get(&file.path)).is_some_and(|seen| *seen != key)) {
             return Err(Refused);
         }
         Ok((id.clone(), path))
