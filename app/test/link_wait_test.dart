@@ -3,7 +3,7 @@ import 'dart:convert';
 
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/sharing/link_inbox.dart';
-import 'package:cache/sharing/link_url.dart' show kNewerCode, shortLinkDestination;
+import 'package:cache/sharing/link_url.dart' show kNewerCode;
 import 'package:cache/sharing/settings_sync.dart';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:cache/update/app_update.dart' show AppUpdate, AppUpdateSource;
@@ -18,6 +18,8 @@ import 'support/settings_rig.dart';
 void main() {
   const code = 'CACHE1-TESTCODE';
   const shortCode = 'CACHE-7KQF-M2XD-P4WN-R7TA-H3JC-V6YB-Q5LE-W2FS-ZQ';
+  const shortDestination = 'faa0566ae37f2cd8fe603ed22afb0187';
+  const unrelatedDestination = '00000000000000000000000000000000';
   const base32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
   String longCodeFor(String id, {String name = 'Desk'}) {
@@ -217,24 +219,31 @@ void main() {
     await r.dispose(tester);
   });
 
-  for (final (caseName, hasDestination) in <(String, bool)>[
-    ('matching Reticulum destination', true),
-    ('one appeared peer without a destination', false),
+  Map<String, Object?> peerStatus(String id, String name, {String? destination, bool olderEngine = false}) => {
+    'id': id,
+    'name': name,
+    'linked': 1,
+    'last_seen': null,
+    'via': null,
+    'error': null,
+    'link': {'mode': 'off', 'ask': true},
+    'link_t': 0,
+    if (!olderEngine) 'rns_dest': destination,
+  };
+
+  for (final (caseName, peers) in [
+    ('the matching destination among new peers', [
+      peerStatus('unrelated-short-peer', 'Unrelated', destination: unrelatedDestination),
+      peerStatus('short-peer', 'Short Desk', destination: shortDestination),
+    ]),
+    ('one peer whose destination is null', [peerStatus('short-peer', 'Short Desk')]),
+    ('one peer whose older status omits the destination', [peerStatus('short-peer', 'Short Desk', olderEngine: true)]),
   ]) {
-    testWidgets('a short code accepts a peer with $caseName', (tester) async {
+    testWidgets('a short code accepts $caseName', (tester) async {
       final r = await open(tester);
       await enterCode(tester, shortCode);
-      r.sync.peers.add({
-        'id': 'short-peer',
-        'name': 'Short Desk',
-        'linked': DateTime.now().millisecondsSinceEpoch,
-        'last_seen': null,
-        'via': null,
-        'error': null,
-        'link': {'mode': 'off', 'ask': true},
-        'link_t': 0,
-        if (hasDestination) 'rns_dest': shortLinkDestination(shortCode),
-      });
+      r.sync.peers = peers;
+      expect(r.sharing.peers, isEmpty);
       await tester.runAsync(() => r.sharing.refresh());
       r.sync.linkError = Exception('late pairing response');
       r.sync.linkGate!.complete();
@@ -249,17 +258,7 @@ void main() {
   testWidgets('a short code does not accept one peer with a different Reticulum destination', (tester) async {
     final r = await open(tester);
     await enterCode(tester, shortCode);
-    r.sync.peers.add({
-      'id': 'unrelated-short-peer',
-      'name': 'Unrelated',
-      'rns_dest': List.filled(16, '00').join(),
-      'linked': DateTime.now().millisecondsSinceEpoch,
-      'last_seen': null,
-      'via': null,
-      'error': null,
-      'link': {'mode': 'off', 'ask': true},
-      'link_t': 0,
-    });
+    r.sync.peers = [peerStatus('unrelated-short-peer', 'Unrelated', destination: unrelatedDestination)];
     await tester.runAsync(() => r.sharing.refresh());
     r.sync.linkError = Exception('late pairing response');
     r.sync.linkGate!.complete();
@@ -273,18 +272,7 @@ void main() {
   testWidgets('a short code does not guess when multiple peers appear without destinations', (tester) async {
     final r = await open(tester);
     await enterCode(tester, shortCode);
-    for (final id in ['peer-one', 'peer-two']) {
-      r.sync.peers.add({
-        'id': id,
-        'name': id,
-        'linked': DateTime.now().millisecondsSinceEpoch,
-        'last_seen': null,
-        'via': null,
-        'error': null,
-        'link': {'mode': 'off', 'ask': true},
-        'link_t': 0,
-      });
-    }
+    r.sync.peers = [for (final id in ['peer-one', 'peer-two']) peerStatus(id, id)];
     await tester.runAsync(() => r.sharing.refresh());
     r.sync.linkError = Exception('late pairing response');
     r.sync.linkGate!.complete();
