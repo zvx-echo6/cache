@@ -297,12 +297,13 @@ impl Catalogue {
         }
     }
 
-    fn file_locations(&self, state: &State, id: &ItemId, item: &Item) -> Vec<FileLocation> {
-        if !item.group_available() || item.deleted || item.kind == Kind::Notebooks {
+    fn file_locations(&self, state: &State, id: &ItemId, item: &Item, rejected: &BTreeSet<String>) -> Vec<FileLocation> {
+        if !item.available || item.deleted || item.kind == Kind::Notebooks {
             // Notebook transport files enter the app through the signed notebook inbox.
             return Vec::new();
         }
         item.group_files().iter().filter_map(|file| {
+            if packages::file_rejected(file, rejected) { return None; }
             let path = if item.projection.is_some() && item.location != Location::Private {
                 self.projection_location(state, item, file)?
             } else {
@@ -340,6 +341,8 @@ impl Catalogue {
     pub(super) fn record_bridge_changes(&self, old: &State, new: &mut State) -> Result<()> {
         let mut changes = Vec::new();
         let index_root_changed = packages::index_root(old) != packages::index_root(new);
+        let prior_rejections = packages::committed_package_rejections(old);
+        let rejections = packages::committed_package_rejections(new);
         let holds: BTreeSet<_> = new.held.iter().filter(|(key, row)| {
             row.group_hold_committed() && !old.held.get(*key).is_some_and(recovery::HeldItem::group_hold_committed)
         }).map(|(_, row)| &row.item_id).collect();
@@ -349,13 +352,16 @@ impl Catalogue {
         for id in old.items.keys().chain(new.items.keys().filter(|id| !old.items.contains_key(*id))) {
             let before = old.items.get(id);
             let after = new.items.get(id);
-            let was_installed = before.is_some_and(|item| item.group_available() && !item.deleted);
-            let installed = after.is_some_and(|item| item.group_available() && !item.deleted);
+            let was_installed = before.is_some_and(|item| item.available && !item.deleted);
+            let installed = after.is_some_and(|item| item.available && !item.deleted);
             let changed = |before: &Item, after: &Item| {
                 before.group_manifest() != after.group_manifest() || before.directory != after.directory
                     || before.location != after.location || self.item_unit(old, id, before) != self.item_unit(new, id, after)
                     || (index_root_changed && before.projection.is_some()
                         && before.group_files().iter().any(|file| file.folder == Folder::Indexes))
+                    || (prior_rejections != rejections && before.group_files().iter().any(|file| {
+                        packages::file_rejected(file, &prior_rejections) != packages::file_rejected(file, &rejections)
+                    }))
             };
             let change_type = match (before, after, was_installed, installed) {
                 (_, _, _, _) if holds.contains(id) => ChangeType::Hold,
@@ -367,8 +373,8 @@ impl Catalogue {
                 _ => continue,
             };
             let item = after.or(before).expect("an item changed");
-            let files = after.map_or_else(Vec::new, |item| self.file_locations(new, id, item));
-            let mut previous_files = before.map_or_else(Vec::new, |item| self.file_locations(old, id, item));
+            let files = after.map_or_else(Vec::new, |item| self.file_locations(new, id, item, &rejections));
+            let mut previous_files = before.map_or_else(Vec::new, |item| self.file_locations(old, id, item, &prior_rejections));
             if previous_files == files {
                 previous_files.clear();
             }
@@ -409,9 +415,10 @@ impl Catalogue {
             return unavailable();
         }
         let state = self.state.lock().unwrap();
-        let inventory: BTreeMap<_, _> = state.items.iter().filter(|(_, item)| item.group_available() && !item.deleted)
+        let rejected = packages::package_rejections(&state);
+        let inventory: BTreeMap<_, _> = state.items.iter().filter(|(_, item)| item.available && !item.deleted)
             .map(|(id, item)| {
-                let files = self.file_locations(&state, id, item);
+                let files = self.file_locations(&state, id, item, &rejected);
                 let title = self.notebook_title(&state, id, item)
                     .or_else(|| item_title(item.kind, &item.manifest.files, &files));
                 let private = title.is_none();
@@ -443,11 +450,13 @@ impl Catalogue {
                         let received = on && offers.iter().any(|offer| offer.active);
                         let reason = item.filter(|item| !item.deleted).and_then(Item::package_issue);
                         let chosen = item.is_some_and(|item| {
-                            !item.deleted && if kind == Kind::Notebooks { scope.notebook_visible(item) } else { scope.selected(id, item) }
+                            !item.deleted
+                                && (reason != Some("empty_projection") || scope.selection.items.get(id) == Some(&true))
+                                && if kind == Kind::Notebooks { scope.notebook_visible(item) } else { scope.selected(id, item) }
                         });
                         let selected = on && (received || chosen);
                         let mut published = match scope.serving.publication_operation(id) {
-                            Some(RecordOperation::Upsert) if on && chosen && inventory.contains_key(id) => Publication::Published,
+                            Some(RecordOperation::Upsert) if on && chosen && reason.is_none() && inventory.contains_key(id) => Publication::Published,
                             Some(RecordOperation::Delete) => Publication::Deleted,
                             Some(_) => Publication::Withdrawn,
                             None => Publication::Unpublished,
@@ -459,7 +468,9 @@ impl Catalogue {
                         } else if !offers.is_empty() {
                             published = published.max(Publication::Withdrawn);
                         }
-                        if !selected && !inventory.contains_key(id) && published == Publication::Unpublished && (!on || reason.is_none()) {
+                        if !selected && (reason.is_some() && published < Publication::Received
+                            || published == Publication::Unpublished && !inventory.contains_key(id))
+                        {
                             continue;
                         }
                         let active = active_routes(&state, id);

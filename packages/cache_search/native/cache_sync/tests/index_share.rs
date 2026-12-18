@@ -113,11 +113,24 @@ fn group_rejected_managed_index_leaves_other_items_serving_and_new_seal_recovers
     let (_, rows) = scoped::list(&a, b_key, relay, None, false).unwrap();
     assert!(rows.iter().any(|row| row.file.as_ref().is_some_and(|f| f.relative_path.starts_with(&rejected))));
 
+    let cursor = call(&b, "group_snapshot", json!({}))["cursor"].clone();
     call(&b, "group_set_package_indexes", json!({"path":relay_indexes,"sources":[],"rejected":[rejected]}));
     let (view, rows) = scoped::list(&a, b_key, relay, None, false).expect("a rejected seal must not refuse the group list");
     let row = rows.iter().find(|row| row.file.as_ref().is_some_and(|f| f.relative_path == "atlas/book.pdf")).unwrap();
     assert!(scoped::ask(&a, b_key, relay, Query::Window { view, file: scoped::window(row) }).is_ok());
     assert!(rows.iter().all(|row| row.file.as_ref().is_none_or(|f| !f.relative_path.starts_with("guide/"))));
+    let snapshot = call(&b, "group_snapshot", json!({}));
+    let installed = snapshot["inventory"].as_array().unwrap().iter().find(|row| row["id"] == json!(guide))
+        .expect("a local rejection must leave the installed library visible");
+    let files = installed["files"].as_array().unwrap();
+    let book = files.iter().find(|file| file["relative_path"] == "guide/book.pdf").unwrap();
+    assert_eq!(std::fs::read(book["path"].as_str().unwrap()).unwrap(), b"trail guide");
+    assert!(files.iter().all(|file| file["folder"] != "indexes"));
+    let journal = call(&b, "group_changes_since", json!({"cursor":cursor}));
+    let change = journal["changes"].as_array().unwrap().iter().find(|row| row["id"] == json!(guide)).unwrap();
+    assert_eq!(change["type"], "update", "{change}");
+    assert_eq!(change["files"], installed["files"]);
+    assert!(change["previous_files"].as_array().unwrap().iter().any(|file| file["folder"] == "indexes"));
     let status = |engine: &SyncEngine| {
         let snapshot = call(engine, "group_snapshot", json!({}));
         let group = data_encoding::HEXLOWER.encode(&relay_group);
@@ -140,6 +153,112 @@ fn group_rejected_managed_index_leaves_other_items_serving_and_new_seal_recovers
     assert_eq!(status(&b)["status"], "up_to_date");
     a.close();
     b.close();
+}
+
+#[test]
+fn group_live_rejection_cannot_advance_a_peer_past_the_returning_package() {
+    use cache_sync::{circles::{Folder, Kind}, group_serving::{PageOptions, Query, Reply}};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let engine = |name: &str| {
+        let dir = tmp.path().join(name);
+        scoped::put(&dir.join("no-group-auto"), b"");
+        scoped::configured_engine(&dir, name, json!({
+            "interval_secs":3600, "rns_interfaces":{"tcp_connect":hub,"ingress_control":false}
+        }))
+    };
+    let a = engine("Author");
+    let b = engine("Peer");
+    let root = tmp.path().join("libraries");
+    let indexes = tmp.path().join("indexes");
+    std::fs::create_dir_all(&indexes).unwrap();
+    scoped::put(&root.join("atlas/book.pdf"), b"old atlas");
+    a.register_circle_root(Folder::Libraries, &root).unwrap();
+    call(&a, "group_set_package_indexes", json!({"path":indexes,"sources":[
+        {"folder":"libraries","unit":"guide","kind":"library","source_id":"guide@2","build_id":"b1"}
+    ],"rejected":[]}));
+    let group = scoped::group(&a, "Libraries");
+    scoped::join(&a, &b, group, false);
+    let request = scoped::scope(&a, group, Kind::Library);
+    scoped::enable(&a, request);
+    scoped::enable(&b, request);
+    scoped::negotiate(&a, &b, group);
+    a.rescan_circle_items().unwrap();
+    let peer = scoped::key(&a);
+    let (before, _) = scoped::list(&b, peer, request, None, false).unwrap();
+
+    scoped::put(&root.join("atlas/new.pdf"), b"new atlas material");
+    scoped::put(&root.join("guide/cache-library.json"), br#"{"library_id":"guide","version":2}"#);
+    scoped::put(&root.join("guide/book.pdf"), b"guide material");
+    let seal = scoped::seal_index(&indexes, "library", "guide@2", "b1", b"sealed index");
+    a.rescan_circle_items().unwrap();
+    let added = scoped::summary(&b, peer, request);
+    assert!(added.revision > before.revision);
+    // Change the disk policy between the peer's summary and its next page.
+    cache_snapshot::record_rejected(&indexes.join("library/guide@2"), "library", "guide@2", &["b1".into()], "test rejection");
+    let changes = |view, cursor| scoped::ask(&b, peer, request, Query::Changes {
+        view, page: PageOptions { cursor, ..Default::default() },
+    });
+    let (hidden, rows) = match changes(added, before.cursor()) {
+        Ok(Reply::Changes(view, page)) => (view, page.records),
+        Err(error) if error.to_string() == "group sync view changed" => scoped::list(&b, peer, request, None, false).unwrap(),
+        reply => panic!("unexpected response to the rejected view: {reply:?}"),
+    };
+    let has = |rows: &[cache_sync::group_serving::Record], path: &str| rows.iter().any(|row| {
+        row.file.as_ref().is_some_and(|file| file.relative_path == path)
+    });
+    assert!(has(&rows, "atlas/new.pdf"));
+    assert!(!has(&rows, "guide/book.pdf"));
+    std::fs::remove_file(indexes.join(cache_snapshot::LOCAL_DIR).join(cache_snapshot::REJECTED_FILE)).unwrap();
+    let next = scoped::summary(&b, peer, request);
+    let rows = if next.epoch == hidden.epoch {
+        let Reply::Changes(_, page) = changes(next, hidden.cursor()).unwrap() else { panic!("expected changes") };
+        page.records
+    } else {
+        scoped::list(&b, peer, request, None, false).unwrap().1
+    };
+    assert!(has(&rows, "guide/book.pdf") && has(&rows, &format!("{seal}/manifest.json")),
+        "the peer missed a package omitted from the previous view");
+    a.close();
+    b.close();
+}
+
+#[test]
+fn group_snapshot_order_uses_instants_and_library_generation() {
+    use cache_sync::circles::Folder;
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = scoped::configured_engine(&tmp.path().join("engine"), "Seals", json!({"reticulum":false}));
+    let root = tmp.path().join("libraries");
+    let cases = [
+        ("fractions", "2026-12-18T00:00:00Z", "2026-12-18T00:00:00.5Z", 0),
+        ("offsets", "2026-12-18T00:00:00Z", "2026-12-17T18:30:00-07:00", 0),
+        ("generations", "2026-12-18T02:00:00Z", "2026-12-18T00:00:00Z", 1),
+    ];
+    let chosen: Vec<_> = cases.into_iter().map(|(id, older, preferred, generation)| {
+        let library = root.join(id);
+        let snapshot_root = library.join("published-keywords");
+        scoped::put(&library.join("cache-library.json"), json!({"library_id":id,"version":1}).to_string().as_bytes());
+        scoped::put(&library.join("book.pdf"), b"library contents");
+        let source = format!("{id}@1");
+        scoped::seal_index_at(&snapshot_root, "library", &source, "b1", older, b"first seal");
+        let chosen = scoped::seal_index_at(&snapshot_root, "library", &source, "b2", preferred, b"preferred seal");
+        let manifest = snapshot_root.join(&chosen).join("manifest.json");
+        let mut value: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        value["generation"] = json!(generation);
+        scoped::put(&manifest, &serde_json::to_vec(&value).unwrap());
+        format!("{id}/published-keywords/{chosen}/manifest.json")
+    }).collect();
+    engine.register_circle_root(Folder::Libraries, &root).unwrap();
+    engine.rescan_circle_items().unwrap();
+    let snapshot = call(&engine, "group_snapshot", json!({}));
+    let selected: Vec<_> = snapshot["inventory"].as_array().unwrap().iter()
+        .flat_map(|item| item["files"].as_array().unwrap())
+        .filter_map(|file| file["relative_path"].as_str().filter(|path| path.ends_with("/manifest.json")))
+        .collect();
+    let matches: Vec<_> = chosen.iter().map(|path| selected.contains(&path.as_str())).collect();
+    assert_eq!(matches, [true, true, true], "fractional seconds, timezone offset, and library generation respectively: {selected:?}");
+    assert_eq!(selected.len(), 3);
+    engine.close();
 }
 
 #[test]

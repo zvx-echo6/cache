@@ -663,6 +663,10 @@ impl Inner {
             return Ok(GroupReply { body, still_allowed: Box::new(move || admission.check(operation).is_ok()) });
         }
 
+        if matches!(query, Query::Summary | Query::List { .. } | Query::Changes { .. }) {
+            let engine = admission.engine.clone();
+            tokio::task::spawn_blocking(move || engine.circles.refresh_package_rejections()).await??;
+        }
         let scope = ServingView::open(admission, route)?;
         match query {
             Query::Summary => {

@@ -29,6 +29,9 @@ pub(super) struct Indexes {
     root: PathBuf,
     sources: BTreeSet<IndexSource>,
     rejected: BTreeSet<String>,
+    /// The disk policy applied to the committed projections and journal.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    disk_rejected: BTreeSet<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -50,16 +53,20 @@ impl Indexes {
                 Some((path, identity))
             }).collect()
         }).collect();
-        IndexInputs { seals, rejected: self.rejections() }
+        IndexInputs { seals, rejected: self.committed_rejections() }
     }
 
-    fn rejections(&self) -> BTreeSet<String> {
-        self.rejected.iter().cloned().chain(snapshot::read_rejected(&self.root).into_iter().filter_map(|row| {
+    fn disk_rejections(&self) -> BTreeSet<String> {
+        snapshot::read_rejected(&self.root).into_iter().filter_map(|row| {
             let kind = row["kind"].as_str()?;
             let source = snapshot::encode_source_id(row["source_id"].as_str()?);
             let build = row["build_id"].as_str()?;
             Some(format!("{kind}/{source}/snap/{build}"))
-        })).collect()
+        }).collect()
+    }
+
+    fn committed_rejections(&self) -> BTreeSet<String> {
+        self.rejected.union(&self.disk_rejected).cloned().collect()
     }
 
     fn rejects(&self, part: SnapshotPath<'_>) -> bool {
@@ -72,7 +79,15 @@ pub(super) fn index_root(state: &State) -> Option<&Path> {
 }
 
 pub(super) fn package_rejections(state: &State) -> BTreeSet<String> {
-    state.package_indexes.as_ref().map_or_else(BTreeSet::new, Indexes::rejections)
+    state.package_indexes.as_ref().map_or_else(BTreeSet::new, |indexes| {
+        let mut rejected = indexes.disk_rejections();
+        rejected.extend(indexes.rejected.iter().cloned());
+        rejected
+    })
+}
+
+pub(super) fn committed_package_rejections(state: &State) -> BTreeSet<String> {
+    state.package_indexes.as_ref().map_or_else(BTreeSet::new, Indexes::committed_rejections)
 }
 
 pub(super) fn hidden(folder: Folder) -> Vec<String> {
@@ -457,20 +472,28 @@ impl Catalogue {
         self.protect_root(root)?;
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "index package root must be a directory");
-        self.refresh_package_indexes_with(Some(Indexes { root, sources, rejected }))
+        self.refresh_package_indexes_with(Some(Indexes { root, sources, rejected, disk_rejected: BTreeSet::new() }))
     }
 
     pub(crate) fn refresh_package_indexes(&self) -> Result<()> {
         self.refresh_package_indexes_with(None)
     }
 
+    pub(crate) fn refresh_package_rejections(&self) -> Result<()> {
+        let changed = self.state.lock().unwrap().package_indexes.as_ref()
+            .is_some_and(|indexes| indexes.disk_rejected != indexes.disk_rejections());
+        if changed { self.refresh_package_indexes()?; }
+        Ok(())
+    }
+
     fn refresh_package_indexes_with(&self, plan: Option<Indexes>) -> Result<()> {
         if !self.bridge_enabled || !self.available { return Ok(()); }
         let mut last_inputs = self.package_index_inputs.lock().unwrap();
         let stored = self.state.lock().unwrap().package_indexes.clone();
-        let Some(indexes) = plan.as_ref().or(stored.as_ref()) else { return Ok(()) };
+        let Some(mut indexes) = plan.or_else(|| stored.clone()) else { return Ok(()) };
+        indexes.disk_rejected = indexes.disk_rejections();
         let inputs = indexes.inputs();
-        if stored.as_ref() == Some(indexes) && last_inputs.as_ref() == Some(&inputs) { return Ok(()); }
+        if stored.as_ref() == Some(&indexes) && last_inputs.as_ref() == Some(&inputs) { return Ok(()); }
         self.change(|state| {
             state.package_indexes = Some(indexes.clone());
             self.refresh_root_packages(state, None);
@@ -478,11 +501,8 @@ impl Catalogue {
                 for (id, item) in &mut state.items {
                     if item.location != Location::Private || item.deleted { continue; }
                     let rejected = manifest_rejected(item.group_manifest(), &inputs.rejected);
-                    if item.index_rejected && !rejected && item.available {
-                        let base = self.item_directory(id, item);
-                        item.available = verify_package(&item.manifest, &base, Some(indexes)).is_ok();
-                    }
-                    item.index_rejected = rejected;
+                    item.index_rejected = rejected || (item.index_rejected && item.available
+                        && verify_package(&item.manifest, &self.item_directory(id, item), Some(&indexes)).is_err());
                 }
             }
             state.refresh(None);
@@ -647,7 +667,8 @@ impl Catalogue {
             }
             let Some((manifest, rows)) = self.cached_snapshot(root, folder, part, source, &relative) else { continue };
             let generation = if part.kind == "library" { snapshot::generation_of(&manifest) } else { 0 };
-            picks.push((std::cmp::Reverse(manifest.created), std::cmp::Reverse(generation), build, rows));
+            let created = chrono::DateTime::parse_from_rfc3339(&manifest.created).ok();
+            picks.push((std::cmp::Reverse(generation), std::cmp::Reverse(created), build, rows));
         }
         picks.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         picks.into_iter().next().map(|(_, _, _, rows)| rows)
@@ -749,8 +770,11 @@ pub(super) fn rejected_index(indexes: Option<&Indexes>, file: &ManifestFile) -> 
 }
 
 pub(super) fn manifest_rejected(manifest: &Manifest, rejected: &BTreeSet<String>) -> bool {
-    manifest.files.iter().filter_map(|file| snapshot_path(file.folder, &file.path))
-        .any(|part| rejected.contains(&snapshot_key(part)))
+    manifest.files.iter().any(|file| file_rejected(file, rejected))
+}
+
+pub(super) fn file_rejected(file: &ManifestFile, rejected: &BTreeSet<String>) -> bool {
+    snapshot_path(file.folder, &file.path).is_some_and(|part| rejected.contains(&snapshot_key(part)))
 }
 
 fn snapshot_key(part: SnapshotPath<'_>) -> String {

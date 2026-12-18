@@ -1,5 +1,5 @@
 use super::*;
-use crate::group_serving::{ChangeStamp, Component, Deletion, Publication, PublicationVersion, Record, RecordOperation, ScopedFile};
+use crate::group_serving::{ChangeStamp, Component, Deletion, Publication, PublicationVersion, Record, RecordOperation, ScopedFile, VIEW_CHANGED};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ServingStamp {
@@ -232,13 +232,22 @@ impl Catalogue {
 
     pub(crate) fn serving_records(
         &self, circle: Circle, list: bool, since: u64, stamp: ServingStamp,
-    ) -> Result<Vec<(ItemId, Record)>, Refused> {
+    ) -> Result<Vec<(ItemId, Record)>> {
         let state = self.state.lock().unwrap();
         let scope = state.get(circle).ok_or(Refused)?;
-        if scope.serving.stamp() != stamp {
-            return Err(Refused);
-        }
+        ensure!(scope.serving.stamp() == stamp, VIEW_CHANGED);
         let rejected = packages::package_rejections(&state);
+        if !rejected.is_empty() && scope.serving.records.iter().any(|(id, rev)| {
+            rev.digest.is_some() && state.items.get(id).is_some_and(|item| {
+                packages::manifest_rejected(item.group_manifest(), &rejected)
+            })
+        }) {
+            // The disk list changed after the view opened. A page from this
+            // revision could advance a peer past the temporarily hidden item.
+            drop(state);
+            self.refresh_package_indexes()?;
+            bail!(VIEW_CHANGED);
+        }
         let mut out = Vec::new();
         for (id, rev) in scope.serving.records.iter().filter(|(_, rev)| rev.revision >= since) {
             let item = state.items.get(id).ok_or(Refused)?;
@@ -257,14 +266,13 @@ impl Catalogue {
                 }
                 continue;
             }
-            if !item.group_available() || packages::manifest_rejected(item.group_manifest(), &rejected) {
+            if !item.group_available() {
                 continue;
             }
             let dependencies: Vec<_> = item.group_manifest().item_dependencies().filter_map(|id| {
                 scope.serving.records.get(id)?.digest?;
                 let item = state.items.get(id)?;
-                (item.group_available() && !packages::manifest_rejected(item.group_manifest(), &rejected))
-                    .then(|| publication(id, item, circle, &self.me))
+                item.group_available().then(|| publication(id, item, circle, &self.me))
             }).collect();
             for (file, component) in files(item) {
                 let file = ScopedFile {

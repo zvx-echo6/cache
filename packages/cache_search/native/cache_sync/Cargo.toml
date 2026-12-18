@@ -29,6 +29,7 @@ anyhow = "1"
 data-encoding = "2.11"
 fs4 = "=1.1.0"
 blake3 = "1.8"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 rand = "0.9"
 
 # Reticulum, the one network: Android, Linux and iOS.

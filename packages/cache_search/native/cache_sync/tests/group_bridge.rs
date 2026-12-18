@@ -73,11 +73,32 @@ fn group_empty_projection_has_an_unavailable_reason() {
     put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
     register(&engine, "videos", &videos);
     engine.rescan_circle_items().unwrap();
+    let item = lookup(&engine, &videos.join("downloads/site/unfinished/video.mp4"));
+    let circle = Circle::group(group_id, Kind::Videos);
+    let mut selection = engine.circles().selection(circle);
+    selection.items.insert(serde_json::from_value(item["id"].clone()).unwrap(), true);
+    engine.circles().set_selection(circle, selection).unwrap();
     let snapshot = snapshot(&engine);
     let videos = kind(&snapshot, &group_key, "videos");
     assert_eq!(videos["status"], "unavailable", "{videos}");
     assert_eq!(videos["selection"][0]["status"], "unavailable", "{videos}");
     assert_eq!(videos["selection"][0]["reason"], "empty_projection", "{videos}");
+    engine.close();
+}
+
+#[test]
+fn unfinished_video_is_absent_from_unselected_group_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(&tmp.path().join("sync"), true);
+    let (group_key, group_id) = group(&engine, "Saved videos");
+    enable(&engine, Circle::group(group_id, Kind::Videos));
+    let videos = tmp.path().join("videos");
+    put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
+    register(&engine, "videos", &videos);
+    engine.rescan_circle_items().unwrap();
+    let snapshot = snapshot(&engine);
+    let videos = kind(&snapshot, &group_key, "videos");
+    assert_eq!(videos["selection"], json!([]));
     engine.close();
 }
 
