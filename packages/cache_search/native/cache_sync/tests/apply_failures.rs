@@ -614,6 +614,41 @@ fn local_group_delete_is_refused_when_group_exchange_is_disabled() {
 }
 
 #[test]
+fn group_file_delete_refuses_a_published_notebook_package() {
+    use cache_sync::circles::{Circle, Folder, Kind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let engine = scoped::auto_engine(tmp.path(), "Author", &hub);
+    let group = scoped::group(&engine, "Notebooks");
+    let group_id = data_encoding::HEXLOWER.encode(&group);
+    let circle = Circle::group(group, Kind::Notebooks);
+    let uuid = "a9649521-2286-4695-a40d-76aea555d4fb";
+    call(&engine, "group_notebook_select", json!({"group":group_id,"enabled":true,"choices":{}}));
+    let scope = call(&engine, "group_notebook_status", json!({}))["circles"][0].clone();
+    let mut publish = scope.clone();
+    publish["uuid"] = json!(uuid);
+    publish["body"] = json!(json!({"version":2,"entries":{}}).to_string());
+    publish["media"] = json!({});
+    call(&engine, "group_notebook_publish", publish);
+    let mut keep = scope;
+    keep["keep"] = json!([uuid]);
+    keep["complete"] = json!(true);
+    call(&engine, "group_notebook_restrict", keep);
+
+    let id = engine.circles().items(Kind::Notebooks).into_keys().next().unwrap();
+    let before = engine.circles().view(circle);
+    assert!(before.changes.iter().any(|change| change.item == id));
+    let file = engine.circles().file_path(&id, Folder::Notebooks, &format!("{uuid}/book.json")).unwrap();
+    let error = engine.call("group_delete_item", &json!({"id":id})).unwrap_err();
+    assert_eq!(error.to_string(), "group sync refused");
+    assert_eq!(engine.circles().view(circle), before);
+    assert!(file.exists());
+    assert_eq!(held(&engine)["items"], json!([]));
+    engine.close();
+}
+
+#[test]
 fn linked_delete_defaults_to_the_held_store_and_can_still_use_the_switch() {
     use cache_sync::circles::{Folder, Kind};
     use std::os::unix::fs::symlink;

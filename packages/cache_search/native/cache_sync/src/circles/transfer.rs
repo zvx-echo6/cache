@@ -203,7 +203,8 @@ impl State {
         &self, id: &ItemId, me: &str, at: u64, expires_at: u64, current_groups: Option<&BTreeMap<GroupId, String>>,
         operation_id: impl Fn(Circle) -> String,
     ) -> Vec<Record> {
-        let Some(item) = self.items.get(id).filter(|item| !item.deleted) else { return Vec::new() };
+        // Notebook deletes travel as signed entries inside the notebook package.
+        let Some(item) = self.items.get(id).filter(|item| !item.deleted && item.kind != Kind::Notebooks) else { return Vec::new() };
         let active = self.active_group_routes(id);
         let mut records = Vec::new();
         let stamp = ChangeStamp { at, author: me.to_owned() };
