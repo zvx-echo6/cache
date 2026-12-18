@@ -17,7 +17,7 @@ class FakeSync implements SyncCoreLike {
   final argsOf = <String, List<Map<String, Object?>>>{};
   final policies = <Map<String, Object?>>[];
   final shares = <Map<String, Object?>>[];
-  final peers = <Map<String, Object?>>[];
+  List<Map<String, Object?>> peers = [];
   String name = 'Test phone';
 
   /// When set, `link` fails with it (as the engine does).
