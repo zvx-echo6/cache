@@ -397,11 +397,12 @@ class _SharingPageState extends State<SharingPage> {
       }
       final destination = shortLinkDestination(body);
       if (destination == null) return null;
-      final withDestination = appeared.where((p) => p['rns_dest'] is String).toList();
-      if (withDestination.isNotEmpty) {
-        return withDestination.where((p) => (p['rns_dest'] as String).toLowerCase() == destination).firstOrNull;
-      }
-      return appeared.length == 1 ? appeared.single : null;
+      // Keep the single-peer fallback for older engines whose peer status reports no destination.
+      if (appeared.length == 1 && !appeared.single.containsKey('rns_dest')) return appeared.single;
+      return appeared.where((p) {
+        final peerDestination = p['rns_dest'];
+        return peerDestination is String && peerDestination.toLowerCase() == destination;
+      }).firstOrNull;
     }
     Future<void> acceptAppearedPeer() async {
       final peer = appearedPeer();

@@ -6671,6 +6671,7 @@ impl SyncEngine {
                 let free = st.index.as_ref().and_then(|i| i.free_bytes);
                 json!({
                     "id": p.id, "name": p.name, "linked": p.linked, "last_seen": st.last_seen.or(p.last_seen), "via": inner.net.current_via(&p.id).or_else(|| if st.connection_state==ConnectionState::Idle {st.via.clone().or(p.via.clone())} else {st.via.clone()}), "live": st.connection_state==ConnectionState::Connected && st.last_seen.is_some(), "error": st.error,
+                    "rns_dest": p.rns.as_ref().map(|rns| rns.dest.as_str()),
                     "connection_state":st.connection_state,
                     "last_inbound_ms":st.inbound_seen,"inbound_via":st.inbound_via,
                     "recovery_late":st.recovery_late,"recovery_elapsed_ms":st.recovery_elapsed_ms,
@@ -6910,6 +6911,29 @@ mod peer_tests {
 
     fn peer() -> Peer {
         Peer { id: "p".into(), name: "Android device".into(), linked: 1, link: None, last_seen: None, via: None, announced: Some("Android device".into()), unconfirmed: false, rns: None }
+    }
+
+    #[test]
+    fn peer_status_reports_the_saved_reticulum_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = "faa0566ae37f2cd8fe603ed22afb0187";
+        let saved = json!({
+            "name": "Desk",
+            "peers": [
+                {"id": "phone", "name": "Phone", "linked": 1, "rns": {"dest": dest}},
+                {"id": "tablet", "name": "Tablet", "linked": 2},
+            ],
+        });
+        std::fs::write(dir.path().join("sync.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let cfg = serde_json::from_value(json!({"dir": dir.path(), "reticulum": false})).unwrap();
+        let engine = SyncEngine::open(cfg).unwrap();
+        let status = engine.call("status", &json!({})).unwrap();
+        let peers = status["peers"].as_array().unwrap();
+        let phone = peers.iter().find(|p| p["id"] == "phone").unwrap();
+        let tablet = peers.iter().find(|p| p["id"] == "tablet").unwrap();
+        assert_eq!(phone["rns_dest"], dest);
+        assert_eq!(tablet.get("rns_dest"), Some(&Value::Null));
+        engine.close();
     }
 
     #[test]
