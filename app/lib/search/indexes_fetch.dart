@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import '../sharing/share_rules.dart';
+
 /// The indexes share's fetch rules with no Flutter and no other package, so the Cache Server helper (plain Dart) applies the very
 /// same rules as the phone: search/indexes_share.dart wraps them for the core's own status types.
 
@@ -50,3 +52,52 @@ List<String> indexesNeverFetchOf(Iterable<({String kind, String sourceId, String
     else if (r.kind.isNotEmpty && r.sourceId.isNotEmpty && r.buildId.isNotEmpty)
       '${r.kind}/${encodeSourceId(r.sourceId)}/snap/${r.buildId}',
 }.toList()..sort();
+
+/// Select the exact attached snapshots for source items in the two Library
+/// roots. A status from a managed group install is outside these roots.
+typedef GroupSourceStatus = ({
+  String kind,
+  String path,
+  String? sourceId,
+  String? indexBuild,
+  String? pdfBuild,
+  String? captionsBuild,
+  String? epubBuild,
+});
+
+List<GroupIndexSource> groupSourceIndexes(Iterable<GroupSourceStatus> sources, {String? zims, String? libraries}) {
+  final out = <GroupIndexSource>[];
+  for (final source in sources) {
+    final folder = switch (source.kind) {
+      'zim' => 'library',
+      'library' => 'libraries',
+      _ => null,
+    };
+    if (folder == null) continue;
+    final path = shareRelativePath(folder == 'library' ? zims : libraries, source.path);
+    if (path == null || (folder == 'library' && (path.contains('/') || !path.toLowerCase().endsWith('.zim')))) continue;
+    final unit = path.split('/').first;
+    void add(String kind, String? id, String? build) {
+      if (id == null || id.isEmpty || build == null || build.isEmpty) return;
+      out.add((folder: folder, unit: unit, kind: kind, sourceId: id, buildId: build));
+    }
+    add(source.kind, source.sourceId, source.indexBuild);
+    if (folder == 'library') {
+      add('zim-pdf', source.sourceId, source.pdfBuild);
+      add('zim-captions', source.sourceId, source.captionsBuild);
+      add('zim-epub', source.sourceId, source.epubBuild);
+    }
+  }
+  return out;
+}
+
+/// The engine follows the saved video's newest verified caption seal, including seals created after this plan was sent.
+GroupIndexSource? groupVideoIndex({required String? path, required String? root, required String instance, required String uuid, String? sourceId}) {
+  if (instance.isEmpty || uuid.isEmpty || instance.contains('/') || uuid.contains('/')) return null;
+  final unit = 'downloads/$instance/$uuid';
+  final relative = path == null ? null : shareRelativePath(root, path);
+  if (relative != unit && !(relative?.startsWith('$unit/') ?? false)) return null;
+  final id = '$instance/$uuid'.toLowerCase();
+  if (sourceId != null && sourceId.isNotEmpty && sourceId.toLowerCase() != id) return null;
+  return (folder: 'videos', unit: unit, kind: 'captions', sourceId: id, buildId: null);
+}

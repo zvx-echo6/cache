@@ -165,11 +165,14 @@ fn the_same_publication_in_two_circles_has_one_installed_copy() {
     let hub = common::hub();
     let dir = tmp.path().join("b");
     let publisher_dir = tmp.path().join("a");
-    let a = scoped::auto_engine(&publisher_dir, "Publisher", &hub);
-    let b = scoped::auto_engine(&dir, "Receiver", &hub);
     let root = tmp.path().join("models");
     let content = random(30 * 1024, 33);
     scoped::put(&root.join("model.gguf"), &content);
+    let config = json!({
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false}, "group_inventory_roots":{"models":root},
+    });
+    let a = scoped::configured_engine(&publisher_dir, "Publisher", config.clone());
+    let b = scoped::auto_engine(&dir, "Receiver", &hub);
     a.register_circle_root(Folder::Models, &root).unwrap();
     let mut circles = Vec::new();
     for name in ["First circle", "Second circle"] {
@@ -203,7 +206,7 @@ fn the_same_publication_in_two_circles_has_one_installed_copy() {
     a.close();
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(scoped::item_status(&b, &id), "Up to date", "ordinary offline time keeps the remaining route");
-    let a = scoped::auto_engine(&publisher_dir, "Publisher", &hub);
+    let a = scoped::configured_engine(&publisher_dir, "Publisher", config);
     let Audience::Group(group) = circles[1].audience else { unreachable!() };
     scoped::negotiate(&a, &b, group);
     a.circles().set_selection(circles[1], Selection::default()).unwrap();

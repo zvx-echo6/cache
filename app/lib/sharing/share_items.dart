@@ -10,6 +10,8 @@ import '../settings/data_kinds.dart';
 import '../sources/libraries_state.dart';
 import '../sources/sources_state.dart';
 import '../video/video_state.dart';
+import '../search/indexes_fetch.dart';
+import 'share_rules.dart';
 
 /// The items of each kind under "Shared with linked devices", as the app lists them on this device, and what a path a linked
 /// device lists is ([DataKind.items], [DataKind.remoteItem]). An item's path is where it sits in its shared folder, as a sync
@@ -23,6 +25,25 @@ String? relativeTo(Directory? root, String path) {
   final prefix = r.endsWith('/') ? r : '$r/';
   return p.startsWith(prefix) ? p.substring(prefix.length) : null;
 }
+
+/// A group's search data follows the same units as the sharing inventory.
+List<GroupIndexSource> groupLibraryIndexSources(SourcesState sources, LibrariesState libraries) =>
+    groupSourceIndexes([
+      for (final source in sources.statuses) (
+        kind: source.kind, path: source.path, sourceId: source.sourceId,
+        indexBuild: source.index?.location == 'snapshot' ? source.index?.snapshot : null,
+        pdfBuild: source.pdfIndex?.snapshot, captionsBuild: source.captionsIndex?.snapshot, epubBuild: source.epubIndex?.snapshot,
+      ),
+    ], zims: sources.zimsDir?.path, libraries: libraries.dir?.path);
+
+/// Each saved video's captions follow its download folder.
+List<GroupIndexSource> groupVideoIndexSources(VideoState video) => [
+  for (final saved in video.saved)
+    ?groupVideoIndex(
+      path: saved.path, root: video.dir?.path, instance: saved.instance, uuid: saved.uuid,
+      sourceId: saved.captionsIndex?.sourceId,
+    ),
+];
 
 /// The first [n] parts of a relative path.
 String _head(String rel, int n) => rel.split('/').take(n).join('/');

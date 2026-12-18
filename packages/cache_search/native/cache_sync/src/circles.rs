@@ -1,5 +1,5 @@
 //! Local item catalogue and circle histories. Linked files are indexed by the legacy
-//! scanner and referenced in place. Group imports live in private, item-ID directories.
+//! scanner and referenced in place. Group imports use the app's inventory when available.
 //! This module has no transport or blob-serving entry point.
 
 use crate::{
@@ -17,15 +17,18 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicU64, Mutex},
+    sync::{atomic::AtomicU64, Arc, Mutex, RwLock},
 };
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
 pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
+pub(crate) const ROOT_STAGING: &str = ".circle-install";
 
 pub(crate) mod bridge;
 mod recovery;
+mod root_install;
 pub(crate) mod notebooks;
+pub(crate) mod packages;
 mod serving;
 mod transfer;
 pub(crate) use recovery::{early_expiry_log, AppliedDeletion, DeleteActor};
@@ -117,7 +120,7 @@ impl Folder {
         }
     }
 
-    fn permits(self, kind: Kind) -> bool {
+    pub(crate) fn permits(self, kind: Kind) -> bool {
         self.kind() == Some(kind)
             || (self == Self::Indexes && matches!(kind, Kind::Library | Kind::Maps | Kind::Videos))
     }
@@ -134,7 +137,7 @@ impl Folder {
         })
     }
 
-    fn unit(self, path: &str) -> Option<&str> {
+    pub(crate) fn unit(self, path: &str) -> Option<&str> {
         let head = path.split('/').next()?;
         match self {
             Self::Library => {
@@ -226,7 +229,47 @@ pub struct ManifestFile {
 pub struct Manifest {
     pub version: u64,
     pub files: Vec<ManifestFile>,
-    pub dependencies: BTreeSet<ItemId>,
+    pub dependencies: BTreeSet<Dependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Dependency {
+    /// The original catalogue reference format, still readable from disk.
+    Item(ItemId),
+    /// A component of this same publication and install.
+    File { folder: Folder, path: String },
+}
+
+impl Manifest {
+    /// Files that travel as part of this package rather than as separate items.
+    pub fn package_dependencies(&self) -> impl Iterator<Item = &ManifestFile> {
+        self.files.iter().filter(|file| self.is_dependency(file))
+    }
+
+    fn item_dependencies(&self) -> impl Iterator<Item = &ItemId> {
+        self.dependencies.iter().filter_map(|dependency| match dependency {
+            Dependency::Item(id) => Some(id),
+            Dependency::File { .. } => None,
+        })
+    }
+
+    fn project_dependencies(&mut self) {
+        self.dependencies.retain(|dependency| matches!(dependency, Dependency::Item(_)));
+        self.dependencies.extend(self.files.iter().filter(|file| packages::dependency(file.folder, &file.path))
+            .map(|file| Dependency::File { folder: file.folder, path: file.path.clone() }));
+    }
+
+    fn is_dependency(&self, file: &ManifestFile) -> bool {
+        // The catalogue can still hold a pre-typed ZIM manifest.
+        packages::dependency(file.folder, &file.path) || self.declares_dependency(file)
+    }
+
+    fn declares_dependency(&self, file: &ManifestFile) -> bool {
+        self.dependencies.iter().any(|dependency| matches!(
+            dependency, Dependency::File { folder, path } if *folder == file.folder && *path == file.path
+        ))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -244,6 +287,10 @@ pub enum Origin {
     Group(GroupPublication),
 }
 
+fn linked_may_publish(origin: &Origin) -> bool {
+    !matches!(origin, Origin::Group(_))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 enum Location {
     Root { folder: Folder, unit: String },
@@ -255,6 +302,11 @@ pub struct Item {
     pub kind: Kind,
     pub origin: Origin,
     pub manifest: Manifest,
+    /// The package offered to groups from a root that also has a linked view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    projection: Option<Manifest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    index_rejected: bool,
     location: Location,
     available: bool,
     deleted: bool,
@@ -387,7 +439,8 @@ impl CircleState {
                 self.selection.enabled
                     && explicit.unwrap_or_else(|| match &item.origin {
                         Origin::Local => item.automatic,
-                        Origin::Linked => false,
+                        Origin::Linked => item.kind == Kind::Maps && item.automatic
+                            && item.projection.as_ref().is_some_and(|projection| !projection.files.is_empty()),
                         Origin::Group(source) => source.circle == self.circle,
                     })
             }
@@ -402,12 +455,14 @@ impl CircleState {
                 continue;
             }
             let old = self.revisions.get(id);
+            let version = if self.circle.is_group() { item.group_manifest().version } else { item.manifest.version };
             let linked = if self.circle.audience == Audience::Linked {
                 item.linked.clone()
             } else {
                 BTreeSet::new()
             };
-            let (operation, source) = if self.selected(id, item) && item.available {
+            let available = if self.circle.is_group() { item.group_available() } else { item.available };
+            let (operation, source) = if self.selected(id, item) && available {
                 let source = match &item.origin {
                     Origin::Group(source) if source.circle == self.circle => {
                         PublicationSource::GroupReplica(source.clone())
@@ -436,7 +491,7 @@ impl CircleState {
                     && r.source == source
                     && match &linked_digest {
                         Some(digest) => r.linked_digest.as_ref() == Some(digest),
-                        None => r.version == item.manifest.version && r.linked_digest.is_none(),
+                        None => r.version == version && r.linked_digest.is_none(),
                     }
             }) {
                 continue;
@@ -446,7 +501,7 @@ impl CircleState {
                 Revision {
                     counter: next,
                     operation,
-                    version: item.manifest.version,
+                    version,
                     source,
                     linked,
                     linked_digest,
@@ -470,6 +525,9 @@ struct Root {
     path: PathBuf,
     /// Standalone inventory may be registered even when the linked kind is off.
     standalone: bool,
+    /// This process did not authorize the saved path for standalone scans.
+    #[serde(skip)]
+    inventory_disabled: bool,
 }
 
 struct RootScan<'a> {
@@ -483,6 +541,8 @@ struct RootScan<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct State {
     items: BTreeMap<ItemId, Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_indexes: Option<packages::Indexes>,
     roots: BTreeMap<Folder, Root>,
     circles: Vec<CircleState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -501,9 +561,49 @@ struct State {
     bridge: bridge::History,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     bridge_linked: BTreeSet<Folder>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    installing: BTreeMap<ItemId, root_install::Install>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rooted_group_items: BTreeSet<ItemId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    group_borrowed_files: BTreeMap<ItemId, BTreeSet<(Folder, String)>>,
 }
 
 impl State {
+    fn root_blocks_linked(&self, id: &ItemId, item: &Item) -> bool {
+        // A linked copy can carry a group publication ID after E4 adoption.
+        // Only a group installation in the app inventory carries this mark.
+        self.rooted_group_items.contains(id) && !linked_may_publish(&item.origin)
+    }
+
+    fn linked_group_units(&self) -> BTreeMap<Folder, Arc<BTreeSet<String>>> {
+        let mut units = BTreeMap::<Folder, BTreeSet<String>>::new();
+        for (id, item) in &self.items {
+            if item.deleted || !self.root_blocks_linked(id, item) {
+                continue;
+            }
+            for file in &item.manifest.files {
+                if self.group_borrowed_files.get(id).is_some_and(|paths| paths.contains(&(file.folder, file.path.clone()))) {
+                    continue;
+                }
+                units.entry(file.folder).or_default().insert(file.path.clone());
+            }
+        }
+        for install in self.installing.values().filter(|install| !linked_may_publish(&install.item.origin)) {
+            for file in &install.item.manifest.files {
+                units.entry(file.folder).or_default().insert(file.path.clone());
+            }
+        }
+        for held in self.held.values().filter(|held| self.rooted_group_items.contains(&held.item_id)) {
+            if held.restoring_group_unit().is_some_and(|(_, _, origin)| !linked_may_publish(origin)) {
+                for (folder, path) in held.restoring_paths() {
+                    units.entry(folder).or_default().insert(path);
+                }
+            }
+        }
+        units.into_iter().map(|(folder, units)| (folder, Arc::new(units))).collect()
+    }
+
     fn get(&self, circle: Circle) -> Option<&CircleState> {
         self.circles.iter().find(|state| state.circle == circle)
     }
@@ -522,10 +622,13 @@ impl State {
         }
     }
 
-    fn clear_linked(&mut self, folder: Folder) {
+    fn detach_root_items(&mut self, folder: Folder, unavailable: bool) {
         for item in self.items.values_mut() {
             if matches!(item.location, Location::Root { folder: f, .. } if f == folder) {
                 item.linked.clear();
+                if unavailable {
+                    item.available = false;
+                }
             }
         }
     }
@@ -537,6 +640,8 @@ pub struct StagedItem {
     id: ItemId,
     path: PathBuf,
     admitted: bool,
+    root: Option<PathBuf>,
+    extra: BTreeSet<PathBuf>,
 }
 
 pub(crate) struct SealedGroupInstall {
@@ -554,6 +659,9 @@ impl Drop for StagedItem {
     fn drop(&mut self) {
         if !self.admitted {
             let _ = fs::remove_dir_all(&self.path);
+            for path in &self.extra {
+                let _ = fs::remove_dir_all(path);
+            }
         }
     }
 }
@@ -612,11 +720,10 @@ fn load_catalogue(private: &Path, path: &Path, bridge_enabled: bool) -> Result<(
                 let entry = entry?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                ensure!(
-                    entry.file_type()?.is_file()
-                        && (name.starts_with("catalogue.tmp.") || name.starts_with("catalogue.json.tmp.")),
-                    "the circle catalogue had no good copy"
-                );
+                let token = name.strip_prefix("catalogue.tmp.").or_else(|| name.strip_prefix("catalogue.json.tmp."));
+                ensure!(entry.file_type()?.is_file() && token.is_some_and(|token| {
+                    data_encoding::BASE32_NOPAD.decode(token.as_bytes()).is_ok_and(|bytes| bytes.len() == 16)
+                }), "the circle catalogue had no good copy");
             }
             Ok((State::default(), None))
         }
@@ -705,10 +812,14 @@ pub struct Catalogue {
     bridge_enabled: bool,
     bridge_primary: Mutex<Option<bridge::FileStamp>>,
     state: Mutex<State>,
+    linked_group_units: RwLock<BTreeMap<Folder, Arc<BTreeSet<String>>>>,
+    root_install_allowlist: RwLock<BTreeMap<Folder, PathBuf>>,
     pub(crate) group_wake: tokio::sync::Notify,
     group_hints: Mutex<GroupHints>,
     pub(crate) notebook_revision: AtomicU64,
     notebook_projected: Mutex<BTreeSet<Circle>>,
+    snapshot_cache: Mutex<packages::SnapshotCache>,
+    package_index_inputs: Mutex<Option<packages::IndexInputs>>,
 }
 
 type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::group_serving::ViewRevision)>;
@@ -748,11 +859,15 @@ impl Catalogue {
                 available,
                 bridge_enabled,
                 bridge_primary: Mutex::new(bridge_primary),
+                linked_group_units: RwLock::new(state.linked_group_units()),
+                root_install_allowlist: RwLock::default(),
                 state: Mutex::new(state),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
                 notebook_revision: AtomicU64::new(0),
                 notebook_projected: Mutex::default(),
+                snapshot_cache: Mutex::default(),
+                package_index_inputs: Mutex::default(),
         };
         let note = if available {
             catalogue.finish_interrupted_holds().err().map(|error| format!("Local recovery could not be completed: {error:#}")).or(note)
@@ -769,6 +884,7 @@ impl Catalogue {
         let mut current = self.state.lock().unwrap();
         let mut next = current.clone();
         let result = apply(&mut next)?;
+        next.clear_inactive_root_origins(self.bridge_enabled);
         if next != *current {
             if self.bridge_enabled || !current.bridge.is_empty() {
                 next.prune_group_waiting();
@@ -783,12 +899,18 @@ impl Catalogue {
             if self.bridge_enabled {
                 *self.bridge_primary.lock().unwrap() = bridge::FileStamp::read(&self.state_path).ok().flatten();
             }
+            let mut linked_units = self.linked_group_units.write().unwrap();
+            *linked_units = next.linked_group_units();
             *current = next;
             if serving_changed {
                 self.group_wake.notify_one();
             }
         }
         Ok(result)
+    }
+
+    pub(crate) fn linked_group_units(&self, folder: Folder) -> Option<Arc<BTreeSet<String>>> {
+        self.linked_group_units.read().unwrap().get(&folder).cloned()
     }
 
     pub fn items(&self, kind: Kind) -> BTreeMap<ItemId, Item> {
@@ -984,9 +1106,13 @@ impl Catalogue {
                 continue;
             }
             let manifest = (rev.operation == Operation::Publish).then(|| {
-                let mut manifest = state.items[id].manifest.clone();
+                let item = &state.items[id];
+                let mut manifest = if circle.is_group() { item.group_manifest() } else { &item.manifest }.clone();
                 if !rev.linked.is_empty() {
                     manifest.files.retain(|file| rev.linked.contains(&file.path));
+                }
+                if !circle.is_group() {
+                    manifest.dependencies.retain(|dependency| matches!(dependency, Dependency::Item(_)));
                 }
                 manifest.version = rev.version;
                 manifest
@@ -1113,6 +1239,8 @@ impl Catalogue {
                         id,
                         path,
                         admitted: false,
+                        root: None,
+                        extra: BTreeSet::new(),
                     })
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -1156,6 +1284,7 @@ impl Catalogue {
         );
         let kind = source.circle.kind;
         check_item_unit(kind, &manifest.files)?;
+        manifest.project_dependencies();
         let mut seen: BTreeMap<Folder, Seen> = BTreeMap::new();
         for file in &mut manifest.files {
             ensure!(
@@ -1188,7 +1317,7 @@ impl Catalogue {
                 "circle is off"
             );
             ensure!(
-                manifest.dependencies.iter().all(|id| state.items.contains_key(id)),
+                manifest.item_dependencies().all(|id| state.items.contains_key(id)),
                 "unknown dependency"
             );
             let origin = Origin::Group(source);
@@ -1200,10 +1329,13 @@ impl Catalogue {
                 return Ok(id.clone());
             }
             manifest.version = 1;
+            let index_rejected = packages::manifest_rejected(&manifest, &packages::package_rejections(state));
             let item = Item {
                 kind,
                 origin,
                 manifest,
+                projection: None,
+                index_rejected,
                 location: Location::Private,
                 available: true,
                 deleted: false,
@@ -1246,16 +1378,14 @@ impl Catalogue {
     pub fn file_path(&self, id: &ItemId, folder: Folder, relative: &str) -> Option<PathBuf> {
         let state = self.state.lock().unwrap();
         let item = state.items.get(id)?;
-        if !item.available
-            || !item
-                .manifest
-                .files
-                .iter()
-                .any(|f| f.folder == folder && f.path == relative)
-        {
-            return None;
-        }
+        if !item.available { return None; }
+        let file = item.group_files().iter().chain(&item.manifest.files)
+            .find(|file| file.folder == folder && file.path == relative)?;
+        if self.rejected_package_index(&state, file) { return None; }
         match item.location {
+            Location::Root { .. } if item.projection.is_some() && item.group_files().contains(file) => {
+                self.projection_path(&state, item, file)
+            }
             Location::Root { .. } => self.catalogued_file_path(&state, id, item, folder, relative),
             Location::Private => managed_path(&self.item_directory(id, item), folder, relative).ok(),
         }
@@ -1263,7 +1393,7 @@ impl Catalogue {
 
     fn catalogued_file_path(&self, state: &State, id: &ItemId, item: &Item, folder: Folder, relative: &str) -> Option<PathBuf> {
         match item.location {
-            Location::Root { .. } => safe_join_with(&state.roots.get(&folder)?.path, relative, &[]),
+            Location::Root { .. } => root_install::inventory_file(&state.roots.get(&folder)?.path, folder, relative).ok(),
             Location::Private => managed_location(&self.item_directory(id, item), folder, relative),
         }
     }
@@ -1273,24 +1403,32 @@ impl Catalogue {
             return Ok(());
         }
         self.change(|state| {
-            state.clear_linked(folder);
+            state.detach_root_items(folder, state.roots.get(&folder).is_some_and(|root| root.inventory_disabled));
             state.retiring_roots.retain(|_, retirement| retirement.folder != folder);
             state.refresh(None);
             Ok(())
         })
     }
 
-    pub(crate) fn retain_linked(&self, active: &BTreeSet<Folder>) -> Result<()> {
+    pub(crate) fn restore_roots(&self, linked: &BTreeMap<Folder, PathBuf>, allowed: &BTreeMap<Folder, PathBuf>) -> Result<()> {
         if !self.available {
             return Ok(());
+        }
+        if self.bridge_enabled {
+            // Set the runtime scan guard even if writing the reconciliation fails.
+            for (folder, root) in &mut self.state.lock().unwrap().roots {
+                root.inventory_disabled = allowed.get(folder) != Some(&root.path);
+            }
         }
         self.change(|state| {
             for item in state.items.values_mut().filter(|item| item.deleted) {
                 item.linked.clear();
             }
-            for folder in state.roots.keys().copied().collect::<Vec<_>>() {
-                if !active.contains(&folder) {
-                    state.clear_linked(folder);
+            for (folder, root) in state.roots.clone() {
+                let linked_path = linked.get(&folder);
+                let detached = root.inventory_disabled && linked_path != Some(&root.path);
+                if linked_path.is_none() || detached {
+                    state.detach_root_items(folder, detached);
                 }
             }
             state.refresh(None);
@@ -1323,33 +1461,57 @@ impl Catalogue {
             let root = state.roots.entry(folder).or_insert_with(|| Root {
                 path: path.clone(),
                 standalone: false,
+                inventory_disabled: false,
             });
             ensure!(
-                !root.standalone || path == root.path,
+                !root.standalone || root.inventory_disabled || path == root.path,
                 "registered inventory and linked share use different paths"
             );
+            if root.inventory_disabled && scan.linked_view.is_none() {
+                return Ok(Vec::new());
+            }
             root.path = path.clone();
             state.get_or_insert(Circle::linked(kind));
             let protected: BTreeSet<_> = state.held.values().filter(|row| row.locks_root(folder, &path) && self.recovery_in_progress(row))
-                .flat_map(|row| row.manifest_paths().filter_map(|path| folder.unit(path)))
-                .map(str::to_owned).collect();
+                .flat_map(|row| row.live_manifest_paths(folder).filter_map(|path| folder.unit(&path).map(str::to_owned)))
+                .collect();
             let known: BTreeMap<String, ItemId> = state
                 .items
                 .iter()
                 .filter_map(|(id, item)| match &item.location {
-                    Location::Root { folder: f, unit } if *f == folder && !item.deleted => {
+                    Location::Root { folder: f, unit } if *f == folder && !item.deleted && !state.rooted_group_items.contains(id) => {
                         Some((unit.clone(), id.clone()))
                     }
                     _ => None,
                 })
                 .collect();
+            // Group installs track their exact files. More than one writer can
+            // share a layer or regions directory with ordinary local content.
+            let mut projected = BTreeSet::new();
+            for id in &state.rooted_group_items {
+                let Some(item) = state.items.get_mut(id).filter(|item| !item.deleted && matches!(item.location, Location::Root { .. })) else { continue };
+                for file in item.manifest.files.iter().filter(|file| file.folder == folder) {
+                    if !state.group_borrowed_files.get(id).is_some_and(|paths| paths.contains(&(folder, file.path.clone()))) {
+                        projected.insert(file.path.clone());
+                    }
+                    if let Some(view) = scan.linked_view {
+                        if scan.files.get(&file.path).is_some_and(|entry| !entry.deleted && view.admits(&file.path, entry)) {
+                            item.linked.insert(file.path.clone());
+                        } else {
+                            item.linked.remove(&file.path);
+                        }
+                    }
+                }
+            }
+            projected.extend(state.installing.values().flat_map(|install| install.item.manifest.files.iter()
+                .filter(|file| file.folder == folder).map(|file| file.path.clone())));
             let deleted: BTreeSet<_> = state.items.values().filter_map(|item| match &item.location {
                 Location::Root { folder: f, unit } if *f == folder && item.deleted => Some(unit.clone()),
                 _ => None,
             }).collect();
             let mut candidates: BTreeMap<&str, Vec<ManifestFile>> = BTreeMap::new();
             for (rel, entry) in scan.files {
-                if !entry.deleted && folder.valid(rel) {
+                if !entry.deleted && folder.valid(rel) && !projected.contains(rel) {
                     if let Some(unit) = folder.unit(rel) {
                         if pending.contains(unit) { continue; }
                         let mut entry = entry.clone();
@@ -1366,6 +1528,19 @@ impl Catalogue {
             if folder == Folder::Library {
                 candidates.retain(|unit, files| files.iter().any(|file| file.path == *unit));
             }
+            let delete_units: Vec<_> = if self.bridge_enabled && folder == Folder::Maps {
+                packages::map_writer(&path).into_iter()
+                    .flat_map(|writer| cache_layers::share::group_deleted_layers(&path, &writer))
+                    .filter(|layer| !layer.contains('/'))
+                    .map(|layer| format!("store-share/{layer}"))
+                    .filter(|unit| safe_join_with(&path, unit, &[]).is_some())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for unit in &delete_units {
+                candidates.entry(unit).or_default();
+            }
             for (unit, id) in &known {
                 if !candidates.contains_key(unit.as_str()) && !scan.held.contains(unit) && !protected.contains(unit) {
                     let item = state.items.get_mut(id).unwrap();
@@ -1380,11 +1555,14 @@ impl Catalogue {
                     continue;
                 }
                 // The linked index or an in-flight inventory scan can still name a package just moved to recovery.
-                if deleted.contains(unit) && files.iter().any(|file| {
-                    safe_join_with(&path, &file.path, &[]).is_none_or(|full| {
-                        !fs::symlink_metadata(full).is_ok_and(|meta| meta.is_file() && meta.len() == file.entry.size)
+                if deleted.contains(unit) && (
+                    (self.bridge_enabled && !packages::can_recreate_map_package(folder, &path, &files, &self.me))
+                    || files.iter().any(|file| {
+                        safe_join_with(&path, &file.path, &[]).is_none_or(|full| {
+                            !fs::symlink_metadata(full).is_ok_and(|meta| meta.is_file() && meta.len() == file.entry.size)
+                        })
                     })
-                }) {
+                ) {
                     continue;
                 }
                 let linked = files
@@ -1400,6 +1578,8 @@ impl Catalogue {
                     kind,
                     origin: Origin::Local,
                     manifest: Manifest::default(),
+                    projection: None,
+                    index_rejected: false,
                     location: Location::Root {
                         folder,
                         unit: unit.to_owned(),
@@ -1443,9 +1623,11 @@ impl Catalogue {
                 item.update_files(files);
             }
             let garbage = if scan.linked_view.is_some() { self.adopt_linked_installations(state, folder) } else { Vec::new() };
+            self.refresh_root_packages(state, Some(folder));
             state.refresh(None);
             Ok(garbage)
         })?;
+        self.clean_package_projections();
         for path in garbage {
             self.remove_transfer_directory(&path);
         }
@@ -1472,7 +1654,6 @@ impl Catalogue {
     /// Register an inventory root independently of linked sharing. It is scanned
     /// only when the legacy scanner does not own that root.
     pub(crate) fn register_root(&self, folder: Folder, path: &Path) -> Result<()> {
-        ensure!(folder.kind().is_some(), "indexes need a parent item");
         self.protect_root(path)?;
         let path = fs::canonicalize(path)?;
         ensure!(path.is_dir(), "inventory root is not a directory");
@@ -1481,18 +1662,31 @@ impl Catalogue {
                 !state
                     .roots
                     .iter()
-                    .any(|(f, root)| *f != folder && (path.starts_with(&root.path) || root.path.starts_with(&path))),
+                    .any(|(f, root)| *f != folder && !root.inventory_disabled
+                        && (path.starts_with(&root.path) || root.path.starts_with(&path))),
                 "inventory roots overlap"
             );
             let root = state.roots.entry(folder).or_insert_with(|| Root {
                 path: path.clone(),
                 standalone: true,
+                inventory_disabled: false,
             });
             ensure!(
-                root.path == path,
+                root.path == path || root.inventory_disabled,
                 "inventory already has a different root for this folder"
             );
+            if root.path != path {
+                root.path = path.clone();
+                // Paths in the manifest are relative. The next scan must read
+                // the new files even if sizes and modification times match.
+                for item in state.items.values_mut().filter(|item| {
+                    matches!(item.location, Location::Root { folder: f, .. } if f == folder)
+                }) {
+                    item.seen.clear();
+                }
+            }
             root.standalone = true;
+            root.inventory_disabled = false;
             Ok(())
         })
     }
@@ -1518,8 +1712,11 @@ impl Catalogue {
         };
         let mut errors = Vec::new();
         for (folder, root) in roots {
+            if folder == Folder::Indexes {
+                continue;
+            }
             let in_use = root.standalone || folder.kind().is_some_and(|kind| active_kinds.contains(&kind));
-            if in_use && !active_linked.contains(&folder) {
+            if in_use && !root.inventory_disabled && !active_linked.contains(&folder) {
                 let extra = exclude.get(folder.name()).map_or(&[][..], Vec::as_slice);
                 if let Err(error) = self.scan_root(folder, &root.path, extra, legacy_index(folder)) {
                     errors.push(format!("{}: {error:#}", folder.name()));
@@ -1529,6 +1726,45 @@ impl Catalogue {
         if let Err(error) = self.rescan_private() {
             errors.push(format!("private items: {error:#}"));
         }
+        if let Err(error) = self.rescan_rooted_groups() {
+            errors.push(format!("rooted group items: {error:#}"));
+        }
+        scan_result(errors)
+    }
+
+    pub(crate) fn rescan_rooted_groups(&self) -> Result<()> {
+        if !self.available || self.state.lock().unwrap().rooted_group_items.is_empty() {
+            return Ok(());
+        }
+        let errors = self.change(|state| {
+            let mut errors = Vec::new();
+            for id in &state.rooted_group_items {
+                if state.installing.contains_key(id) || state.held.values().any(|row| row.locks_item(id)) {
+                    continue;
+                }
+                let Some(item) = state.items.get_mut(id).filter(|item| !item.deleted && matches!(item.location, Location::Root { .. })) else { continue };
+                let roots = &state.roots;
+                if let Location::Root { folder: Folder::Libraries, unit } = &item.location {
+                    if roots.get(&Folder::Libraries).is_some_and(|root| {
+                        crate::library_unavailable(&root.path, unit).unwrap_or(true)
+                    }) {
+                        item.available = false;
+                        continue;
+                    }
+                }
+                if let Err(error) = item.rescan_files(&self.me, |file| {
+                    let root = &roots.get(&file.folder).filter(|root| !root.inventory_disabled)
+                        .context("group inventory root is unavailable")?.path;
+                    let path = root_install::inventory_file(root, file.folder, &file.path)?;
+                    recovery::check_file_parents(root, &path)?;
+                    Ok(path)
+                }) {
+                    errors.push(format!("{}: {error:#}", id.0));
+                }
+            }
+            state.refresh(None);
+            Ok(errors)
+        })?;
         scan_result(errors)
     }
 
@@ -1541,26 +1777,38 @@ impl Catalogue {
         let mut complete = true;
         let libraries = (folder == Folder::Libraries).then(|| crate::library_roots(root)).transpose()?;
         let mut skip: Vec<_> = folder.skip().iter().map(|s| s.to_string()).collect();
+        let hidden = if self.bridge_enabled { packages::hidden(folder) } else { Vec::new() };
         skip.extend_from_slice(extra);
         if let Some(libraries) = &libraries {
             for unit in libraries.keys() {
                 if !crate::excluded(&skip, unit) {
-                    walk(root, &root.join(unit), &skip, &[], &mut files, &mut complete);
+                    walk(root, &root.join(unit), &skip, &hidden, &mut files, &mut complete);
                 }
             }
         } else {
-            walk(root, root, &skip, &[], &mut files, &mut complete);
+            walk(root, root, &skip, &hidden, &mut files, &mut complete);
         }
         ensure!(complete, "could not list the complete inventory at {}", root.display());
         // An upgraded root can keep its linked history after its linked switch
         // was turned off. Use that history when classifying its first scan.
         let mut old = BTreeMap::new();
         let mut seen = Seen::new();
+        let mut group_paths = BTreeSet::new();
         {
             let state = self.state.lock().unwrap();
-            for item in state.items.values().filter(|item| {
+            if state.roots.get(&folder).is_none_or(|saved| saved.path != root || saved.inventory_disabled) {
+                return Ok(());
+            }
+            for (id, item) in state.items.iter().filter(|(_, item)| {
                 !item.deleted && matches!(item.location, Location::Root { folder: f, .. } if f == folder)
             }) {
+                if state.rooted_group_items.contains(id) {
+                    group_paths.extend(item.manifest.files.iter().filter(|file| {
+                        file.folder == folder && !state.group_borrowed_files.get(id)
+                            .is_some_and(|paths| paths.contains(&(folder, file.path.clone())))
+                    }).map(|file| file.path.clone()));
+                    continue;
+                }
                 old.extend(
                     item.manifest
                         .files
@@ -1578,6 +1826,7 @@ impl Catalogue {
         let mut held = BTreeSet::new();
         let mut errors = Vec::new();
         for (rel, path, metadata) in files {
+            if group_paths.contains(&rel) { continue; }
             let Some(unit) = folder.unit(&rel) else { continue };
             if libraries.as_ref().is_some_and(|roots| !roots.contains_key(unit)) { continue; }
             let key = (metadata.len(), mtime_ms(&metadata));
@@ -1628,8 +1877,17 @@ impl Catalogue {
                     continue;
                 }
                 let base = self.item_directory(id, item);
+                let version = item.manifest.version;
+                let available = item.available;
                 if let Err(error) = item.rescan_private(&self.me, &base) {
                     errors.push(format!("{}: {error:#}", id.0));
+                }
+                if self.bridge_enabled && item.available && item.directory.is_some()
+                    && (!available || item.manifest.version != version)
+                    && item.kind != Kind::Models
+                    && packages::verify_package(&item.manifest, &base, None).is_err()
+                {
+                    item.available = false;
                 }
             }
             state.refresh(None);
@@ -1645,12 +1903,27 @@ impl Catalogue {
 
 impl Item {
     fn rescan_private(&mut self, me: &str, base: &Path) -> Result<()> {
+        self.rescan_files(me, |file| managed_path(base, file.folder, &file.path))
+    }
+
+    fn rescan_files(&mut self, me: &str, path_for: impl Fn(&ManifestFile) -> Result<PathBuf>) -> Result<()> {
         let mut files = self.manifest.files.clone();
         let mut seen = self.seen.clone();
         let mut settled = true;
+        let rooted = matches!(self.location, Location::Root { .. });
+        let next_version_at = if rooted {
+            self.manifest.files.iter().map(|file| file.entry.ver.at).max().unwrap_or(0).saturating_add(1)
+        } else {
+            0
+        };
+        let key_for: fn(&fs::Metadata) -> (u64, i64) = if rooted {
+            rooted_file_key
+        } else {
+            |metadata| (metadata.len(), mtime_ms(metadata))
+        };
         for file in &mut files {
-            let path = match managed_path(base, file.folder, &file.path) {
-                Ok(path) => path,
+            let (path, metadata) = match path_for(file).and_then(|path| regular_file(&path).map(|metadata| (path, metadata))) {
+                Ok(file) => file,
                 Err(error) => {
                     self.available = false;
                     if error
@@ -1662,13 +1935,19 @@ impl Item {
                     return Err(error).with_context(|| format!("could not inspect {}", file.path));
                 }
             };
-            let key = file_key(&path)?;
+            let key = key_for(&metadata);
             let old_key = self.seen.get(&file.folder).and_then(|s| s.get(&file.path)).copied();
-            if old_key != Some(key) && (now_ms() as i64).saturating_sub(key.1) < SETTLE.as_millis() as i64 {
+            if old_key != Some(key) && (now_ms() as i64).saturating_sub(mtime_ms(&metadata)) < SETTLE.as_millis() as i64 {
                 settled = false;
                 continue;
             }
-            file.entry = scan_entry(me, &path, key, Some(&file.entry), old_key)?;
+            let mut entry = scan_entry_with(me, &path, key, Some(&file.entry), old_key, |path| {
+                regular_file(path).map(|metadata| key_for(&metadata))
+            })?;
+            if entry.hash != file.entry.hash || entry.size != file.entry.size {
+                entry.ver.at = entry.ver.at.max(next_version_at);
+            }
+            file.entry = entry;
             seen.entry(file.folder).or_default().insert(file.path.clone(), key);
         }
         if settled {
@@ -1738,9 +2017,30 @@ fn enumerate_files(base: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<
 }
 
 fn file_key(path: &Path) -> Result<(u64, i64)> {
+    let meta = regular_file(path)?;
+    Ok((meta.len(), mtime_ms(&meta)))
+}
+
+fn regular_file(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file(), "manifest path is not a regular file");
-    Ok((meta.len(), mtime_ms(&meta)))
+    Ok(meta)
+}
+
+fn rooted_file_key(meta: &fs::Metadata) -> (u64, i64) {
+    // Editors can copy over a file and preserve its modification time.
+    // The inode and change time still identify the new bytes for the group scan.
+    #[cfg(unix)]
+    {
+        use std::{hash::{DefaultHasher, Hash as _, Hasher}, os::unix::fs::MetadataExt};
+        let mut stamp = DefaultHasher::new();
+        (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()).hash(&mut stamp);
+        (meta.len(), stamp.finish() as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        (meta.len(), mtime_ms(meta))
+    }
 }
 
 fn scan_entry(
@@ -1750,12 +2050,23 @@ fn scan_entry(
     old: Option<&Entry>,
     old_key: Option<(u64, i64)>,
 ) -> Result<Entry> {
+    scan_entry_with(me, path, key, old, old_key, file_key)
+}
+
+fn scan_entry_with(
+    me: &str,
+    path: &Path,
+    key: (u64, i64),
+    old: Option<&Entry>,
+    old_key: Option<(u64, i64)>,
+    read_key: impl Fn(&Path) -> Result<(u64, i64)>,
+) -> Result<Entry> {
     if let Some(old) = old.filter(|_| old_key == Some(key)) {
         return Ok(old.clone());
     }
-    ensure!(file_key(path)? == key, "file changed during inventory");
+    ensure!(read_key(path)? == key, "file changed during inventory");
     let hash = hash_file(path)?;
-    ensure!(file_key(path)? == key, "file changed during inventory");
+    ensure!(read_key(path)? == key, "file changed during inventory");
     Ok(match old {
         Some(old) if old.hash == hash && old.size == key.0 => old.clone(),
         Some(old) => old.next(me, now_ms(), hash, key.0, false),
@@ -1788,15 +2099,7 @@ fn managed_path(base: &Path, folder: Folder, relative: &str) -> Result<PathBuf> 
 }
 
 fn managed_location(base: &Path, folder: Folder, relative: &str) -> Option<PathBuf> {
-    let hidden = if folder == Folder::Indexes {
-        vec![
-            "*/*/snap/*/.managed.json".to_string(),
-            "*/*/snap/*/.tantivy-meta.lock".to_string(),
-        ]
-    } else {
-        Vec::new()
-    };
-    safe_join_with(&base.join(folder.name()), relative, &hidden)
+    packages::join(&base.join(folder.name()), folder, relative)
 }
 
 fn check_item_unit(kind: Kind, files: &[ManifestFile]) -> Result<()> {
@@ -1804,7 +2107,8 @@ fn check_item_unit(kind: Kind, files: &[ManifestFile]) -> Result<()> {
     for file in files {
         ensure!(file.folder.permits(kind), "file does not belong to this kind");
         let component =
-            file.folder == Folder::Indexes || (file.folder == Folder::Notebooks && file.path.starts_with("photos/"));
+            file.folder == Folder::Indexes || (file.folder == Folder::Notebooks && file.path.starts_with("photos/"))
+            || (file.folder == Folder::Maps && file.folder.unit(&file.path).is_none() && file.path.ends_with(".deletes.json"));
         if component {
             continue;
         }

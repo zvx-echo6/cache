@@ -651,7 +651,13 @@ fn scoped_windows_recheck_after_waits_and_reject_stale_resume_after_restart() {
     let blob = random(4096, 51);
     scoped::put(&root.join("model.gguf"), &blob);
     let port = free_port();
-    let provider = scoped::engine(&dir, "Provider", port, true, true);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("no-group-auto"), b"").unwrap();
+    let open_provider = || scoped::configured_engine(&dir, "Provider", json!({
+        "rns_interfaces":{"tcp_listen":format!("127.0.0.1:{port}"),"ingress_control":false},
+        "interval_secs":3600, "group_inventory_roots":{"models":root},
+    }));
+    let provider = open_provider();
     let client = scoped::engine(&tmp.path().join("client"), "Client", port, false, true);
     std::fs::write(dir.join("serve-speed"), "fast").unwrap();
     scoped::link(&provider, &client);
@@ -700,7 +706,7 @@ fn scoped_windows_recheck_after_waits_and_reject_stale_resume_after_restart() {
     provider.circles().set_selection(request.circle, selection).unwrap();
     provider.close();
 
-    let provider = scoped::engine(&dir, "Provider", port, true, true);
+    let provider = open_provider();
     scoped::negotiate(&provider, &client, group);
     let recovered = scoped::summary(&client, peer, resume_scope);
     assert!(matches!(&old_window, Query::Window { view, .. } if view.fp != recovered.fp));

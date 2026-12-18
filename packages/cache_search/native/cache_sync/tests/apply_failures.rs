@@ -98,6 +98,54 @@ fn what_says_the_rest_has_come_waits_for_a_failing_file() {
 }
 
 #[test]
+fn linked_sync_and_groups_start_without_removable_inventory_storage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_dir = tmp.path().join("a");
+    let local_share = tmp.path().join("fa");
+    let remote_share = tmp.path().join("fb");
+    let missing = tmp.path().join("unmounted/zims");
+    let file = tmp.path().join("not-a-directory");
+    let video_root = tmp.path().join("videos");
+    scoped::put(&file, b"regular file");
+    scoped::put(&video_root.join("downloads/site/clip/clip.mp4"), b"video");
+    scoped::put(&video_root.join("downloads/site/clip/manifest.json"),
+        br#"{"instance":"site","uuid":"clip","file":"clip.mp4"}"#);
+    std::fs::create_dir_all(&remote_share).unwrap();
+    scoped::put(&local_share.join("before.txt"), b"first linked file");
+    let (a, b) = pair(tmp.path(), json!({}), "unused");
+    until("the first linked file", 90, &a, &b, || remote_share.join("before.txt").is_file());
+    a.close();
+
+    let config: Config = serde_json::from_value(json!({
+        "dir": local_dir, "reticulum": true, "rns_interfaces": {"tcp_connect":common::hub()},
+        "interval_secs": 5, "reserve_bytes": 0, "group_exchange": true,
+        "group_inventory_roots": {"library":missing,"models":file,"libraries":local_dir,"videos":video_root}
+    })).unwrap();
+    let a = SyncEngine::open(config).unwrap();
+    let status = log(&a);
+    for (folder, denied) in [("library", &missing), ("models", &file), ("libraries", &local_dir)] {
+        assert!(status.contains(&format!("Ignored {folder} group inventory root")), "{status}");
+        assert!(a.call("register_circle_root", &json!({"folder":folder,"path":denied})).is_err());
+    }
+    scoped::put(&local_share.join("after.txt"), b"linked sync after open");
+    until("the second linked file", 90, &a, &b, || remote_share.join("after.txt").is_file());
+    assert_eq!(std::fs::read(remote_share.join("after.txt")).unwrap(), b"linked sync after open");
+    assert_eq!(call(&b, "status", json!({}))["shares"][0]["id"], "fam");
+
+    let group = scoped::group(&a, "Videos");
+    scoped::enable(&a, scoped::scope(&a, group, cache_sync::circles::Kind::Videos));
+    call(&a, "register_circle_root", json!({"folder":"videos","path":video_root}));
+    a.rescan_circle_items().unwrap();
+    let inventory = call(&a, "group_snapshot", json!({}));
+    assert_eq!(inventory["inventory"][0]["kind"], "videos");
+    assert_eq!(inventory["inventory"][0]["active_circles"].as_array().unwrap().len(), 1);
+    std::fs::create_dir_all(&missing).unwrap();
+    call(&a, "register_circle_root", json!({"folder":"library","path":missing}));
+    a.close();
+    b.close();
+}
+
+#[test]
 fn a_group_package_restarts_with_the_last_complete_version_visible() {
     use cache_sync::circles::{Folder, Kind};
     let tmp = tempfile::tempdir().unwrap();
@@ -128,6 +176,12 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     assert_eq!(bytes, first);
     assert_eq!(settings(&client), vec![(id.clone(), b"first settings".to_vec())]);
     let first_snapshot = call(&client, "group_snapshot", json!({}));
+    let model_status = |snapshot: &Value| {
+        snapshot["groups"][0]["kinds"].as_array().unwrap()
+            .iter().find(|row| row["kind"] == "models").unwrap()["selection"].as_array().unwrap()
+            .iter().find(|row| row["id"] == json!(id)).unwrap()["status"].clone()
+    };
+    assert_eq!(model_status(&first_snapshot), "up_to_date", "{first_snapshot}");
     let old_file = client.circles().file_path(&id, Folder::Models, "package/model.gguf").unwrap();
     assert_eq!(first_snapshot["inventory"][0]["id"], json!(id));
     assert_eq!(first_snapshot["inventory"][0]["managed"], true);
@@ -143,7 +197,14 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     let after_interruption = call(&client, "group_changes_since", json!({
         "epoch":first_snapshot["epoch"],"cursor":first_snapshot["cursor"]
     }));
-    assert!(after_interruption["changes"].as_array().unwrap().iter().all(|row| row["type"] == "publication"));
+    let interrupted = call(&client, "group_snapshot", json!({}));
+    assert_eq!(model_status(&interrupted), "downloading", "{interrupted}");
+    let rows = after_interruption["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{after_interruption}");
+    assert_eq!(rows[0]["type"], "publication");
+    assert_eq!(rows[0]["kind"], "models");
+    assert_eq!(rows[0]["group"], first_snapshot["groups"][0]["group"]);
+    assert_eq!(rows[0]["cursor"], interrupted["cursor"]);
     client.close();
     std::fs::remove_file(client_dir.join("fail-group-install")).unwrap();
     let client = scoped::auto_engine(&client_dir, "Receiver", &hub);

@@ -118,6 +118,14 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 personal-rns = { git = "https://github.com/KenAKAFrosty/Prns", tag = "v0.3.8-hotfix.1", features = ["tokio-host", "tcp", "config", "serial", "udp", "pipe", "i2p", "wifi-auto"] }
 tokio = { version="1", features=["test-util"] }
 
+# The rooted ZIM regression uses the same loopback group fixture as cache_sync.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+anyhow = "1"
+cache_rns = { path = "../cache_rns" }
+cache_store = { path = "../cache_store" }
+cache_sync = { path = "../cache_sync", features = ["test-hooks"] }
+data-encoding = "2"
+
 # Test-only, Windows: hard-link count and file index of a file (GetFileInformationByHandle).
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

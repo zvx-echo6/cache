@@ -139,6 +139,8 @@ import 'groups/groups_map_state.dart';
 import 'sharing/link_inbox.dart';
 import 'nav/open_maps.dart';
 import 'sharing/share_items.dart';
+import 'sharing/share_rules.dart' show groupPackageIndexArgs;
+import 'regions/regions_share.dart' show groupRegionIndexes;
 import 'sharing/server_private_sharing.dart';
 import 'sharing/settings_sync.dart';
 import 'sharing/sharing_state.dart';
@@ -519,6 +521,7 @@ class _CacheAppState extends State<CacheApp> {
     supportDir: () async => Directory(await appSupportPath()),
     // Ignored in a browser: Cache Server names itself.
     deviceName: plat.isAndroid ? kDefaultAndroidName : (plat.isIOS ? kDefaultIPhoneName : plat.hostName),
+    groupExchange: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
     // In a browser the engine runs on Cache Server and this asks its sharing host; nothing else of the phone's driver applies there
     // (the network rule, the folders, background rounds).
     remote: plat.isWeb ? HttpTransport() : null,
@@ -952,11 +955,28 @@ class _CacheAppState extends State<CacheApp> {
       indexesFetchOnly(sources.statuses, savedVideos: [for (final v in video.saved) v.captionsIndex?.sourceId ?? '${v.instance}/${v.uuid}']),
     ));
     unawaited(sharing.setNeverFetch(kIndexesShareId, indexesNeverFetch(sources.rejected)));
+    _syncGroupPackageIndexes();
+  }
+
+  void _syncGroupPackageIndexes() {
+    if (plat.isWeb || !sharing.groupExchange) return;
+    final root = _support(kIndexesDirName);
+    if (root == null || !root.existsSync()) return;
+    final regionIndexes = groupRegionIndexes(regions.status);
+    final plan = groupPackageIndexArgs(root.absolute.path, [
+      ...groupLibraryIndexSources(sources, libraries),
+      ...groupVideoIndexSources(video),
+      ...regionIndexes.sources,
+    ], [...indexesNeverFetch(sources.rejected), ...regionIndexes.excluded]);
+    unawaited(sharing.setGroupPackageIndexes(plan).catchError((Object error) {
+      logInfo('Group package index selection could not be updated (${error.runtimeType})');
+    }));
   }
   // Regions and downloads: the region catalogue (kept in the support folder so it works offline once seen), the core's road routing
   // tiles and the map layers' area downloads. When the ready regions change, the routing the search core opens with is built again.
   // When a region's places are merged or removed, the search core reads the places again and an open map search runs again.
   late final RegionsState regions = RegionsState(
+    groupPackages: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
     voice: _navVoice.manager,
     diagnostics: _diagnostics,
     policy: policy,
@@ -1670,6 +1690,7 @@ class _CacheAppState extends State<CacheApp> {
     sources.addListener(_kickIndexing);
     // Saved videos came or went: their captions' indexes are fetched and built too.
     video.addListener(_syncIndexesOnly);
+    if (sharing.groupExchange) regions.addListener(_syncGroupPackageIndexes);
     video.addListener(_kickIndexing);
     if (plat.isWeb) {
       // A browser tells about group changes, invites and arrivals through its own notifications (weather/browser_notification.dart) while
@@ -1696,6 +1717,7 @@ class _CacheAppState extends State<CacheApp> {
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
       sharing.addListener(_onSharingForConnection);
+      if (sharing.groupExchange) sharing.addListener(_syncGroupPackageIndexes);
       groupsController.addListener(_onSharingForConnection);
       sharing.addListener(_groupsModuleToEngine);
       layout.addListener(_groupsModuleToEngine);
@@ -1993,6 +2015,10 @@ class _CacheAppState extends State<CacheApp> {
     sources.removeListener(_syncIndexesOnly);
     sources.removeListener(_kickIndexing);
     video.removeListener(_syncIndexesOnly);
+    if (sharing.groupExchange) {
+      regions.removeListener(_syncGroupPackageIndexes);
+      sharing.removeListener(_syncGroupPackageIndexes);
+    }
     video.removeListener(_kickIndexing);
     chat.removeListener(_onChatForIndexing);
     app.removeListener(_onChatForIndexing);

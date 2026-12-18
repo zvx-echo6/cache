@@ -12,12 +12,47 @@ import 'dart:io';
 
 import '../app_fs_base.dart';
 import '../files.dart';
+import '../search/indexes_fetch.dart' show encodeSourceId;
+import '../sharing/share_rules.dart';
 
 /// The folder beside the region engine's database.
 const String kRegionsShareDir = 'regions-share';
 
 /// The file the region engine keeps this device's share name in (hidden: it never syncs).
 const String kShareIdFile = '.share-id';
+
+/// Only indexes for builds represented by the local directions and places
+/// package. The engine also binds each index to an actual package component.
+({List<GroupIndexSource> sources, List<String> excluded}) groupRegionIndexes(Map<String, dynamic> status) {
+  final indexes = status['indexes'];
+  final out = <GroupIndexSource>[];
+  final excluded = <String>[];
+  if (indexes is! Map) return (sources: out, excluded: excluded);
+  for (final (part, kind, build) in [
+    ('routing', 'region-index', status['build']),
+    ('places', 'places-index', (status['places'] as Map?)?['build']),
+  ]) {
+    if (build is! String || build.isEmpty) continue;
+    final rows = indexes[part];
+    if (rows is! List) continue;
+    for (final row in rows.whereType<Map>()) {
+      if (row['source_id'] != build || row['location'] != 'snapshot') continue;
+      final snapshots = row['snapshots'];
+      if (snapshots is List && snapshots.isNotEmpty) {
+        final preferred = row['package_snapshot'];
+        if (row.containsKey('package_snapshot')) {
+          for (final candidate in snapshots.whereType<String>()) {
+            if (candidate != preferred) excluded.add('$kind/${encodeSourceId(build)}/snap/$candidate');
+          }
+          if (preferred is! String) continue;
+        }
+        final exact = preferred is String ? preferred : (snapshots.length == 1 && snapshots.single is String ? snapshots.single as String : null);
+        out.add((folder: 'regions', unit: '**', kind: kind, sourceId: build, buildId: exact));
+      }
+    }
+  }
+  return (sources: out, excluded: excluded);
+}
 
 /// A region another device shares.
 class PeerRegion {
