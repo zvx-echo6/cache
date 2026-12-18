@@ -240,7 +240,9 @@ Future<void> main() async {
         await own.run();
       }
       if (kinds.contains(GroupSyncKind.videos)) {
-        await VideoPrefs(file: File('${dirs.support.path}/${VideoPrefs.fileName}')).applyGroupDeletes(update);
+        await VideoPrefs(file: File('${dirs.support.path}/${VideoPrefs.fileName}')).applyGroupDeletes(
+          update, videosRoot: Directory('${dirs.docs.path}/videos'),
+        );
       }
       if (kinds.contains(GroupSyncKind.notebooks)) await notebookSync?.run();
       if (kinds.any((k) => k == GroupSyncKind.library || k == GroupSyncKind.maps || k == GroupSyncKind.videos)) {

@@ -70,9 +70,10 @@ class SharingState extends ChangeNotifier {
     this.beforeSync,
     this.announceLocation,
     this.groupsOffAtStart,
-    this.groupExchange = false,
+    bool groupExchange = false,
     this.groupInventoryRoots,
-  }) : _log = log ?? ((l) => logInfo(l)),
+  }) : _phoneGroupExchange = groupExchange,
+       _log = log ?? ((l) => logInfo(l)),
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
        _every = every ?? ((d, run) => Timer.periodic(d, (_) => run())),
@@ -106,33 +107,32 @@ class SharingState extends ChangeNotifier {
   /// goes out.
   final bool? Function()? groupsOffAtStart;
 
-  final bool groupExchange;
+  final bool _phoneGroupExchange;
+  bool? _hostGroupExchange;
+  bool get groupExchange => _remote == null ? _phoneGroupExchange : _hostGroupExchange == true;
   final Future<Map<String, String>> Function()? groupInventoryRoots;
   Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
-  GroupSyncSnapshot? _groupSync;
-  GroupSyncSnapshot? get groupSync => _groupSyncAllowed ? _groupSync : null;
+  GroupSyncSnapshot _groupSync = const GroupSyncSnapshot.unavailable();
+  GroupSyncSnapshot? get groupSync => !_groupSyncAllowed
+      ? null
+      : status['id'] == _groupDevice ? _groupSync : const GroupSyncSnapshot.unavailable();
   Map<String, Map<String, GroupMemberCompatibility>> _groupCompatibility = const {};
   bool _disposed = false;
   GroupMemberCompatibility? groupMemberCompatibility(String group, String member) =>
-      _groupSyncAllowed ? (_groupCompatibility[group]?[member]) : null;
+      _groupSyncAllowed && status['id'] == _groupDevice ? (_groupCompatibility[group]?[member]) : null;
 
-  bool get _groupSyncAllowed => !_disposed && groupsOff != true && groupsOffAtStart?.call() != true &&
-      (groupExchange || status['group_notebooks_rev'] is String);
+  bool get _groupSyncAllowed => !_disposed && groupExchange && groupsOff != true && groupsOffAtStart?.call() != true;
 
   Future<void>? _readingGroupSync;
   GroupCheckpoint? _groupApplied;
   String? _groupDevice;
-  bool _groupNeedsFull = true;
+  int? _groupListRevision;
 
-  Future<void> refreshGroupSync({bool full = false}) async {
+  Future<void> refreshGroupSync() async {
     if (!running || !_groupSyncAllowed) return;
     final pending = _readingGroupSync;
-    if (pending != null) {
-      await pending;
-      if (full) await refreshGroupSync(full: true);
-      return;
-    }
-    _readingGroupSync = _refreshGroupSync(full: full);
+    if (pending != null) return pending;
+    _readingGroupSync = _refreshGroupSync();
     try {
       await _readingGroupSync;
     } finally {
@@ -140,65 +140,103 @@ class SharingState extends ChangeNotifier {
     }
   }
 
-  Future<void> _refreshGroupSync({required bool full}) async {
-    full = full || _groupNeedsFull;
+  Future<void> _refreshGroupSync() async {
     final device = status['id'];
-    if (device != _groupDevice) {
-      _groupDevice = device as String?;
-      _groupSync = null;
-      _groupApplied = null;
-      _groupCompatibility = const {};
-      full = true;
-      if (!onServer) _groupApplied = await readGroupAppCheckpoint((await supportDir()).path, device);
-    }
+    final groupRevision = groupsRev;
+    bool stillCurrent() => running && _groupSyncAllowed && status['id'] == device;
     try {
-      final update = await GroupSyncUpdate.read(callQuiet, _groupApplied, full: full);
-      if (update == null || !running || !_groupSyncAllowed || status['id'] != device) return;
-      _groupSync = update.snapshot.enabled ? update.snapshot : null;
-      if (!update.snapshot.enabled) return;
-      final compat = <String, Map<String, GroupMemberCompatibility>>{};
-      for (final g in update.snapshot.groups.values.where((g) => g.on)) {
-        try {
-          final response = await callQuiet('group_sync_status', {'group': g.id});
-          compat[g.id] = {
-            for (final member in response['members'] as List)
-              member['device'] as String: switch (member['compatibility']['state']) {
-                'compatible' => GroupMemberCompatibility.compatible,
-                'update_required' => GroupMemberCompatibility.updateRequired,
-                'unknown' => GroupMemberCompatibility.unknown,
-                _ => throw const FormatException('Invalid group compatibility'),
-              },
-          };
-        } catch (_) {
-          if (_groupCompatibility[g.id] case final previous?) compat[g.id] = previous;
+      if (device != _groupDevice) {
+        _groupDevice = device as String?;
+        _groupApplied = null;
+        _groupListRevision = null;
+        _groupCompatibility = const {};
+        const unavailable = GroupSyncSnapshot.unavailable();
+        if (!_groupSync.sameState(unavailable)) {
+          _groupSync = unavailable;
+          _changed();
         }
+        if (!onServer) _groupApplied = await readGroupAppCheckpoint((await supportDir()).path, device);
       }
-      if (!running || !_groupSyncAllowed || status['id'] != device) return;
-      _groupCompatibility = compat;
+      if (!stillCurrent()) return;
+      final revisionChanged = groupRevision != _groupListRevision;
+      final update = await GroupSyncUpdate.read(
+        callQuiet, _groupApplied,
+        current: _groupSync.available ? _groupSync : null,
+        refreshSnapshot: revisionChanged,
+        log: _log,
+      );
+      if (update == null || !stillCurrent() || !update.snapshot.enabled) return;
+      final snapshot = update.snapshot;
+      final stateChanged = !_groupSync.sameState(snapshot);
+      final checkpoint = update.appliedCheckpoint;
+      if (!stateChanged && !revisionChanged && checkpoint == _groupApplied && !update.full && update.changes.isEmpty) return;
       if (update.kinds.isNotEmpty || update.changes.isNotEmpty) await onGroupSyncApplied?.call(update);
-      if (running && _groupSyncAllowed && status['id'] == device) {
-        final checkpoint = update.appliedCheckpoint;
-        if (!onServer && checkpoint != null && checkpoint != _groupApplied) {
-          final file = groupAppCheckpointFile((await supportDir()).path);
-          await file.parent.create(recursive: true);
-          await writeStringAtomic(file, jsonEncode({
-            'device': device, 'epoch': checkpoint.epoch, 'cursor': checkpoint.cursor,
-          }));
-        }
-        _groupApplied = checkpoint;
-        _groupNeedsFull = false;
+      if (!stillCurrent()) return;
+      final groups = snapshot.groups;
+      final previousGroups = _groupSync.groups;
+      // The engine bumps the group list revision for roster and compatibility
+      // changes too, which need not alter an inventory or the group name.
+      final listChanged = revisionChanged || groups.length != previousGroups.length || groups.values.any((g) {
+        final previous = previousGroups[g.id];
+        return previous?.on != g.on || previous?.name != g.name;
+      });
+      final compat = listChanged || snapshot.checkpoint != _groupSync.checkpoint
+          ? await _readGroupCompatibility(groups)
+          : _groupCompatibility;
+      final compatibilityChanged = compat.length != _groupCompatibility.length ||
+          compat.entries.any((e) => !mapEquals(e.value, _groupCompatibility[e.key]));
+      if (!stillCurrent()) return;
+      if (!onServer && checkpoint != null && checkpoint != _groupApplied) {
+        final file = groupAppCheckpointFile((await supportDir()).path);
+        await file.parent.create(recursive: true);
+        if (!stillCurrent()) return;
+        await writeStringAtomic(file, jsonEncode({
+          'device': device, 'epoch': checkpoint.epoch, 'cursor': checkpoint.cursor,
+        }));
       }
-      _changed();
+      if (!stillCurrent()) return;
+      if (stateChanged || compatibilityChanged) _groupSync = snapshot;
+      _groupCompatibility = compat;
+      _groupApplied = checkpoint;
+      _groupListRevision = groupRevision;
+      if (stateChanged || compatibilityChanged) _changed();
     } catch (error) {
       _log('Group sync state could not be refreshed (${error.runtimeType})');
     }
   }
 
+  Future<Map<String, Map<String, GroupMemberCompatibility>>> _readGroupCompatibility(Map<String, GroupSyncGroup> groups) async {
+    final compat = <String, Map<String, GroupMemberCompatibility>>{};
+    for (final g in groups.values.where((g) => g.on)) {
+      try {
+        final response = await callQuiet('group_sync_status', {'group': g.id});
+        compat[g.id] = {
+          for (final member in response['members'] as List)
+            member['device'] as String: switch (member['compatibility']['state']) {
+              'compatible' => GroupMemberCompatibility.compatible,
+              'update_required' => GroupMemberCompatibility.updateRequired,
+              'unknown' => GroupMemberCompatibility.unknown,
+              _ => throw const FormatException('Invalid group compatibility'),
+            },
+        };
+      } catch (_) {
+        if (_groupCompatibility[g.id] case final previous?) compat[g.id] = previous;
+      }
+    }
+    return compat;
+  }
+
   /// Resolve a confirmed deletion at the file host. False leaves the
   /// existing local operation responsible. A thrown lookup always stops it.
   late final GroupDeletion groupDeletion = GroupDeletion(
-    callQuiet,
-    enabled: () => (enabled || running) && _groupSyncAllowed,
+    (method, args) {
+      if (_disposed || !groupExchange || !running ||
+          (method == 'group_delete_item' && !_groupSyncAllowed)) {
+        throw const CacheSearchException('sync', 'Group sharing could not be checked.');
+      }
+      return callQuiet(method, args);
+    },
+    enabled: () => groupExchange || (onServer && _hostGroupExchange == null),
     afterHold: refreshGroupSync,
   );
   Map<String, Object?>? _groupPackageIndexes;
@@ -357,14 +395,12 @@ class SharingState extends ChangeNotifier {
   /// is stopped when Cache goes to the back; where the system takes the sockets away meanwhile (iOS), this brings them back at once.
   Future<void> onFront() async {
     if (!running) return;
-    if (onServer) {
-      await refreshGroupSync(full: true);
-      return;
+    if (!onServer) {
+      try {
+        await _driver.callQuiet('network_changed');
+      } catch (_) {}
     }
-    try {
-      await _driver.callQuiet('network_changed');
-    } catch (_) {}
-    await refreshGroupSync(full: true);
+    if (groupExchange) await refreshGroupSync();
   }
 
   void _changed() {
@@ -543,14 +579,14 @@ class SharingState extends ChangeNotifier {
   /// whose size stays the same; totals keep older native cores compatible.
   final Map<String, (int, int, String?)> _settled = {};
   String? _groupNotebookRevision;
-  String? get groupNotebookRevision => groupsOff == true ? null : status['group_notebooks_rev'] as String?;
+  String? get groupNotebookRevision => groupExchange && groupsOff == true ? null : status['group_notebooks_rev'] as String?;
 
   void _noteShareChanges() {
     final changed = <String>{};
     final groupRev = groupNotebookRevision;
     if (groupRev != _groupNotebookRevision) {
       _groupNotebookRevision = groupRev;
-      if (groupRev != null) changed.add('group-notebooks');
+      if (!groupExchange || groupRev != null) changed.add('group-notebooks');
     }
     for (final sh in shares) {
       final id = sh['id'];
@@ -1842,6 +1878,7 @@ class _WebDriver implements SharingDriver {
   /// Takes what the host says as the state: whether sharing is set up and running, the engine's status, the items switched off.
   void _apply(Map<String, dynamic> snap) {
     if (_disposed) return;
+    s._hostGroupExchange = snap['group_exchange'] == true;
     _enabled = snap['enabled'] == true;
     _running = snap['running'] == true;
     _starting = snap['starting'] == true;

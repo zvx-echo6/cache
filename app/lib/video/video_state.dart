@@ -142,11 +142,22 @@ class VideoState extends ChangeNotifier {
   /// A group hold has already removed the published files. Clean up the
   /// playback position and task row using the last committed unit paths.
   Future<void> applyGroupChanges(GroupSyncUpdate update) async {
-    for (final (instance, uuid) in update.removedVideos) {
-      tasks.removeWhere((t) => t.instance == instance && t.uuid == uuid && !t.isActive);
+    if (!update.snapshot.enabled || !update.snapshot.available) return;
+    if (ready) await refresh(requireReadable: update.full);
+    final locallySaved = {for (final video in saved) (video.instance, video.uuid)};
+    final installed = {...locallySaved, ...update.installedVideos};
+    final removed = update.removedVideos;
+    final missingFinished = <GroupVideoKey>{};
+    if (update.full) {
+      for (final task in tasks.where((t) => t.phase == DownloadPhase.done)) {
+        final key = (task.instance, task.uuid);
+        if (!installed.contains(key)) missingFinished.add(key);
+      }
     }
-    await prefs.applyGroupDeletes(update);
-    await refresh();
+    tasks.removeWhere((t) => !t.isActive &&
+        (removed.contains((t.instance, t.uuid)) || missingFinished.contains((t.instance, t.uuid))));
+    await prefs.applyGroupDeletes(update, locallySaved: locallySaved, missingFinished: missingFinished, videosRoot: dir);
+    if (!_disposed && (removed.isNotEmpty || missingFinished.isNotEmpty)) notifyListeners();
   }
 
   /// Where each video was left and the captions choice, on this device only (beside the app's other files, never in the shared
@@ -384,7 +395,7 @@ class VideoState extends ChangeNotifier {
   }
 
   /// Reloads the instance list and the saved videos from the core.
-  Future<void> refresh({DiagnosticRecorderGetter? diagnostics}) async {
+  Future<void> refresh({DiagnosticRecorderGetter? diagnostics, bool requireReadable = false}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _videoSpan(recorder, DiagnosticSuboperation.videoRefresh);
     try {
@@ -395,7 +406,10 @@ class VideoState extends ChangeNotifier {
           final u = await _readToken(_k(i.id, 'user'), diagnostics: () => recorder);
           if (u != null) _users[i.id] = u;
         }
-      } catch (e) { _videoFailure(span, e); }
+      } catch (e) {
+        if (requireReadable) rethrow;
+        _videoFailure(span, e);
+      }
       await _adoptServerJobs(diagnostics: () => recorder);
       if (!_disposed) notifyListeners();
     } catch (e) {

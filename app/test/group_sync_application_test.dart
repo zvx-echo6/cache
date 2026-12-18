@@ -4,14 +4,23 @@ import 'dart:io';
 import 'package:cache/app_state.dart';
 import 'package:cache/background/sync_background.dart';
 import 'package:cache/library/group_library_metadata.dart';
+import 'package:cache/search/core_config.dart';
 import 'package:cache/settings/data_policy.dart';
+import 'package:cache/sharing/group_inventory_roots.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/sharing_state.dart';
+import 'package:cache/sources/libraries_state.dart';
+import 'package:cache/sources/sources_state.dart';
+import 'package:cache/video/token_store.dart';
+import 'package:cache/video/video_state.dart';
 import 'package:cache_search/cache_search.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart';
+import 'support/layers_native_fake.dart';
 import 'support/sync_fake.dart';
+import 'video_fake.dart';
 
 const _epoch = '049074df18773a241721fff5522af049';
 
@@ -24,7 +33,15 @@ class _Catalogue extends FakeSync {
   GroupSyncKind kind = GroupSyncKind.models;
   String itemStatus = 'waiting_for_space';
   String action = 'update';
+  String? wireKind;
+  String? notebookRevision = '1:1';
+  int groupsRevision = 1;
+  String groupName = 'Weekend';
+  String memberCompatibility = 'update_required';
+  int? nextSnapshotCursor;
+  Map<String, dynamic>? lookup;
   final List<String> bridgeCalls = [];
+  final List<int> requestedCursors = [];
 
   Map<String, dynamic> get availability => {
     'enabled': exchange, 'state': unreadable ? 'unavailable' : 'ok',
@@ -40,7 +57,7 @@ class _Catalogue extends FakeSync {
     ...availability,
     if (!unreadable) 'groups': [
       if (exchange) {
-        'group': 'weekend', 'name': 'Weekend', 'on': !groupsOff,
+        'group': 'weekend', 'name': groupName, 'on': !groupsOff,
         'kinds': [
           for (final current in GroupSyncKind.values) {
             'kind': _wire(current), 'on': !groupsOff && kind == current,
@@ -69,8 +86,8 @@ class _Catalogue extends FakeSync {
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
     if (method == 'status') {
       return {
-        ...await super.call(method, args), 'id': 'device', 'groups_off': groupsOff, 'rounds': 1,
-        if (exchange) 'group_notebooks_rev': '1:1',
+        ...await super.call(method, args), 'id': id, 'groups_off': groupsOff, 'groups_rev': groupsRevision, 'rounds': 1,
+        'group_notebooks_rev': ?notebookRevision,
       };
     }
     if (method == 'groups_set_enabled') {
@@ -79,10 +96,15 @@ class _Catalogue extends FakeSync {
     }
     if (method == 'group_snapshot') {
       bridgeCalls.add(method);
+      if (nextSnapshotCursor case final next?) {
+        cursor = next;
+        nextSnapshotCursor = null;
+      }
       return snapshot;
     }
     if (method == 'group_changes_since') {
       bridgeCalls.add(method);
+      requestedCursors.add(args['cursor'] as int);
       final restart = reset || args['epoch'] != epoch;
       return {
         ...availability,
@@ -90,7 +112,7 @@ class _Catalogue extends FakeSync {
         if (!unreadable) 'changes': [
           if (exchange && !restart && (args['cursor'] as int) < cursor)
             {
-              'epoch': epoch, 'cursor': cursor, 'kind': _wire(kind), 'id': 'local-catalogue-id',
+              'epoch': epoch, 'cursor': cursor, 'kind': wireKind ?? _wire(kind), 'id': 'local-catalogue-id',
               'type': action, 'group': null,
               'files': [if (action != 'hold') file], 'previous_files': [file],
             },
@@ -99,7 +121,11 @@ class _Catalogue extends FakeSync {
     }
     if (method == 'group_sync_status') {
       bridgeCalls.add(method);
-      return {'members': [{'device': 'old-peer', 'compatibility': {'state': 'update_required'}}]};
+      return {'members': [{'device': 'old-peer', 'compatibility': {'state': memberCompatibility}}]};
+    }
+    if (method == 'group_item_for_path') {
+      bridgeCalls.add(method);
+      return lookup ?? {'enabled': exchange, 'item': null};
     }
     return super.call(method, args);
   }
@@ -111,7 +137,7 @@ class _Web implements CoreTransport {
 
   @override
   Future<dynamic> call(String op, Map<String, dynamic> args) async => switch (op) {
-    'sharing.state' => {'enabled': true, 'running': true, 'status': await engine.call('status')},
+    'sharing.state' => {'enabled': true, 'running': true, 'group_exchange': engine.exchange, 'status': await engine.call('status')},
     'sharing.call' => engine.call(args['method'] as String, (args['args'] as Map).cast<String, Object?>()),
     _ => throw StateError('Unexpected call $op'),
   };
@@ -126,15 +152,25 @@ void main() {
   setUp(() => dir = Directory.systemTemp.createTempSync('group-app-'));
   tearDown(() => dir.deleteSync(recursive: true));
 
-  SharingState make(_Catalogue core, {bool native = true}) => SharingState(
+  Future<void> backgroundConfig({required bool exchange, bool linked = true}) async {
+    File('${dir.path}/sharing.json').writeAsStringSync('{"enabled":true}');
+    File('${dir.path}/sync/sync.json')
+      ..createSync(recursive: true)
+      ..writeAsStringSync(jsonEncode({'peers': [if (linked) {'id': 'peer'}]}));
+    await writeSyncConfig(dir.path, {'group_exchange': exchange});
+  }
+
+  SharingState make(_Catalogue core, {bool native = true, bool? appFlag, void Function(String)? log}) => SharingState(
     policy: testPolicy(), kinds: const [], supportDir: () async => dir,
-    groupExchange: native && core.exchange, opener: (_) async => core, remote: native ? null : _Web(core),
-    log: (_) {},
+    groupExchange: appFlag ?? (native && core.exchange), opener: (_) async => core, remote: native ? null : _Web(core),
+    log: log ?? (_) {},
   );
 
   for (final kind in GroupSyncKind.values) {
     test('${kind.name}: native and web cold start, sleep, rescan, unreadable, Groups off and converge without links', () async {
-      final core = _Catalogue()..kind = kind;
+      final core = _Catalogue()
+        ..kind = kind
+        ..notebookRevision = null;
       final local = make(core);
       final web = make(core, native: false);
       addTearDown(local.dispose);
@@ -211,11 +247,12 @@ void main() {
       expect(local.groupSync!.inventory.keys, web.groupSync!.inventory.keys);
     });
 
-    test('${kind.name}: a group-only background run continues after the linked round finishes', () async {
+    test('${kind.name}: an admitted background run applies group changes after the linked round finishes', () async {
+      backgroundSyncAvailable = true;
+      addTearDown(() => backgroundSyncAvailable = false);
       final core = _Catalogue()..kind = kind;
       final updates = <GroupSyncUpdate>[];
-      File('${dir.path}/sharing.json').writeAsStringSync('{"enabled":true}');
-      await writeSyncConfig(dir.path, {'group_exchange': true});
+      await backgroundConfig(exchange: true, linked: false);
       var clock = DateTime(2026, 12, 18);
       final result = await syncBackgroundJob(
         support: dir.path, opener: (_) async => core, budget: const Duration(seconds: 3),
@@ -232,25 +269,255 @@ void main() {
       expect(updates.first.full, isTrue);
       expect(updates.last.changes.single.kind, kind);
       expect(updates.last.snapshot.checkpoint!.cursor, 2);
-      expect(await readGroupAppCheckpoint(dir.path, 'device'), isNull,
+      expect(await readGroupAppCheckpoint(dir.path, core.id), isNull,
           reason: 'the foreground still needs to apply and acknowledge the delegated changes');
     });
   }
 
-  test('exchange off performs no group inventory work in either driver or background', () async {
-    final core = _Catalogue()..exchange = false;
-    final local = make(core);
-    final web = make(core, native: false);
-    addTearDown(local.dispose);
-    addTearDown(web.dispose);
-    await local.setUp();
-    await web.init();
-    expect(local.groupSync, isNull);
-    expect(web.groupSync, isNull);
+  for (final native in [true, false]) {
+    test('${native ? 'native' : 'web'} flag off preserves the legacy notebook signal, deletes and resume', () async {
+      final core = _Catalogue()
+        ..exchange = false
+        ..groupsOff = true;
+      final sharing = make(core, native: native, appFlag: !native);
+      addTearDown(sharing.dispose);
+      final signals = <String>[];
+      sharing.onShareChanged = signals.addAll;
+      if (native) {
+        await sharing.setUp();
+      } else {
+        await sharing.init();
+      }
+      expect(sharing.groupNotebookRevision, '1:1');
+      expect(signals, ['group-notebooks']);
+      core
+        ..groupsOff = false
+        ..notebookRevision = '1:2';
+      await sharing.refresh();
+      expect(await sharing.groupDeletion.hold('libraries', 'built'), isFalse);
+      core.calls.clear();
+      await sharing.onFront();
+      expect(core.calls, native ? ['network_changed'] : isEmpty);
+      core.notebookRevision = null;
+      await sharing.refresh();
+      expect(signals, ['group-notebooks', 'group-notebooks', 'group-notebooks']);
+      expect(sharing.groupSync, isNull);
+      expect(core.bridgeCalls, isEmpty);
+    });
+  }
+
+  for (final exchange in [true, false]) {
+    test('unavailable background never opens an engine with exchange=$exchange and a linked peer', () async {
+      await backgroundConfig(exchange: exchange);
+      final core = _Catalogue()..exchange = exchange;
+      var opens = 0;
+      final result = await syncBackgroundJob(
+        support: dir.path, opener: (_) async { opens++; return core; },
+        budget: Duration.zero, battery: () async => null, connection: () async => ConnectionKind.wifi,
+        mobileData: false, drainLog: () {},
+      );
+      expect(result, contains('not available'));
+      expect(opens, 0);
+      expect(core.calls, isEmpty);
+    });
+  }
+
+  test('a throwing group callback leaves the admitted Linked round successful', () async {
+    await backgroundConfig(exchange: true);
+    backgroundSyncAvailable = true;
+    addTearDown(() => backgroundSyncAvailable = false);
+    final core = _Catalogue()..peers = [{'id': 'peer', 'live': true}];
+    var now = DateTime.utc(2026, 12, 18);
+    var attempted = 0;
+    final result = await syncBackgroundJob(
+      support: dir.path, opener: (_) async => core, budget: const Duration(seconds: 5),
+      battery: () async => null, connection: () async => ConnectionKind.wifi, mobileData: false,
+      clock: () => now, sleep: (duration) async { now = now.add(duration); }, drainLog: () {},
+      applyGroups: (_, _) async { attempted++; throw StateError('private file path'); },
+    );
+    expect(attempted, 1);
+    expect(result, contains('synced with 1 of 1 devices'));
+    expect(core.closed, isTrue);
+    expect(await readGroupAppCheckpoint(dir.path, core.id), isNull);
+  });
+
+  test('a failing background apply retries from the last successful observation', () async {
+    await backgroundConfig(exchange: true);
+    backgroundSyncAvailable = true;
+    addTearDown(() => backgroundSyncAvailable = false);
+    final core = _Catalogue()..shares.add({'id': 'models', 'pending_files': 1});
+    var now = DateTime.utc(2026, 12, 18);
+    var failed = false;
+    final applied = <int>[];
+    await syncBackgroundJob(
+      support: dir.path, opener: (_) async => core, budget: const Duration(seconds: 4),
+      battery: () async => null, connection: () async => ConnectionKind.wifi, mobileData: false,
+      clock: () => now, sleep: (duration) async {
+        now = now.add(duration);
+        if (now.second == 2) core.cursor++;
+      }, drainLog: () {},
+      applyGroups: (_, update) async {
+        final cursor = update.appliedCheckpoint!.cursor;
+        if (cursor == 2 && !failed) {
+          failed = true;
+          throw StateError('write failed');
+        }
+        applied.add(cursor);
+      },
+    );
+    expect(core.requestedCursors, [1, 1, 2]);
+    expect(applied, [1, 2]);
+  });
+
+  test('a Linked background run with exchange off never asks for group data', () async {
+    await backgroundConfig(exchange: false);
+    backgroundSyncAvailable = true;
+    addTearDown(() => backgroundSyncAvailable = false);
+    final core = _Catalogue()
+      ..exchange = false
+      ..peers = [{'id': 'peer', 'live': true}];
+    final result = await syncBackgroundJob(
+      support: dir.path, opener: (_) async => core, budget: const Duration(seconds: 3),
+      battery: () async => null, connection: () async => ConnectionKind.wifi, mobileData: false,
+      sleep: (_) async {}, drainLog: () {},
+      applyGroups: (_, _) async => fail('Group file apply ran with exchange off'),
+    );
+    expect(result, contains('synced with 1 of 1 devices'));
     expect(core.bridgeCalls, isEmpty);
-    await writeSyncConfig(dir.path, {'group_exchange': true, 'groups_off': true});
-    expect(await syncBackgroundJob(support: dir.path, opener: (_) => throw StateError('must stay closed')),
-        contains('not available'));
+  });
+
+  test('a no-change resume makes no snapshot, compatibility calls, rescans or group notifications', () async {
+    final core = _Catalogue();
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    var scans = 0;
+    sharing.onGroupSyncApplied = (_) async { scans++; };
+    await sharing.setUp();
+    final first = sharing.groupSync;
+    var notices = 0;
+    sharing.addListener(() => notices++);
+    core.bridgeCalls.clear();
+    await sharing.onFront();
+    expect(scans, 1);
+    expect(core.bridgeCalls, ['group_changes_since']);
+    expect(sharing.groupSync, same(first));
+    expect(notices, 0);
+  });
+
+  test('a roster-only state change refreshes compatibility once without a file pass', () async {
+    final core = _Catalogue();
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    final applied = <GroupSyncUpdate>[];
+    sharing.onGroupSyncApplied = (u) async => applied.add(u);
+    await sharing.setUp();
+    core.bridgeCalls.clear();
+    core.groupsRevision++;
+    core.groupName = 'Trail group';
+    await sharing.refresh();
+    await sharing.refresh();
+    expect(core.bridgeCalls, ['group_changes_since', 'group_snapshot', 'group_sync_status', 'group_changes_since']);
+    expect(sharing.groupSync!.groups['weekend']!.name, 'Trail group');
+    expect(applied, hasLength(1));
+  });
+
+  test('a compatibility-only group revision can reveal an older member at the same cursor', () async {
+    final core = _Catalogue()..memberCompatibility = 'unknown';
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    final applied = <GroupSyncUpdate>[];
+    sharing.onGroupSyncApplied = (u) async => applied.add(u);
+    await sharing.setUp();
+    final prior = sharing.groupSync;
+    expect(sharing.groupMemberCompatibility('weekend', 'old-peer'), GroupMemberCompatibility.unknown);
+    core.bridgeCalls.clear();
+    core
+      ..memberCompatibility = 'update_required'
+      ..groupsRevision = 2;
+    await sharing.refresh();
+    await sharing.refresh();
+    expect(core.bridgeCalls, ['group_changes_since', 'group_snapshot', 'group_sync_status', 'group_changes_since']);
+    expect(sharing.groupMemberCompatibility('weekend', 'old-peer'), GroupMemberCompatibility.updateRequired);
+    expect(sharing.groupSync, isNot(same(prior)));
+    expect(applied, hasLength(1));
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 1);
+  });
+
+  test('a snapshot ahead of the delta keeps the older acknowledgment until replay', () async {
+    final core = _Catalogue();
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    final applied = <GroupSyncUpdate>[];
+    sharing.onGroupSyncApplied = (u) async => applied.add(u);
+    await sharing.setUp();
+    core
+      ..cursor = 2
+      ..nextSnapshotCursor = 3;
+    await sharing.onFront();
+    expect(applied.last.snapshot.checkpoint?.cursor, 3);
+    expect(applied.last.appliedCheckpoint?.cursor, 2);
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 2);
+    await sharing.onFront();
+    expect(applied.map((u) => u.full), [true, false, false]);
+    expect(applied.skip(1).map((u) => u.changes.single.checkpoint.cursor), [2, 3]);
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 3);
+  });
+
+  test('unknown kind and change type are skipped and their checkpoints are saved', () async {
+    final core = _Catalogue();
+    final lines = <String>[];
+    final sharing = make(core, log: lines.add);
+    addTearDown(sharing.dispose);
+    final applied = <GroupSyncUpdate>[];
+    sharing.onGroupSyncApplied = (u) async => applied.add(u);
+    await sharing.setUp();
+    core.wireKind = 'future_kind';
+    core.cursor++;
+    await sharing.onFront();
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 2);
+    core
+      ..wireKind = null
+      ..action = 'future_action';
+    core.cursor++;
+    await sharing.onFront();
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 3);
+    expect(applied, hasLength(1));
+    expect(lines.where((line) => line.startsWith('Group sync skipped')), [
+      'Group sync skipped an unknown GroupSyncKind',
+      'Group sync skipped an unknown GroupChangeType',
+    ]);
+  });
+
+  test('metadata failure leaves the foreground cursor unsaved and replay retries it', () async {
+    final core = _Catalogue();
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    await sharing.setUp();
+    core.cursor++;
+    var attempts = 0;
+    sharing.onGroupSyncApplied = (_) async {
+      if (++attempts == 1) throw StateError('metadata write failed');
+    };
+    await sharing.onFront();
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 1);
+    await sharing.onFront();
+    expect(attempts, 2);
+    expect((await readGroupAppCheckpoint(dir.path, core.id))?.cursor, 2);
+  });
+
+  test('first unreadable snapshot and a different unreadable device are unavailable', () async {
+    final core = _Catalogue()..unreadable = true;
+    final sharing = make(core);
+    addTearDown(sharing.dispose);
+    await sharing.setUp();
+    expect(sharing.groupSync?.available, isFalse);
+    core.unreadable = false;
+    await sharing.refresh();
+    expect(sharing.groupSync?.available, isTrue);
+    core..id = 'other-device'..unreadable = true;
+    await sharing.refresh();
+    expect(sharing.groupSync?.available, isFalse);
+    expect(sharing.groupSync?.inventory, isEmpty);
   });
 
   test('phone supplies the trusted root map and keeps it for the background engine', () async {
@@ -266,6 +533,45 @@ void main() {
     await sharing.setUp();
     expect(configuration?['group_inventory_roots'], roots);
     expect(readSyncConfig(dir.path)?['group_inventory_roots'], roots);
+  });
+
+  test('the phone launcher inventory matches the actual readers before and after they start', () async {
+    final files = Directory('${dir.path}/files')..createSync();
+    final support = Directory('${dir.path}/support')..createSync();
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async => switch (call.method) {
+      'getApplicationSupportDirectory' => support.path,
+      'getApplicationDocumentsDirectory' || 'getExternalStorageDirectory' => files.path,
+      _ => null,
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final extras = buildCoreExtras(filesDir: files, supportDir: support);
+    final sources = SourcesState(coreExtras: extras, nativeFactory: makeLayersNative);
+    final libraries = LibrariesState(sources: sources);
+    final app = AppState(settingsDirOverride: support);
+    final videos = VideoState(nativeFactory: fakeVideoNative, tokens: MemoryTokenStore());
+    addTearDown(sources.dispose);
+    addTearDown(libraries.dispose);
+    addTearDown(app.dispose);
+    addTearDown(videos.dispose);
+    Future<Map<String, String>> roots() =>
+        phoneGroupInventoryRoots(sources: sources, libraries: libraries, app: app, video: videos);
+
+    final onStart = await roots();
+    await Future.wait([sources.init(), libraries.init(), app.init(), videos.init()]);
+    final fromReaders = {
+      'library': sources.zimsDir!.path,
+      'libraries': libraries.dir!.path,
+      'models': app.modelsDir!.path,
+      'videos': videos.dir!.path,
+      'maps': sources.layersSection['dir'],
+      'regions': (sources.openedExtra['regions'] as Map)['dir'],
+      'indexes': sources.openedExtra['indexes_dir'],
+    };
+    expect((sources.openedExtra['video'] as Map)['dir'], videos.dir!.path);
+    expect(onStart, fromReaders);
+    expect(await roots(), fromReaders);
   });
 
   test('installed model deletion holds once and leaves a replacement at the original path', () async {
@@ -337,6 +643,31 @@ void main() {
     await expectLater(deletion.hold('libraries', 'built-library'), throwsFormatException);
   });
 
+  test('deleting a library still being published holds it by ID even with no active circles', () async {
+    final file = File('${dir.path}/library/cache-library.json')..createSync(recursive: true);
+    final held = File('${dir.path}/recently-deleted/library.json')..createSync(recursive: true);
+    file.writeAsStringSync('published package');
+    final methods = <String>[];
+    final deletion = GroupDeletion((method, args) async {
+      methods.add(method);
+      if (method == 'group_item_for_path') {
+        return {'enabled': true, 'item': {'id': 'publishing', 'active_circles': []}};
+      }
+      expect(args, {'id': 'publishing'});
+      await file.rename(held.path);
+      return {'ok': true};
+    }, enabled: () => true);
+    if (!await deletion.hold('libraries', 'library', path: file.parent.path)) await file.delete();
+    expect(methods, ['group_item_for_path', 'group_delete_item']);
+    expect(held.readAsStringSync(), 'published package');
+  });
+
+  test('sharing off refuses a delete when group exchange remains enabled', () async {
+    final sharing = make(_Catalogue());
+    addTearDown(sharing.dispose);
+    await expectLater(sharing.groupDeletion.hold('libraries', 'built'), throwsA(isA<CacheSearchException>()));
+  });
+
   test('a committed library hold prunes empty shards and obsolete own-library metadata', () {
     final root = Directory('${dir.path}/libraries')..createSync();
     final full = Directory('${root.path}/new/shard')..createSync(recursive: true);
@@ -357,5 +688,23 @@ void main() {
     expect(empty.existsSync(), isFalse);
     expect(own.existsSync(), isFalse);
     expect(File('${full.path}/new.zip').readAsStringSync(), 'new content');
+  });
+
+  test('a reset reconciles orphaned own shards and indexes without a replayed hold', () {
+    final root = Directory('${dir.path}/libraries')..createSync();
+    final own = File('${root.path}/my-books/shard/stale')..createSync(recursive: true);
+    final index = File('${root.path}/old/index/stale')..createSync(recursive: true);
+    final kept = File('${root.path}/kept/index/current')..createSync(recursive: true);
+    final ordinary = File('${root.path}/ordinary/index/current')..createSync(recursive: true);
+    File('${root.path}/ordinary/cache-library.json').writeAsStringSync('{}');
+    final snap = (_Catalogue()..kind = GroupSyncKind.library).snapshot;
+    final row = (snap['inventory'] as List).single as Map;
+    row['unit'] = {'folder': 'libraries', 'name': 'kept', 'path': '${root.path}/kept'};
+    final update = GroupSyncUpdate(GroupSyncSnapshot.fromJson(snap), [], full: true);
+    cleanHeldLibraryMetadata(update, root);
+    expect(own.existsSync(), isFalse);
+    expect(index.existsSync(), isFalse);
+    expect(kept.existsSync(), isTrue);
+    expect(ordinary.existsSync(), isTrue);
   });
 }

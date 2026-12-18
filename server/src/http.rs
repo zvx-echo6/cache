@@ -339,7 +339,11 @@ async fn build_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]
         }
         ("DELETE", ["libraries", id]) => {
             let id = id.to_string();
-            blocking(move || b.delete_library(&id)).await
+            if crate::fetch::query_param(query, "held").as_deref() == Some("1") {
+                blocking(move || b.cleanup_held_library(&id)).await
+            } else {
+                blocking(move || b.delete_library(&id)).await
+            }
         }
         ("GET", ["libraries", id, "books"]) => library_reply(b.books_q(id, query)),
         ("GET", ["libraries", id, "books", doc, "suggestions"]) => {
@@ -2173,6 +2177,60 @@ mod tests {
             let r = route(&a, m, p, None, b"{}").await;
             assert_eq!(r.status, 401, "{m} {p}");
         }
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn held_libbuild_cleanup_preserves_the_linked_library() {
+        use cache_sync::index::{merge, Action, Index};
+        use crate::libbuild::testpdf::book;
+        let d = TempDir::new("route-held-build");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (app, session, id) = runtime.block_on(async {
+            let app = file_app(&d);
+            let session = sign_in(&app).await;
+            let (_, created) = json_call(&app, "POST", "/api/build/libraries", &session, r#"{"title":"Held"}"#).await;
+            let id = created["result"]["id"].as_str().unwrap().to_owned();
+            let upload = format!("/api/build/upload?library_id={id}&name=trail.pdf");
+            assert_eq!(route(&app, "POST", &upload, Some(&session), &book("trail", 3, None)).await.status, 200);
+            (app, session, id)
+        });
+        assert!(matches!(app.build.run_one(), crate::libbuild::Run::Ran));
+        let live = app.build.live_dir(&id);
+        let root = live.parent().unwrap();
+        let sync = cache_sync::SyncEngine::open(serde_json::from_value(json!({
+            "dir": d.0.join("sync"), "reticulum": false,
+        })).unwrap()).unwrap();
+        let document_list = format!("{id}/documents.tsv");
+        let settings = live.join("documents.tsv");
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10));
+        std::fs::File::open(&settings).unwrap().set_times(times).unwrap();
+        let offered = sync.test_scan_share("libraries", root).unwrap();
+        let original = &offered["files"][&document_list];
+        assert!(original["hash"].is_string(), "{offered}");
+
+        // The hold has already moved the package before the browser request.
+        let held = d.0.join("recently-deleted");
+        std::fs::rename(&live, &held).unwrap();
+        // A restore or publication can be writing the live path already.
+        std::fs::create_dir_all(live.join(".local")).unwrap();
+        std::fs::write(live.join(".local/publish-unavailable"), b"pending").unwrap();
+        let (status, _) = runtime.block_on(json_call(&app, "DELETE", &format!("/api/build/libraries/{id}?held=1"), &session, ""));
+        assert_eq!(status, 200);
+        assert!(!root.join(format!(".delete-library-{id}")).exists());
+        // A peer already at the published version must receive no deletion.
+        let after = sync.test_scan_share("libraries", root).unwrap();
+        let peer: Index = serde_json::from_value(offered.clone()).unwrap();
+        let host: Index = serde_json::from_value(after.clone()).unwrap();
+        assert!(!merge(&peer, &host).iter().any(|action| matches!(action, Action::Delete { .. })));
+        assert_eq!(&after["files"][&document_list], original);
+        assert!(live.join(".local/publish-unavailable").is_file());
+        assert!(held.join("documents.tsv").is_file());
+        let (_, queue) = runtime.block_on(json_call(&app, "GET", "/api/build/queue", &session, ""));
+        assert_eq!(queue["result"]["items"], json!([]));
+        assert!(!d.0.join("app/docs/sources").join(&id).exists());
+        assert!(!d.0.join("build/work").join(&id).exists());
+        sync.close();
     }
 
     #[tokio::test]

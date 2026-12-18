@@ -3,14 +3,26 @@ import 'dart:io';
 import '../sharing/groups_models.dart';
 import '../sharing/share_rules.dart';
 
-/// Remove derived search data after the engine holds a library. A normal
-/// shard can contain synced files, so only its empty directories are pruned.
+/// Remove orphaned search data after a hold or journal reset. A normal shard
+/// can be an older library without a settings file, so keep populated shards.
 void cleanHeldLibraryMetadata(GroupSyncUpdate update, Directory root) {
-  for (final name in update.removedLibraries) {
+  if (!update.snapshot.enabled || !update.snapshot.available) return;
+  final names = update.removedLibraries;
+  if (update.full && root.existsSync()) {
+    final installed = update.installedLibraries;
+    for (final folder in root.listSync(followLinks: false).whereType<Directory>()) {
+      final name = folder.uri.pathSegments.where((part) => part.isNotEmpty).last;
+      if (!installed.contains(name)) names.add(name);
+    }
+  }
+  for (final name in names) {
     if (name.isEmpty || name.startsWith('.') || name.contains('/') || name.contains(r'\')) continue;
     final folder = '${root.path}/$name';
     if (FileSystemEntity.typeSync(folder, followLinks: false) != FileSystemEntityType.directory ||
-        File('$folder/cache-library.json').existsSync()) {
+        File('$folder/cache-library.json').existsSync() ||
+        File('${root.path}/.$name.publish-pending.json').existsSync() ||
+        File('$folder/.publish.pending.json').existsSync() ||
+        File('$folder/.local/publish-unavailable').existsSync()) {
       continue;
     }
     final shard = Directory('$folder/shard');
@@ -20,6 +32,13 @@ void cleanHeldLibraryMetadata(GroupSyncUpdate update, Directory root) {
       shard.deleteSync(recursive: true);
     } else {
       _pruneEmpty(shard);
+    }
+    if (FileSystemEntity.typeSync(shard.path, followLinks: false) == FileSystemEntityType.notFound &&
+        !File('$folder/cache-library.json').existsSync()) {
+      final index = Directory('$folder/index');
+      if (FileSystemEntity.typeSync(index.path, followLinks: false) == FileSystemEntityType.directory) {
+        index.deleteSync(recursive: true);
+      }
     }
   }
 }

@@ -89,6 +89,7 @@ import 'notebook/notebook_model.dart';
 import 'notebook/pin_image.dart' show PinStyle;
 import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
 import 'sharing/groups_models.dart' show FixedLocation, GroupSyncKind, GroupSyncUpdate;
+import 'sharing/group_inventory_roots.dart';
 import 'notebook/notebook_state.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
@@ -523,7 +524,7 @@ class _CacheAppState extends State<CacheApp> {
     // Ignored in a browser: Cache Server names itself.
     deviceName: plat.isAndroid ? kDefaultAndroidName : (plat.isIOS ? kDefaultIPhoneName : plat.hostName),
     groupExchange: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
-    groupInventoryRoots: _phoneGroupInventoryRoots,
+    groupInventoryRoots: () => phoneGroupInventoryRoots(sources: sources, libraries: libraries, app: app, video: video),
     // In a browser the engine runs on Cache Server and this asks its sharing host; nothing else of the phone's driver applies there
     // (the network rule, the folders, background rounds).
     remote: plat.isWeb ? HttpTransport() : null,
@@ -552,21 +553,6 @@ class _CacheAppState extends State<CacheApp> {
       LinkShare(id: kBookshelvesShareId, name: 'Bookshelves', dir: () => _support(kBookshelvesDir), modes: kBookshelvesShareModes),
     ],
   );
-
-  Future<Map<String, String>> _phoneGroupInventoryRoots() async {
-    final files = await appFilesPath();
-    final support = await appSupportPath();
-    final roots = {
-      'library': sources.zimsDir?.path ?? '$files/zims',
-      'libraries': libraries.dir?.path ?? '$files/libraries',
-      'models': app.modelsDir?.path ?? '$files/models',
-      'videos': video.dir?.path ?? '$files/videos',
-      'maps': sources.layersSection['dir'] as String? ?? '$support/layers',
-      'regions': '$support/regions',
-      'indexes': '$support/$kIndexesDirName',
-    };
-    return {for (final entry in roots.entries) entry.key: Directory(entry.value).absolute.path};
-  }
 
   void _wireGroupDeletes() {
     final group = sharing.groupDeletion;
@@ -600,9 +586,7 @@ class _CacheAppState extends State<CacheApp> {
       d.holdGroupItem = (kind, name) => _buildGroupOperation(
         () => group.hold(kind == 'zim' ? 'library' : 'libraries', name),
       );
-      d.build?.beforeLibraryDelete = (id) => _buildGroupOperation(() async {
-        await group.hold('libraries', id);
-      });
+      d.build?.beforeLibraryDelete = (id) => _buildGroupOperation(() => group.hold('libraries', id));
       d.build?.beforeBookRemove = (id) => _buildGroupOperation(() => group.checkEdit('libraries', id));
     }
   }
@@ -1150,6 +1134,7 @@ class _CacheAppState extends State<CacheApp> {
       keep: () => browse.resumableParts,
       // Damaged downloads: the files whose published size and SHA-256 are kept (the off-road packs).
       manifests: () => regions.offroadManifests,
+      groupDeletion: sharing.groupDeletion,
       busy: () =>
           browse.transfers.values.any((t) => t.phase != TransferPhase.failed && t.phase != TransferPhase.blockedByMobileData) ||
           modelDownloads.current != null ||

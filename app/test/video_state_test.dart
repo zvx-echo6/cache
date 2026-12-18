@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/video/token_store.dart';
+import 'package:cache/video/video_prefs.dart';
 import 'package:cache/video/video_state.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -200,5 +201,66 @@ void main() {
     expect(videoErrorText(const CacheSearchException('fetch_failed', 'x')), contains("Can't reach"));
     expect(videoErrorText(const CacheSearchException('no_space', 'x')), contains('free space'));
     expect(videoErrorText(const CacheSearchException('unsupported', 'turned downloads off')), 'turned downloads off');
+  });
+
+  test('a full inventory pass drops held video positions and finished rows', () async {
+    const site = 'site';
+    DownloadTask task(String uuid, DownloadPhase phase) =>
+        DownloadTask(instance: site, uuid: uuid, title: uuid, choice: '360', label: '360p')..phase = phase;
+    final removed = task('removed', DownloadPhase.done);
+    final kept = task('kept', DownloadPhase.done);
+    final retry = task('failed', DownloadPhase.failed);
+    v.tasks.addAll([removed, kept, retry]);
+    String key(String uuid) => VideoPrefs.keyOf(instance: site, uuid: uuid);
+    for (final id in ['removed', 'kept', 'stream']) {
+      v.prefs.setPosition(key(id), const Duration(seconds: 25), const Duration(minutes: 2));
+    }
+    final snapshot = GroupSyncSnapshot.fromJson({
+      'enabled': true, 'state': 'ok', 'epoch': 'reset', 'cursor': 1, 'groups': [],
+      'inventory': [{
+        'id': 'kept', 'kind': 'videos', 'private': false, 'managed': false, 'active_circles': [],
+        'unit': {'folder': 'videos', 'name': 'site/kept', 'path': '${dir.path}/downloads/site/kept'},
+        'files': [{'folder': 'videos', 'relative_path': 'downloads/site/kept/manifest.json', 'path': '${dir.path}/downloads/site/kept/manifest.json'}],
+      }],
+    });
+    await v.applyGroupChanges(GroupSyncUpdate(snapshot, [], full: true));
+    expect(v.tasks, [kept, retry]);
+    expect(v.prefs.positionOf(key('removed')), isNull);
+    expect(v.prefs.positionOf(key('kept')), const Duration(seconds: 25));
+    expect(v.prefs.positionOf(key('stream')), const Duration(seconds: 25));
+  });
+
+  test('after a restart, group video positions reconcile without clearing stream positions', () async {
+    final file = File('${dir.path}/video-prefs.json');
+    final before = VideoPrefs(file: file);
+    const position = Duration(seconds: 25);
+    const length = Duration(minutes: 2);
+    String key(String uuid) => VideoPrefs.keyOf(instance: 'site', uuid: uuid);
+    GroupSyncUpdate pass(String epoch, List<String> videos) => GroupSyncUpdate(GroupSyncSnapshot.fromJson({
+      'enabled': true, 'state': 'ok', 'epoch': epoch, 'cursor': 1, 'groups': [],
+      'inventory': [
+        for (final video in videos)
+          {
+            'id': video, 'kind': 'videos', 'private': false, 'managed': false, 'active_circles': [],
+            'unit': {'folder': 'videos', 'name': 'site/$video', 'path': '${dir.path}/downloads/site/$video'},
+            'files': [],
+          },
+      ],
+    }), [], full: true);
+    before.setPosition(key('held'), position, length);
+    before.setPosition(key('ordinary'), position, length);
+    await before.applyGroupDeletes(pass('original', ['held', 'ordinary']));
+    before.setPosition(key('stream'), position, length);
+    await before.flush();
+    File('${dir.path}/downloads/site/ordinary/manifest.json').createSync(recursive: true);
+
+    final after = VideoPrefs(file: file);
+    await after.applyGroupDeletes(pass('reset', []), videosRoot: dir);
+    expect(after.positionOf(key('held')), isNull);
+    expect(after.positionOf(key('ordinary')), position);
+    expect(after.positionOf(key('stream')), position);
+    final reloaded = VideoPrefs(file: file);
+    await reloaded.load();
+    expect(reloaded.positionOf(key('held')), isNull);
   });
 }

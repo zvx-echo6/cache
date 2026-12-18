@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../browse/web/device_api.dart' show ServerCleanup, ServerCleanupResult, readServerCleanup, readServerStorage, runServerCleanup;
 import '../browse/web/device_library.dart' show DeviceLibrary;
 import '../browse/zim_download.dart' show FreeSpace, freeBytesOnDisk;
+import '../sharing/groups_models.dart' show GroupDeletion, GroupDeleteTarget;
 import 'damaged_files.dart';
 import 'data_kinds.dart';
 import 'recently_deleted.dart';
@@ -37,6 +38,7 @@ class StorageUsage extends ChangeNotifier {
     this.leftovers = _noDirs,
     this.keep = _noKeep,
     this.manifests = _noManifests,
+    this.groupDeletion,
     this.busy = _idle,
     this.recoverTemps = _noTemps,
     this.recentlyDeleted,
@@ -67,6 +69,7 @@ class StorageUsage extends ChangeNotifier {
   final Future<ServerCleanupResult?> Function()? deviceCleanUpDetails;
   final Future<ServerCleanup?> Function()? deviceCleanupDetails;
   final RecentlyDeleted? recentlyDeleted;
+  final GroupDeletion? groupDeletion;
 
   /// The kinds Storage lists, in order.
   final List<DataKind> kinds;
@@ -275,7 +278,16 @@ class StorageUsage extends ChangeNotifier {
         await measure();
       }
     }
-    for (final m in await _damaged.find(manifests())) {
+    final damaged = await _damaged.find(manifests());
+    // Off-road packs are part of the Regions catalogue and can belong to a
+    // group package. A successful hold owns its files from here on.
+    final groups = groupDeletion;
+    final held = groups == null || damaged.isEmpty ? const <GroupDeleteTarget>{} : await groups.holdAll([
+      for (final file in damaged) (folder: 'regions', name: 'regions', path: file.path),
+    ]);
+    final heldPaths = held.map((target) => target.path).toSet();
+    for (final m in damaged) {
+      if (heldPaths.contains(m.path)) continue;
       try {
         await File(m.path).delete();
       } catch (_) {}

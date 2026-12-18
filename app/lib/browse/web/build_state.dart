@@ -369,15 +369,15 @@ class BuildController extends ChangeNotifier {
 
   /// Whether the device can delete a whole built library.
   bool get canDeleteLibrary => api is BuildLibraryDeleteApi;
-  Future<void> Function(String id)? beforeLibraryDelete;
+  Future<bool> Function(String id)? beforeLibraryDelete;
   Future<void> Function(String id)? beforeBookRemove;
 
   /// Deletes a built library: its books, search data and PDF copies on the device. The PDFs the person gave are not touched.
   Future<void> deleteLibrary(String id) async {
     final a = api;
     if (a is! BuildLibraryDeleteApi) return;
-    await beforeLibraryDelete?.call(id);
-    await a.deleteLibrary(id);
+    final held = await beforeLibraryDelete?.call(id) ?? false;
+    await a.deleteLibrary(id, held: held);
     libraries = [for (final x in libraries) if (x.id != id) x];
     books.remove(id);
     notifyListeners();

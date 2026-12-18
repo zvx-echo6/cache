@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/browse/web/build_api.dart';
+import 'package:cache/browse/web/build_state.dart';
 import 'package:cache/browse/web/build_text.dart';
 import 'package:cache/browse/web/device_api.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,21 @@ import 'package:http/testing.dart';
 String sample(String name) => File('test/fixtures/device_build/$name.json').readAsStringSync();
 
 void main() {
+  test('built library cleanup sends the successful group hold to the host', () async {
+    final requests = <String>[];
+    final controller = BuildController(api: HttpBuildApi(client: MockClient((request) async {
+      if (request.method == 'DELETE') requests.add('${request.method} ${request.url}');
+      return http.Response('{"ok":true,"result":{}}', 200);
+    })));
+    addTearDown(controller.dispose);
+    controller.beforeLibraryDelete = (_) async => true;
+    await controller.deleteLibrary('held');
+    controller.beforeLibraryDelete = (_) async => false;
+    await controller.deleteLibrary('ordinary');
+    controller.beforeLibraryDelete = (_) async => throw StateError('lookup failed');
+    await expectLater(controller.deleteLibrary('guarded'), throwsStateError);
+    expect(requests, ['DELETE /api/build/libraries/held?held=1', 'DELETE /api/build/libraries/ordinary']);
+  });
   final calls = <String>[];
   late HttpBuildApi api;
 

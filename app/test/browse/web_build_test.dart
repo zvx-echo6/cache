@@ -69,11 +69,14 @@ void main() {
     api.libs = [lib()];
     api.bookMap['lib1'] = [bookA, bookB];
     c.beforeBookRemove = (id) async => api.calls.add('check-book-edit $id');
-    c.beforeLibraryDelete = (id) async => api.calls.add('hold-library $id');
+    c.beforeLibraryDelete = (id) async {
+      api.calls.add('hold-library $id');
+      return true;
+    };
     await c.removeBook('lib1', bookA.id);
     await c.deleteLibrary('lib1');
     expect(api.calls.where((x) => x.startsWith('check-') || x.startsWith('hold-') || x.startsWith('remove-') || x.startsWith('delete-')),
-        ['check-book-edit lib1', 'remove-book a', 'hold-library lib1', 'delete-library lib1']);
+        ['check-book-edit lib1', 'remove-book a', 'hold-library lib1', 'delete-library lib1 held']);
   });
 
   group('Build from your PDFs', () {

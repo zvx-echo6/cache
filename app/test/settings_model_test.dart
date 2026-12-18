@@ -15,6 +15,7 @@ import 'package:cache/settings/retention.dart';
 import 'package:cache/settings/recently_deleted.dart';
 import 'package:cache/settings/space.dart';
 import 'package:cache/settings/storage_usage.dart';
+import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/update/update_ui.dart' show installedBuild;
 import 'package:cache/version.dart';
 import 'package:cache_files/temporary_cleanup.dart';
@@ -639,6 +640,41 @@ void main() {
     expect(await u.cleanUp(), 7);
     expect([good.existsSync(), short.existsSync(), wrong.existsSync(), mine.existsSync()], [true, false, false, true]);
     expect(await DamagedFiles().find(manifests), isEmpty);
+  });
+
+  test('Clean up holds a damaged group pack and preserves packs on lookup failure', () async {
+    final pack = File('${dir.path}/regions/offroad/build/id/offroad.sqlite')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('broken');
+    final held = File('${dir.path}/recently-deleted.sqlite');
+    final calls = <String>[];
+    var fail = true;
+    final deletion = GroupDeletion((method, args) async {
+      calls.add(method);
+      if (method == 'group_item_for_path') {
+        expect(args['path'], pack.path);
+        if (fail) throw StateError('unreadable catalogue');
+        return {'enabled': true, 'item': {'id': 'region-pack', 'active_circles': [{'group': 'g', 'kind': 'maps'}]}};
+      }
+      expect(args, {'id': 'region-pack'});
+      await pack.rename(held.path);
+      await pack.writeAsString('replacement');
+      return {'ok': true};
+    }, enabled: () => true);
+    final usage = StorageUsage(
+      kinds: const [], freeIn: () => dir,
+      manifests: () => [FileManifest(pack.path, bytes: 1)],
+      groupDeletion: deletion,
+      freeSpace: (_) => 1, totalSpace: (_) => 1,
+    );
+    addTearDown(usage.dispose);
+    await expectLater(usage.cleanUp(), throwsStateError);
+    expect(pack.readAsStringSync(), 'broken');
+    fail = false;
+    await usage.cleanUp();
+    expect(calls, ['group_item_for_path', 'group_item_for_path', 'group_delete_item']);
+    expect(pack.readAsStringSync(), 'replacement');
+    expect(held.readAsStringSync(), 'broken');
   });
 
   test('the space kept for the phone: 10% of storage, at least 5 GB, at most 20 GB', () {

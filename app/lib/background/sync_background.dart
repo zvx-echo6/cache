@@ -349,10 +349,10 @@ Future<String> syncBackgroundJob({
 }) async {
   final recorder = diagnosticRecorder(diagnostics);
   final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
-  final config = readSyncConfig(support, diagnostics: () => recorder);
-  final groupEnabled = config?['group_exchange'] == true && config?['groups_off'] != true;
-  if (!backgroundSyncAvailable && !groupEnabled) {
-    // TODO(board step "Background sync over Reticulum"): open the engine and run a round over Reticulum here.
+  if (!backgroundSyncAvailable) {
+    // Group-only admission belongs here when the engine supports the
+    // group_only start option, which keeps group transfers active and skips
+    // Linked rounds from startup.
     if (!_loggedBackgroundOff) {
       _loggedBackgroundOff = true;
       logInfo('Background sync: not available until background sync over Reticulum is built; runs do nothing');
@@ -361,6 +361,8 @@ Future<String> syncBackgroundJob({
     return 'skipped: background sync is not available yet';
   }
   final l = lock ?? BackgroundLock(Directory(syncBackgroundDir(support)));
+  final config = readSyncConfig(support, diagnostics: () => recorder);
+  final groupEnabled = config?['group_exchange'] == true && config?['groups_off'] != true;
   final files = readSyncFiles(support, diagnostics: () => recorder);
   final admission = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
   BatteryReading? b;
@@ -379,7 +381,7 @@ Future<String> syncBackgroundJob({
   final facts = SyncFacts(
     configured: config != null,
     enabled: _sharingOn(support),
-    linked: backgroundSyncAvailable && files.linked,
+    linked: files.linked,
     group: groupEnabled,
     readable: files.readable,
     appOpen: l.appOpen,
@@ -460,31 +462,40 @@ Future<String> syncBackgroundJob({
       return 'skipped: the engine could not be opened';
     }
     GroupCheckpoint? observed;
+    GroupSyncSnapshot? current;
+    Object? groupRevision;
     var readCheckpoint = false;
     Future<bool> groupActive(Map<String, dynamic> status) async {
       if (status['groups_off'] == true || l.stopAsked(kSyncWork)) return false;
-      if (!readCheckpoint) {
-        observed = await readGroupAppCheckpoint(support, status['id']);
-        readCheckpoint = true;
-      }
-      final snapshot = await GroupSyncUpdate.read(core!.call, observed, full: observed == null);
-      if (snapshot == null) return false;
-      final active = snapshot.snapshot.enabled && snapshot.snapshot.groups.values.any(
-        (g) => g.on && g.kinds.values.any((k) => k.on),
-      );
-      if (!active) return false;
-      if (snapshot.kinds.isNotEmpty) {
-        final apply = applyGroups;
-        if (apply != null) {
-          await apply(core, snapshot);
-        } else {
-          await _applyBackgroundGroupChanges(support, core, snapshot);
+      try {
+        if (!readCheckpoint) {
+          observed = await readGroupAppCheckpoint(support, status['id']);
+          readCheckpoint = true;
         }
+        final revision = status['groups_rev'];
+        final update = await GroupSyncUpdate.read(
+          core!.call, observed, current: current, refreshSnapshot: revision != groupRevision,
+          log: logInfo,
+        );
+        if (update == null || !update.snapshot.enabled) return false;
+        if (update.kinds.isNotEmpty) {
+          final apply = applyGroups;
+          if (apply != null) {
+            await apply(core, update);
+          } else {
+            await _applyBackgroundGroupChanges(support, core, update);
+          }
+        }
+        observed = update.appliedCheckpoint;
+        current = update.snapshot;
+        groupRevision = revision;
+        // A Linked round finishing says nothing about the independent group
+        // loop. Keep its already bounded window open for offers and transfers.
+        return update.snapshot.groups.values.any((g) => g.on && g.kinds.values.any((k) => k.on));
+      } catch (error) {
+        logInfo('Background group sync step failed (${error.runtimeType})');
+        return false;
       }
-      observed = snapshot.appliedCheckpoint;
-      // A Linked round finishing says nothing about the independent group
-      // loop. Keep its already bounded window open for offers and transfers.
-      return true;
     }
     final r = await runBoundedRound(
       core: core,
@@ -525,12 +536,12 @@ Future<String> syncBackgroundJob({
 /// folders. The app's readers reopen them from the durable journal; only
 /// persistent notebook rows and preferences need a headless pass here.
 Future<void> _applyBackgroundGroupChanges(String support, SyncCoreLike sync, GroupSyncUpdate update) async {
-  if (update.removedLibraries.isNotEmpty) {
+  if (update.kinds.contains(GroupSyncKind.library)) {
     cleanHeldLibraryMetadata(update, Directory('${await appFilesPath()}/libraries'));
   }
   if (update.kinds.contains(GroupSyncKind.videos)) {
     final prefs = VideoPrefs(file: File('$support/${VideoPrefs.fileName}'));
-    await prefs.applyGroupDeletes(update);
+    await prefs.applyGroupDeletes(update, videosRoot: Directory('${await appFilesPath()}/videos'));
   }
   if (!update.kinds.contains(GroupSyncKind.notebooks) ||
       !update.snapshot.groups.values.any((g) => g.kinds[GroupSyncKind.notebooks]?.on == true)) {

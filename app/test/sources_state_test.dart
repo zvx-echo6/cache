@@ -298,6 +298,31 @@ void main() {
     expect(repair.existsSync(), isFalse);
   });
 
+  test('restoring a held ZIM keeps its source record and illustration', () async {
+    final archive = File('${zims.path}/group.zim')..writeAsStringSync('group original');
+    const origin = ZimOrigin(name: 'trails', flavour: 'mini', release: '2026-12', catalogId: 'trail-guide');
+    File('${archive.path}.origin.json').writeAsStringSync(jsonEncode(origin.toJson()));
+    final illustration = File('${archive.path}.illustration.png')..writeAsBytesSync([3, 4, 5]);
+    final state = SourcesState(zimsDirOverride: zims, indexesDirOverride: Directory('${tmp.path}/indexes'),
+        nativeFactory: _makeIndexNative, coreExtras: const {});
+    addTearDown(state.dispose);
+    await state.init();
+    final hold = '${tmp.path}/held.zim';
+    state.holdGroupZim = (_) async {
+      await archive.rename(hold);
+      return true;
+    };
+    await state.remove(state.zims.single);
+    expect(archive.existsSync(), isFalse);
+    await File(hold).rename(archive.path);
+    await state.refresh();
+    final restored = state.zims.single;
+    expect(restored.path, archive.path);
+    expect(state.originOf(restored)?.catalogId, 'trail-guide');
+    expect(state.iconOf(restored)?.path, illustration.path);
+    expect(state.iconOf(restored)?.readAsBytesSync(), [3, 4, 5]);
+  });
+
   test('the core is given the indexes folder again each time its sources are set, and says which source is which', () async {
     final indexes = Directory('${tmp.path}/shared-indexes')..createSync();
     File('${zims.path}/a.zim').writeAsBytesSync([1]);

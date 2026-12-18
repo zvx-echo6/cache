@@ -132,6 +132,8 @@ class SharingHost {
   void Function(Set<String> shareIds)? onShareChanged;
   Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
   GroupCheckpoint? _groupApplied;
+  GroupSyncSnapshot? _groupSnapshot;
+  Object? _groupSnapshotRevision;
 
   /// For each share id, how many times it has settled with other contents; a tab that sees the number move reads that folder again.
   final Map<String, int> _changed = {};
@@ -260,6 +262,8 @@ class SharingHost {
       }).whenComplete(_drain);
       _core = core;
       _groupApplied = null;
+      _groupSnapshot = null;
+      _groupSnapshotRevision = null;
       // The server is always online: sync uses the network (the phone's rule for Wi-Fi).
       await core.call('set_policy', {'network': true});
       await _refresh();
@@ -688,11 +692,17 @@ class SharingHost {
   Future<void> _refreshGroupSync(SyncCoreLike core) async {
     if (engineConfig['group_exchange'] != true || status['groups_off'] == true) return;
     try {
-      final update = await GroupSyncUpdate.read(core.call, _groupApplied);
+      final revision = status['groups_rev'];
+      final update = await GroupSyncUpdate.read(
+        core.call, _groupApplied, current: _groupSnapshot, refreshSnapshot: revision != _groupSnapshotRevision,
+        log: log,
+      );
       if (update == null || !update.snapshot.enabled || !identical(core, _core) || status['groups_off'] == true) return;
       if (update.kinds.isNotEmpty || update.changes.isNotEmpty) await onGroupSyncApplied?.call(update);
       if (identical(core, _core)) {
         _groupApplied = update.appliedCheckpoint;
+        _groupSnapshot = update.snapshot;
+        _groupSnapshotRevision = revision;
         if (update.kinds.contains(GroupSyncKind.notebooks)) {
           const name = 'group-notebooks-applied';
           _changed[name] = (_changed[name] ?? 0) + 1;
@@ -705,16 +715,18 @@ class SharingHost {
 
   Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
     final core = _core;
-    if (core == null || status['groups_off'] == true || status['group_notebooks_rev'] == null) return {'circles': const []};
+    if (core == null || status['group_notebooks_rev'] == null ||
+        (engineConfig['group_exchange'] == true && status['groups_off'] == true)) return {'circles': const []};
     return core.call(method, args);
   }
 
   void _noteShareChanges() {
     final changed = <String>{};
-    final groupRev = status['groups_off'] == true ? null : status['group_notebooks_rev'] as String?;
+    final exchange = engineConfig['group_exchange'] == true;
+    final groupRev = exchange && status['groups_off'] == true ? null : status['group_notebooks_rev'] as String?;
     if (groupRev != _groupNotebookRevision) {
       _groupNotebookRevision = groupRev;
-      if (groupRev != null) changed.add('group-notebooks');
+      if (!exchange || groupRev != null) changed.add('group-notebooks');
     }
     for (final sh in shares) {
       final id = sh['id'];
@@ -756,13 +768,14 @@ class SharingHost {
 
   /// What the browser reads (`sharing.state`): the cached engine status, never a fresh engine call.
   ///
-  /// `{enabled, running, starting, error, name, status, entries, ask_since, kinds, off, changed, link}`: `status` is the engine's `status` as
+  /// `group_exchange` is the host's start configuration. `status` is the engine's `status` as
   /// last polled (`{}` before the engine runs); `kinds` is the share table (`[{id, label, shares: [share ids]}]`); `off` the items
   /// switched off by kind (item keys `<share>/<path>`); `changed` the per-share counter of settled changes; `link` the
   /// `link_start` progress. `entries` is the engine's public entry-point list, without private credentials. `bluetooth_wanted` is
   /// the persisted host choice; `bluetooth` separates compiled BlueZ support and adapter availability from authenticated peers.
   Map<String, dynamic> snapshot() => {
         'enabled': _enabled,
+        'group_exchange': engineConfig['group_exchange'] == true,
         'running': running,
         'starting': _starting,
         'error': error,

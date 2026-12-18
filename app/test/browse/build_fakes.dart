@@ -39,8 +39,8 @@ class FakeBuildApi implements BuildApi, BuildLibraryDeleteApi {
   }
 
   @override
-  Future<void> deleteLibrary(String id) async {
-    calls.add('delete-library $id');
+  Future<void> deleteLibrary(String id, {bool held = false}) async {
+    calls.add('delete-library $id${held ? ' held' : ''}');
     libs = [for (final x in libs) if (x.id != id) x];
   }
 

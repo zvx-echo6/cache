@@ -1082,10 +1082,11 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     try {
       final held = groupDelete && (await holdGroupZim?.call(z) ?? false);
       final f = File(z.path);
-      if (!held && f.existsSync()) f.deleteSync();
       _illustrationAsked.remove(z.path);
-      for (final side in [_originFile(z.path), if (!held) _iconFile(z.path), _illustrationFile(z.path)]) {
-        if (side.existsSync()) side.deleteSync();
+      if (!held) {
+        for (final file in [f, _originFile(z.path), _iconFile(z.path), _illustrationFile(z.path)]) {
+          if (file.existsSync()) file.deleteSync();
+        }
       }
       final idx = Directory(_indexDir(z));
       if (idx.existsSync()) idx.deleteSync(recursive: true);

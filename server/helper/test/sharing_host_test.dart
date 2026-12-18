@@ -39,6 +39,7 @@ class FakeCore implements SyncCoreLike {
   Completer<void>? bluetoothStatusGate;
   Map<String, dynamic> syncReply = const {'ok': true};
   bool? groupsOff;
+  String? groupNotebookRevision;
   Map<String, dynamic> Function(String, Map<String, Object?>)? catalogueReply;
 
   /// `groups` rows: {group, location: {state, precision}}.
@@ -57,7 +58,7 @@ class FakeCore implements SyncCoreLike {
         return syncReply;
       case 'status':
         return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})],
-          'offers': <Object>[], 'groups_off': ?groupsOff};
+          'offers': <Object>[], 'groups_off': ?groupsOff, 'group_notebooks_rev': ?groupNotebookRevision};
       case 'group_snapshot':
       case 'group_changes_since':
         return catalogueReply?.call(method, args) ?? {'ok': true};
@@ -827,6 +828,23 @@ void main() {
     }
   });
 
+  test('exchange off reports host config and preserves legacy notebook signals', () async {
+    final h = host(engineConfig: {'group_exchange': false}, poll: const Duration(milliseconds: 20));
+    final signals = <String>[];
+    h.onShareChanged = signals.addAll;
+    await h.setUp();
+    final core = opened.single
+      ..groupsOff = true
+      ..groupNotebookRevision = '1:1';
+    await until(() => signals.length == 1);
+    expect(h.snapshot()['group_exchange'], isFalse);
+    core.groupNotebookRevision = null;
+    await until(() => signals.length == 2);
+    expect(signals, ['group-notebooks', 'group-notebooks']);
+    expect(core.names('group_snapshot'), isEmpty);
+    expect(core.names('group_changes_since'), isEmpty);
+  });
+
   test('the helper applies committed group changes without a browser or linked peer', () async {
     final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(milliseconds: 20));
     final applied = <GroupSyncUpdate>[];
@@ -838,6 +856,7 @@ void main() {
     };
     await h.setUp();
     final core = opened.single;
+    expect(h.snapshot()['group_exchange'], isTrue);
     var cursor = 1;
     var unavailable = false;
     core.catalogueReply = (method, args) {
