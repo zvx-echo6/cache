@@ -81,6 +81,11 @@ impl Inner {
     }
 
     async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
+        {
+            let _writer = self.round.lock().await;
+            let engine = self.clone();
+            tokio::task::spawn_blocking(move || engine.circles.rescan_rooted_groups()).await??;
+        }
         let circles = self.circles.group_exchange_circles();
         if circles.is_empty() || !self.may_use_network() || !self.store_ready.load(Ordering::SeqCst) || self.net.group_rid().is_none() {
             let _one = self.round.lock().await;
@@ -283,16 +288,16 @@ impl Inner {
             bail!("Waiting for space");
         };
         let destination = self.circles.group_stage_root(&transfer.manifest);
-        let root_reservation = if let Some(root) = &destination {
-            let bytes = transfer.manifest.files.iter().fold(0u64, |total, file| total.saturating_add(file.entry.size));
-            let Some(reservation) = self.reserve_group_stage(root, bytes) else {
-                self.circles.set_group_waiting(transfer, true)?;
-                bail!("Waiting for space");
-            };
-            Some(reservation)
-        } else {
-            None
-        };
+        let mut root_reservations = Vec::new();
+        if let Some(root) = &destination {
+            for (path, bytes) in self.circles.group_stage_sizes(&transfer.manifest, root) {
+                let Some(reservation) = self.reserve_group_stage(&path, bytes) else {
+                    self.circles.set_group_waiting(transfer, true)?;
+                    bail!("Waiting for space");
+                };
+                root_reservations.push(reservation);
+            }
+        }
         self.circles.set_group_waiting(transfer, false)?;
         let mut route = view.route;
         for row in &transfer.offer.rows {
@@ -327,7 +332,6 @@ impl Inner {
             let sealed = engine.circles.seal_group_install(&transfer, stage)?;
             Ok((transfer, sealed))
         }).await??;
-        drop(root_reservation);
         view.confirm(self).await?;
         let engine = self.clone();
         // Rotate the catalogue and repair any linked root under the same
@@ -343,6 +347,7 @@ impl Inner {
                 Ok(())
             })
         }).await??;
+        drop(root_reservations);
         Ok(())
     }
 

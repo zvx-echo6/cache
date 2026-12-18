@@ -873,7 +873,7 @@ void main() {
       'models': '${data.path}/models',
       'videos': '${docs.path}/videos',
     });
-    expect(core.config['group_inventory_roots'], roots);
+    expect(core.config['group_inventory_roots'], {...roots, 'indexes': '${support.path}/shared-indexes'});
     expect(disk.shares.map((share) => share['id']).toSet().intersection(roots.keys.toSet()), isEmpty);
     final zim = File('${docs.path}/zims/test.zim')..writeAsStringSync('test');
 

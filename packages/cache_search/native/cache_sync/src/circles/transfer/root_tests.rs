@@ -235,23 +235,199 @@ fn managed_install_survives_a_missing_root_and_resumes_migration_after_rename() 
 }
 
 #[test]
-fn packages_that_cross_a_rename_boundary_keep_one_complete_managed_copy() {
-    for (folder, files) in [
-        (Folder::Library, [("guide.zim", &b"archive"[..]), ("guide.zim.icon.png", &b"icon"[..])]),
-        (Folder::Regions, [("regions-share/member.json", &b"region"[..]), ("tiles/build/tile", &b"tile"[..])]),
+fn interrupted_regions_install_resumes_linked_path_order() {
+    use cache_places::fixture::{fixture_tiles, write_fixture_common, write_fixture_shard, FIXTURE_BUILD};
+    use cache_places::{merged, share, Pack};
+
+    let fixture = Fixture::new(Folder::Regions);
+    let live = fixture.root.join("regions.sqlite");
+    fs::write(&live, b"local live database").unwrap();
+    let temp = fixture.temp.path();
+    let common = temp.join("common.sqlite");
+    let merged_db = temp.join("peer.sqlite");
+    let shard = temp.join("shard.sqlite");
+    let tile = fixture_tiles()[0];
+    write_fixture_common(&common, FIXTURE_BUILD);
+    write_fixture_shard(&shard, tile, FIXTURE_BUILD);
+    let mut db = merged::create(&merged_db, &common).unwrap();
+    merged::merge_tile(&mut db, tile, &shard, "v1", 0).unwrap();
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    drop(db);
+    let places = format!("places-share/{FIXTURE_BUILD}/member.sqlite");
+    let bytes = fs::read(&merged_db).unwrap();
+    let files = [
+        (places.as_str(), bytes.as_slice()),
+        ("regions-share/member.deletes.json", br#"{"deletes":[{"id":"old","at":5}]}"#.as_slice()),
+        ("regions-share/member.json", br#"{"v":1,"regions":{"new":{"routing":true,"places":true,"added":6}}}"#.as_slice()),
+        ("tiles/build/1/047/region.gph", b"routing tile".as_slice()),
+    ];
+    let catalogue = fixture.open(true);
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    let stop = fixture.sync.join("fail-group-root-after-rename");
+    fs::write(&stop, b"regions-share/member.deletes.json").unwrap();
+    assert!(fixture.install(&catalogue, &transfer, &files).unwrap_err().to_string().starts_with("test:"));
+    assert_eq!(share::peer_files(&fixture.root, FIXTURE_BUILD), vec![fixture.root.join(&places)]);
+    assert!(fixture.root.join("regions-share/member.deletes.json").is_file());
+    assert!(!fixture.root.join("regions-share/member.json").exists());
+    assert!(!fixture.root.join("tiles/build/1/047/region.gph").exists());
+    assert!(!catalogue.items(Kind::Maps).contains_key(&transfer.id));
+    drop(catalogue);
+    fs::remove_file(stop).unwrap();
+    let catalogue = fixture.open(false);
+    let peers = share::peer_files(&fixture.root, FIXTURE_BUILD);
+    assert_eq!(Pack::open(&peers[0]).unwrap().tiles(), [tile].into());
+    let peer_list: Value = serde_json::from_slice(&fs::read(fixture.root.join("regions-share/member.json")).unwrap()).unwrap();
+    let deletes: Value = serde_json::from_slice(&fs::read(fixture.root.join("regions-share/member.deletes.json")).unwrap()).unwrap();
+    assert_eq!(peer_list["regions"]["new"]["added"], 6);
+    assert_eq!(deletes["deletes"][0]["id"], "old");
+    assert_eq!(fs::read(fixture.root.join("tiles/build/1/047/region.gph")).unwrap(), b"routing tile");
+    assert_eq!(fs::read(live).unwrap(), b"local live database");
+    assert!(catalogue.items(Kind::Maps)[&transfer.id].available);
+    let path = fixture.root.join(&places);
+    assert_eq!(catalogue.group_item_for_path(&path).unwrap()["item"]["id"], json!(transfer.id));
+}
+
+#[test]
+fn zim_activates_after_its_icon_and_index_and_holds_its_archive_first() {
+    let fixture = Fixture::new(Folder::Library);
+    let indexes = fixture.temp.path().join("indexes");
+    fs::create_dir(&indexes).unwrap();
+    let roots = [(Folder::Library, fixture.root.clone()), (Folder::Indexes, indexes.clone())].into();
+    let catalogue = fixture.open(true);
+    catalogue.configure_root_installs(&roots, &fixture.space).unwrap();
+    let files = [("guide.zim", &b"archive"[..]), ("guide.zim.icon.png", &b"icon"[..])];
+    let mut transfer = fixture.transfer(&catalogue, 1, &files);
+    let index = "zim/source/snap/build/manifest.json";
+    let data = b"index seal fixture";
+    transfer.manifest.files.push(ManifestFile { folder: Folder::Indexes, path: index.to_owned(), entry: Entry {
+        hash: Hash::new(data).to_hex(), size: data.len() as u64, deleted: false,
+        ver: Ver { at: 1, by: fixture.peer.to_string() }, hist: Vec::new(), ctr: 0,
+    }});
+    transfer.manifest.dependencies.insert(Dependency::File { folder: Folder::Indexes, path: index.to_owned() });
+    let stage = catalogue.begin_group_root_install(&fixture.root).unwrap();
+    for (folder, path, bytes) in [
+        (Folder::Library, files[0].0, files[0].1), (Folder::Library, files[1].0, files[1].1),
+        (Folder::Indexes, index, data.as_slice()),
     ] {
-        let fixture = Fixture::new(folder);
-        let catalogue = fixture.open(true);
-        let transfer = fixture.transfer(&catalogue, 1, &files);
-        fixture.install(&catalogue, &transfer, &files).unwrap();
-        catalogue.migrate_root_installs(&fixture.space).unwrap();
-        for (path, bytes) in files {
-            let managed = catalogue.file_path(&transfer.id, folder, path).unwrap();
-            assert!(managed.starts_with(fixture.sync.join(PRIVATE_ITEMS)));
-            assert_eq!(fs::read(managed).unwrap(), bytes);
-            assert!(!fixture.root.join(path).exists());
-        }
+        let path = stage.path().join(folder.name()).join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::File::open(path).unwrap().sync_all().unwrap();
     }
+    let sealed = catalogue.seal_group_install(&transfer, stage).unwrap();
+    let stop = fixture.sync.join("fail-group-root-after-rename");
+    fs::write(&stop, b"guide.zim.icon.png").unwrap();
+    assert!(catalogue.commit_group_install(&transfer, sealed, &BTreeSet::new(), &BTreeMap::new()).is_err());
+    assert!(indexes.join(index).is_file());
+    assert!(fixture.root.join("guide.zim.icon.png").is_file());
+    assert!(!fixture.root.join("guide.zim").exists());
+    drop(catalogue);
+    fs::remove_file(stop).unwrap();
+    let catalogue = Catalogue::open(&fixture.sync, fixture.local.to_string(), true).0;
+    catalogue.configure_root_installs(&roots, &fixture.space).unwrap();
+    assert_eq!(fs::read(fixture.root.join("guide.zim")).unwrap(), b"archive");
+    assert_eq!(fs::read(fixture.root.join("guide.zim.icon.png")).unwrap(), b"icon");
+    assert_eq!(catalogue.group_item_for_path(&indexes.join(index)).unwrap()["item"]["id"], json!(transfer.id));
+    let groups = [([9; 16], "Fixture group".to_owned())].into();
+    let delete = catalogue.prepare_local_group_delete(&transfer.id, &groups, "Local".into(), &BTreeMap::new()).unwrap();
+    let verified = catalogue.verify_local_group_delete(delete).unwrap();
+    let stop = fixture.sync.join("fail-group-hold-after-file");
+    fs::write(&stop, b"").unwrap();
+    assert!(catalogue.commit_local_group_delete(verified, &groups, &BTreeMap::new()).is_err());
+    assert!(!fixture.root.join("guide.zim").exists());
+    assert!(fixture.root.join("guide.zim.icon.png").is_file());
+    assert!(indexes.join(index).is_file());
+    drop(catalogue);
+    fs::remove_file(stop).unwrap();
+    let catalogue = Catalogue::open(&fixture.sync, fixture.local.to_string(), true).0;
+    catalogue.configure_root_installs(&roots, &fixture.space).unwrap();
+    let rows = catalogue.recovery_list(false, now_ms(), None);
+    let key = rows["items"][0]["key"].as_str().unwrap();
+    assert_eq!(catalogue.restore_held(key, now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    let delete = catalogue.prepare_local_group_delete(&transfer.id, &groups, "Local".into(), &BTreeMap::new()).unwrap();
+    let verified = catalogue.verify_local_group_delete(delete).unwrap();
+    let held = catalogue.commit_local_group_delete(verified, &groups, &BTreeMap::new()).unwrap().unwrap();
+    assert!(!fixture.root.join("guide.zim").exists());
+    assert!(!fixture.root.join("guide.zim.icon.png").exists());
+    assert!(!indexes.join(index).exists());
+    assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert_eq!(fs::read(indexes.join(index)).unwrap(), data);
+    assert!(fixture.root.join("guide.zim").exists());
+}
+
+#[test]
+fn a_zim_update_retires_its_previous_icon() {
+    let fixture = Fixture::new(Folder::Library);
+    let catalogue = fixture.open(true);
+    let files = [("guide.zim", &b"archive"[..]), ("guide.zim.icon.png", &b"icon"[..])];
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &transfer, &files).unwrap();
+    let files = [("guide.zim", &b"updated archive"[..])];
+    let update = fixture.transfer(&catalogue, 2, &files);
+    assert_eq!(transfer.id, update.id);
+    fixture.install(&catalogue, &update, &files).unwrap();
+    assert_eq!(fs::read(fixture.root.join("guide.zim")).unwrap(), b"updated archive");
+    assert!(!fixture.root.join("guide.zim.icon.png").exists());
+}
+
+#[test]
+fn recovery_rolls_back_the_icon_when_a_local_archive_takes_the_destination() {
+    let fixture = Fixture::new(Folder::Library);
+    let catalogue = fixture.open(true);
+    let files = [("guide.zim", &b"group archive"[..]), ("guide.zim.icon.png", &b"icon"[..])];
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    let stop = fixture.sync.join("fail-group-root-after-rename");
+    fs::write(&stop, b"guide.zim.icon.png").unwrap();
+    assert!(fixture.install(&catalogue, &transfer, &files).is_err());
+    let archive = fixture.root.join("guide.zim");
+    let icon = fixture.root.join("guide.zim.icon.png");
+    assert!(icon.is_file());
+    assert!(!archive.exists());
+    fs::write(&archive, b"local archive").unwrap();
+    drop(catalogue);
+    fs::remove_file(stop).unwrap();
+    let catalogue = Catalogue::open(&fixture.sync, fixture.local.to_string(), true).0;
+    let roots = [(fixture.folder, fixture.root.clone())].into();
+    assert!(catalogue.configure_root_installs(&roots, &fixture.space).unwrap_err().to_string().contains("rolled back"));
+    assert!(!icon.exists());
+    assert_eq!(fs::read(&archive).unwrap(), b"local archive");
+    let retry = fixture.transfer(&catalogue, 2, &files);
+    assert_eq!(transfer.id, retry.id);
+    fixture.install(&catalogue, &retry, &files).unwrap();
+    let installed = fixture.installed_path(&catalogue, &retry.id);
+    assert_ne!(installed, archive);
+    assert_eq!(fs::read(&installed).unwrap(), b"group archive");
+    assert_eq!(fs::read(format!("{}.icon.png", installed.display())).unwrap(), b"icon");
+}
+
+#[test]
+fn map_writers_share_the_layer_and_a_same_writer_update_keeps_its_path() {
+    let mut fixture = Fixture::new(Folder::Maps);
+    let relative = "store-share/topographic/member.sqlite";
+    let layer = fixture.root.join("store-share/topographic");
+    fs::create_dir_all(&layer).unwrap();
+    fs::write(fixture.root.join(".share-id"), b"local").unwrap();
+    fs::write(layer.join("local.sqlite"), b"local snapshot").unwrap();
+    fs::write(layer.join("member.sqlite"), b"old snapshot from this writer").unwrap();
+    let catalogue = fixture.open(true);
+    let files = [(relative, &b"first snapshot"[..])];
+    let first = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &first, &files).unwrap();
+    let files = [(relative, &b"writer update"[..])];
+    let second = fixture.transfer(&catalogue, 2, &files);
+    assert_eq!(first.id, second.id);
+    fixture.install(&catalogue, &second, &files).unwrap();
+    fixture.peer = SecretKey::generate().public();
+    let files = [("store-share/topographic/another.sqlite", &b"another writer"[..])];
+    let third = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &third, &files).unwrap();
+    assert_ne!(third.id, second.id);
+    assert_eq!(catalogue.group_item_for_path(&layer.join("member.sqlite")).unwrap()["item"]["id"], json!(second.id));
+    assert_eq!(catalogue.group_item_for_path(&layer.join("another.sqlite")).unwrap()["item"]["id"], json!(third.id));
+    assert!(catalogue.group_item_for_path(&layer).unwrap_err().is::<bridge::ContainsGroupItems>());
+    assert_eq!(fs::read(layer.join("member.sqlite")).unwrap(), b"writer update");
+    assert_eq!(fs::read(layer.join("local.sqlite")).unwrap(), b"local snapshot");
+    assert_eq!(fs::read_dir(layer.parent().unwrap()).unwrap().count(), 1);
 }
 
 #[test]

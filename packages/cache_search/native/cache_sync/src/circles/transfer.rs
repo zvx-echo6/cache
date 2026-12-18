@@ -41,7 +41,7 @@ impl GroupOffer {
                     && record.operation == RecordOperation::Upsert
                     && folder.kind() == Some(kind) && folder.valid(&file.relative_path)
                     && !file.relative_path.contains('\0') && file.size <= i64::MAX as u64
-                    && safe_join_with(Path::new(""), &file.relative_path, &[]).is_some(),
+                    && root_install::inventory_file(Path::new(""), folder, &file.relative_path).is_ok(),
                 Refused
             );
             Ok(ManifestFile {
@@ -361,6 +361,13 @@ impl State {
         candidates.next().is_none().then(|| id.clone())
     }
 
+    fn rooted_writer_item(&self, manifest: &Manifest) -> Option<ItemId> {
+        let file = manifest.files.iter().find(|file| file.folder == Folder::Maps && file.path.ends_with(".sqlite"))?;
+        self.rooted_group_items.iter().find(|id| self.items.get(*id).is_some_and(|item| {
+            item.manifest.files.iter().any(|old| old.folder == file.folder && old.path == file.path)
+        })).cloned()
+    }
+
     fn root_retirement(&self, id: &ItemId, attached: &BTreeMap<Folder, PathBuf>, standalone_circle: Option<Circle>) -> Option<RootRetirement> {
         let item = self.items.get(id)?;
         let Location::Root { folder, unit } = &item.location else { return None };
@@ -628,7 +635,7 @@ impl Catalogue {
                 let clock = row.publication_version;
                 let item_revision = row.item_revision;
                 let operation = row.operation;
-                let (mut offer, linked_item) = if operation == RecordOperation::Upsert
+                let (mut offer, local_item) = if operation == RecordOperation::Upsert
                     && !scope.deletes.get(&key).is_some_and(|deleted| *deleted >= stamp)
                 {
                     let offer = GroupOffer { rows, inline_cap: snapshot.inline_cap };
@@ -646,12 +653,12 @@ impl Catalogue {
                     }
                     let linked_item = (snapshot.linked && circle.kind != Kind::Notebooks)
                         .then(|| state.linked_item_for_offer(circle.kind, &sender, &manifest)).flatten();
-                    (Some(offer), linked_item)
+                    (Some(offer), linked_item.or_else(|| state.rooted_writer_item(&manifest)))
                 } else {
                     (None, None)
                 };
                 let id = old.map(|old| old.id.clone()).or(known).or_else(|| state.id_for_publication(circle, &source))
-                    .or(linked_item).unwrap_or_else(|| ItemId(token()));
+                    .or(local_item).unwrap_or_else(|| ItemId(token()));
                 let retired = state.get(circle).is_some_and(|scope| scope.selection.items.get(&id) == Some(&false));
                 if retired {
                     offer = None;
@@ -685,7 +692,7 @@ impl Catalogue {
                 if !state.active_group_routes(&id).contains(&circle) || !state.items.get(&id)?.available {
                     return None;
                 }
-                manifest.dependencies.insert(id);
+                manifest.dependencies.insert(Dependency::Item(id));
             }
             let transfer = GroupTransfer { circle, peer, generation, view, id: publication.id.clone(), offer, manifest };
             state.check_transfer(&transfer).ok()?;
@@ -763,7 +770,7 @@ impl Catalogue {
 
     pub(crate) fn stage_group_file(&self, stage: &StagedItem, file: &ManifestFile, hash: Hash, store: &Store) -> Result<()> {
         let root = stage.path.join(file.folder.name());
-        let path = safe_join_with(&root, &file.path, &[]).ok_or(Refused)?;
+        let path = root_install::inventory_file(&root, file.folder, &file.path)?;
         ensure!(file.folder.valid(&file.path) && hash == file.entry.hash.parse::<Hash>()?, Refused);
         if file.folder == Folder::Notebooks && file.path.contains("/media/") {
             fs::create_dir_all(path.parent().ok_or(Refused)?)?;
@@ -842,7 +849,7 @@ impl Catalogue {
                     ensure!(!old.has_link(linked) || state.rooted_group_items.contains(&transfer.id), Refused);
                     ensure!(!old.available || !self.has_local_group_edit(&transfer.id, old), Refused);
                 }
-                let install = self.prepare_root_install(state, &transfer.id, &stage, incoming)?;
+                let install = self.prepare_root_install(state, &transfer.id, &mut stage, incoming)?;
                 stage.admitted = true;
                 Ok(Some(install))
             });

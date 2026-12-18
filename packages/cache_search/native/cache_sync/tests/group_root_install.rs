@@ -27,7 +27,11 @@ fn received_group_files_use_the_app_roots_and_linked_origin_policy() {
         (folder.name(), path)
     }).collect();
     let hub = common::hub();
-    let publisher = group::auto_engine(&tmp.path().join("publisher-sync"), "Sender", &hub);
+    let publisher_roots: std::collections::BTreeMap<_, _> = folders.iter()
+        .map(|folder| (folder.name(), provider_root.join(folder.name()))).collect();
+    let publisher = group::configured_engine(&tmp.path().join("publisher-sync"), "Sender", json!({
+        "group_inventory_roots":publisher_roots, "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+    }));
     let app_sync = tmp.path().join("app-sync");
     let receiver = group::configured_engine(&app_sync, "Receiver", json!({
         "group_inventory_roots":roots, "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
@@ -91,10 +95,41 @@ fn received_group_files_use_the_app_roots_and_linked_origin_policy() {
     assert!(offered["files"]["ordinary.gguf"].is_object(), "{offered}");
     let expect_group = std::env::var_os("CACHE_EC_EXPECT_LINKED_GROUPS").is_some();
     assert_eq!(offered["files"]["model.gguf"].is_object(), expect_group, "{offered}");
+
+    // A received copy keeps the publication's identity while its edits carry
+    // the editing member's clock and travel to other members.
+    let published_model = provider_root.join("models/model.gguf");
+    receiver.rescan_circle_items().unwrap();
+    let original = fs::metadata(&model).unwrap();
+    fs::write(&model, b"edit-A!").unwrap();
+    fs::File::open(&model).unwrap().set_modified(original.modified().unwrap()).unwrap();
+    let edited = fs::metadata(&model).unwrap();
+    assert_eq!(edited.len(), original.len());
+    assert_eq!(edited.modified().unwrap(), original.modified().unwrap());
+    receiver.rescan_circle_items().unwrap();
+    common::wait("the first edit replaces the original on the publisher", 90, || {
+        fs::read(&published_model).is_ok_and(|bytes| bytes == b"edit-A!")
+    });
+    let by = |engine: &cache_sync::SyncEngine| {
+        engine.circles().items(Kind::Models).values().find_map(|item| {
+            item.manifest.files.iter().find(|file| file.path == "model.gguf").map(|file| file.entry.ver.by.clone())
+        })
+    };
+    assert_eq!(by(&publisher), Some(group::key(&receiver).to_string()));
+    fs::write(&published_model, b"later edit on publisher").unwrap();
+    settled(&published_model);
+    publisher.rescan_circle_items().unwrap();
+    common::wait("the later edit replaces the receiver's version", 90, || {
+        fs::read(&model).is_ok_and(|bytes| bytes == b"later edit on publisher")
+    });
+    assert_eq!(by(&receiver), Some(group::key(&publisher).to_string()));
+    let linked = receiver.test_scan_share("models", &roots["models"]).unwrap();
+    assert_eq!(linked["files"]["model.gguf"].is_object(), expect_group, "{linked}");
     common::call(&receiver, "groups_set_enabled", json!({"on":false}));
+    settled(&model);
     let frozen = receiver.test_scan_share("models", &roots["models"]).unwrap();
     assert!(frozen["files"]["model.gguf"].is_object(), "{frozen}");
-    assert_eq!(fs::read(model).unwrap(), b"weights");
+    assert_eq!(fs::read(model).unwrap(), b"later edit on publisher");
     receiver.close();
     publisher.close();
 }

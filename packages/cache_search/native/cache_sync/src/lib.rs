@@ -181,7 +181,7 @@ struct ViewInputs {
 }
 
 fn linked_group_path(units: Option<&(circles::Folder, Arc<BTreeSet<String>>)>, path: &str) -> bool {
-    units.is_some_and(|(folder, units)| folder.unit(path).is_some_and(|unit| units.contains(unit)))
+    units.is_some_and(|(_, paths)| paths.contains(path))
 }
 
 impl ViewInputs {
@@ -5431,7 +5431,7 @@ impl SyncEngine {
         let group_inventory_roots = if cfg.group_exchange {
             let device = cfg.dir.canonicalize()?;
             cfg.group_inventory_roots.iter().map(|(&folder, path)| {
-                anyhow::ensure!(circles::bridge::inventory_folder(folder), "unsupported group inventory folder");
+                anyhow::ensure!(circles::bridge::inventory_folder(folder) || folder == circles::Folder::Indexes, "unsupported group inventory folder");
                 anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
                 let path = path.canonicalize().with_context(|| format!("could not resolve {} inventory root", folder.name()))?;
                 anyhow::ensure!(path.is_dir(), "inventory root is not a directory");

@@ -53,6 +53,7 @@ test-hooks = ["cache_rns/test-hooks"]
 
 [dev-dependencies]
 cache_layers = { path = "../cache_layers" }
+cache_places = { path = "../cache_places" }
 tokio = { version="1", features=["test-util"] }
 tempfile = "3"
 cache_sync = { path = ".", features = ["test-hooks"] }

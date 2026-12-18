@@ -228,7 +228,34 @@ pub struct ManifestFile {
 pub struct Manifest {
     pub version: u64,
     pub files: Vec<ManifestFile>,
-    pub dependencies: BTreeSet<ItemId>,
+    pub dependencies: BTreeSet<Dependency>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Dependency {
+    Item(ItemId),
+    File { folder: Folder, path: String },
+}
+
+impl Manifest {
+    pub fn package_dependencies(&self) -> impl Iterator<Item = &ManifestFile> {
+        self.files.iter().filter(|file| self.is_dependency(file))
+    }
+
+    fn item_dependencies(&self) -> impl Iterator<Item = &ItemId> {
+        self.dependencies.iter().filter_map(|dependency| match dependency {
+            Dependency::Item(id) => Some(id),
+            Dependency::File { .. } => None,
+        })
+    }
+
+    fn is_dependency(&self, file: &ManifestFile) -> bool {
+        // The catalogue can still hold a pre-typed ZIM manifest.
+        (file.folder == Folder::Library && file.path.ends_with(".icon.png"))
+            || file.folder == Folder::Indexes
+            || self.dependencies.contains(&Dependency::File { folder: file.folder, path: file.path.clone() })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -511,6 +538,8 @@ struct State {
     installing: BTreeMap<ItemId, root_install::Install>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rooted_group_items: BTreeSet<ItemId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    group_borrowed_files: BTreeMap<ItemId, BTreeSet<(Folder, String)>>,
 }
 
 impl State {
@@ -526,18 +555,23 @@ impl State {
             if item.deleted || !self.root_blocks_linked(id, item) {
                 continue;
             }
-            if let Location::Root { folder, unit } = &item.location {
-                units.entry(*folder).or_default().insert(unit.clone());
+            for file in &item.manifest.files {
+                if self.group_borrowed_files.get(id).is_some_and(|paths| paths.contains(&(file.folder, file.path.clone()))) {
+                    continue;
+                }
+                units.entry(file.folder).or_default().insert(file.path.clone());
             }
         }
         for install in self.installing.values().filter(|install| !linked_may_publish(&install.item.origin)) {
-            if let Location::Root { folder, unit } = &install.item.location {
-                units.entry(*folder).or_default().insert(unit.clone());
+            for file in &install.item.manifest.files {
+                units.entry(file.folder).or_default().insert(file.path.clone());
             }
         }
         for held in self.held.values().filter(|held| self.rooted_group_items.contains(&held.item_id)) {
-            if let Some((folder, unit, _)) = held.restoring_group_unit().filter(|(_, _, origin)| !linked_may_publish(origin)) {
-                units.entry(folder).or_default().insert(unit.to_owned());
+            if held.restoring_group_unit().is_some_and(|(_, _, origin)| !linked_may_publish(origin)) {
+                for (folder, path) in held.restoring_paths() {
+                    units.entry(folder).or_default().insert(path);
+                }
             }
         }
         units.into_iter().map(|(folder, units)| (folder, Arc::new(units))).collect()
@@ -577,6 +611,7 @@ pub struct StagedItem {
     path: PathBuf,
     admitted: bool,
     root: Option<PathBuf>,
+    extra: BTreeSet<PathBuf>,
 }
 
 pub(crate) struct SealedGroupInstall {
@@ -594,6 +629,9 @@ impl Drop for StagedItem {
     fn drop(&mut self) {
         if !self.admitted {
             let _ = fs::remove_dir_all(&self.path);
+            for path in &self.extra {
+                let _ = fs::remove_dir_all(path);
+            }
         }
     }
 }
@@ -1165,6 +1203,7 @@ impl Catalogue {
                         path,
                         admitted: false,
                         root: None,
+                        extra: BTreeSet::new(),
                     })
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -1240,7 +1279,7 @@ impl Catalogue {
                 "circle is off"
             );
             ensure!(
-                manifest.dependencies.iter().all(|id| state.items.contains_key(id)),
+                manifest.item_dependencies().all(|id| state.items.contains_key(id)),
                 "unknown dependency"
             );
             let origin = Origin::Group(source);
@@ -1315,7 +1354,7 @@ impl Catalogue {
 
     fn catalogued_file_path(&self, state: &State, id: &ItemId, item: &Item, folder: Folder, relative: &str) -> Option<PathBuf> {
         match item.location {
-            Location::Root { .. } => safe_join_with(&state.roots.get(&folder)?.path, relative, &[]),
+            Location::Root { .. } => root_install::inventory_file(&state.roots.get(&folder)?.path, folder, relative).ok(),
             Location::Private => managed_location(&self.item_directory(id, item), folder, relative),
         }
     }
@@ -1383,25 +1422,45 @@ impl Catalogue {
             root.path = path.clone();
             state.get_or_insert(Circle::linked(kind));
             let protected: BTreeSet<_> = state.held.values().filter(|row| row.locks_root(folder, &path) && self.recovery_in_progress(row))
-                .flat_map(|row| row.live_manifest_paths().filter_map(|path| folder.unit(&path).map(str::to_owned)))
+                .flat_map(|row| row.live_manifest_paths(folder).filter_map(|path| folder.unit(&path).map(str::to_owned)))
                 .collect();
             let known: BTreeMap<String, ItemId> = state
                 .items
                 .iter()
                 .filter_map(|(id, item)| match &item.location {
-                    Location::Root { folder: f, unit } if *f == folder && !item.deleted => {
+                    Location::Root { folder: f, unit } if *f == folder && !item.deleted && !state.rooted_group_items.contains(id) => {
                         Some((unit.clone(), id.clone()))
                     }
                     _ => None,
                 })
                 .collect();
+            // Group installs track their exact files. More than one writer can
+            // share a layer or regions directory with ordinary local content.
+            let mut projected = BTreeSet::new();
+            for id in &state.rooted_group_items {
+                let Some(item) = state.items.get_mut(id).filter(|item| !item.deleted && matches!(item.location, Location::Root { .. })) else { continue };
+                for file in item.manifest.files.iter().filter(|file| file.folder == folder) {
+                    if !state.group_borrowed_files.get(id).is_some_and(|paths| paths.contains(&(folder, file.path.clone()))) {
+                        projected.insert(file.path.clone());
+                    }
+                    if let Some(view) = scan.linked_view {
+                        if scan.files.get(&file.path).is_some_and(|entry| !entry.deleted && view.admits(&file.path, entry)) {
+                            item.linked.insert(file.path.clone());
+                        } else {
+                            item.linked.remove(&file.path);
+                        }
+                    }
+                }
+            }
+            projected.extend(state.installing.values().flat_map(|install| install.item.manifest.files.iter()
+                .filter(|file| file.folder == folder).map(|file| file.path.clone())));
             let deleted: BTreeSet<_> = state.items.values().filter_map(|item| match &item.location {
                 Location::Root { folder: f, unit } if *f == folder && item.deleted => Some(unit.clone()),
                 _ => None,
             }).collect();
             let mut candidates: BTreeMap<&str, Vec<ManifestFile>> = BTreeMap::new();
             for (rel, entry) in scan.files {
-                if !entry.deleted && folder.valid(rel) {
+                if !entry.deleted && folder.valid(rel) && !projected.contains(rel) {
                     if let Some(unit) = folder.unit(rel) {
                         if pending.contains(unit) { continue; }
                         let mut entry = entry.clone();
@@ -1419,13 +1478,6 @@ impl Catalogue {
                 candidates.retain(|unit, files| files.iter().any(|file| file.path == *unit));
             }
             for (unit, id) in &known {
-                if scan.linked_view.is_some() && state.root_blocks_linked(id, &state.items[id]) {
-                    let item = state.items.get_mut(id).unwrap();
-                    item.available = item.manifest.files.iter().all(|file| {
-                        safe_join_with(&path, &file.path, &[]).is_some_and(|path| file_key(&path).is_ok())
-                    });
-                    continue;
-                }
                 if !candidates.contains_key(unit.as_str()) && !scan.held.contains(unit) && !protected.contains(unit) {
                     let item = state.items.get_mut(id).unwrap();
                     item.available = false;
@@ -1455,9 +1507,6 @@ impl Catalogue {
                     .map(|file| file.path.clone())
                     .collect();
                 let id = known.get(unit).cloned().unwrap_or_else(|| ItemId(token()));
-                if scan.linked_view.is_some() && state.items.get(&id).is_some_and(|item| state.root_blocks_linked(&id, item)) {
-                    continue;
-                }
                 let item = state.items.entry(id).or_insert_with(|| Item {
                     kind,
                     origin: Origin::Local,
@@ -1534,7 +1583,6 @@ impl Catalogue {
     /// Register an inventory root independently of linked sharing. It is scanned
     /// only when the legacy scanner does not own that root.
     pub(crate) fn register_root(&self, folder: Folder, path: &Path) -> Result<()> {
-        ensure!(folder.kind().is_some(), "indexes need a parent item");
         self.protect_root(path)?;
         let path = fs::canonicalize(path)?;
         ensure!(path.is_dir(), "inventory root is not a directory");
@@ -1580,6 +1628,9 @@ impl Catalogue {
         };
         let mut errors = Vec::new();
         for (folder, root) in roots {
+            if folder == Folder::Indexes {
+                continue;
+            }
             let in_use = root.standalone || folder.kind().is_some_and(|kind| active_kinds.contains(&kind));
             if in_use && !active_linked.contains(&folder) {
                 let extra = exclude.get(folder.name()).map_or(&[][..], Vec::as_slice);
@@ -1591,6 +1642,36 @@ impl Catalogue {
         if let Err(error) = self.rescan_private() {
             errors.push(format!("private items: {error:#}"));
         }
+        if let Err(error) = self.rescan_rooted_groups() {
+            errors.push(format!("rooted group items: {error:#}"));
+        }
+        scan_result(errors)
+    }
+
+    pub(crate) fn rescan_rooted_groups(&self) -> Result<()> {
+        if !self.available || self.state.lock().unwrap().rooted_group_items.is_empty() {
+            return Ok(());
+        }
+        let errors = self.change(|state| {
+            let mut errors = Vec::new();
+            for id in &state.rooted_group_items {
+                if state.installing.contains_key(id) || state.held.values().any(|row| row.locks_item(id)) {
+                    continue;
+                }
+                let Some(item) = state.items.get_mut(id).filter(|item| !item.deleted && matches!(item.location, Location::Root { .. })) else { continue };
+                let roots = &state.roots;
+                if let Err(error) = item.rescan_files(&self.me, |file| {
+                    let root = &roots.get(&file.folder).context("group inventory root is unavailable")?.path;
+                    let path = root_install::inventory_file(root, file.folder, &file.path)?;
+                    recovery::check_file_parents(root, &path)?;
+                    Ok(path)
+                }) {
+                    errors.push(format!("{}: {error:#}", id.0));
+                }
+            }
+            state.refresh(None);
+            Ok(errors)
+        })?;
         scan_result(errors)
     }
 
@@ -1618,11 +1699,19 @@ impl Catalogue {
         // was turned off. Use that history when classifying its first scan.
         let mut old = BTreeMap::new();
         let mut seen = Seen::new();
+        let mut group_paths = BTreeSet::new();
         {
             let state = self.state.lock().unwrap();
-            for item in state.items.values().filter(|item| {
+            for (id, item) in state.items.iter().filter(|(_, item)| {
                 !item.deleted && matches!(item.location, Location::Root { folder: f, .. } if f == folder)
             }) {
+                if state.rooted_group_items.contains(id) {
+                    group_paths.extend(item.manifest.files.iter().filter(|file| {
+                        file.folder == folder && !state.group_borrowed_files.get(id)
+                            .is_some_and(|paths| paths.contains(&(folder, file.path.clone())))
+                    }).map(|file| file.path.clone()));
+                    continue;
+                }
                 old.extend(
                     item.manifest
                         .files
@@ -1640,6 +1729,7 @@ impl Catalogue {
         let mut held = BTreeSet::new();
         let mut errors = Vec::new();
         for (rel, path, metadata) in files {
+            if group_paths.contains(&rel) { continue; }
             let Some(unit) = folder.unit(&rel) else { continue };
             if libraries.as_ref().is_some_and(|roots| !roots.contains_key(unit)) { continue; }
             let key = (metadata.len(), mtime_ms(&metadata));
@@ -1707,12 +1797,27 @@ impl Catalogue {
 
 impl Item {
     fn rescan_private(&mut self, me: &str, base: &Path) -> Result<()> {
+        self.rescan_files(me, |file| managed_path(base, file.folder, &file.path))
+    }
+
+    fn rescan_files(&mut self, me: &str, path_for: impl Fn(&ManifestFile) -> Result<PathBuf>) -> Result<()> {
         let mut files = self.manifest.files.clone();
         let mut seen = self.seen.clone();
         let mut settled = true;
+        let rooted = matches!(self.location, Location::Root { .. });
+        let next_version_at = if rooted {
+            self.manifest.files.iter().map(|file| file.entry.ver.at).max().unwrap_or(0).saturating_add(1)
+        } else {
+            0
+        };
+        let key_for: fn(&fs::Metadata) -> (u64, i64) = if rooted {
+            rooted_file_key
+        } else {
+            |metadata| (metadata.len(), mtime_ms(metadata))
+        };
         for file in &mut files {
-            let path = match managed_path(base, file.folder, &file.path) {
-                Ok(path) => path,
+            let (path, metadata) = match path_for(file).and_then(|path| regular_file(&path).map(|metadata| (path, metadata))) {
+                Ok(file) => file,
                 Err(error) => {
                     self.available = false;
                     if error
@@ -1724,13 +1829,19 @@ impl Item {
                     return Err(error).with_context(|| format!("could not inspect {}", file.path));
                 }
             };
-            let key = file_key(&path)?;
+            let key = key_for(&metadata);
             let old_key = self.seen.get(&file.folder).and_then(|s| s.get(&file.path)).copied();
-            if old_key != Some(key) && (now_ms() as i64).saturating_sub(key.1) < SETTLE.as_millis() as i64 {
+            if old_key != Some(key) && (now_ms() as i64).saturating_sub(mtime_ms(&metadata)) < SETTLE.as_millis() as i64 {
                 settled = false;
                 continue;
             }
-            file.entry = scan_entry(me, &path, key, Some(&file.entry), old_key)?;
+            let mut entry = scan_entry_with(me, &path, key, Some(&file.entry), old_key, |path| {
+                regular_file(path).map(|metadata| key_for(&metadata))
+            })?;
+            if entry.hash != file.entry.hash || entry.size != file.entry.size {
+                entry.ver.at = entry.ver.at.max(next_version_at);
+            }
+            file.entry = entry;
             seen.entry(file.folder).or_default().insert(file.path.clone(), key);
         }
         if settled {
@@ -1800,9 +1911,30 @@ fn enumerate_files(base: &Path, dir: &Path, files: &mut Vec<PathBuf>) -> Result<
 }
 
 fn file_key(path: &Path) -> Result<(u64, i64)> {
+    let meta = regular_file(path)?;
+    Ok((meta.len(), mtime_ms(&meta)))
+}
+
+fn regular_file(path: &Path) -> Result<fs::Metadata> {
     let meta = fs::symlink_metadata(path)?;
     ensure!(meta.is_file(), "manifest path is not a regular file");
-    Ok((meta.len(), mtime_ms(&meta)))
+    Ok(meta)
+}
+
+fn rooted_file_key(meta: &fs::Metadata) -> (u64, i64) {
+    // Editors can copy over a file and preserve its modification time.
+    // The inode and change time still identify the new bytes for the group scan.
+    #[cfg(unix)]
+    {
+        use std::{hash::{DefaultHasher, Hash as _, Hasher}, os::unix::fs::MetadataExt};
+        let mut stamp = DefaultHasher::new();
+        (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec()).hash(&mut stamp);
+        (meta.len(), stamp.finish() as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        (meta.len(), mtime_ms(meta))
+    }
 }
 
 fn scan_entry(
@@ -1812,12 +1944,23 @@ fn scan_entry(
     old: Option<&Entry>,
     old_key: Option<(u64, i64)>,
 ) -> Result<Entry> {
+    scan_entry_with(me, path, key, old, old_key, file_key)
+}
+
+fn scan_entry_with(
+    me: &str,
+    path: &Path,
+    key: (u64, i64),
+    old: Option<&Entry>,
+    old_key: Option<(u64, i64)>,
+    read_key: impl Fn(&Path) -> Result<(u64, i64)>,
+) -> Result<Entry> {
     if let Some(old) = old.filter(|_| old_key == Some(key)) {
         return Ok(old.clone());
     }
-    ensure!(file_key(path)? == key, "file changed during inventory");
+    ensure!(read_key(path)? == key, "file changed during inventory");
     let hash = hash_file(path)?;
-    ensure!(file_key(path)? == key, "file changed during inventory");
+    ensure!(read_key(path)? == key, "file changed during inventory");
     Ok(match old {
         Some(old) if old.hash == hash && old.size == key.0 => old.clone(),
         Some(old) => old.next(me, now_ms(), hash, key.0, false),
@@ -1866,7 +2009,8 @@ fn check_item_unit(kind: Kind, files: &[ManifestFile]) -> Result<()> {
     for file in files {
         ensure!(file.folder.permits(kind), "file does not belong to this kind");
         let component =
-            file.folder == Folder::Indexes || (file.folder == Folder::Notebooks && file.path.starts_with("photos/"));
+            file.folder == Folder::Indexes || (file.folder == Folder::Notebooks && file.path.starts_with("photos/"))
+            || (file.folder == Folder::Maps && file.folder.unit(&file.path).is_none() && file.path.ends_with(".deletes.json"));
         if component {
             continue;
         }

@@ -144,7 +144,7 @@ impl CircleState {
                 hash.update(file.entry.hash.as_bytes());
                 hash.update(&file.entry.size.to_le_bytes());
             }
-            for dependency in item.manifest.dependencies.iter().filter(|id| visible.contains_key(id)) {
+            for dependency in item.manifest.item_dependencies().filter(|id| visible.contains_key(id)) {
                 hash.update(&(dependency.0.len() as u64).to_le_bytes());
                 hash.update(dependency.0.as_bytes());
             }
@@ -255,7 +255,7 @@ impl Catalogue {
                 }
                 continue;
             }
-            let dependencies: Vec<_> = item.manifest.dependencies.iter().filter_map(|id| {
+            let dependencies: Vec<_> = item.manifest.item_dependencies().filter_map(|id| {
                 scope.serving.records.get(id)?.digest?;
                 Some(publication(id, state.items.get(id)?, circle, &self.me))
             }).collect();
@@ -312,7 +312,7 @@ impl Catalogue {
         let path = match item.location {
             Location::Root { .. } => {
                 let root = &state.roots.get(&file.folder).ok_or(Refused)?.path;
-                let path = safe_join_with(root, &file.path, &[]).ok_or(Refused)?;
+                let path = root_install::inventory_file(root, file.folder, &file.path).map_err(|_| Refused)?;
                 // A path in an admitted manifest can have been replaced since the scan.
                 if !path.ancestors().skip(1).take_while(|p| *p != root)
                     .all(|p| fs::symlink_metadata(p).is_ok_and(|meta| meta.is_dir()))
@@ -325,7 +325,11 @@ impl Catalogue {
             Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path)
                 .map_err(|_| Refused)?,
         };
-        let key = file_key(&path).map_err(|_| Refused)?;
+        let key = if state.rooted_group_items.contains(id) && matches!(item.location, Location::Root { .. }) {
+            rooted_file_key(&regular_file(&path).map_err(|_| Refused)?)
+        } else {
+            file_key(&path).map_err(|_| Refused)?
+        };
         if key.0 != want.size || item.seen.get(&file.folder).and_then(|seen| seen.get(&file.path)).is_some_and(|seen| *seen != key) {
             return Err(Refused);
         }
