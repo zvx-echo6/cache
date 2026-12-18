@@ -1230,6 +1230,7 @@ dependencies = [
  "n0-future",
  "personal-rns",
  "rand 0.9.5",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

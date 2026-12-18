@@ -67,6 +67,109 @@ fn snapshot(root: &Path, source: &str, build: &str) {
 }
 
 #[test]
+fn group_rejected_managed_index_leaves_other_items_serving_and_new_seal_recovers() {
+    use cache_sync::{circles::{Folder, Kind}, group_serving::Query};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a = scoped::auto_engine(&tmp.path().join("author"), "Author", &hub);
+    let b = scoped::auto_engine(&tmp.path().join("relay"), "Relay", &hub);
+    let root = tmp.path().join("libraries");
+    let indexes = tmp.path().join("indexes");
+    let relay_indexes = tmp.path().join("relay-indexes");
+    std::fs::create_dir_all(&relay_indexes).unwrap();
+    scoped::put(&root.join("guide/cache-library.json"), br#"{"library_id":"guide","version":2}"#);
+    scoped::put(&root.join("guide/book.pdf"), b"trail guide");
+    scoped::put(&root.join("atlas/book.pdf"), b"separate atlas");
+    let rejected = scoped::seal_index(&indexes, "library", "guide@2", "bad", b"bad index");
+    let good = scoped::seal_index(&indexes, "library", "guide@2", "good", b"good index");
+    let plan = |build: &str| json!({"path":indexes,"rejected":[],"sources":[
+        {"folder":"libraries","unit":"guide","kind":"library","source_id":"guide@2","build_id":build}
+    ]});
+    a.register_circle_root(Folder::Libraries, &root).unwrap();
+    call(&a, "group_set_package_indexes", plan("bad"));
+    let source_group = scoped::group(&a, "Source");
+    scoped::join(&a, &b, source_group, false);
+    let source = scoped::scope(&a, source_group, Kind::Library);
+    scoped::enable(&a, source);
+    scoped::enable(&b, source);
+    scoped::negotiate(&a, &b, source_group);
+    common::wait("both libraries are installed by the relay", 90, || {
+        scoped::installed(&b, Kind::Library, Folder::Indexes, &format!("{rejected}/manifest.json")).len() == 1
+            && scoped::installed(&b, Kind::Library, Folder::Libraries, "atlas/book.pdf").len() == 1
+    });
+    let guide = scoped::installed(&b, Kind::Library, Folder::Libraries, "guide/book.pdf").remove(0).0;
+    let atlas = scoped::installed(&b, Kind::Library, Folder::Libraries, "atlas/book.pdf").remove(0).0;
+    let relay_group = scoped::group(&b, "Relay group");
+    scoped::join(&b, &a, relay_group, false);
+    let relay = scoped::scope(&b, relay_group, Kind::Library);
+    scoped::enable(&a, relay);
+    let mut selection = b.circles().selection(relay.circle);
+    selection.enabled = true;
+    selection.items.insert(guide.clone(), true);
+    selection.items.insert(atlas, true);
+    b.circles().set_selection(relay.circle, selection).unwrap();
+    scoped::negotiate(&b, &a, relay_group);
+    let b_key = scoped::key(&b);
+    let (_, rows) = scoped::list(&a, b_key, relay, None, false).unwrap();
+    assert!(rows.iter().any(|row| row.file.as_ref().is_some_and(|f| f.relative_path.starts_with(&rejected))));
+
+    call(&b, "group_set_package_indexes", json!({"path":relay_indexes,"sources":[],"rejected":[rejected]}));
+    let (view, rows) = scoped::list(&a, b_key, relay, None, false).expect("a rejected seal must not refuse the group list");
+    let row = rows.iter().find(|row| row.file.as_ref().is_some_and(|f| f.relative_path == "atlas/book.pdf")).unwrap();
+    assert!(scoped::ask(&a, b_key, relay, Query::Window { view, file: scoped::window(row) }).is_ok());
+    assert!(rows.iter().all(|row| row.file.as_ref().is_none_or(|f| !f.relative_path.starts_with("guide/"))));
+    let status = |engine: &SyncEngine| {
+        let snapshot = call(engine, "group_snapshot", json!({}));
+        let group = data_encoding::HEXLOWER.encode(&relay_group);
+        let selection = &snapshot["groups"].as_array().unwrap().iter().find(|row| row["group"] == group).unwrap()["kinds"]
+            .as_array().unwrap().iter().find(|row| row["kind"] == "library").unwrap()["selection"];
+        selection.as_array().unwrap().iter().find(|row| row["id"] == json!(guide)).unwrap().clone()
+    };
+    assert_eq!(status(&b)["status"], "unavailable");
+    assert_eq!(status(&b)["reason"], "index_rejected");
+
+    call(&b, "group_set_package_indexes", json!({"path":relay_indexes,"sources":[],"rejected":[]}));
+    assert_eq!(status(&b)["status"], "up_to_date", "a now-allowed valid install can serve again");
+    call(&b, "group_set_package_indexes", json!({"path":relay_indexes,"sources":[],"rejected":[rejected]}));
+    call(&a, "group_set_package_indexes", plan("good"));
+    common::wait("the relay installs the good seal", 90, || {
+        scoped::installed(&b, Kind::Library, Folder::Indexes, &format!("{good}/manifest.json")).len() == 1
+    });
+    let (_, rows) = scoped::list(&a, b_key, relay, None, false).unwrap();
+    assert!(rows.iter().any(|row| row.file.as_ref().is_some_and(|f| f.relative_path.starts_with(&good))));
+    assert_eq!(status(&b)["status"], "up_to_date");
+    a.close();
+    b.close();
+}
+
+#[test]
+fn group_unpinned_caption_reprojects_when_a_newer_snapshot_seals() {
+    use cache_sync::circles::{Folder, Kind};
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = scoped::configured_engine(&tmp.path().join("engine"), "Captions", json!({"reticulum":false}));
+    let videos = tmp.path().join("videos");
+    let indexes = tmp.path().join("indexes");
+    let unit = "downloads/video.example/u1";
+    scoped::put(&videos.join(unit).join("manifest.json"), br#"{"instance":"video.example","uuid":"u1","file":"video.mp4","captions":[{"file":"captions-en.vtt"}]}"#);
+    scoped::put(&videos.join(unit).join("video.mp4"), b"video");
+    scoped::put(&videos.join(unit).join("captions-en.vtt"), b"captions");
+    let first = scoped::seal_index(&indexes, "captions", "video.example/u1", "a-first", b"old captions index");
+    engine.register_circle_root(Folder::Videos, &videos).unwrap();
+    engine.rescan_circle_items().unwrap();
+    let plan = json!({"path":indexes,"sources":[
+        {"folder":"videos","unit":unit,"kind":"captions","source_id":"video.example/u1","build_id":null}
+    ],"rejected":[]});
+    call(&engine, "group_set_package_indexes", plan.clone());
+    assert_eq!(scoped::installed(&engine, Kind::Videos, Folder::Indexes, &format!("{first}/segment")).len(), 1);
+    let latest = scoped::seal_index_at(&indexes, "captions", "video.example/u1", "z-latest", "2026-12-18T02:00:00Z", b"new captions index");
+    common::wait("the newer caption seal is projected without scanning another root", 15, || {
+        scoped::installed(&engine, Kind::Videos, Folder::Indexes, &format!("{latest}/segment")).len() == 1
+    });
+    assert!(scoped::installed(&engine, Kind::Videos, Folder::Indexes, &format!("{first}/segment")).is_empty());
+    engine.close();
+}
+
+#[test]
 fn group_packages_bind_sealed_indexes_to_visible_sources_and_commit_together() {
     use cache_sync::{circles::{Folder, Kind}, group_serving::Query};
     let tmp = tempfile::tempdir().unwrap();
@@ -197,7 +300,7 @@ fn group_packages_bind_sealed_indexes_to_visible_sources_and_commit_together() {
     // An attached author keeps a recovery copy of the cross-root index too,
     // while the copy already in the linked root remains available to it.
     let local_hold = call(&a, "group_recovery_list", json!({}));
-    assert!(local_hold["held_bytes"].as_u64().unwrap() > zim.len() as u64);
+    assert_eq!(local_hold["held_bytes"].as_u64().unwrap(), (zim.len() + b"icon".len()) as u64);
     assert!(indexes.join(&new_manifest).is_file());
     std::fs::remove_dir_all(indexes.join(&alternate)).unwrap();
     assert_eq!(call(&a, "group_recovery_restore", json!({"id":local_hold["items"][0]["key"]}))["ok"], true, "{local_hold}");

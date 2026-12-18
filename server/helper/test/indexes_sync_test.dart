@@ -106,6 +106,37 @@ void main() {
     expect(opened.single.argsOf('group_set_package_indexes'), isEmpty);
   });
 
+  test('a saved plan for a missing directory leaves linked sharing running and can be retried', () async {
+    final missing = Directory('${support.path}/missing-indexes');
+    final plan = <String, Object?>{'path': missing.path, 'sources': [], 'rejected': []};
+    final logs = <String>[];
+    late FakeCore core;
+    final groupHost = SharingHost(
+      dataDir: data, supportDir: support, docsDir: docs,
+      engineConfig: const {'group_exchange': true},
+      log: logs.add,
+      opener: (cfg) async {
+        core = FakeCore(FakeDisk(), cfg);
+        if (!missing.existsSync()) core.failures['group_set_package_indexes'] = FileSystemException('Index directory missing', missing.path);
+        return core;
+      },
+    );
+    addTearDown(groupHost.stop);
+    await groupHost.setGroupPackageIndexes(plan);
+    await groupHost.setUp();
+    expect(groupHost.running, isTrue);
+    expect(core.closed, isFalse);
+    expect(logs.any((line) => line.contains('Index directory missing')), isTrue);
+    expect(await groupHost.invoke('sharing.call', {'method': 'sync_now'}), containsPair('ok', true));
+    expect(core.argsOf('group_set_package_indexes'), [plan]);
+
+    missing.createSync();
+    core.failures.remove('group_set_package_indexes');
+    await groupHost.setGroupPackageIndexes(plan);
+    await groupHost.setGroupPackageIndexes(plan);
+    expect(core.argsOf('group_set_package_indexes'), [plan, plan]);
+  });
+
   test('group plan follows the current source, video and region builds while the linked list stays the same', () async {
     final groupCore = <FakeCore>[];
     final groupHost = SharingHost(

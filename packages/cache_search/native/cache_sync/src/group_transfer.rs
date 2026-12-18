@@ -81,6 +81,10 @@ impl Inner {
     }
 
     async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
+        let engine = self.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.refresh_package_indexes()).await? {
+            self.note(format!("Group package indexes could not be refreshed: {error:#}"));
+        }
         let circles = self.circles.group_exchange_circles();
         if circles.is_empty() || !self.may_use_network() || !self.store_ready.load(Ordering::SeqCst) || self.net.group_rid().is_none() {
             let _one = self.round.lock().await;
@@ -463,7 +467,7 @@ impl Inner {
         Inner::free_bytes(path)
     }
 
-    fn reserve_group_space(&self, item_id: &str, path: &Path, required: u64) -> Result<space::Reservation> {
+    pub(crate) fn reserve_group_space(&self, item_id: &str, path: &Path, required: u64) -> Result<space::Reservation> {
         let free = self.group_free_bytes(path);
         if let Some(reservation) = self.group_space.reserve(path, required, free) {
             return Ok(reservation);

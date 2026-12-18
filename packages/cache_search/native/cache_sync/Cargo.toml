@@ -57,6 +57,7 @@ test-hooks = ["cache_rns/test-hooks"]
 [dev-dependencies]
 tokio = { version="1", features=["test-util"] }
 tempfile = "3"
+rusqlite = { version = "0.32", features = ["bundled"] }
 cache_sync = { path = ".", features = ["test-hooks"] }
 
 # The routed test stands up a Prns transport node (what rnsd is on a real network); same pin and features as cache_rns.

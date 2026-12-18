@@ -25,7 +25,7 @@ pub mod index;
 mod snap;
 mod places;
 mod share;
-pub use share::{group_package_file, group_region_record, GroupPackageFile};
+pub use share::{group_package_file, group_region_record, group_routing_build, GroupPackageFile};
 pub use snap::group_index_compatible;
 pub use share::rescue_conflicts;
 

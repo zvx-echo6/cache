@@ -44,6 +44,16 @@ pub fn group_package_file(path: &str) -> Option<GroupPackageFile<'_>> {
     }
 }
 
+/// The routing build committed by the Regions engine. The separate `updating`
+/// build can have tiles on disk while its download is still incomplete.
+pub fn group_routing_build(root: &Path) -> Option<String> {
+    let path = root.join("regions.sqlite");
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() { return None; }
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let build: String = db.query_row("SELECT value FROM meta WHERE key = 'build'", [], |row| row.get(0)).ok()?;
+    crate::index::safe_build(&build).then_some(build)
+}
+
 /// The combined Regions choice includes directions, places and off-road.
 /// Areas and their terrain references belong to their individual map layers.
 pub fn group_region_record(value: &Value) -> Option<Value> {

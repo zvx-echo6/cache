@@ -91,7 +91,7 @@ List<GroupIndexSource> groupSourceIndexes(Iterable<GroupSourceStatus> sources, {
   return out;
 }
 
-/// The engine resolves the saved video's caption source to a verified seal.
+/// The engine follows the saved video's newest verified caption seal, including seals created after this plan was sent.
 GroupIndexSource? groupVideoIndex({required String? path, required String? root, required String instance, required String uuid, String? sourceId}) {
   if (instance.isEmpty || uuid.isEmpty || instance.contains('/') || uuid.contains('/')) return null;
   final unit = 'downloads/$instance/$uuid';

@@ -799,7 +799,7 @@ impl Catalogue {
             }));
             stage.admitted = true;
             state.items.insert(transfer.id.clone(), Item {
-                kind: transfer.circle.kind, origin, manifest: transfer.manifest.clone(), projection: None,
+                kind: transfer.circle.kind, origin, manifest: transfer.manifest.clone(), projection: None, index_rejected: false,
                 location: Location::Private, available: true, deleted: false, automatic: false,
                 linked: BTreeSet::new(), incoming: true, directory: Some(stage.id.clone()),
                 group_version: Some(transfer.manifest.version), seen,
@@ -922,6 +922,7 @@ mod tests {
         let installed = Item {
             kind: Kind::Notebooks, origin: Origin::Local, manifest: prior.manifest(Kind::Notebooks).unwrap(),
             projection: None,
+            index_rejected: false,
             location: Location::Private, available: true, deleted: false, automatic: false,
             linked: BTreeSet::new(), incoming: true, directory: None, group_version: None, seen: BTreeMap::new(),
         };

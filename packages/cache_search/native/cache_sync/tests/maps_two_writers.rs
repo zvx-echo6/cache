@@ -165,7 +165,9 @@ fn group_maps_projects_two_writers_and_only_the_selected_layer_metadata() {
     scoped::put(&maps.join("latest.json"), br#"{"roads":"v3","private":"v9"}"#);
     scoped::put(&maps.join("user-defs/mixed.json"), br#"{"layers":[{"id":"roads","url":"included"},{"id":"private","url":"excluded"}]}"#);
     scoped::put(&regions.join(".share-id"), b"A");
-    scoped::put(&regions.join("regions.sqlite"), b"live regions");
+    rusqlite::Connection::open(regions.join("regions.sqlite")).unwrap().execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('build','build'),('updating','r2');"
+    ).unwrap();
     scoped::put(&regions.join("regions-share/A.json"), br#"{"v":1,"regions":{
         "idaho":{"name":"Idaho","routing":true,"areas":["private area"]},
         "map-only":{"name":"Hidden map area","areas":["private area"]}
@@ -173,16 +175,22 @@ fn group_maps_projects_two_writers_and_only_the_selected_layer_metadata() {
     scoped::put(&regions.join("regions-share/A.deletes.json"), br#"{"deletes":[{"id":"utah","at":4}]}"#);
     scoped::put(&regions.join("regions-share/Peer.json"), b"linked writer");
     scoped::put(&regions.join("places-share/build/A.sqlite"), b"places snapshot");
+    scoped::put(&regions.join("places-share/unlisted/A.sqlite"), b"another local places snapshot");
     scoped::put(&regions.join("places/build/common.sqlite"), b"live places");
     scoped::put(&regions.join("tiles/build/1/047/123.gph"), b"routing tile");
     scoped::put(&regions.join("offroad/idaho/roads.pmtiles"), b"off-road pack");
     let routing = scoped::seal_index(&indexes, "region-index", "build", "b1", b"routing index");
     let places = scoped::seal_index(&indexes, "places-index", "build", "b2", b"places index");
-    let other = scoped::seal_index(&indexes, "region-index", "unused", "b3", b"index without a package");
+    scoped::put(&regions.join("tiles/r2/1/047/999.gph"), b"partial update tile");
+    let other = scoped::seal_index(&indexes, "region-index", "r2", "b3", b"unrelated routing index");
+    let unlisted = scoped::seal_index(&indexes, "places-index", "unlisted", "b4", b"places index without an allowed entry");
     a.register_circle_root(Folder::Maps, &maps).unwrap();
     a.register_circle_root(Folder::Regions, &regions).unwrap();
     b.register_circle_root(Folder::Maps, &maps_b).unwrap();
-    call(&a, "group_set_package_indexes", json!({"path":indexes,"sources":[],"rejected":[]}));
+    call(&a, "group_set_package_indexes", json!({"path":indexes,"sources":[
+        {"folder":"regions","unit":"**","kind":"region-index","source_id":"build","build_id":"b1"},
+        {"folder":"regions","unit":"**","kind":"places-index","source_id":"build","build_id":"b2"}
+    ],"rejected":[]}));
     a.rescan_circle_items().unwrap();
     let hidden = scoped::installed(&a, Kind::Maps, Folder::Maps, "store-share/private/A.sqlite").remove(0).0;
     let mut choice = a.circles().selection(request.circle);
@@ -220,19 +228,62 @@ fn group_maps_projects_two_writers_and_only_the_selected_layer_metadata() {
         assert!(installed(&b, Folder::Maps, path).is_empty(), "{path}");
     }
     assert_eq!(installed(&b, Folder::Indexes, &format!("{routing}/manifest.json")).len(), 1);
-    assert!(installed(&b, Folder::Indexes, &format!("{other}/manifest.json")).is_empty());
+    assert_eq!((
+        installed(&b, Folder::Indexes, &format!("{other}/manifest.json")).len(),
+        installed(&b, Folder::Regions, "tiles/r2/1/047/999.gph").len(),
+        installed(&b, Folder::Indexes, &format!("{unlisted}/manifest.json")).len(),
+    ), (0, 0, 0), "unrelated routing index, partial routing update, or unlisted places index travelled");
+    assert_eq!(installed(&b, Folder::Regions, "places-share/unlisted/A.sqlite").len(), 1);
+    let inventory = call(&b, "group_snapshot", json!({}));
+    let routing_file = inventory["inventory"].as_array().unwrap().iter().flat_map(|item| item["files"].as_array().unwrap())
+        .find(|file| file["relative_path"] == "tiles/build/1/047/123.gph").unwrap();
+    assert!(routing_file["dependency"].is_null());
     assert_eq!(std::fs::read(maps_b.join("store/private.sqlite")).unwrap(), b"live database");
     let regions_id = installed(&a, Folder::Regions, "tiles/build/1/047/123.gph").remove(0).0;
     call(&a, "group_delete_item", json!({"id":regions_id}));
     a.rescan_circle_items().unwrap();
     assert!(regions.join("regions-share/A.json").is_file(), "the source record remains in the local store");
-    assert!(installed(&a, Folder::Regions, "regions-share/A.json").is_empty(), "metadata alone does not recreate a deleted package");
+    assert!(regions.join("tiles/r2/1/047/999.gph").is_file(), "the in-progress tile remains in the local store");
+    assert!(installed(&a, Folder::Regions, "regions-share/A.json").is_empty(), "metadata and in-progress tiles cannot recreate a deleted package");
     common::wait("the whole Regions package is held after delete", 90, || {
         installed(&b, Folder::Regions, "regions-share/A.json").is_empty()
             && installed(&b, Folder::Indexes, &format!("{places}/manifest.json")).is_empty()
     });
     a.close();
     b.close();
+}
+
+#[test]
+fn group_map_projection_marks_only_dependencies_and_reclaims_stale_metadata() {
+    use cache_sync::circles::Folder;
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("engine");
+    let engine = scoped::configured_engine(&state, "Map projection", json!({"reticulum":false}));
+    let maps = tmp.path().join("maps");
+    let layer = "store-share/roads";
+    scoped::put(&maps.join(".share-id"), b"writer");
+    scoped::put(&maps.join(layer).join("writer.sqlite"), b"layer data");
+    let latest = maps.join("latest.json");
+    scoped::put(&latest, br#"{"roads":"v1"}"#);
+    engine.register_circle_root(Folder::Maps, &maps).unwrap();
+    engine.rescan_circle_items().unwrap();
+    let files = || {
+        let view = call(&engine, "group_snapshot", json!({}));
+        view["inventory"].as_array().unwrap().iter().flat_map(|item| item["files"].as_array().unwrap().iter().cloned()).collect::<Vec<_>>()
+    };
+    let before = files();
+    let metadata = |files: &[Value]| files.iter().find(|file| file["relative_path"] == format!("{layer}/latest.json")).unwrap().clone();
+    let old_path = metadata(&before)["path"].as_str().unwrap().to_owned();
+    assert!(Path::new(&old_path).is_file());
+    scoped::put(&latest, br#"{"roads":"v2"}"#);
+    engine.rescan_circle_items().unwrap();
+    let after = files();
+    assert_eq!(metadata(&after)["dependency"], true);
+    let primary = after.iter().find(|file| file["relative_path"] == format!("{layer}/writer.sqlite")).unwrap();
+    assert_eq!((primary["dependency"].is_null(), !Path::new(&old_path).exists()), (true, true),
+        "primary dependency flag or stale projected metadata");
+    assert!(Path::new(metadata(&after)["path"].as_str().unwrap()).is_file());
+    engine.close();
 }
 
 #[test]

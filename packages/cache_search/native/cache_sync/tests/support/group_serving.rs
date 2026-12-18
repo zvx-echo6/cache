@@ -181,13 +181,17 @@ pub fn put(path: &Path, contents: &[u8]) {
 }
 
 pub fn seal_index(root: &Path, kind: &str, source: &str, build: &str, contents: &[u8]) -> String {
+    seal_index_at(root, kind, source, build, "2026-12-18T00:00:00Z", contents)
+}
+
+pub fn seal_index_at(root: &Path, kind: &str, source: &str, build: &str, created: &str, contents: &[u8]) -> String {
     let prefix = format!("{kind}/{}/snap/{build}", cache_snapshot::encode_source_id(source));
     let data = root.join(&prefix).join("segment");
     put(&data, contents);
     let (sha256, size) = cache_snapshot::hash_file(&data).unwrap();
     put(&root.join(&prefix).join("manifest.json"), &serde_json::to_vec(&json!({
         "kind": kind, "source_id": source, "format": 1, "tantivy": "", "core": "fixture",
-        "created": "2026-12-18T00:00:00Z", "tile_schema":cache_places::schema::TILE_SCHEMA,
+        "created": created, "tile_schema":cache_places::schema::TILE_SCHEMA,
         "files": [{"path": "segment", "sha256": sha256, "size": size}]
     })).unwrap());
     prefix

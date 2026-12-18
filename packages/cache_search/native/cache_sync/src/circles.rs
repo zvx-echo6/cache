@@ -293,6 +293,8 @@ pub struct Item {
     /// The package offered to groups from a root that also has a linked view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     projection: Option<Manifest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    index_rejected: bool,
     location: Location,
     available: bool,
     deleted: bool,
@@ -444,7 +446,8 @@ impl CircleState {
             } else {
                 BTreeSet::new()
             };
-            let (operation, source) = if self.selected(id, item) && item.available {
+            let available = if self.circle.is_group() { item.group_available() } else { item.available };
+            let (operation, source) = if self.selected(id, item) && available {
                 let source = match &item.origin {
                     Origin::Group(source) if source.circle == self.circle => {
                         PublicationSource::GroupReplica(source.clone())
@@ -743,6 +746,7 @@ pub struct Catalogue {
     pub(crate) notebook_revision: AtomicU64,
     notebook_projected: Mutex<BTreeSet<Circle>>,
     snapshot_cache: Mutex<packages::SnapshotCache>,
+    package_index_inputs: Mutex<Option<packages::IndexInputs>>,
 }
 
 type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::group_serving::ViewRevision)>;
@@ -788,6 +792,7 @@ impl Catalogue {
                 notebook_revision: AtomicU64::new(0),
                 notebook_projected: Mutex::default(),
                 snapshot_cache: Mutex::default(),
+                package_index_inputs: Mutex::default(),
         };
         let note = if available {
             catalogue.finish_interrupted_holds().err().map(|error| format!("Local recovery could not be completed: {error:#}")).or(note)
@@ -1239,11 +1244,13 @@ impl Catalogue {
                 return Ok(id.clone());
             }
             manifest.version = 1;
+            let index_rejected = packages::manifest_rejected(&manifest, &packages::package_rejections(state));
             let item = Item {
                 kind,
                 origin,
                 manifest,
                 projection: None,
+                index_rejected,
                 location: Location::Private,
                 available: true,
                 deleted: false,
@@ -1431,7 +1438,7 @@ impl Catalogue {
                 }
                 // The linked index or an in-flight inventory scan can still name a package just moved to recovery.
                 if deleted.contains(unit) && (
-                    (self.bridge_enabled && !packages::can_recreate_map_package(folder, &files, &self.me))
+                    (self.bridge_enabled && !packages::can_recreate_map_package(folder, &path, &files, &self.me))
                     || files.iter().any(|file| {
                         safe_join_with(&path, &file.path, &[]).is_none_or(|full| {
                             !fs::symlink_metadata(full).is_ok_and(|meta| meta.is_file() && meta.len() == file.entry.size)
@@ -1454,6 +1461,7 @@ impl Catalogue {
                     origin: Origin::Local,
                     manifest: Manifest::default(),
                     projection: None,
+                    index_rejected: false,
                     location: Location::Root {
                         folder,
                         unit: unit.to_owned(),
@@ -1501,6 +1509,7 @@ impl Catalogue {
             state.refresh(None);
             Ok(garbage)
         })?;
+        self.clean_package_projections();
         for path in garbage {
             self.remove_transfer_directory(&path);
         }
@@ -1676,7 +1685,6 @@ impl Catalogue {
 
     fn rescan_private(&self) -> Result<()> {
         let errors = self.change(|state| {
-            let indexes = state.package_indexes.clone();
             let mut errors = Vec::new();
             for (id, item) in &mut state.items {
                 if item.location != Location::Private || item.deleted
@@ -1693,7 +1701,7 @@ impl Catalogue {
                 if self.bridge_enabled && item.available && item.directory.is_some()
                     && (!available || item.manifest.version != version)
                     && item.kind != Kind::Models
-                    && packages::verify_package(&item.manifest, &base, indexes.as_ref()).is_err()
+                    && packages::verify_package(&item.manifest, &base, None).is_err()
                 {
                     item.available = false;
                 }

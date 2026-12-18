@@ -31,8 +31,48 @@ pub(super) struct Indexes {
     rejected: BTreeSet<String>,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct IndexInputs {
+    seals: Vec<(PathBuf, FileIdentity)>,
+    rejected: BTreeSet<String>,
+}
+
+impl Indexes {
+    fn inputs(&self) -> IndexInputs {
+        let seals = self.sources.iter().flat_map(|source| {
+            let relative = format!("{}/{}", source.kind, snapshot::encode_source_id(&source.source_id));
+            let Some(directory) = join(&self.root, Folder::Indexes, &relative) else { return Vec::new() };
+            let builds = source.build_id.clone().map_or_else(|| snapshot::list(&directory), |build| vec![build]);
+            builds.into_iter().filter_map(|build| {
+                let seal = format!("{relative}/snap/{build}/{}", snapshot::MANIFEST);
+                let path = checked_file(&self.root, Folder::Indexes, &seal)?;
+                let identity = FileIdentity::read(&path)?;
+                Some((path, identity))
+            }).collect()
+        }).collect();
+        IndexInputs { seals, rejected: self.rejections() }
+    }
+
+    fn rejections(&self) -> BTreeSet<String> {
+        self.rejected.iter().cloned().chain(snapshot::read_rejected(&self.root).into_iter().filter_map(|row| {
+            let kind = row["kind"].as_str()?;
+            let source = snapshot::encode_source_id(row["source_id"].as_str()?);
+            let build = row["build_id"].as_str()?;
+            Some(format!("{kind}/{source}/snap/{build}"))
+        })).collect()
+    }
+
+    fn rejects(&self, part: SnapshotPath<'_>) -> bool {
+        self.rejected.contains(&snapshot_key(part)) || rejected_on_disk(&self.root, part)
+    }
+}
+
 pub(super) fn index_root(state: &State) -> Option<&Path> {
     state.package_indexes.as_ref().map(|indexes| indexes.root.as_path())
+}
+
+pub(super) fn package_rejections(state: &State) -> BTreeSet<String> {
+    state.package_indexes.as_ref().map_or_else(BTreeSet::new, Indexes::rejections)
 }
 
 pub(super) fn hidden(folder: Folder) -> Vec<String> {
@@ -154,7 +194,8 @@ pub(super) fn dependency(folder: Folder, path: &str) -> bool {
         Folder::Indexes => true,
         Folder::Library => name.ends_with(".icon.png"),
         Folder::Libraries => snapshot_path(folder, path).is_some() || name.ends_with(".icon.png") || name == "icon.png",
-        Folder::Maps | Folder::Regions => true,
+        Folder::Maps => map_part(path).is_some_and(|(_, name)| !name.ends_with(".sqlite")),
+        Folder::Regions => matches!(region_part(path), Some(GroupPackageFile::Places { .. } | GroupPackageFile::Record { .. })),
         Folder::Videos => name.starts_with("captions-") || name.ends_with(".vtt"),
         _ => false,
     }
@@ -169,11 +210,15 @@ pub(super) fn generated_projection(folder: Folder, path: &str) -> bool {
         || (folder == Folder::Regions && matches!(region_part(path), Some(GroupPackageFile::Record { deletes: false, .. })))
 }
 
-pub(super) fn can_recreate_map_package(folder: Folder, files: &[ManifestFile], me: &str) -> bool {
+pub(super) fn can_recreate_map_package(folder: Folder, root: &Path, files: &[ManifestFile], me: &str) -> bool {
     match folder {
         Folder::Maps => files.iter().any(|file| file.entry.ver.by == me && file.path.ends_with(".sqlite")),
-        Folder::Regions => files.iter().any(|file| file.entry.ver.by == me && matches!(region_part(&file.path),
-            Some(GroupPackageFile::Routing { .. } | GroupPackageFile::Places { .. } | GroupPackageFile::Offroad))),
+        Folder::Regions => {
+            let writer = map_writer(root);
+            let build = cache_regions::group_routing_build(root);
+            files.iter().any(|file| matches!(owned_region_part(file, me, writer.as_deref(), build.as_deref()),
+                Some(GroupPackageFile::Routing { .. } | GroupPackageFile::Places { .. } | GroupPackageFile::Offroad)))
+        }
         _ => true,
     }
 }
@@ -188,6 +233,18 @@ fn region_part(path: &str) -> Option<GroupPackageFile<'_>> {
         return None;
     }
     cache_regions::group_package_file(path)
+}
+
+fn owned_region_part<'a>(file: &'a ManifestFile, me: &str, writer: Option<&str>, routing: Option<&str>) -> Option<GroupPackageFile<'a>> {
+    let part = region_part(&file.path)?;
+    if file.entry.ver.by != me { return None; }
+    let own_history = || file.entry.hist.iter().all(|v| v.by == me);
+    let allowed = match part {
+        GroupPackageFile::Places { device, .. } | GroupPackageFile::Record { device, .. } => writer.is_none_or(|id| id == device),
+        GroupPackageFile::Routing { build } => routing == Some(build) && own_history(),
+        GroupPackageFile::Offroad => own_history(),
+    };
+    allowed.then_some(part)
 }
 
 fn index_kind(folder: Folder, kind: &str) -> bool {
@@ -216,6 +273,7 @@ pub(super) fn wire_shape(files: &[ManifestFile]) -> bool {
     }
     let mut snapshots = BTreeMap::new();
     let mut hashes = BTreeMap::new();
+    let mut routing_build = None;
     files.iter().all(|file| {
         if hashes.insert(&file.entry.hash, file.entry.size).is_some_and(|size| size != file.entry.size) {
             return false;
@@ -231,7 +289,10 @@ pub(super) fn wire_shape(files: &[ManifestFile]) -> bool {
         }
         match folder {
             Folder::Maps => map_part(path).is_some(),
-            Folder::Regions => region_part(path).is_some(),
+            Folder::Regions => match region_part(path) {
+                Some(GroupPackageFile::Routing { build }) => *routing_build.get_or_insert(build) == build,
+                part => part.is_some(),
+            },
             Folder::Videos => ![".part", ".tmp", ".download"].iter().any(|suffix| path.ends_with(suffix)),
             _ => true,
         }
@@ -372,40 +433,91 @@ impl Item {
     pub(super) fn group_files(&self) -> &[ManifestFile] {
         &self.group_manifest().files
     }
+
+    pub(super) fn package_issue(&self) -> Option<&'static str> {
+        if self.index_rejected {
+            Some("index_rejected")
+        } else if self.projection.as_ref().is_some_and(|projection| projection.files.is_empty()) {
+            Some("empty_projection")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn group_available(&self) -> bool {
+        self.available && self.package_issue().is_none()
+    }
 }
 
 impl Catalogue {
     pub(crate) fn set_package_indexes(
         &self, root: &Path, sources: BTreeSet<IndexSource>, rejected: BTreeSet<String>,
     ) -> Result<()> {
+        ensure!(self.bridge_available(), "circle catalogue unavailable");
         self.protect_root(root)?;
         let root = root.canonicalize()?;
         ensure!(root.is_dir(), "index package root must be a directory");
+        self.refresh_package_indexes_with(Some(Indexes { root, sources, rejected }))
+    }
+
+    pub(crate) fn refresh_package_indexes(&self) -> Result<()> {
+        self.refresh_package_indexes_with(None)
+    }
+
+    fn refresh_package_indexes_with(&self, plan: Option<Indexes>) -> Result<()> {
+        if !self.bridge_enabled || !self.available { return Ok(()); }
+        let mut last_inputs = self.package_index_inputs.lock().unwrap();
+        let stored = self.state.lock().unwrap().package_indexes.clone();
+        let Some(indexes) = plan.as_ref().or(stored.as_ref()) else { return Ok(()) };
+        let inputs = indexes.inputs();
+        if stored.as_ref() == Some(indexes) && last_inputs.as_ref() == Some(&inputs) { return Ok(()); }
         self.change(|state| {
-            let indexes = Indexes { root, sources, rejected };
-            if state.package_indexes.as_ref() == Some(&indexes) {
-                return Ok(());
-            }
-            state.package_indexes = Some(indexes);
+            state.package_indexes = Some(indexes.clone());
             self.refresh_root_packages(state, None);
+            if last_inputs.as_ref().is_none_or(|last| last.rejected != inputs.rejected) {
+                for (id, item) in &mut state.items {
+                    if item.location != Location::Private || item.deleted { continue; }
+                    let rejected = manifest_rejected(item.group_manifest(), &inputs.rejected);
+                    if item.index_rejected && !rejected && item.available {
+                        let base = self.item_directory(id, item);
+                        item.available = verify_package(&item.manifest, &base, Some(indexes)).is_ok();
+                    }
+                    item.index_rejected = rejected;
+                }
+            }
             state.refresh(None);
             Ok(())
-        })
+        })?;
+        *last_inputs = Some(inputs);
+        self.clean_package_projections();
+        Ok(())
     }
 
     pub(super) fn refresh_root_packages(&self, state: &mut State, only: Option<Folder>) {
         if !self.bridge_enabled {
             return;
         }
+        let rejected = package_rejections(state);
         for item in state.items.values_mut().filter(|item| item.available && !item.deleted) {
             let Location::Root { folder, unit } = &item.location else { continue };
-            if only.is_some_and(|only| only != *folder)
+            if only.map_or(*folder == Folder::Maps, |only| only != *folder)
                 || !matches!(folder, Folder::Library | Folder::Libraries | Folder::Maps | Folder::Regions | Folder::Videos)
             {
                 continue;
             }
             let Some(root) = state.roots.get(folder).map(|root| root.path.as_path()) else { continue };
             let mut files = self.project_files(item, root, *folder, unit, state.package_indexes.as_ref());
+            item.index_rejected = item.projection.as_ref().is_some_and(|prior| {
+                if !manifest_rejected(prior, &rejected) { return false; }
+                let owned = sources_for(&files, |folder, path| checked_file(root, folder, path));
+                let replacements: BTreeSet<_> = files.iter().filter_map(|file| snapshot_path(file.folder, &file.path))
+                    .map(|part| (part.kind, part.source)).collect();
+                prior.files.iter().filter_map(|file| snapshot_path(file.folder, &file.path)).any(|part| {
+                    rejected.contains(&snapshot_key(part)) && !replacements.contains(&(part.kind, part.source))
+                        && owned.iter().any(|(kind, source)| kind == part.kind && snapshot::encode_source_id(source) == part.source)
+                })
+            });
+            if item.index_rejected { continue; }
             files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
             let version = item.projection.as_ref().map_or(item.manifest.version, |prior| {
                 prior.version.saturating_add(u64::from(!same_files(&prior.files, &files)))
@@ -413,6 +525,27 @@ impl Catalogue {
             let mut projection = Manifest { version, files, dependencies: BTreeSet::new() };
             projection.project_dependencies();
             item.projection = Some(projection);
+        }
+    }
+
+    pub(super) fn clean_package_projections(&self) {
+        if !self.bridge_enabled { return; }
+        let dir = self.private.join("projections");
+        let state = self.state.lock().unwrap();
+        if !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) { return; }
+        let keep: BTreeSet<_> = state.items.values().filter(|item| item.available && !item.deleted)
+            .filter_map(|item| item.projection.as_ref()).flat_map(|manifest| &manifest.files)
+            .filter(|file| generated_projection(file.folder, &file.path)).map(|file| file.entry.hash.as_str())
+            .chain(state.held.values().flat_map(|hold| hold.pending_dependency_paths())
+                .filter(|path| path.parent() == Some(dir.as_path())).filter_map(|path| path.file_name()?.to_str()))
+            .collect();
+        for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = file.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let hash = name.split_once(".tmp.").map_or(name, |(hash, _)| hash);
+            if hash.parse::<cache_store::Hash>().is_ok() && !keep.contains(name) && file.file_type().is_ok_and(|kind| kind.is_file()) {
+                let _ = fs::remove_file(file.path());
+            }
         }
     }
 
@@ -427,16 +560,12 @@ impl Catalogue {
         let own_writer = |name: &str, file: &ManifestFile| {
             file.entry.ver.by == self.me && device.as_deref().is_none_or(|id| id == name)
         };
+        let routing_build = (folder == Folder::Regions).then(|| cache_regions::group_routing_build(root)).flatten();
         let mut files: Vec<_> = item.manifest.files.iter().filter(|file| match folder {
             Folder::Libraries => !embedded(&file.path),
             Folder::Maps => map_part(&file.path).and_then(|(_, name)| name.strip_suffix(".sqlite"))
                 .is_some_and(|name| own_writer(name, file)),
-            Folder::Regions => match region_part(&file.path) {
-                Some(GroupPackageFile::Places { device, .. } | GroupPackageFile::Record { device, .. }) => own_writer(device, file),
-                Some(GroupPackageFile::Routing { .. } | GroupPackageFile::Offroad) => file.entry.ver.by == self.me
-                    && file.entry.hist.iter().all(|v| v.by == self.me),
-                None => false,
-            },
+            Folder::Regions => owned_region_part(file, &self.me, device.as_deref(), routing_build.as_deref()).is_some(),
             Folder::Videos => ![".part", ".tmp", ".download"].iter().any(|suffix| file.path.ends_with(suffix)),
             _ => true,
         }).cloned().collect();
@@ -481,19 +610,14 @@ impl Catalogue {
                 let source_dir = format!("{kind}/{encoded}");
                 let allowed = indexes.sources.iter().find(|allowed| {
                     allowed.folder == folder && allowed.unit == unit && allowed.kind == *kind && allowed.source_id == *source
-                });
-                // A region's on-disk builds give the parent binding. The app's
-                // current-build selection, when present, identifies its snapshot.
-                if allowed.is_none() && folder != Folder::Regions {
-                    return None;
-                }
+                })?;
                 self.pick_snapshot(&indexes.root, Folder::Indexes, &source_dir, source,
-                    allowed.and_then(|index| index.build_id.as_deref()), Some(indexes))
+                    allowed.build_id.as_deref(), Some(indexes))
             });
             let picked = shared.or_else(|| {
                 (folder == Folder::Libraries).then(|| {
                     let source_dir = format!("{unit}/published-keywords/library/{encoded}");
-                    self.pick_snapshot(root, folder, &source_dir, source, None, None)
+                    self.pick_snapshot(root, folder, &source_dir, source, None, indexes)
                 }).flatten()
             });
             files.extend(picked.into_iter().flatten());
@@ -516,12 +640,14 @@ impl Catalogue {
             } else {
                 root.to_owned()
             };
-            if indexes.is_some_and(|index| index.rejected.contains(part.prefix)) || rejected_on_disk(&index_root, part) {
+            if indexes.is_some_and(|indexes| indexes.rejects(part))
+                || rejected_on_disk(&index_root, part)
+            {
                 continue;
             }
             let Some((manifest, rows)) = self.cached_snapshot(root, folder, part, source, &relative) else { continue };
             let generation = if part.kind == "library" { snapshot::generation_of(&manifest) } else { 0 };
-            picks.push((std::cmp::Reverse(generation), manifest.created, build, rows));
+            picks.push((std::cmp::Reverse(manifest.created), std::cmp::Reverse(generation), build, rows));
         }
         picks.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
         picks.into_iter().next().map(|(_, _, _, rows)| rows)
@@ -619,10 +745,16 @@ pub(super) fn map_writer(root: &Path) -> Option<String> {
 
 pub(super) fn rejected_index(indexes: Option<&Indexes>, file: &ManifestFile) -> bool {
     let Some(part) = snapshot_path(file.folder, &file.path) else { return false };
-    let canonical = format!("{}/{}/snap/{}", part.kind, part.source, part.build);
-    indexes.is_some_and(|indexes| {
-        indexes.rejected.contains(&canonical) || rejected_on_disk(&indexes.root, part)
-    })
+    indexes.is_some_and(|indexes| indexes.rejects(part))
+}
+
+pub(super) fn manifest_rejected(manifest: &Manifest, rejected: &BTreeSet<String>) -> bool {
+    manifest.files.iter().filter_map(|file| snapshot_path(file.folder, &file.path))
+        .any(|part| rejected.contains(&snapshot_key(part)))
+}
+
+fn snapshot_key(part: SnapshotPath<'_>) -> String {
+    format!("{}/{}/snap/{}", part.kind, part.source, part.build)
 }
 
 pub(super) fn verify_package(manifest: &Manifest, base: &Path, indexes: Option<&Indexes>) -> Result<()> {

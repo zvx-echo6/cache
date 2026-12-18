@@ -170,6 +170,10 @@ impl HeldItem {
         self.dependencies.get(&file.folder)?.get(&file.path).map(PathBuf::as_path)
     }
 
+    pub(super) fn pending_dependency_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.dependencies.values().filter(|_| self.pending_move || self.restoring.is_some()).flat_map(|paths| paths.values())
+    }
+
     fn extra_files(&self) -> impl Iterator<Item = &ManifestFile> {
         self.item.group_files().iter().filter(|file| self.extra_path(file).is_some())
     }
@@ -806,17 +810,26 @@ impl Catalogue {
             !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
         }).collect();
         rows.sort_by_key(|row| std::cmp::Reverse(row.change.at));
-        let held_bytes = state.held.values().fold(0u64, |total, row| {
-            if row.pending_move || row.restoring.is_some() || row.retry_at != 0 {
-                row.item.manifest.files.iter().fold(total, |total, file| {
-                    total.saturating_add(self.held_file(row, file).ok().and_then(|path| file_key(&path).ok()).map_or(0, |key| key.0))
-                })
-            } else {
-                total.saturating_add(row.bytes())
-            }
-        });
+        let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row)).fold(0u64, u64::saturating_add);
         json!({"items":rows.iter().map(|row| row.row()).collect::<Vec<_>>(), "held_bytes":held_bytes,
             "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)})
+    }
+
+    fn reclaimable_bytes(&self, row: &HeldItem) -> u64 {
+        row.files().filter(|file| row.was_held(file)).filter_map(|file| {
+            let path = self.held_file(row, file).ok()?;
+            check_file_parents(self.held_anchor(row), &path).ok()?;
+            let metadata = fs::symlink_metadata(path).ok()?;
+            if !metadata.is_file() { return None; }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 { return None; }
+            }
+            #[cfg(not(unix))]
+            if row.extra_path(file).is_some_and(|original| original.exists()) { return None; }
+            Some(metadata.len())
+        }).fold(0u64, u64::saturating_add)
     }
 
     pub(crate) fn held_expiry_due(&self, now: u64) -> bool {
@@ -857,7 +870,7 @@ impl Catalogue {
         let mut row = HeldItem {
             item_id: item_id.clone(), item: Item {
                 kind, origin: Origin::Linked,
-                manifest: Manifest { version: 1, files: vec![file], dependencies: BTreeSet::new() }, projection: None,
+                manifest: Manifest { version: 1, files: vec![file], dependencies: BTreeSet::new() }, projection: None, index_rejected: false,
                 location: Location::Root { folder, unit },
                 available: true, deleted: false, automatic: false, linked: BTreeSet::new(), incoming: false,
                 directory: None, group_version: None, seen: BTreeMap::new(),
@@ -1043,6 +1056,7 @@ impl Catalogue {
         }
         self.change(|state| {
             if circle.is_group() {
+                item.index_rejected = packages::manifest_rejected(item.group_manifest(), &packages::package_rejections(state));
                 state.items.insert(restored_id.clone(), item);
                 if !detached_partial {
                     for scope in &mut state.circles {
@@ -1106,16 +1120,7 @@ impl Catalogue {
                         {
                             return None;
                         }
-                        let bytes = row.files()
-                            .filter(|file| row.was_held(file))
-                            .fold(0u64, |total, file| {
-                                total.saturating_add(
-                                    self.held_file(row, file)
-                                        .ok()
-                                        .and_then(|path| file_key(&path).ok())
-                                        .map_or(0, |key| key.0),
-                                )
-                            });
+                        let bytes = self.reclaimable_bytes(row);
                         (bytes > 0).then_some((row.held_at(), key.clone(), bytes))
                     })
                     .collect();
@@ -1439,6 +1444,62 @@ mod tests {
 
         let restarted = Catalogue::open(&device, reopened.me.clone(), false).0;
         assert_eq!(restarted.early_expiry_status()["count"], 0);
+    }
+
+    #[test]
+    fn space_pressure_counts_only_unlinked_bytes_and_leaves_the_later_hold() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let (catalogue, _, first, binding) = pending_group_package(&device, &root);
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        catalogue.finish_held_delete(&first, binding, &roots, std::slice::from_ref(&root)).unwrap();
+        let mut held = catalogue.state.lock().unwrap().held[&first].clone();
+        let dependency = held.item.manifest.files[0].clone();
+        let outside = temp.path().join("shared-dependency");
+        fs::hard_link(catalogue.held_file(&held, &dependency).unwrap(), &outside).unwrap();
+        held.dependencies.entry(dependency.folder).or_default().insert(dependency.path.clone(), outside.clone());
+        let mut all_shared = held.clone();
+        all_shared.deletion.id = "all-shared".into();
+        all_shared.hold.as_mut().unwrap().at -= 1;
+        let mut later = held.clone();
+        later.deletion.id = "later".into();
+        later.hold.as_mut().unwrap().at += 1;
+        later.dependencies.clear();
+        for file in &held.item.manifest.files {
+            let shared = catalogue.held_file(&all_shared, file).unwrap();
+            let later_path = catalogue.held_file(&later, file).unwrap();
+            let original = catalogue.held_file(&held, file).unwrap();
+            fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            fs::create_dir_all(later_path.parent().unwrap()).unwrap();
+            fs::hard_link(&outside, shared).unwrap();
+            fs::copy(original, later_path).unwrap();
+            all_shared.dependencies.entry(file.folder).or_default().insert(file.path.clone(), outside.clone());
+        }
+        catalogue.change(|state| {
+            for row in [held, all_shared, later] { state.held.insert(row.deletion.id.clone(), row); }
+            Ok(())
+        }).unwrap();
+
+        let before = catalogue.recovery_list(true, now_ms(), None)["held_bytes"].as_u64().unwrap();
+        drop(catalogue);
+        let config = serde_json::from_value(json!({"dir":device,"reticulum":false})).unwrap();
+        fs::write(device.join("group-test-free-bytes"), crate::space::GROUP_RESERVE.to_string()).unwrap();
+        let engine = crate::SyncEngine::open(config).unwrap();
+        let transfer = "waiting-package";
+        let error = engine.inner.reserve_group_space(transfer, &root, 5).err().unwrap();
+        assert_eq!(error.to_string(), "Waiting for space");
+        assert!(engine.inner.group_waiting_space.lock().unwrap().contains(transfer));
+        let after = engine.circles().recovery_list(true, now_ms(), None);
+        assert_eq!(before, 15);
+        assert_eq!(after["held_bytes"], 10);
+        let held = after["items"].as_array().unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(held.iter().all(|row| row["id"] != first));
+        assert!(outside.is_file());
+        engine.close();
     }
 
     fn pending_group_package(device: &Path, root: &Path) -> (Catalogue, ItemId, String, ScopeGeneration) {

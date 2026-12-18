@@ -64,6 +64,24 @@ fn lookup(engine: &SyncEngine, path: &Path) -> Value {
 }
 
 #[test]
+fn group_empty_projection_has_an_unavailable_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(&tmp.path().join("sync"), true);
+    let (group_key, group_id) = group(&engine, "Saved videos");
+    enable(&engine, Circle::group(group_id, Kind::Videos));
+    let videos = tmp.path().join("videos");
+    put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
+    register(&engine, "videos", &videos);
+    engine.rescan_circle_items().unwrap();
+    let snapshot = snapshot(&engine);
+    let videos = kind(&snapshot, &group_key, "videos");
+    assert_eq!(videos["status"], "unavailable", "{videos}");
+    assert_eq!(videos["selection"][0]["status"], "unavailable", "{videos}");
+    assert_eq!(videos["selection"][0]["reason"], "empty_projection", "{videos}");
+    engine.close();
+}
+
+#[test]
 fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -97,6 +115,9 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     ] {
         put(path, bytes);
     }
+    rusqlite::Connection::open(regions.join("regions.sqlite")).unwrap().execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('build', 'build');"
+    ).unwrap();
 
     #[cfg(unix)]
     let zim_registration = {
@@ -346,6 +367,7 @@ fn unreadable_catalogue_never_returns_an_inventory_or_a_negative_lookup() {
         assert_eq!(call(engine, "group_item_status", json!({})), shape);
         assert!(engine.call("group_item_for_path", &json!({"path":file})).is_err());
         assert!(engine.call("register_circle_root", &json!({"folder":"models","path":root})).is_err());
+        assert!(engine.call("group_set_package_indexes", &json!({"path":root,"sources":[],"rejected":[]})).is_err());
         assert!(file.is_file());
     };
     unavailable(&first);

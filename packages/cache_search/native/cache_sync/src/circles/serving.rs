@@ -129,7 +129,7 @@ impl CircleState {
             return;
         }
         let visible: BTreeMap<_, _> = items.iter().filter(|(id, item)| {
-            item.kind == self.circle.kind && item.available && visible_in_scope(self, id, item)
+            item.kind == self.circle.kind && item.group_available() && visible_in_scope(self, id, item)
                 && !(item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == self.circle))
                 && files(item).next().is_some()
         }).collect();
@@ -238,6 +238,7 @@ impl Catalogue {
         if scope.serving.stamp() != stamp {
             return Err(Refused);
         }
+        let rejected = packages::package_rejections(&state);
         let mut out = Vec::new();
         for (id, rev) in scope.serving.records.iter().filter(|(_, rev)| rev.revision >= since) {
             let item = state.items.get(id).ok_or(Refused)?;
@@ -256,14 +257,16 @@ impl Catalogue {
                 }
                 continue;
             }
+            if !item.group_available() || packages::manifest_rejected(item.group_manifest(), &rejected) {
+                continue;
+            }
             let dependencies: Vec<_> = item.group_manifest().item_dependencies().filter_map(|id| {
                 scope.serving.records.get(id)?.digest?;
-                Some(publication(id, state.items.get(id)?, circle, &self.me))
+                let item = state.items.get(id)?;
+                (item.group_available() && !packages::manifest_rejected(item.group_manifest(), &rejected))
+                    .then(|| publication(id, item, circle, &self.me))
             }).collect();
             for (file, component) in files(item) {
-                if self.rejected_package_index(&state, file) {
-                    return Err(Refused);
-                }
                 let file = ScopedFile {
                     component,
                     relative_path: file.path.clone(),
@@ -306,7 +309,9 @@ impl Catalogue {
             })
         }.ok_or(Refused)?;
         let rev = scope.serving.records.get(id).ok_or(Refused)?;
-        if !item.available || !visible_in_scope(scope, id, item) || rev.digest.is_none() || rev.revision != revision {
+        if !item.group_available() || !visible_in_scope(scope, id, item) || rev.digest.is_none() || rev.revision != revision
+            || packages::manifest_rejected(item.group_manifest(), &packages::package_rejections(&state))
+        {
             return Err(Refused);
         }
         let (file, _) = files(item).find(|(file, component)| {
@@ -327,12 +332,7 @@ impl Catalogue {
                 }
                 path
             }
-            Location::Private => {
-                if self.rejected_package_index(&state, file) {
-                    return Err(Refused);
-                }
-                managed_path(&self.item_directory(id, item), file.folder, &file.path).map_err(|_| Refused)?
-            }
+            Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path).map_err(|_| Refused)?,
         };
         let key = file_key(&path).map_err(|_| Refused)?;
         let generated = item.projection.is_some() && packages::generated_projection(file.folder, &file.path);
