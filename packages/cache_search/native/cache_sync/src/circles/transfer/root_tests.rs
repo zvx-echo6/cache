@@ -6,6 +6,7 @@ use crate::{
 };
 use cache_store::keys::SecretKey;
 use serde_json::{json, Value};
+use std::time::{Duration, SystemTime};
 
 const VIDEO_MANIFEST_PATH: &str = "downloads/site/video/manifest.json";
 const VIDEO_MANIFEST: &[u8] = br#"{"instance":"site","uuid":"video","file":"video.mp4"}"#;
@@ -208,8 +209,9 @@ fn recovery_restores_a_displaced_unit_if_a_local_writer_changed_it() {
     drop(catalogue);
     fs::remove_file(stop).unwrap();
     let catalogue = Catalogue::open(&fixture.sync, fixture.local.to_string(), true).0;
-    let error = catalogue.configure_root_installs(&[(fixture.folder, fixture.root.clone())].into(), &fixture.space).unwrap_err();
-    assert!(error.to_string().contains("kept the local unit"), "{error:#}");
+    catalogue.configure_root_installs(&[(fixture.folder, fixture.root.clone())].into(), &fixture.space).unwrap();
+    let notes = catalogue.take_root_notes();
+    assert!(notes.iter().any(|note| note.contains("kept the local unit")), "{notes:?}");
     assert_eq!(fs::read(fixture.root.join(relative)).unwrap(), b"old");
     assert_eq!(fs::read(fixture.root.join("downloads/site/video/local.vtt")).unwrap(), b"local captions");
     assert!(catalogue.state.lock().unwrap().installing.is_empty());
@@ -250,7 +252,8 @@ fn managed_install_survives_a_missing_root_and_resumes_migration_after_rename() 
     fs::rename(unmounted, &fixture.root).unwrap();
     let stop = fixture.sync.join("fail-group-root-after-rename");
     fs::write(&stop, b"").unwrap();
-    assert!(catalogue.migrate_root_installs(&fixture.space).unwrap_err().to_string().starts_with("test:"));
+    catalogue.migrate_root_installs(&fixture.space);
+    assert!(catalogue.take_root_notes().iter().any(|note| note.contains("test: group install")));
     let final_path = fixture.root.join("chat.gguf");
     assert_eq!(fs::read(&final_path).unwrap(), b"managed");
     assert_eq!(fs::read(&managed).unwrap(), b"managed");
@@ -412,6 +415,85 @@ fn a_zim_update_retires_its_previous_icon() {
 }
 
 #[test]
+fn a_changed_group_icon_uses_another_zim_name_and_leaves_the_borrowed_icon() {
+    let fixture = Fixture::new(Folder::Library);
+    let catalogue = fixture.open(true);
+    let first = [("guide.zim", b"archive".as_slice())];
+    let item = fixture.transfer(&catalogue, 1, &first);
+    fixture.install(&catalogue, &item, &first).unwrap();
+    let borrowed = fixture.root.join("guide.zim.icon.png");
+    fs::write(&borrowed, b"local icon").unwrap();
+    let second = [("guide.zim", b"archive".as_slice()), ("guide.zim.icon.png", b"local icon".as_slice())];
+    let item = fixture.transfer(&catalogue, 2, &second);
+    fixture.install(&catalogue, &item, &second).unwrap();
+    let third = [("guide.zim", b"archive".as_slice()), ("guide.zim.icon.png", b"group icon".as_slice())];
+    let item = fixture.transfer(&catalogue, 3, &third);
+    fixture.install(&catalogue, &item, &third).unwrap();
+    let archive = fixture.installed_path(&catalogue, &item.id);
+    assert_ne!(archive, fixture.root.join("guide.zim"));
+    assert_eq!(fs::read(format!("{}.icon.png", archive.display())).unwrap(), b"group icon");
+    assert_eq!(fs::read(borrowed).unwrap(), b"local icon");
+}
+
+#[test]
+fn a_changed_borrowed_index_seal_installs_as_a_complete_sibling_build() {
+    let fixture = Fixture::new(Folder::Library);
+    let catalogue = fixture.open(true);
+    let indexes = fixture.temp.path().join("indexes");
+    fs::create_dir(&indexes).unwrap();
+    catalogue.configure_root_installs(&[
+        (Folder::Library, fixture.root.clone()), (Folder::Indexes, indexes.clone()),
+    ].into(), &fixture.space).unwrap();
+    let source = "01010101-0101-0101-0101-010101010101";
+    let prefix = format!("zim/{source}/snap/build");
+    let mut zim = [1u8; 80];
+    zim[..4].copy_from_slice(b"ZIM\x04");
+    let mut item_id = None;
+    for (version, segment) in [(1, b"local index".as_slice()), (2, b"updated group index".as_slice())] {
+        zim[79] = version as u8;
+        let mut transfer = fixture.transfer(&catalogue, version, &[("guide.zim", &zim)]);
+        let stage = catalogue.begin_group_root_install(&fixture.root).unwrap();
+        fs::create_dir(stage.path().join("library")).unwrap();
+        fs::write(stage.path().join("library/guide.zim"), zim).unwrap();
+        let staged = stage.path().join("indexes").join(&prefix);
+        fs::create_dir_all(&staged).unwrap();
+        fs::write(staged.join("segment"), segment).unwrap();
+        let (sha256, size) = cache_snapshot::hash_file(&staged.join("segment")).unwrap();
+        let seal = serde_json::to_vec(&json!({
+            "kind":"zim","source_id":source,"format":1,"tantivy":"","core":"fixture","created":"2026-12-18T00:00:00Z",
+            "files":[{"path":"segment","sha256":sha256,"size":size}],
+        })).unwrap();
+        fs::write(staged.join("manifest.json"), &seal).unwrap();
+        if version == 1 {
+            fs::create_dir_all(indexes.join(&prefix)).unwrap();
+            fs::write(indexes.join(&prefix).join("segment"), segment).unwrap();
+            fs::write(indexes.join(&prefix).join("manifest.json"), &seal).unwrap();
+        }
+        for (name, bytes) in [("manifest.json", seal.as_slice()), ("segment", segment)] {
+            transfer.manifest.files.push(ManifestFile { folder: Folder::Indexes, path: format!("{prefix}/{name}"), entry: Entry {
+                hash: Hash::new(bytes).to_hex(), size: bytes.len() as u64, deleted: false,
+                ver: Ver { at: version, by: fixture.peer.to_string() }, hist: Vec::new(), ctr: 0,
+            }});
+        }
+        transfer.manifest.project_dependencies();
+        let sealed = catalogue.seal_group_install(&transfer, stage).unwrap();
+        catalogue.commit_group_install(&transfer, sealed, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        assert!(item_id.as_ref().is_none_or(|id| id == &transfer.id));
+        item_id = Some(transfer.id);
+    }
+    let item_id = item_id.unwrap();
+    let item = &catalogue.items(Kind::Library)[&item_id];
+    let segment = item.manifest.files.iter().find(|file| file.path.ends_with("/segment")).unwrap();
+    let installed = catalogue.file_path(&item_id, Folder::Indexes, &segment.path).unwrap();
+    assert_ne!(installed, indexes.join(&prefix).join("segment"));
+    assert_eq!(fs::read(&installed).unwrap(), b"updated group index");
+    assert_eq!(fs::read(indexes.join(&prefix).join("segment")).unwrap(), b"local index");
+    assert!(installed.with_file_name("manifest.json").is_file());
+    catalogue.set_package_indexes(&indexes, BTreeSet::new(), [prefix].into()).unwrap();
+    assert!(catalogue.file_path(&item_id, Folder::Indexes, &segment.path).is_none());
+}
+
+#[test]
 fn recovery_rolls_back_the_icon_when_a_local_archive_takes_the_destination() {
     let fixture = Fixture::new(Folder::Library);
     let catalogue = fixture.open(true);
@@ -429,7 +511,8 @@ fn recovery_rolls_back_the_icon_when_a_local_archive_takes_the_destination() {
     fs::remove_file(stop).unwrap();
     let catalogue = Catalogue::open(&fixture.sync, fixture.local.to_string(), true).0;
     let roots = [(fixture.folder, fixture.root.clone())].into();
-    assert!(catalogue.configure_root_installs(&roots, &fixture.space).unwrap_err().to_string().contains("rolled back"));
+    catalogue.configure_root_installs(&roots, &fixture.space).unwrap();
+    assert!(catalogue.take_root_notes().iter().any(|note| note.contains("rolled back")));
     assert!(!icon.exists());
     assert_eq!(fs::read(&archive).unwrap(), b"local archive");
     let retry = fixture.transfer(&catalogue, 2, &files);
@@ -449,8 +532,27 @@ fn map_writers_share_the_layer_and_a_same_writer_update_keeps_its_path() {
     fs::create_dir_all(&layer).unwrap();
     fs::write(fixture.root.join(".share-id"), b"local").unwrap();
     fs::write(layer.join("local.sqlite"), b"local snapshot").unwrap();
-    fs::write(layer.join("member.sqlite"), b"old snapshot from this writer").unwrap();
     let catalogue = fixture.open(true);
+    fs::write(layer.join("foreign.sqlite"), b"linked snapshot").unwrap();
+    let foreign_path = "store-share/topographic/foreign.sqlite";
+    let mut linked = Index::default();
+    linked.files.insert(foreign_path.into(), Entry {
+        hash: Hash::new(b"linked snapshot").to_hex(), size: b"linked snapshot".len() as u64,
+        deleted: false, ver: Ver { at: 1, by: fixture.peer.to_string() }, hist: Vec::new(), ctr: 0,
+    });
+    catalogue.observe_linked(Folder::Maps, &fixture.root, &linked, &ViewInputs::default()).unwrap();
+    assert!(catalogue.items(Kind::Maps).values().any(|item| item.origin == Origin::Linked));
+    let foreign = [(foreign_path, b"other bytes".as_slice())];
+    let refused = fixture.transfer(&catalogue, 1, &foreign);
+    assert!(fixture.install(&catalogue, &refused, &foreign).is_err());
+    assert_eq!(fs::read(layer.join("foreign.sqlite")).unwrap(), b"linked snapshot");
+    let snapshot = fixture.snapshot(&catalogue);
+    let maps = snapshot["groups"][0]["kinds"].as_array().unwrap().iter()
+        .find(|kind| kind["kind"] == "maps").unwrap();
+    assert!(maps["selection"].as_array().unwrap().iter().any(|row| {
+        row["id"] == json!(refused.id) && row["status"] == "unavailable" && row["reason"] == "writer_conflict"
+    }), "{maps}");
+    fixture.peer = SecretKey::generate().public();
     let files = [(relative, &b"first snapshot"[..])];
     let first = fixture.transfer(&catalogue, 1, &files);
     fixture.install(&catalogue, &first, &files).unwrap();
@@ -469,6 +571,269 @@ fn map_writers_share_the_layer_and_a_same_writer_update_keeps_its_path() {
     assert_eq!(fs::read(layer.join("member.sqlite")).unwrap(), b"writer update");
     assert_eq!(fs::read(layer.join("local.sqlite")).unwrap(), b"local snapshot");
     assert_eq!(fs::read_dir(layer.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn foreign_map_and_region_deletion_records_are_never_replaced() {
+    let cases: [(Folder, &[(&str, &[u8])]); 2] = [
+        (Folder::Maps, &[
+            ("store-share/member.deletes.json", br#"{"deletes":[{"layer":"topographic","area":"x","at":9}]}"#),
+            ("store-share/topographic/member.sqlite", b"map writer"),
+        ]),
+        (Folder::Regions, &[
+            ("regions-share/member.deletes.json", br#"{"deletes":[{"id":"x","at":9}]}"#),
+            ("regions-share/member.json", br#"{"v":1,"regions":{"y":{"places":true,"added":10}}}"#),
+        ]),
+    ];
+    for (folder, files) in cases {
+        let fixture = Fixture::new(folder);
+        let catalogue = fixture.open(true);
+        let existing = fixture.root.join(files[0].0);
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"foreign deletion record").unwrap();
+        let offer = fixture.transfer(&catalogue, 1, files);
+        let error = fixture.install(&catalogue, &offer, files).unwrap_err();
+        assert!(error.is::<root_install::WriterConflict>(), "{error:#}");
+        assert_eq!(fs::read(&existing).unwrap(), b"foreign deletion record");
+        assert!(!fixture.root.join(files[1].0).exists());
+    }
+}
+
+#[test]
+fn borrowed_writer_bytes_are_never_replaced_or_published_as_group_edits() {
+    let fixture = Fixture::new(Folder::Maps);
+    let path = "store-share/topographic/member.sqlite";
+    let local = fixture.root.join(path);
+    fs::create_dir_all(local.parent().unwrap()).unwrap();
+    fs::write(&local, b"same bytes").unwrap();
+    let catalogue = fixture.open(true);
+    let first = [(path, b"same bytes".as_slice())];
+    let item = fixture.transfer(&catalogue, 1, &first);
+    fixture.install(&catalogue, &item, &first).unwrap();
+    fs::write(&local, b"user edit before update").unwrap();
+    fs::File::open(&local).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    let _ = catalogue.rescan_rooted_groups();
+    assert_eq!(catalogue.items(Kind::Maps)[&item.id].manifest.files[0].entry.hash, Hash::new(b"same bytes").to_hex());
+    let update = [(path, b"group update".as_slice())];
+    let revised = fixture.transfer(&catalogue, 2, &update);
+    fixture.install(&catalogue, &revised, &update).unwrap();
+    assert_eq!(fs::read(&local).unwrap(), b"user edit before update");
+    let placed = fixture.installed_path(&catalogue, &item.id);
+    assert_ne!(placed, local);
+    assert_eq!(fs::read(&placed).unwrap(), b"group update");
+    let linked = catalogue.linked_group_units(Folder::Maps).unwrap();
+    assert!(linked.contains(placed.strip_prefix(&fixture.root).unwrap().to_str().unwrap()));
+    assert!(!linked.contains(path));
+    fs::write(&local, b"user edit after update").unwrap();
+    catalogue.rescan_rooted_groups().unwrap();
+    assert_eq!(catalogue.items(Kind::Maps)[&item.id].manifest.files[0].entry.hash, Hash::new(b"group update").to_hex());
+}
+
+#[test]
+fn writer_names_do_not_merge_publishers_or_take_over_a_copy_kept_after_leaving() {
+    let mut fixture = Fixture::new(Folder::Maps);
+    let catalogue = fixture.open(true);
+    let path = "store-share/topographic/member.sqlite";
+    let first = [(path, b"first writer".as_slice())];
+    let original = fixture.transfer(&catalogue, 1, &first);
+    fixture.install(&catalogue, &original, &first).unwrap();
+    let owner = fixture.peer;
+    fixture.peer = SecretKey::generate().public();
+    let second = [(path, b"second writer".as_slice())];
+    let competing = fixture.transfer(&catalogue, 1, &second);
+    assert_ne!(original.id, competing.id);
+    fixture.install(&catalogue, &competing, &second).unwrap();
+    let competing_path = fixture.installed_path(&catalogue, &competing.id);
+    assert_ne!(competing_path, fixture.root.join(path));
+    assert_eq!(fs::read(fixture.root.join(path)).unwrap(), b"first writer");
+    assert_eq!(fs::read(&competing_path).unwrap(), b"second writer");
+    let updated = [(path, b"second writer updated".as_slice())];
+    let update = fixture.transfer(&catalogue, 2, &updated);
+    fixture.install(&catalogue, &update, &updated).unwrap();
+    assert_eq!(fixture.installed_path(&catalogue, &update.id), competing_path);
+    let other = Circle::group([56; 16], Kind::Maps);
+    catalogue.set_selection(other, Selection { enabled: true, items: [(update.id.clone(), true)].into(), ..Default::default() }).unwrap();
+    let (_, offer) = catalogue.serving_records(other, true, 0, catalogue.serving_stamp(other).unwrap()).unwrap().remove(0);
+    assert_eq!(offer.file.as_ref().unwrap().relative_path, path);
+    assert_eq!(catalogue.serving_file(other, &offer.publication, offer.revision, offer.file.as_ref().unwrap()).unwrap().1, competing_path);
+
+    catalogue.reconcile_group_members(&BTreeMap::new(), BTreeSet::new()).unwrap();
+    fixture.circle = Circle::group([77; 16], Kind::Maps);
+    fixture.peer = owner;
+    let rejoined = fixture.transfer(&catalogue, 3, &updated);
+    assert_ne!(original.id, rejoined.id);
+    fixture.install(&catalogue, &rejoined, &updated).unwrap();
+    assert_eq!(fs::read(fixture.root.join(path)).unwrap(), b"first writer");
+}
+
+#[test]
+fn a_library_update_carries_the_local_search_files_across_the_exchange() {
+    let fixture = Fixture::new(Folder::Libraries);
+    let catalogue = fixture.open(true);
+    let original = [("guide/book.pdf", b"old document".as_slice())];
+    let offer = fixture.transfer(&catalogue, 1, &original);
+    fixture.install(&catalogue, &offer, &original).unwrap();
+    let library = fixture.root.join("guide");
+    for name in ["index/segment", "index-snapshots/data", "cache-library.json"] {
+        let path = library.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, name.as_bytes()).unwrap();
+    }
+    let updated = [("guide/book.pdf", b"new document".as_slice())];
+    let offer = fixture.transfer(&catalogue, 2, &updated);
+    fixture.install(&catalogue, &offer, &updated).unwrap();
+    assert_eq!(fs::read(library.join("book.pdf")).unwrap(), b"new document");
+    for name in ["index/segment", "index-snapshots/data", "cache-library.json"] {
+        assert_eq!(fs::read(library.join(name)).unwrap(), name.as_bytes());
+    }
+}
+
+#[test]
+fn the_feature_flag_preserves_the_origin_and_keeps_a_pending_install_dormant() {
+    let mut fixture = Fixture::new(Folder::Library);
+    let catalogue = fixture.open(true);
+    let existing = [("ordinary.zim", b"complete".as_slice())];
+    let offer = fixture.transfer(&catalogue, 1, &existing);
+    fixture.install(&catalogue, &offer, &existing).unwrap();
+    let pending = [("pending.zim", b"archive".as_slice()), ("pending.zim.icon.png", b"icon".as_slice())];
+    fixture.peer = SecretKey::generate().public();
+    let install = fixture.transfer(&catalogue, 2, &pending);
+    let marker = fixture.sync.join("fail-group-root-after-rename");
+    fs::write(&marker, b"pending.zim.icon.png").unwrap();
+    assert!(fixture.install(&catalogue, &install, &pending).is_err());
+    drop(catalogue);
+    fs::remove_file(marker).unwrap();
+    let off = Catalogue::open(&fixture.sync, fixture.local.to_string(), false).0;
+    assert!(off.linked_group_units(Folder::Library).unwrap().contains("ordinary.zim"));
+    off.configure_root_installs(&[(fixture.folder, fixture.root.clone())].into(), &fixture.space).unwrap();
+    assert!(!fixture.root.join("pending.zim").exists());
+    assert!(off.state.lock().unwrap().installing.contains_key(&install.id));
+    drop(off);
+    let _on = fixture.open(false);
+    assert!(fixture.root.join("pending.zim").is_file());
+}
+
+#[test]
+fn a_failed_migration_never_blocks_rescanning_a_healthy_standalone_root() {
+    let fixture = Fixture::new(Folder::Models);
+    let catalogue = fixture.open(false);
+    let files = [("broken.gguf", b"managed bytes".as_slice())];
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &transfer, &files).unwrap();
+    let broken = fixture.installed_path(&catalogue, &transfer.id);
+    fs::remove_file(&broken).unwrap();
+    fs::create_dir(&broken).unwrap();
+    catalogue.register_root(Folder::Models, &fixture.root).unwrap();
+    catalogue.migrate_root_installs(&fixture.space);
+    assert_eq!(catalogue.take_root_notes().len(), 1);
+    catalogue.migrate_root_installs(&fixture.space);
+    assert!(catalogue.take_root_notes().is_empty(), "an immediate scan must not retry the failed migration");
+    drop(catalogue);
+    let engine = crate::SyncEngine::open(serde_json::from_value(json!({
+        "dir":fixture.sync, "group_exchange":true, "network":false, "reserve_bytes":0,
+        "group_inventory_roots":{"models":fixture.root}
+    })).unwrap()).unwrap();
+    let healthy = fixture.root.join("healthy.gguf");
+    fs::write(&healthy, b"untouched linked inventory").unwrap();
+    fs::File::open(&healthy).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    let _ = engine.rescan_circle_items();
+    assert!(engine.circles().items(Kind::Models).values().any(|item| {
+        item.available && item.manifest.files.iter().any(|file| file.path == "healthy.gguf")
+    }));
+    assert!(engine.test_scan_share("models", &fixture.root).unwrap()["files"]["healthy.gguf"].is_object());
+    engine.close();
+}
+
+#[test]
+fn a_failed_pending_activation_backs_off_without_blocking_inventory() {
+    let fixture = Fixture::new(Folder::Library);
+    let catalogue = fixture.open(true);
+    let files = [("pending.zim", b"archive".as_slice()), ("pending.zim.icon.png", b"icon".as_slice())];
+    let pending = fixture.transfer(&catalogue, 1, &files);
+    let marker = fixture.sync.join("fail-group-root-after-rename");
+    fs::write(&marker, b"pending.zim.icon.png").unwrap();
+    assert!(fixture.install(&catalogue, &pending, &files).is_err());
+    catalogue.recover_root_installs();
+    assert_eq!(catalogue.take_root_notes().len(), 1);
+    catalogue.recover_root_installs();
+    assert!(catalogue.take_root_notes().is_empty());
+    let healthy = fixture.root.join("healthy.zim");
+    fs::write(&healthy, b"healthy").unwrap();
+    fs::File::open(&healthy).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    catalogue.rescan(&BTreeSet::new(), &BTreeMap::new(), |_| Index::default()).unwrap();
+    assert!(catalogue.items(Kind::Library).values().any(|item| {
+        item.available && item.manifest.files.iter().any(|file| file.path == "healthy.zim")
+    }));
+    assert!(catalogue.state.lock().unwrap().installing.contains_key(&pending.id));
+}
+
+#[test]
+fn restoring_after_a_peer_delete_keeps_the_linked_origin_block() {
+    let fixture = Fixture::new(Folder::Models);
+    let catalogue = fixture.open(true);
+    let files = [("chat.gguf", b"weights".as_slice())];
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &transfer, &files).unwrap();
+    let key = token();
+    let target = transfer.offer.first().publication.clone();
+    let mut delete = Record::delete(Publication { publisher: fixture.peer.to_string(), item_id: key.clone() }, 2);
+    let stamp = ChangeStamp { at: now_ms(), author: fixture.peer.to_string() };
+    delete.change = Some(stamp.clone());
+    delete.deletion = Some(Deletion { id: key.clone(), circle: fixture.circle, expires_at: now_ms() + 1_000_000, target: target.clone() });
+    catalogue.change(|state| {
+        let scope = state.get_or_insert(fixture.circle);
+        scope.deletes.insert(target.key(), stamp);
+        scope.incoming.clear();
+        catalogue.queue_recovery(state, &transfer.id, &delete, DeleteActor {
+            member: "Peer".into(), group: "Fixture".into(),
+        }, transfer.generation, (1, 1));
+        Ok(())
+    }).unwrap();
+    let verified = catalogue.verify_group_hold(&key, transfer.generation, &BTreeMap::new(), &[]).unwrap().unwrap();
+    catalogue.commit_group_hold(verified, &BTreeMap::new()).unwrap();
+    assert_eq!(catalogue.restore_held(&key, now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert!(matches!(catalogue.items(Kind::Models)[&transfer.id].origin, Origin::Group(_)));
+    assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("chat.gguf"));
+}
+
+#[test]
+fn a_group_restore_blocks_linked_before_the_catalogue_commit() {
+    let fixture = Fixture::new(Folder::Models);
+    let catalogue = fixture.open(true);
+    catalogue.set_selection(fixture.circle, Selection { enabled: true, ..Default::default() }).unwrap();
+    let path = fixture.root.join("local.gguf");
+    fs::write(&path, b"local model").unwrap();
+    fs::File::open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
+    catalogue.rescan(&BTreeSet::new(), &BTreeMap::new(), |_| Index::default()).unwrap();
+    let ids = catalogue.items(Kind::Models);
+    let (id, item) = ids.iter().next().unwrap();
+    assert_eq!(item.origin, Origin::Local);
+    let groups = [([9; 16], "Fixture".to_owned())].into();
+    let plan = catalogue.prepare_local_group_delete(id, &groups, "Local".into(), &BTreeMap::new()).unwrap();
+    let verified = catalogue.verify_local_group_delete(plan).unwrap();
+    let held = catalogue.commit_local_group_delete(verified, &groups, &BTreeMap::new()).unwrap().unwrap();
+    let stop = fixture.sync.join("fail-group-root-restore");
+    fs::write(&stop, b"").unwrap();
+    assert!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).is_err());
+    assert!(path.is_file());
+    assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("local.gguf"));
+    fs::remove_file(stop).unwrap();
+    assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("local.gguf"));
+}
+
+#[test]
+fn another_circle_can_serve_a_rooted_model_immediately_after_install() {
+    let fixture = Fixture::new(Folder::Models);
+    let catalogue = fixture.open(true);
+    let files = [("chat.gguf", b"weights".as_slice())];
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &transfer, &files).unwrap();
+    let other = Circle::group([55; 16], Kind::Models);
+    catalogue.set_selection(other, Selection { enabled: true, items: [(transfer.id, true)].into(), ..Default::default() }).unwrap();
+    let (_, record) = catalogue.serving_records(other, true, 0, catalogue.serving_stamp(other).unwrap()).unwrap().remove(0);
+    let (_, path) = catalogue.serving_file(other, &record.publication, record.revision, record.file.as_ref().unwrap()).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"weights");
 }
 
 #[test]

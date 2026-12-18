@@ -14,6 +14,7 @@ struct Placement {
     previous: Option<Identity>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     directory: bool,
+    // Older intents could replace a writer they did not own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_hash: Option<String>,
 }
@@ -43,6 +44,8 @@ pub(super) struct Plan {
     placements: Vec<Placement>,
     extra_stages: BTreeSet<PathBuf>,
     borrowed: BTreeSet<(Folder, String)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) aliases: ComponentPaths,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     retired: Vec<Retired>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -101,6 +104,14 @@ impl Plan {
 
     pub(super) fn activate(&self, catalogue: &Catalogue, id: &ItemId, install: &Install) -> Result<()> {
         ensure!(self.roots_available(catalogue), "a group dependency root is unavailable");
+        let claims_foreign = {
+            let state = catalogue.state.lock().unwrap();
+            self.placements.iter().any(|file| file.replaced_hash.is_some()
+                || file.previous.is_some() && borrows(&state, id, file.folder, &file.relative))
+        };
+        if claims_foreign {
+            return self.abort(catalogue, id, install, anyhow!("a previous install claimed a foreign writer"));
+        }
         let primary_stage = install.stage_dir()?;
         // Check every remaining destination before exposing any part of a
         // package. A restart can recognize each successful rename by inode.
@@ -191,15 +202,11 @@ impl Plan {
         let Some(previous) = file.previous else { return Ok(()) };
         let Some(displaced) = identity(&file.source)? else { return Ok(()) };
         let state = catalogue.state.lock().unwrap();
-        let matches = if let Some(hash) = &file.replaced_hash {
-            hash_file(&file.source)? == *hash
-        } else {
-            match state.items.get(id) {
-                Some(old) if file.directory => exact_old_unit(&file.source, old).is_ok(),
-                Some(old) => old.manifest.files.iter().find(|old| old.folder == file.folder && old.path == file.relative)
-                    .map_or(Ok(true), |old| unchanged(&file.source, old))?,
-                _ => true,
-            }
+        let matches = match state.items.get(id) {
+            Some(old) if file.directory => exact_old_unit(&file.source, old).is_ok(),
+            Some(old) => old.manifest.files.iter().find(|old| old.folder == file.folder && old.path == file.relative)
+                .is_some_and(|old| unchanged(&file.source, old).unwrap_or(false)),
+            None => false,
         };
         ensure!(displaced == previous && matches, "a local writer changed a displaced group file");
         Ok(())
@@ -266,7 +273,7 @@ fn stage_on_root(plan: &mut Plan, stage: &mut StagedItem, root: &Path) -> Result
     Ok(volume_stage)
 }
 
-fn writer(path: &str, folder: Folder) -> Option<&str> {
+pub(super) fn writer(path: &str, folder: Folder) -> Option<&str> {
     let name = path.rsplit('/').next()?;
     let candidate = match folder {
         Folder::Maps => name.strip_suffix(".sqlite").or_else(|| name.strip_suffix(".deletes.json"))?,
@@ -276,6 +283,119 @@ fn writer(path: &str, folder: Folder) -> Option<&str> {
     };
     (!candidate.is_empty() && candidate.len() <= 64
         && candidate.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))).then_some(candidate)
+}
+
+fn borrows(state: &State, id: &ItemId, folder: Folder, path: &str) -> bool {
+    state.group_borrowed_files.get(id).is_some_and(|files| files.contains(&(folder, path.to_owned())))
+}
+
+fn writer_aliases(
+    state: &State, id: &ItemId, manifest: &Manifest, root: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let mut writers = BTreeMap::<_, Vec<_>>::new();
+    for file in &manifest.files {
+        if let Some(name) = writer(&file.path, file.folder) {
+            writers.entry((file.folder, name)).or_default().push(file);
+        }
+    }
+    let mut aliases = BTreeMap::new();
+    for ((folder, name), files) in writers {
+        let marked = state.items.get(id).is_some_and(|item| matches!(item.origin, Origin::Group(_)));
+        let old_alias = marked.then(|| state.root_component_paths.get(id)).flatten().and_then(|folders| folders.get(&folder))
+            .and_then(|paths| paths.iter().find_map(|(installed, source)| {
+                (writer(source, folder) == Some(name)).then(|| writer(installed, folder)).flatten()
+            }));
+        let mut needs_alias = old_alias.is_some();
+        for file in &files {
+            let path = inventory_file(root, folder, &file.path)?;
+            if identity(&path)?.is_none() { continue; }
+            let used_by_group = state.rooted_group_items.iter().any(|other| {
+                (other != id || !marked) && state.items.get(other).is_some_and(|item| !item.deleted
+                    && item.manifest.files.iter().any(|part| part.folder == folder && part.path == file.path))
+            });
+            if used_by_group || borrows(state, id, folder, &file.path) && !unchanged(&path, file).unwrap_or(false) {
+                needs_alias = true;
+            }
+        }
+        if !needs_alias { continue; }
+        let paths_for = |alias: &str| files.iter().map(|file| {
+            let (parent, leaf) = file.path.rsplit_once('/').unwrap_or(("", file.path.as_str()));
+            let rest = leaf.strip_prefix(name).expect("writer stem");
+            let leaf = format!("{alias}{rest}");
+            let path = if parent.is_empty() { leaf } else { format!("{parent}/{leaf}") };
+            (file.path.clone(), path)
+        }).collect::<Vec<_>>();
+        if let Some(alias) = old_alias {
+            aliases.extend(paths_for(alias));
+            continue;
+        }
+        let hash = blake3::hash(id.0.as_bytes()).to_hex();
+        for attempt in 0..1000 {
+            let tag = format!("--{}-{attempt}", &hash[..12]);
+            let alias = format!("{}{tag}", &name[..name.len().min(64 - tag.len())]);
+            let paths = paths_for(&alias);
+            let mut unused = true;
+            for (_, path) in &paths {
+                if aliases.values().any(|used| used == path) || identity(&inventory_file(root, folder, path)?)?.is_some() {
+                    unused = false;
+                    break;
+                }
+            }
+            if unused {
+                aliases.extend(paths);
+                break;
+            }
+        }
+        ensure!(files.iter().all(|file| aliases.contains_key(&file.path)), WriterConflict);
+    }
+    Ok(aliases)
+}
+
+fn index_aliases(
+    state: &State, id: &ItemId, manifest: &Manifest, root: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let mut snapshots = BTreeMap::<_, Vec<_>>::new();
+    for file in manifest.files.iter().filter(|file| file.folder == Folder::Indexes) {
+        let (prefix, _) = file.path.rsplit_once('/').context("index file has no snapshot")?;
+        snapshots.entry(prefix).or_default().push(file);
+    }
+    let mut aliases = BTreeMap::new();
+    for (prefix, files) in snapshots {
+        let prior = state.root_component_paths.get(id).and_then(|folders| folders.get(&Folder::Indexes))
+            .and_then(|paths| paths.iter().find_map(|(installed, source)| {
+                (source.rsplit_once('/')?.0 == prefix).then(|| installed.rsplit_once('/').map(|(path, _)| path)).flatten()
+            }));
+        let mut needs_clash_name = false;
+        for file in &files {
+            let path = inventory_file(root, Folder::Indexes, &file.path)?;
+            if borrows(state, id, Folder::Indexes, &file.path)
+                && identity(&path)?.is_some() && !unchanged(&path, file).unwrap_or(false)
+            {
+                needs_clash_name = true;
+            }
+        }
+        let destination = if let Some(prior) = prior {
+            prior.to_owned()
+        } else if needs_clash_name {
+            let parent = prefix.rsplit_once('/').context("snapshot has no build directory")?.0;
+            let hash = blake3::hash(format!("{}:{prefix}", id.0).as_bytes()).to_hex();
+            let mut unused = None;
+            for attempt in 0..1000 {
+                let candidate = format!("{parent}/group-{}-{attempt}", &hash[..16]);
+                if identity(&inventory_file(root, Folder::Indexes, &candidate)?)?.is_none() {
+                    unused = Some(candidate);
+                    break;
+                }
+            }
+            unused.context("no free name for a group index snapshot")?
+        } else {
+            continue;
+        };
+        for file in files {
+            aliases.insert(file.path.clone(), format!("{destination}{}", &file.path[prefix.len()..]));
+        }
+    }
+    Ok(aliases)
 }
 
 fn region_path(path: &str) -> bool {
@@ -315,7 +435,19 @@ impl Catalogue {
         &self, state: &State, id: &ItemId, stage: &mut StagedItem, mut item: Item, folder: Folder,
         source_unit: &str, root: PathBuf, root_identity: Identity,
     ) -> Result<Install> {
-        let old = state.items.get(id).filter(|item| !item.deleted);
+        let old = self.previous_root_item(state, id);
+        let writer_paths = writer_aliases(state, id, &item.manifest, &root)?;
+        let index_paths = if item.manifest.files.iter().any(|file| file.folder == Folder::Indexes) {
+            let indexes = self.approved_root(state, Folder::Indexes).context("group index root is unavailable")?;
+            index_aliases(state, id, &item.manifest, &indexes)?
+        } else {
+            BTreeMap::new()
+        };
+        let alias_for = |file: &ManifestFile| if file.folder == Folder::Indexes {
+            index_paths.get(&file.path)
+        } else {
+            writer_paths.get(&file.path)
+        };
         let destination = match folder {
             Folder::Maps | Folder::Regions => source_unit.to_owned(),
             _ => {
@@ -323,7 +455,16 @@ impl Catalogue {
                     matches!(location, Location::Root { folder: old_folder, .. } if *old_folder == folder)
                 }) {
                     debug_assert_eq!(*old_folder, folder);
-                    unit.clone()
+                    let still_fits = folder != Folder::Library || item.manifest.files.iter().filter(|file| file.folder == folder)
+                        .all(|file| file.path.strip_prefix(source_unit).is_some_and(|tail| {
+                            let relative = format!("{unit}{tail}");
+                            !borrows(state, id, folder, &relative)
+                                || inventory_file(&root, folder, &relative).is_ok_and(|path| {
+                                    !path.exists() || unchanged(&path, file).unwrap_or(false)
+                                })
+                        }));
+                    if still_fits { unit.clone() }
+                    else { unused_unit(state, id, folder, &root, source_unit, false)? }
                 } else {
                     unused_unit(state, id, folder, &root, source_unit, false)?
                 }
@@ -344,12 +485,16 @@ impl Catalogue {
         }
         ordered.sort_by_key(|(order, _)| *order);
         let mut plan = Plan {
-            placements: Vec::new(), extra_stages: BTreeSet::new(), borrowed: BTreeSet::new(), retired: Vec::new(), rolling_back: false,
+            placements: Vec::new(), extra_stages: BTreeSet::new(), borrowed: BTreeSet::new(),
+            aliases: BTreeMap::new(), retired: Vec::new(), rolling_back: false,
         };
         for (_, file) in ordered {
             let is_directory = directory && file.folder == folder && file.path == source_unit;
             let file_root = self.approved_root(state, file.folder).context("group dependency root is unavailable")?;
-            let relative = if file.folder == folder && source_unit != destination {
+            let relative = if let Some(alias) = alias_for(&file) {
+                plan.aliases.entry(file.folder).or_default().insert(alias.clone(), file.path.clone());
+                alias.clone()
+            } else if file.folder == folder && source_unit != destination {
                 format!("{destination}{}", file.path.strip_prefix(source_unit).context("invalid group source unit")?)
             } else {
                 file.path.clone()
@@ -358,28 +503,28 @@ impl Catalogue {
             let target = inventory_file(&file_root, file.folder, &relative)?;
             recovery::create_path(&file_root, target.parent().context("invalid group destination parent")?)?;
             let before = identity(&target)?;
-            let old_file = old.and_then(|old| old.manifest.files.iter().find(|old| old.folder == file.folder && old.path == relative));
-            let writer = writer(&relative, file.folder);
+            let borrowed = borrows(state, id, file.folder, &relative);
+            let old_file = old.filter(|_| !borrowed)
+                .and_then(|old| old.manifest.files.iter().find(|old| old.folder == file.folder && old.path == relative));
+            let writer = writer(&file.path, file.folder);
             let own = writer.and_then(|_| fs::read_to_string(file_root.join(".share-id")).ok());
             let own_writer = writer.is_some_and(|writer| own.as_deref().map(str::trim) == Some(writer));
-            let mut replaced_hash = None;
+            ensure!(!own_writer, WriterConflict);
             if before.is_some() {
                 if is_directory {
                     exact_old_unit(&target, old.context("a local library or video occupies the group destination")?)?;
-                } else if old_file.is_none() && unchanged(&target, &file)? {
+                } else if old_file.is_none() && fs::symlink_metadata(&target)?.is_file() && unchanged(&target, &file)? {
                     item.seen.entry(file.folder).or_default().insert(file.path.clone(), file_key(&target)?);
                     plan.borrowed.insert((file.folder, relative));
                     continue;
                 } else if let Some(old) = old_file {
-                    ensure!(!own_writer, "group package names this device's own writer file");
+                    ensure!(writer.is_none() || state.rooted_group_items.contains(id), WriterConflict);
                     ensure!(unchanged(&target, old)?, "the installed group file has a local edit");
-                } else if writer.is_some() && !own_writer {
-                    replaced_hash = Some(hash_file(&target)?);
                 } else {
+                    ensure!(writer.is_none(), WriterConflict);
                     bail!("group dependency conflicts with a different local file");
                 }
             }
-            ensure!(!own_writer, "group package names this device's own writer file");
             let mut source = if is_directory {
                 inventory_file(&stage.path.join(folder.name()), folder, source_unit)?
             } else {
@@ -406,15 +551,17 @@ impl Catalogue {
                 root: file_root, source: source.clone(), relative, previous: before,
                 staged: identity(&source)?.context("staged group file disappeared")?,
                 directory: is_directory,
-                replaced_hash,
+                replaced_hash: None,
             });
         }
-        if let Some(old_borrowed) = state.group_borrowed_files.get(id) {
-            plan.borrowed.extend(old_borrowed.iter().filter(|(folder, path)| {
-                item.manifest.files.iter().any(|file| file.folder == *folder && &file.path == path)
-            }).cloned());
-        }
         rebase_manifest(&mut item.manifest, &mut item.seen, source_unit, &destination)?;
+        for file in &mut item.manifest.files {
+            if let Some(relative) = alias_for(file) {
+                file.path.clone_from(relative);
+            }
+        }
+        item.manifest.project_dependencies();
+        item.manifest.files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
         item.location = Location::Root { folder, unit: destination };
         item.directory = None;
         if let Some(old) = old.filter(|old| matches!(old.location, Location::Root { .. })) {
@@ -422,7 +569,7 @@ impl Catalogue {
         }
         Ok(Install {
             item, root, root_identity, stage: stage.id.clone(), source_unit: source_unit.to_owned(),
-            staged: identity(&stage.path)?.context("group stage disappeared")?, previous: None, files: Some(plan),
+            staged: identity(&stage.path)?.context("group stage disappeared")?, previous: None, files: Some(plan), carrying_local: false,
         })
     }
 

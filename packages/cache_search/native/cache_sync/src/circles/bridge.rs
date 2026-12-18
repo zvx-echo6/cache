@@ -256,7 +256,7 @@ fn circle_ref(circle: Circle) -> Value {
 }
 
 fn active_routes(state: &State, id: &ItemId) -> BTreeSet<Circle> {
-    if state.items.get(id).is_some_and(|item| item.deleted || item.package_issue().is_some()) {
+    if state.root_issues.contains_key(id) || state.items.get(id).is_some_and(|item| item.deleted || item.package_issue().is_some()) {
         return BTreeSet::new();
     }
     state.active_group_routes(id)
@@ -382,7 +382,7 @@ impl Catalogue {
             return Vec::new();
         }
         item.group_files().iter().filter_map(|file| {
-            if packages::file_rejected(file, rejected) { return None; }
+            if packages::file_rejected_at(file, rejected, state.root_component_paths.get(id)) { return None; }
             let path = if item.projection.is_some() && item.location != Location::Private {
                 self.projection_location(state, item, file)?
             } else {
@@ -439,7 +439,8 @@ impl Catalogue {
                     || (index_root_changed && before.projection.is_some()
                         && before.group_files().iter().any(|file| file.folder == Folder::Indexes))
                     || (prior_rejections != rejections && before.group_files().iter().any(|file| {
-                        packages::file_rejected(file, &prior_rejections) != packages::file_rejected(file, &rejections)
+                        packages::file_rejected_at(file, &prior_rejections, old.root_component_paths.get(id))
+                            != packages::file_rejected_at(file, &rejections, new.root_component_paths.get(id))
                     }))
             };
             let change_type = match (before, after, was_installed, installed) {
@@ -534,7 +535,8 @@ impl Catalogue {
                         let item = state.items.get(id);
                         let offers = offered.get(id).map_or(&[][..], Vec::as_slice);
                         let received = on && offers.iter().any(|offer| offer.active);
-                        let reason = item.filter(|item| !item.deleted).and_then(Item::package_issue);
+                        let reason = state.root_issues.get(id).map(|issue| issue.reason())
+                            .or_else(|| item.filter(|item| !item.deleted).and_then(Item::package_issue));
                         let chosen = item.is_some_and(|item| {
                             !item.deleted
                                 && (reason != Some("empty_projection") || scope.selection.items.get(id) == Some(&true))

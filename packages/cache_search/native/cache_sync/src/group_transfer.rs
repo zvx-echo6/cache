@@ -84,9 +84,12 @@ impl Inner {
         {
             let _writer = self.round.lock().await;
             let engine = self.clone();
-            if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.rescan_rooted_groups()).await? {
-                self.note(format!("Group inventory roots could not be refreshed: {error:#}"));
-            }
+            tokio::task::spawn_blocking(move || {
+                if let Err(error) = engine.circles.rescan_rooted_groups() {
+                    engine.note(format!("Group inventory roots could not be refreshed: {error:#}"));
+                }
+                for note in engine.circles.take_root_notes() { engine.note(note); }
+            }).await?;
         }
         let engine = self.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.refresh_package_indexes()).await? {

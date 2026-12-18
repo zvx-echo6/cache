@@ -441,7 +441,9 @@ impl CircleState {
                         Origin::Local => item.automatic,
                         Origin::Linked => item.kind == Kind::Maps && item.automatic
                             && item.projection.as_ref().is_some_and(|projection| !projection.files.is_empty()),
-                        Origin::Group(source) => source.circle == self.circle,
+                        // A restored local original retains its group choices.
+                        // The origin mark also keeps the restored bytes off Linked.
+                        Origin::Group(source) => source.circle == self.circle || item.automatic && !item.incoming,
                     })
             }
         }
@@ -567,9 +569,23 @@ struct State {
     rooted_group_items: BTreeSet<ItemId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_borrowed_files: BTreeMap<ItemId, BTreeSet<(Folder, String)>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    root_component_paths: BTreeMap<ItemId, ComponentPaths>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    root_issues: BTreeMap<ItemId, root_install::RootIssue>,
+}
+
+type ComponentPaths = BTreeMap<Folder, BTreeMap<String, String>>;
+
+fn component_source_path<'a>(paths: Option<&'a ComponentPaths>, folder: Folder, path: &'a str) -> &'a str {
+    paths.and_then(|folders| folders.get(&folder)).and_then(|paths| paths.get(path)).map_or(path, String::as_str)
 }
 
 impl State {
+    fn component_source_path<'a>(&'a self, id: &ItemId, folder: Folder, path: &'a str) -> &'a str {
+        component_source_path(self.root_component_paths.get(id), folder, path)
+    }
+
     fn root_blocks_linked(&self, id: &ItemId, item: &Item) -> bool {
         // A linked copy can carry a group publication ID after E4 adoption.
         // Only a group installation in the app inventory carries this mark.
@@ -591,14 +607,13 @@ impl State {
         }
         for install in self.installing.values().filter(|install| !linked_may_publish(&install.item.origin)) {
             for file in &install.item.manifest.files {
+                if install.borrows(file) { continue; }
                 units.entry(file.folder).or_default().insert(file.path.clone());
             }
         }
-        for held in self.held.values().filter(|held| self.rooted_group_items.contains(&held.item_id)) {
-            if held.restoring_group_unit().is_some_and(|(_, _, origin)| !linked_may_publish(origin)) {
-                for (folder, path) in held.restoring_paths() {
-                    units.entry(folder).or_default().insert(path);
-                }
+        for held in self.held.values().filter(|held| held.restoring_group_root()) {
+            for (folder, path) in held.restoring_paths() {
+                units.entry(folder).or_default().insert(path);
             }
         }
         units.into_iter().map(|(folder, units)| (folder, Arc::new(units))).collect()
@@ -814,6 +829,8 @@ pub struct Catalogue {
     state: Mutex<State>,
     linked_group_units: RwLock<BTreeMap<Folder, Arc<BTreeSet<String>>>>,
     root_install_allowlist: RwLock<BTreeMap<Folder, PathBuf>>,
+    root_retries: Mutex<BTreeMap<ItemId, root_install::RootRetry>>,
+    root_notes: Mutex<Vec<String>>,
     pub(crate) group_wake: tokio::sync::Notify,
     group_hints: Mutex<GroupHints>,
     pub(crate) notebook_revision: AtomicU64,
@@ -861,6 +878,8 @@ impl Catalogue {
                 bridge_primary: Mutex::new(bridge_primary),
                 linked_group_units: RwLock::new(state.linked_group_units()),
                 root_install_allowlist: RwLock::default(),
+                root_retries: Mutex::default(),
+                root_notes: Mutex::default(),
                 state: Mutex::new(state),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
@@ -884,7 +903,6 @@ impl Catalogue {
         let mut current = self.state.lock().unwrap();
         let mut next = current.clone();
         let result = apply(&mut next)?;
-        next.clear_inactive_root_origins(self.bridge_enabled);
         if next != *current {
             if self.bridge_enabled || !current.bridge.is_empty() {
                 next.prune_group_waiting();
@@ -965,6 +983,11 @@ impl Catalogue {
             scope.restrict_received(&selection);
             scope.selection = selection;
             scope.selection_generation = rand::random();
+            state.release_root_origins(|state, id, source| {
+                source.circle == circle && state.get(circle).is_some_and(|scope| {
+                    !scope.selection.enabled || scope.selection.items.get(id) == Some(&false)
+                })
+            });
             if let (true, Audience::Group(group)) = (settings_direction_changed, circle.audience) {
                 // API key direction is controlled by this group's Settings.
                 state
@@ -1381,7 +1404,9 @@ impl Catalogue {
         if !item.available { return None; }
         let file = item.group_files().iter().chain(&item.manifest.files)
             .find(|file| file.folder == folder && file.path == relative)?;
-        if self.rejected_package_index(&state, file) { return None; }
+        if self.rejected_package_index(&state, file) || packages::rejected_index_path(
+            state.package_indexes.as_ref(), file.folder, state.component_source_path(id, file.folder, &file.path),
+        ) { return None; }
         match item.location {
             Location::Root { .. } if item.projection.is_some() && item.group_files().contains(file) => {
                 self.projection_path(&state, item, file)
@@ -1733,13 +1758,16 @@ impl Catalogue {
     }
 
     pub(crate) fn rescan_rooted_groups(&self) -> Result<()> {
-        if !self.available || self.state.lock().unwrap().rooted_group_items.is_empty() {
+        if !self.available || !self.bridge_enabled || self.state.lock().unwrap().rooted_group_items.is_empty() {
             return Ok(());
         }
         let errors = self.change(|state| {
             let mut errors = Vec::new();
             for id in &state.rooted_group_items {
                 if state.installing.contains_key(id) || state.held.values().any(|row| row.locks_item(id)) {
+                    continue;
+                }
+                if state.root_issues.get(id) == Some(&root_install::RootIssue::WriterConflict) {
                     continue;
                 }
                 let Some(item) = state.items.get_mut(id).filter(|item| !item.deleted && matches!(item.location, Location::Root { .. })) else { continue };
@@ -1752,20 +1780,30 @@ impl Catalogue {
                         continue;
                     }
                 }
-                if let Err(error) = item.rescan_files(&self.me, |file| {
+                let borrowed = state.group_borrowed_files.get(id);
+                let result = item.rescan_files(&self.me, |file| {
                     let root = &roots.get(&file.folder).filter(|root| !root.inventory_disabled)
                         .context("group inventory root is unavailable")?.path;
                     let path = root_install::inventory_file(root, file.folder, &file.path)?;
                     recovery::check_file_parents(root, &path)?;
                     Ok(path)
-                }) {
-                    errors.push(format!("{}: {error:#}", id.0));
+                }, |file| borrowed.is_some_and(|paths| paths.contains(&(file.folder, file.path.clone()))));
+                if let Err(error) = result {
+                    item.available = false;
+                    if state.root_issues.insert(id.clone(), root_install::RootIssue::RootFileUnavailable).is_none() {
+                        errors.push(format!("Could not scan rooted group item {}: {error:#}", id.0));
+                    }
+                } else if item.available {
+                    state.root_issues.remove(id);
+                } else {
+                    state.root_issues.insert(id.clone(), root_install::RootIssue::RootFileUnavailable);
                 }
             }
             state.refresh(None);
             Ok(errors)
         })?;
-        scan_result(errors)
+        self.root_notes.lock().unwrap().extend(errors);
+        Ok(())
     }
 
     fn scan_root(&self, folder: Folder, root: &Path, extra: &[String], history: Index) -> Result<()> {
@@ -1903,10 +1941,10 @@ impl Catalogue {
 
 impl Item {
     fn rescan_private(&mut self, me: &str, base: &Path) -> Result<()> {
-        self.rescan_files(me, |file| managed_path(base, file.folder, &file.path))
+        self.rescan_files(me, |file| managed_path(base, file.folder, &file.path), |_| false)
     }
 
-    fn rescan_files(&mut self, me: &str, path_for: impl Fn(&ManifestFile) -> Result<PathBuf>) -> Result<()> {
+    fn rescan_files(&mut self, me: &str, path_for: impl Fn(&ManifestFile) -> Result<PathBuf>, borrowed: impl Fn(&ManifestFile) -> bool) -> Result<()> {
         let mut files = self.manifest.files.clone();
         let mut seen = self.seen.clone();
         let mut settled = true;
@@ -1937,6 +1975,13 @@ impl Item {
             };
             let key = key_for(&metadata);
             let old_key = self.seen.get(&file.folder).and_then(|s| s.get(&file.path)).copied();
+            if borrowed(file) {
+                ensure!(key.0 == file.entry.size && (old_key == Some(key)
+                    || hash_file(&path)? == file.entry.hash && key_for(&regular_file(&path)?) == key),
+                    "a borrowed file no longer matches its group component");
+                seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+                continue;
+            }
             if old_key != Some(key) && (now_ms() as i64).saturating_sub(mtime_ms(&metadata)) < SETTLE.as_millis() as i64 {
                 settled = false;
                 continue;

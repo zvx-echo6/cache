@@ -2,8 +2,45 @@
 
 use super::*;
 use crate::space;
+use std::time::{Duration, Instant};
 
 mod files;
+
+pub(super) fn is_writer_file(folder: Folder, path: &str) -> bool {
+    files::writer(path, folder).is_some()
+}
+
+#[derive(Debug)]
+pub(super) struct WriterConflict;
+
+impl std::fmt::Display for WriterConflict {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("group package conflicts with a writer file owned outside this item")
+    }
+}
+
+impl std::error::Error for WriterConflict {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RootIssue {
+    WriterConflict,
+    RootFileUnavailable,
+}
+
+impl RootIssue {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::WriterConflict => "writer_conflict",
+            Self::RootFileUnavailable => "root_file_unavailable",
+        }
+    }
+}
+
+pub(super) struct RootRetry {
+    next: Instant,
+    delay: Duration,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
@@ -42,9 +79,15 @@ pub(super) struct Install {
     previous: Option<Identity>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     files: Option<files::Plan>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    carrying_local: bool,
 }
 
 impl Install {
+    pub(super) fn borrows(&self, file: &ManifestFile) -> bool {
+        self.files.as_ref().is_some_and(|plan| plan.borrowed().contains(&(file.folder, file.path.clone())))
+    }
+
     fn target(&self) -> Result<PathBuf> {
         let Location::Root { unit, .. } = &self.item.location else { bail!("missing group destination") };
         safe_join_with(&self.root, unit, &[]).context("invalid group destination")
@@ -203,10 +246,8 @@ pub(super) fn unit_occupied(root: &Path, unit: &str) -> Result<bool> {
     Ok(!files.is_empty())
 }
 
-fn exact_old_unit(target: &Path, item: &Item) -> Result<()> {
+fn expected_unit_files<'a>(target: &Path, item: &'a Item) -> Result<BTreeMap<PathBuf, &'a ManifestFile>> {
     let Location::Root { folder, unit } = &item.location else { bail!("previous item was outside the inventory") };
-    let metadata = fs::symlink_metadata(target)?;
-    ensure!(metadata.is_dir() || metadata.is_file(), "the previous unit is neither a file nor a directory");
     let mut expected = BTreeMap::new();
     for file in item.manifest.files.iter().filter(|file| file.folder == *folder
         && (file.path == *unit || file.path.strip_prefix(unit).is_some_and(|tail| tail.starts_with('/')))) {
@@ -215,11 +256,39 @@ fn exact_old_unit(target: &Path, item: &Item) -> Result<()> {
         let path = if tail.as_os_str().is_empty() { target.to_owned() } else { target.join(tail) };
         expected.insert(path, file);
     }
+    Ok(expected)
+}
+
+fn local_unit_files(
+    target: &Path, directory: &Path, folder: Folder, unit: &str, expected: &BTreeMap<PathBuf, &ManifestFile>,
+    local: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let relative = path.strip_prefix(target)?;
+        let text = relative.to_str().context("invalid path in group directory")?;
+        let allowed = folder == Folder::Libraries
+            && (text == "cache-library.json" || crate::matches_exclusion(folder.skip().iter().copied(), &format!("{unit}/{text}")));
+        if allowed && !expected.keys().any(|file| file.starts_with(&path)) {
+            local.push(relative.to_owned());
+        } else if entry.file_type()?.is_dir() {
+            local_unit_files(target, &path, folder, unit, expected, local)?;
+        } else {
+            ensure!(entry.file_type()?.is_file() && expected.contains_key(&path),
+                "the installed unit contains separate local files");
+        }
+    }
+    Ok(())
+}
+
+fn exact_old_unit(target: &Path, item: &Item) -> Result<()> {
+    let Location::Root { folder, unit } = &item.location else { bail!("previous item was outside the inventory") };
+    let metadata = fs::symlink_metadata(target)?;
+    ensure!(metadata.is_dir() || metadata.is_file(), "the previous unit is neither a file nor a directory");
+    let expected = expected_unit_files(target, item)?;
     if metadata.is_dir() {
-        let mut files = Vec::new();
-        enumerate_files(target, target, &mut files)?;
-        ensure!(files.iter().all(|file| expected.contains_key(&target.join(file))),
-            "the installed unit contains separate local files");
+        local_unit_files(target, target, *folder, unit, &expected, &mut Vec::new())?;
     }
     for (path, file) in expected {
         let key = match file_key(&path) {
@@ -236,6 +305,7 @@ fn exact_old_unit(target: &Path, item: &Item) -> Result<()> {
 impl Catalogue {
     pub(crate) fn configure_root_installs(&self, roots: &BTreeMap<Folder, PathBuf>, space: &space::Ledger) -> Result<()> {
         self.root_install_allowlist.write().unwrap().clone_from(roots);
+        if !self.bridge_enabled { return Ok(()); }
         if let Some(root) = roots.get(&Folder::Indexes).filter(|root| rooted_path(root)) {
             self.register_root(Folder::Indexes, root)?;
             let configured = self.state.lock().unwrap().package_indexes.is_some();
@@ -243,9 +313,10 @@ impl Catalogue {
                 self.set_package_indexes(root, BTreeSet::new(), BTreeSet::new())?;
             }
         }
-        self.recover_root_installs()?;
+        self.recover_root_installs();
+        self.migrate_root_installs(space);
         self.prune_root_stages()?;
-        self.migrate_root_installs(space)
+        Ok(())
     }
 
     pub(super) fn approved_root(&self, state: &State, folder: Folder) -> Option<PathBuf> {
@@ -289,6 +360,32 @@ impl Catalogue {
         root_stage(root)
     }
 
+    fn previous_root_item<'a>(&self, state: &'a State, id: &ItemId) -> Option<&'a Item> {
+        state.items.get(id).filter(|item| !item.deleted
+            && (!state.rooted_group_items.contains(id) || matches!(item.origin, Origin::Group(_))))
+    }
+
+    pub(crate) fn take_root_notes(&self) -> Vec<String> {
+        std::mem::take(&mut *self.root_notes.lock().unwrap())
+    }
+
+    fn root_retry_ready(&self, id: &ItemId) -> bool {
+        self.root_retries.lock().unwrap().get(id).is_none_or(|retry| Instant::now() >= retry.next)
+    }
+
+    fn root_attempt(&self, id: &ItemId, operation: &str, result: Result<()>) {
+        let mut retries = self.root_retries.lock().unwrap();
+        if let Err(error) = result {
+            let delay = retries.get(id).map_or(Duration::from_secs(30), |retry| {
+                retry.delay.saturating_mul(2).min(Duration::from_secs(30 * 60))
+            });
+            retries.insert(id.clone(), RootRetry { next: Instant::now() + delay, delay });
+            self.root_notes.lock().unwrap().push(format!("{operation} for {}: {error:#}", id.0));
+        } else {
+            retries.remove(id);
+        }
+    }
+
     pub(super) fn prepare_root_install(
         &self, state: &mut State, id: &ItemId, stage: &mut StagedItem, mut item: Item,
     ) -> Result<Install> {
@@ -299,7 +396,7 @@ impl Catalogue {
         let root = self.approved_root(state, folder).filter(|root| stage.root.as_ref() == Some(root))
             .context("group inventory root changed while staging")?;
         let root_identity = identity(&root)?.context("group inventory root disappeared")?;
-        let previous_has_components = state.items.get(id).is_some_and(|old| {
+        let previous_has_components = self.previous_root_item(state, id).is_some_and(|old| {
             matches!(&old.location, Location::Root { folder, unit } if !whole_unit(*folder, unit, &old.manifest))
         });
         if previous_has_components || !whole_unit(folder, &source_unit, &item.manifest) {
@@ -309,7 +406,7 @@ impl Catalogue {
         }
         let original = safe_join_with(&root, &source_unit, &[]).context("invalid group destination")?;
         recovery::create_path(&root, original.parent().context("invalid group destination")?)?;
-        let previous = state.items.get(id).and_then(|item| match &item.location {
+        let previous = self.previous_root_item(state, id).and_then(|item| match &item.location {
             Location::Root { folder: old_folder, unit } if *old_folder == folder && !item.deleted => Some((unit, item)),
             _ => None,
         });
@@ -329,7 +426,7 @@ impl Catalogue {
         item.directory = None;
         let source = safe_join_with(&stage.path.join(folder.name()), &source_unit, &[]).context("invalid staged group unit")?;
         let staged = identity(&source)?.context("staged group unit disappeared")?;
-        let install = Install { item, root, root_identity, stage: stage.id.clone(), source_unit, staged, previous, files: None };
+        let install = Install { item, root, root_identity, stage: stage.id.clone(), source_unit, staged, previous, files: None, carrying_local: false };
         let target = install.target()?;
         ensure!(space::same_volume(&source, target.parent().unwrap()), "group destination is on another volume");
         state.installing.insert(id.clone(), install.clone());
@@ -337,6 +434,7 @@ impl Catalogue {
     }
 
     pub(super) fn activate_root_install(&self, id: &ItemId, install: &Install) -> Result<()> {
+        ensure!(self.bridge_enabled, "group exchange is disabled");
         if let Some(files) = &install.files {
             if files.rolling_back {
                 files.rollback(self, install)?;
@@ -344,7 +442,7 @@ impl Catalogue {
             }
             let rejected = {
                 let state = self.state.lock().unwrap();
-                install.item.manifest.files.iter().any(|file| self.rejected_package_index(&state, file))
+                packages::manifest_rejected_at(&install.item.manifest, &packages::package_rejections(&state), Some(&files.aliases))
             };
             if rejected {
                 return files.abort(self, id, install, anyhow::anyhow!("group index rejected before activation finished"));
@@ -404,14 +502,33 @@ impl Catalogue {
     }
 
     fn finish_root_install(&self, id: &ItemId, install: &Install, committed: bool) -> Result<()> {
+        let mut intent = install.clone();
+        if committed && matches!(install.item.location, Location::Root { folder: Folder::Libraries, .. }) {
+            self.carry_local_library_files(id, install, &mut intent)?;
+        }
+        let install = &intent;
+        let mut item = install.item.clone();
+        if committed {
+            item.available = self.read_installed_keys(&mut item);
+        }
         let old = self.change(|state| {
             ensure!(state.installing.get(id) == Some(install), "group install intent changed");
             state.installing.remove(id);
             if !committed {
                 return Ok(None);
             }
-            let old = state.items.insert(id.clone(), install.item.clone());
+            let available = item.available;
+            item.index_rejected = packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state),
+                install.files.as_ref().map(|plan| &plan.aliases));
+            let old = state.items.insert(id.clone(), item);
             state.rooted_group_items.insert(id.clone());
+            if !available { state.root_issues.insert(id.clone(), RootIssue::RootFileUnavailable); }
+            else { state.root_issues.remove(id); }
+            if let Some(plan) = install.files.as_ref().filter(|plan| !plan.aliases.is_empty()) {
+                state.root_component_paths.insert(id.clone(), plan.aliases.clone());
+            } else {
+                state.root_component_paths.remove(id);
+            }
             if let Some(borrowed) = install.files.as_ref().map(files::Plan::borrowed).filter(|paths| !paths.is_empty()) {
                 state.group_borrowed_files.insert(id.clone(), borrowed.clone());
             } else {
@@ -439,42 +556,105 @@ impl Catalogue {
         Ok(())
     }
 
-    pub(crate) fn recover_root_installs(&self) -> Result<()> {
-        let pending = self.state.lock().unwrap().installing.clone();
-        for (id, install) in pending {
-            let folder = match install.item.location {
-                Location::Root { folder, .. } => folder,
-                Location::Private => bail!("invalid group install intent"),
-            };
-            let approved = !self.bridge_enabled
-                || self.approved_root(&self.state.lock().unwrap(), folder).as_ref() == Some(&install.root);
-            if !approved || !rooted_path(&install.root) || identity(&install.root)? != Some(install.root_identity) {
-                continue;
-            }
-            if let Some(files) = &install.files {
-                if !files.roots_available(self) {
-                    continue;
-                }
-                if files.started(&install)? {
-                    self.activate_root_install(&id, &install)?;
-                } else {
-                    self.finish_root_install(&id, &install, false)?;
-                }
-                continue;
-            }
-            let target = install.target()?;
-            ensure!(target.parent().is_some_and(rooted_path), "group recovery destination parent changed");
-            let committed = identity(&target)? == Some(install.staged);
-            if committed {
-                self.verify_replaced_unit(&id, &install)?;
-                if let Some(source_parent) = install.source()?.parent().filter(|path| rooted_path(path)) {
-                    sync_directory(source_parent)?;
-                }
-                sync_directory(target.parent().unwrap())?;
-            }
-            self.finish_root_install(&id, &install, committed)?;
+    fn carry_local_library_files(&self, id: &ItemId, install: &Install, intent: &mut Install) -> Result<()> {
+        let source = install.source()?;
+        let target = install.target()?;
+        if !rooted_path(&source) { return Ok(()); }
+        ensure!(rooted_path(&target), "the library destination changed before carrying local files");
+        let old = self.state.lock().unwrap().items.get(id).cloned();
+        let Some(old) = old else { return Ok(()) };
+        let Location::Root { folder: Folder::Libraries, ref unit } = old.location else { return Ok(()) };
+        let expected = expected_unit_files(&source, &old)?;
+        let mut local = Vec::new();
+        local_unit_files(&source, &source, Folder::Libraries, unit, &expected, &mut local)?;
+        if local.is_empty() { return Ok(()); }
+        // Once a local file has moved to the new directory, recovery must finish
+        // the exchange. Rolling it back would put that file in the cleanup tree.
+        if !install.carrying_local {
+            intent.carrying_local = true;
+            self.change(|state| {
+                ensure!(state.installing.get(id) == Some(install), "group install intent changed");
+                state.installing.insert(id.clone(), intent.clone());
+                Ok(())
+            })?;
+        }
+        for relative in local {
+            let from = source.join(&relative);
+            let to = target.join(relative);
+            recovery::check_file_parents(&source, &from)?;
+            recovery::create_path(&target, to.parent().context("invalid local library path")?)?;
+            rename_unit(&from, &to, false).context("could not carry a local library file across the update")?;
+            sync_directory(from.parent().unwrap())?;
+            sync_directory(to.parent().unwrap())?;
         }
         Ok(())
+    }
+
+    fn read_installed_keys(&self, item: &mut Item) -> bool {
+        let roots = self.state.lock().unwrap().roots.clone();
+        let mut available = true;
+        for file in &item.manifest.files {
+            let verified = (|| -> Result<_> {
+                let root = &roots.get(&file.folder).context("missing group root")?.path;
+                let path = inventory_file(root, file.folder, &file.path)?;
+                recovery::check_file_parents(root, &path)?;
+                let key = rooted_file_key(&regular_file(&path)?);
+                ensure!(key.0 == file.entry.size && hash_file(&path)? == file.entry.hash
+                    && rooted_file_key(&regular_file(&path)?) == key, "group file changed during installation");
+                Ok(key)
+            })();
+            if let Ok(key) = verified {
+                item.seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+            } else {
+                available = false;
+            }
+        }
+        available
+    }
+
+    pub(crate) fn recover_root_installs(&self) {
+        if !self.bridge_enabled { return; }
+        let pending = self.state.lock().unwrap().installing.clone();
+        for (id, install) in pending {
+            if self.root_retry_ready(&id) {
+                self.root_attempt(&id, "Could not recover group installation", self.recover_root_install(&id, &install));
+            }
+        }
+    }
+
+    fn recover_root_install(&self, id: &ItemId, install: &Install) -> Result<()> {
+        let folder = match install.item.location {
+            Location::Root { folder, .. } => folder,
+            Location::Private => bail!("invalid group install intent"),
+        };
+        let approved = self.approved_root(&self.state.lock().unwrap(), folder).as_ref() == Some(&install.root);
+        if !approved || !rooted_path(&install.root) || identity(&install.root)? != Some(install.root_identity) {
+            return Ok(());
+        }
+        if install.carrying_local {
+            return self.finish_root_install(id, install, true);
+        }
+        if let Some(files) = &install.files {
+            if !files.roots_available(self) {
+                return Ok(());
+            }
+            if files.started(install)? {
+                return self.activate_root_install(id, install);
+            } else {
+                return self.finish_root_install(id, install, false);
+            }
+        }
+        let target = install.target()?;
+        ensure!(target.parent().is_some_and(rooted_path), "group recovery destination parent changed");
+        let committed = identity(&target)? == Some(install.staged);
+        if committed {
+            self.verify_replaced_unit(id, install)?;
+            if let Some(source_parent) = install.source()?.parent().filter(|path| rooted_path(path)) {
+                sync_directory(source_parent)?;
+            }
+            sync_directory(target.parent().unwrap())?;
+        }
+        self.finish_root_install(id, install, committed)
     }
 
     fn prune_root_stages(&self) -> Result<()> {
@@ -497,7 +677,8 @@ impl Catalogue {
         Ok(())
     }
 
-    pub(crate) fn migrate_root_installs(&self, space: &space::Ledger) -> Result<()> {
+    pub(crate) fn migrate_root_installs(&self, space: &space::Ledger) {
+        if !self.bridge_enabled { return; }
         let items = {
             let state = self.state.lock().unwrap();
             state.items.iter().filter(|(id, item)| {
@@ -505,36 +686,41 @@ impl Catalogue {
                     && !state.installing.contains_key(id) && !state.held.values().any(|row| row.locks_item(id))
             }).map(|(id, item)| (id.clone(), item.clone())).collect::<Vec<_>>()
         };
-        for (id, mut item) in items {
-            let Some(root) = self.group_stage_root(&item.manifest) else { continue };
-            let Some(_reserves): Option<Vec<_>> = self.group_stage_sizes(&item.manifest, &root).into_iter()
-                .map(|(path, bytes)| space.reserve(&path, bytes, crate::Inner::free_bytes(&path))).collect()
-            else { continue };
-            let mut stage = root_stage(&root)?;
-            let source = self.item_directory(&id, &item);
-            for file in &item.manifest.files {
-                let from = managed_path(&source, file.folder, &file.path)?;
-                let to = inventory_file(&stage.path.join(file.folder.name()), file.folder, &file.path)?;
-                recovery::create_path(&stage.path, to.parent().context("invalid group migration parent")?)?;
-                fs::copy(from, &to)?;
-                let key = file_key(&to)?;
-                ensure!(key.0 == file.entry.size && hash_file(&to)? == file.entry.hash && file_key(&to)? == key,
-                    "managed group item changed during migration");
-                fs::File::open(&to)?.sync_all()?;
-                item.seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+        for (id, item) in items {
+            if self.root_retry_ready(&id) {
+                self.root_attempt(&id, "Could not migrate group installation", self.migrate_root_install(&id, item, space));
             }
-            flush_stage(&stage, &item.manifest)?;
-            let result = self.change(|state| {
-                ensure!(state.items.get(&id).is_some_and(|old| old.directory == item.directory
-                    && old.location == Location::Private && same_content(&old.manifest, &item.manifest)), "managed group item changed during migration");
-                let install = self.prepare_root_install(state, &id, &mut stage, item)?;
-                stage.admitted = true;
-                Ok(install)
-            });
-            let install = result?;
-            self.activate_root_install(&id, &install)?;
         }
-        Ok(())
+    }
+
+    fn migrate_root_install(&self, id: &ItemId, mut item: Item, space: &space::Ledger) -> Result<()> {
+        let Some(root) = self.group_stage_root(&item.manifest) else { return Ok(()) };
+        let Some(_reserves): Option<Vec<_>> = self.group_stage_sizes(&item.manifest, &root).into_iter()
+            .map(|(path, bytes)| space.reserve(&path, bytes, crate::Inner::free_bytes(&path))).collect()
+        else { return Ok(()) };
+        let mut stage = root_stage(&root)?;
+        let source = self.item_directory(id, &item);
+        for file in &item.manifest.files {
+            let from = managed_path(&source, file.folder, &file.path)?;
+            let to = inventory_file(&stage.path.join(file.folder.name()), file.folder, &file.path)?;
+            recovery::create_path(&stage.path, to.parent().context("invalid group migration parent")?)?;
+            fs::copy(from, &to)?;
+            let key = file_key(&to)?;
+            ensure!(key.0 == file.entry.size && hash_file(&to)? == file.entry.hash && file_key(&to)? == key,
+                "managed group item changed during migration");
+            fs::File::open(&to)?.sync_all()?;
+            item.seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+        }
+        flush_stage(&stage, &item.manifest)?;
+        let result = self.change(|state| {
+            ensure!(state.items.get(id).is_some_and(|old| old.directory == item.directory
+                && old.location == Location::Private && same_content(&old.manifest, &item.manifest)), "managed group item changed during migration");
+            let install = self.prepare_root_install(state, id, &mut stage, item)?;
+            stage.admitted = true;
+            Ok(install)
+        });
+        let install = result?;
+        self.activate_root_install(id, &install)
     }
 }
 

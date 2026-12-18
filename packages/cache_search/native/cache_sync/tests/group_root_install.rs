@@ -125,6 +125,19 @@ fn received_group_files_use_the_app_roots_and_linked_origin_policy() {
     assert_eq!(by(&receiver), Some(group::key(&publisher).to_string()));
     let linked = receiver.test_scan_share("models", &roots["models"]).unwrap();
     assert_eq!(linked["files"]["model.gguf"].is_object(), expect_group, "{linked}");
+    let damaged = roots["library"].join("guide.zim");
+    let damaged_id = common::call(&receiver, "group_item_for_path", json!({"path":damaged}))["item"]["id"].clone();
+    fs::remove_file(&damaged).unwrap();
+    fs::create_dir(&damaged).unwrap();
+    let newer = provider_root.join("models/another.gguf");
+    group::put(&newer, b"an unaffected group model");
+    publisher.rescan_circle_items().unwrap();
+    common::wait("another package arrives while a rooted file is a directory", 90, || roots["models"].join("another.gguf").is_file());
+    let status = common::call(&receiver, "group_snapshot", json!({}));
+    let library = status["groups"][0]["kinds"].as_array().unwrap().iter().find(|kind| kind["kind"] == "library").unwrap();
+    assert!(library["selection"].as_array().unwrap().iter().any(|row| {
+        row["id"] == damaged_id && row["status"] == "unavailable" && row["reason"] == "root_file_unavailable"
+    }), "{library}");
     common::call(&receiver, "groups_set_enabled", json!({"on":false}));
     settled(&model);
     let frozen = receiver.test_scan_share("models", &roots["models"]).unwrap();

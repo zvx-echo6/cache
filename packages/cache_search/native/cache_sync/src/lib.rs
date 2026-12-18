@@ -3871,10 +3871,12 @@ impl Inner {
         tokio::task::spawn_blocking(move || {
             if inner.group_exchange {
                 let _update = inner.linked_offer_updates.lock().unwrap();
-                inner.circles.recover_root_installs()?;
-                inner.circles.migrate_root_installs(&inner.group_space)?;
+                inner.circles.recover_root_installs();
+                inner.circles.migrate_root_installs(&inner.group_space);
             }
-            inner.circles.rescan(&active, &inner.exclude, |folder| inner.load_index(folder.name()))
+            let result = inner.circles.rescan(&active, &inner.exclude, |folder| inner.load_index(folder.name()));
+            for note in inner.circles.take_root_notes() { inner.note(note); }
+            result
         }).await?
     }
 
@@ -5658,6 +5660,7 @@ impl SyncEngine {
         if let Err(error) = inner.circles.configure_root_installs(&allowed_roots, &inner.group_space) {
             catalogue_note = Some(format!("Group inventory install recovery could not complete: {error:#}"));
         }
+        for note in inner.circles.take_root_notes() { inner.note(note); }
         let shares = inner.saved.lock().unwrap().shares.clone();
         for share in &shares {
             if share.id == "libraries" {
