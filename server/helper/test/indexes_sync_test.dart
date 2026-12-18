@@ -101,6 +101,97 @@ void main() {
     });
   });
 
+  test('group package indexes default off', () async {
+    await IndexesSync(host: host, dispatcher: d).update();
+    expect(opened.single.argsOf('group_set_package_indexes'), isEmpty);
+  });
+
+  test('a saved plan for a missing directory leaves linked sharing running and can be retried', () async {
+    final missing = Directory('${support.path}/missing-indexes');
+    final plan = <String, Object?>{'path': missing.path, 'sources': [], 'rejected': []};
+    final logs = <String>[];
+    late FakeCore core;
+    final groupHost = SharingHost(
+      dataDir: data, supportDir: support, docsDir: docs,
+      engineConfig: const {'group_exchange': true},
+      log: logs.add,
+      opener: (cfg) async {
+        core = FakeCore(FakeDisk(), cfg);
+        if (!missing.existsSync()) core.failures['group_set_package_indexes'] = FileSystemException('Index directory missing', missing.path);
+        return core;
+      },
+    );
+    addTearDown(groupHost.stop);
+    await groupHost.setGroupPackageIndexes(plan);
+    await groupHost.setUp();
+    expect(groupHost.running, isTrue);
+    expect(core.closed, isFalse);
+    expect(logs.any((line) => line.contains('Index directory missing')), isTrue);
+    expect(await groupHost.invoke('sharing.call', {'method': 'sync_now'}), containsPair('ok', true));
+    expect(core.argsOf('group_set_package_indexes'), [plan]);
+
+    missing.createSync();
+    core.failures.remove('group_set_package_indexes');
+    await groupHost.setGroupPackageIndexes(plan);
+    await groupHost.setGroupPackageIndexes(plan);
+    expect(core.argsOf('group_set_package_indexes'), [plan, plan]);
+  });
+
+  test('group plan follows the current source, video and region builds while the linked list stays the same', () async {
+    final groupCore = <FakeCore>[];
+    final groupHost = SharingHost(
+      dataDir: data, supportDir: support, docsDir: docs,
+      engineConfig: const {'group_exchange': true},
+      opener: (cfg) async {
+        final core = FakeCore(FakeDisk(), cfg);
+        groupCore.add(core);
+        return core;
+      },
+    );
+    addTearDown(groupHost.stop);
+    await groupHost.setUp();
+    var build = 'b1';
+    fake.statusFn = () => _status([
+      {..._src('zim', '${docs.path}/zims/atlas.zim', 'atlas'), 'index': {'location': 'snapshot', 'snapshot': build}},
+      {..._src('library', '${docs.path}/libraries/guide/shard', 'guide@2'), 'index': {'location': 'snapshot', 'snapshot': 'g2'}},
+      {..._src('zim', '${support.path}/sync/.circle-items/items/managed/library/g.zim', 'group-only'),
+        'index': {'location': 'snapshot', 'snapshot': 'g1'}},
+    ], [
+      {'kind': 'zim', 'source_id': 'atlas', 'build_id': 'reject'},
+    ]);
+    final sync = IndexesSync(
+      host: groupHost, dispatcher: d,
+      savedVideos: () => [
+        {'dir': '${docs.path}/videos/downloads/video.example/u1', 'instance': 'video.example', 'uuid': 'u1'},
+      ],
+      regionStatus: () => {
+        'build': 'r1',
+        'indexes': {
+          'routing': [
+            {'source_id': 'r1', 'location': 'snapshot', 'snapshots': ['maps-1']},
+            {'source_id': 'r2', 'location': 'snapshot', 'snapshots': ['unrelated']},
+          ],
+        },
+      },
+    );
+    await sync.update();
+    final first = groupCore.single.argsOf('group_set_package_indexes').single;
+    expect(first['rejected'], ['zim/atlas/snap/reject']);
+    expect(first['sources'], [
+      {'folder': 'library', 'unit': 'atlas.zim', 'kind': 'zim', 'source_id': 'atlas', 'build_id': 'b1'},
+      {'folder': 'libraries', 'unit': 'guide', 'kind': 'library', 'source_id': 'guide@2', 'build_id': 'g2'},
+      {'folder': 'videos', 'unit': 'downloads/video.example/u1', 'kind': 'captions', 'source_id': 'video.example/u1', 'build_id': null},
+      {'folder': 'regions', 'unit': '**', 'kind': 'region-index', 'source_id': 'r1', 'build_id': 'maps-1'},
+    ]);
+    expect(groupCore.single.argsOf('set_only').single['only'], containsAll(['region-index', 'places-index', 'zim/atlas']));
+    await sync.update();
+    expect(groupCore.single.argsOf('group_set_package_indexes'), hasLength(1));
+    build = 'b2';
+    await sync.update();
+    expect(groupCore.single.argsOf('group_set_package_indexes'), hasLength(2));
+    expect((groupCore.single.argsOf('group_set_package_indexes').last['sources'] as List).first['build_id'], 'b2');
+  });
+
   test('a change in the core\'s sources, the rejected snapshots or the saved videos is sent again, and no change sends nothing', () async {
     final sync = IndexesSync(host: host, dispatcher: d, savedVideos: () => saved);
     await sync.update();

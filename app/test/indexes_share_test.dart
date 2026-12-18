@@ -1,4 +1,6 @@
 import 'package:cache/search/indexes_share.dart';
+import 'package:cache/search/indexes_fetch.dart' show GroupSourceStatus, groupSourceIndexes, groupVideoIndex;
+import 'package:cache/regions/regions_share.dart' show groupRegionIndexes;
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -13,6 +15,47 @@ SourceStatus _source(String kind, String? sourceId) => SourceStatus.fromJson({
     });
 
 void main() {
+  test('group index choices are bound to local package units and exact sealed builds', () {
+    GroupSourceStatus input(String kind, String path, String? id, String? build) =>
+        (kind: kind, path: path, sourceId: id, indexBuild: build, pdfBuild: null, captionsBuild: null, epubBuild: null);
+    final choices = groupSourceIndexes([
+      input('zim', '/docs/zims/atlas.zim', 'a', 'z1'),
+      input('library', '/docs/libraries/guide/shard', 'guide@2', 'l2'),
+      input('zim', '/docs/zims-other/other.zim', 'b', 'z2'),
+      input('library', '/sync/.circle-items/items/received/libraries/private/shard', 'private@1', 'l3'),
+      input('zim', '/docs/zims/wait.zim', 'pending', null),
+    ], zims: '/docs/zims', libraries: '/docs/libraries');
+    expect(choices, [
+      (folder: 'library', unit: 'atlas.zim', kind: 'zim', sourceId: 'a', buildId: 'z1'),
+      (folder: 'libraries', unit: 'guide', kind: 'library', sourceId: 'guide@2', buildId: 'l2'),
+    ]);
+    expect(groupVideoIndex(path: '/docs/videos/downloads/site/u1/video.mp4', root: '/docs/videos', instance: 'site', uuid: 'u1'),
+        (folder: 'videos', unit: 'downloads/site/u1', kind: 'captions', sourceId: 'site/u1', buildId: null));
+    expect(groupVideoIndex(path: '/elsewhere/downloads/site/u1/video.mp4', root: '/docs/videos', instance: 'site', uuid: 'u1'), isNull);
+    expect(groupVideoIndex(path: '/docs/videos/downloads/site/u1', root: '/docs/videos', instance: 'site', uuid: 'u1', sourceId: 'site/u2'), isNull);
+  });
+
+  test('group regions plan only uses the actual routing and places builds', () {
+    final index = (String id, String build) => {'source_id': id, 'location': 'snapshot', 'snapshots': [build]};
+    final choices = groupRegionIndexes({
+      'build': 'r5',
+      'places': {'build': 'p3'},
+      'indexes': {
+        'routing': [
+          {'source_id': 'r5', 'location': 'snapshot', 'snapshots': ['alternate', 'routes'], 'package_snapshot': 'routes'},
+          index('r6', 'future'),
+        ],
+        'places': [index('p3', 'places'), index('old', 'unused')],
+      },
+    });
+    expect(choices.sources, [
+      (folder: 'regions', unit: '**', kind: 'region-index', sourceId: 'r5', buildId: 'routes'),
+      (folder: 'regions', unit: '**', kind: 'places-index', sourceId: 'p3', buildId: 'places'),
+    ]);
+    expect(choices.excluded, ['region-index/r5/snap/alternate']);
+    expect(groupRegionIndexes({'indexes': {'routing': [index('r5', 'routes')]}}).sources, isEmpty);
+  });
+
   test('a source id becomes one folder name as the core writes it', () {
     // The core's own cases (cache_search snapshot.rs).
     expect(encodeSourceId('my-lib@3'), 'my-lib@3');

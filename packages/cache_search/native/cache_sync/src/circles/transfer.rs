@@ -36,9 +36,9 @@ impl GroupOffer {
                     && record.change == first.change
                     && record.dependencies == first.dependencies
                     && record.operation == RecordOperation::Upsert
-                    && folder.kind() == Some(kind) && folder.valid(&file.relative_path)
+                    && folder.permits(kind) && folder.valid(&file.relative_path)
                     && !file.relative_path.contains('\0') && file.size <= i64::MAX as u64
-                    && safe_join_with(Path::new(""), &file.relative_path, &[]).is_some(),
+                    && packages::join(Path::new(""), folder, &file.relative_path).is_some(),
                 Refused
             );
             Ok(ManifestFile {
@@ -52,13 +52,19 @@ impl GroupOffer {
             })
         }).collect::<Result<Vec<_>>>()?;
         for pair in files.windows(2) {
-            ensure!((pair[0].folder, &pair[0].path) < (pair[1].folder, &pair[1].path), Refused);
+            let key = |file: &ManifestFile| (packages::published_last(file.folder, &file.path), file.folder);
+            ensure!((key(&pair[0]), &pair[0].path) < (key(&pair[1]), &pair[1].path), Refused);
         }
         check_item_unit(kind, &files)?;
+        ensure!(packages::wire_shape(&files), Refused);
         if kind == Kind::Notebooks {
             ensure!(notebooks::unit(&files).is_some() && first.dependencies.is_empty(), Refused);
         }
-        Ok(Manifest { version: first.item_revision, files, dependencies: BTreeSet::new() })
+        let mut files = files;
+        files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
+        let mut manifest = Manifest { version: first.item_revision, files, dependencies: BTreeSet::new() };
+        manifest.project_dependencies();
+        Ok(manifest)
     }
 }
 
@@ -131,13 +137,16 @@ impl Item {
             // Each member owns a different notebook package. The current
             // scoped manifest, including replacements stamped in the same
             // millisecond, is authoritative for this transport copy.
-            return same_content(&self.manifest, manifest);
+            return same_content(self.group_manifest(), manifest);
         }
         let row = offer.first();
         let incoming = row.stamp();
-        same_content(&self.manifest, manifest) || if row.change.is_some() {
+        same_content(self.group_manifest(), manifest) || if row.change.is_some() {
+            let newer_version = self.incoming && self.group_version.is_some_and(|version| version < manifest.version);
             self.manifest.files.iter().any(|file| {
-                (file.entry.ver.at, file.entry.ver.by.as_str()) >= (incoming.at, incoming.author.as_str())
+                let old = (file.entry.ver.at, file.entry.ver.by.as_str());
+                let new = (incoming.at, incoming.author.as_str());
+                old > new || (old == new && !newer_version)
             })
         } else {
             self.group_version.is_some_and(|version| version >= manifest.version)
@@ -328,7 +337,7 @@ impl State {
                 && matches!(item.location, Location::Root { .. })
                 && !item.linked.is_empty()
                 && item.manifest.files.iter().all(|file| item.linked.contains(&file.path) && file.entry.ver.by == sender)
-                && same_content(&item.manifest, manifest)
+                && same_content(item.group_manifest(), manifest)
                 && !self.circles.iter().any(|scope| scope.incoming.values().any(|peer|
                     peer.publications.values().any(|row| row.id == **id)))
         });
@@ -362,6 +371,7 @@ impl State {
             || self.item_deletes.get(&transfer.id).is_some_and(|deleted| *deleted >= record.stamp())
             || scope.newest_offer(&record.publication).is_some_and(|newest| newest > record.stamp())
             || publication.offer.as_ref() != Some(&transfer.offer)
+            || transfer.manifest.files.iter().any(|file| packages::rejected_index(self.package_indexes.as_ref(), file))
         {
             return Err(Refused);
         }
@@ -606,8 +616,7 @@ impl Catalogue {
                     let offer = GroupOffer { rows, inline_cap: snapshot.inline_cap };
                     let manifest = match offer.manifest(circle.kind) {
                         Ok(manifest) => manifest,
-                        Err(_) if circle.kind == Kind::Notebooks => continue,
-                        Err(error) => return Err(error),
+                        Err(_) => continue,
                     };
                     if circle.kind == Kind::Notebooks {
                         let bound = notebooks::unit(&manifest.files)
@@ -615,6 +624,10 @@ impl Catalogue {
                         if !bound || !scope.admits_notebook_manifest(&manifest.files) {
                             continue;
                         }
+                    }
+                    if manifest.files.iter().any(|file| packages::rejected_index(state.package_indexes.as_ref(), file)) {
+                        publications.remove(&key);
+                        continue;
                     }
                     let linked_item = (snapshot.linked && circle.kind != Kind::Notebooks)
                         .then(|| state.linked_item_for_offer(circle.kind, &sender, &manifest)).flatten();
@@ -629,7 +642,7 @@ impl Catalogue {
                     offer = None;
                 } else if let Some(item) = state.items.get_mut(&id).filter(|item| item.location != Location::Private) {
                     if let Some(ref current) = offer {
-                        if same_content(&item.manifest, &current.manifest(circle.kind)?) {
+                        if same_content(item.group_manifest(), &current.manifest(circle.kind)?) {
                             item.group_version = Some(item_revision);
                         }
                     }
@@ -657,7 +670,7 @@ impl Catalogue {
                 if !state.active_group_routes(&id).contains(&circle) || !state.items.get(&id)?.available {
                     return None;
                 }
-                manifest.dependencies.insert(id);
+                manifest.dependencies.insert(Dependency::Item(id));
             }
             let transfer = GroupTransfer { circle, peer, generation, view, id: publication.id.clone(), offer, manifest };
             state.check_transfer(&transfer).ok()?;
@@ -733,8 +746,7 @@ impl Catalogue {
     }
 
     pub(crate) fn stage_group_file(&self, stage: &StagedItem, file: &ManifestFile, hash: Hash, store: &Store) -> Result<()> {
-        let root = stage.path.join(file.folder.name());
-        let path = safe_join_with(&root, &file.path, &[]).ok_or(Refused)?;
+        let path = managed_location(&stage.path, file.folder, &file.path).ok_or(Refused)?;
         ensure!(file.folder.valid(&file.path) && hash == file.entry.hash.parse::<Hash>()?, Refused);
         if file.folder == Folder::Notebooks && file.path.contains("/media/") {
             fs::create_dir_all(path.parent().ok_or(Refused)?)?;
@@ -762,6 +774,7 @@ impl Catalogue {
             ensure!(file.entry.size == key.0 && hash_file(&path)? == file.entry.hash && file_key(&path)? == key, Refused);
             seen.entry(file.folder).or_default().insert(file.path.clone(), key);
         }
+        self.verify_package_on_disk(&transfer.manifest, &stage.path)?;
         sync_directory(&stage.path)?;
         sync_directory(stage.path.parent().unwrap())?;
         Ok(SealedGroupInstall { stage, seen })
@@ -793,7 +806,6 @@ impl Catalogue {
         let source = &transfer.offer.first().publication;
         // Once a catalogue replacement has started, an I/O failure can
         // leave either complete catalogue on disk. Startup prunes orphans.
-        stage.admitted = true;
         let (used, old_dir) = self.change(|state| {
             state.check_transfer(transfer)?;
             state.get_or_insert(transfer.circle).waiting_space.remove(&transfer.id);
@@ -821,8 +833,9 @@ impl Catalogue {
                 .map(|item| item.origin.clone()).unwrap_or_else(|| Origin::Group(GroupPublication {
                 circle: transfer.circle, publisher: source.publisher.clone(), item: source.item_id.clone(),
             }));
+            stage.admitted = true;
             state.items.insert(transfer.id.clone(), Item {
-                kind: transfer.circle.kind, origin, manifest: transfer.manifest.clone(),
+                kind: transfer.circle.kind, origin, manifest: transfer.manifest.clone(), projection: None, index_rejected: false,
                 location: Location::Private, available: true, deleted: false, automatic: false,
                 linked: BTreeSet::new(), incoming: true, directory: Some(stage.id.clone()),
                 group_version: Some(transfer.manifest.version), seen,
@@ -946,6 +959,8 @@ mod tests {
         let current = offer(b"current version");
         let installed = Item {
             kind: Kind::Notebooks, origin: Origin::Local, manifest: prior.manifest(Kind::Notebooks).unwrap(),
+            projection: None,
+            index_rejected: false,
             location: Location::Private, available: true, deleted: false, automatic: false,
             linked: BTreeSet::new(), incoming: true, directory: None, group_version: None, seen: BTreeMap::new(),
         };

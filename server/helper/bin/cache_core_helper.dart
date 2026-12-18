@@ -208,7 +208,13 @@ Future<void> main() async {
   );
   // Not awaited: the helper is ready at once, and sharing starts (when it was set up) in the background.
   if (sharing != null) {
-    indexesSync = IndexesSync(host: sharing, dispatcher: dispatcher, savedVideos: () => videoOps.savedVideos(), log: log);
+    indexesSync = IndexesSync(
+      host: sharing, dispatcher: dispatcher, savedVideos: () => videoOps.savedVideos(),
+      regionStatus: () => (regionsOps.handle('regions.call', {
+        'method': 'status', 'args': {'group_packages': true},
+      }) as Map).cast<String, dynamic>(),
+      log: log,
+    );
     // a snapshot of the search indexes that arrived is attached when the core is given its sources again, and the driver is kicked
     final indexesArrived = IndexesShareReaction(
       refreshSources: () => rescanOp.handle('sources.rescan', {'sources': givenSources.value}),

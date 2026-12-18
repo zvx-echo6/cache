@@ -82,6 +82,90 @@ fn safe_device(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
+/// The shared snapshot and per-layer metadata file names in a group package.
+pub fn group_layer_file(name: &str) -> bool {
+    matches!(name, "catalogue.json" | "latest.json" | "user-defs.json")
+        || name.strip_suffix(".sqlite").or_else(|| name.strip_suffix(".deletes.json")).is_some_and(safe_device)
+}
+
+/// The layer IDs with local area deletes. Read only the local writer's record.
+pub fn group_deleted_layers(root: &Path, device: &str) -> HashSet<String> {
+    group_deletes(root, device)
+        .into_iter().map(|d| d.layer).collect()
+}
+
+/// Project the local writer's deletes onto one layer.
+pub fn group_layer_deletes(root: &Path, device: &str, layer: &str) -> Option<Value> {
+    let rows: Vec<_> = group_deletes(root, device)
+        .into_iter().filter(|d| d.layer == layer)
+        .map(|d| json!({"layer": d.layer, "area": d.area, "at": d.at})).collect();
+    (!rows.is_empty()).then(|| json!({"deletes": rows}))
+}
+
+fn group_deletes(root: &Path, device: &str) -> Vec<Deleted> {
+    let dir = root.join(SHARE_DIR);
+    let file = dir.join(format!("{device}.deletes.json"));
+    if !safe_device(device) || !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir())
+        || !std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file())
+    {
+        return Vec::new();
+    }
+    read_deletes(&file)
+}
+
+fn group_definitions(value: Value, layer: &str) -> Vec<Value> {
+    let rows = match value {
+        Value::Array(rows) => rows,
+        value => value.get("layers").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![value]),
+    };
+    rows.into_iter().filter(|row| row["id"].as_str() == Some(layer)).collect()
+}
+
+/// The global catalogue and the user's definition files may describe several
+/// layers. The group representation contains only the layer in the package.
+pub fn group_layer_metadata(root: &Path, layer: &str) -> Vec<(&'static str, Value)> {
+    let read = |path: &Path| {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_file() { return None; }
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    };
+    let mut out = Vec::new();
+    if let Some(value) = read(&root.join("catalogue.json")) {
+        let rows = group_definitions(value, layer);
+        if !rows.is_empty() { out.push(("catalogue.json", json!(rows))); }
+    }
+    if let Some(value) = read(&root.join("latest.json")) {
+        if let Some(version) = value.get(layer).and_then(Value::as_str) {
+            out.push(("latest.json", json!({layer: version})));
+        }
+    }
+    let dir = root.join("user-defs");
+    if std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        let mut files: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+            .map(|entry| entry.path()).filter(|p| p.extension().is_some_and(|ext| ext == "json")).collect();
+        files.sort();
+        let rows: Vec<_> = files.iter().filter_map(|path| read(path))
+            .flat_map(|value| group_definitions(value, layer)).collect();
+        if !rows.is_empty() { out.push(("user-defs.json", json!(rows))); }
+    }
+    out
+}
+
+/// Verify the layer scope again before exposing a received package.
+pub fn group_layer_metadata_fits(name: &str, layer: &str, value: &Value) -> bool {
+    match name {
+        "catalogue.json" | "user-defs.json" => value.as_array().is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|row| row["id"].as_str() == Some(layer))
+        }),
+        "latest.json" => value.as_object().is_some_and(|row| row.len() == 1 && row.get(layer).is_some_and(Value::is_string)),
+        name if name.ends_with(".deletes.json") => value["deletes"].as_array().is_some_and(|rows| {
+            !rows.is_empty() && rows.iter().all(|row| row["layer"].as_str() == Some(layer)
+                && row["area"].is_string() && row["at"].as_i64().is_some())
+        }),
+        _ => false,
+    }
+}
+
 type Stamp = (u64, u128);
 
 fn stamp_of(p: &Path) -> Option<Stamp> {

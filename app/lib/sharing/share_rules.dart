@@ -96,6 +96,34 @@ const List<String> kMapLayersNotShared = ['tiles.sqlite*', 'tilejson', '**/*-shm
 /// The always-on share of the indexes folder.
 const String kIndexesShareId = 'indexes';
 
+/// A sealed index selected for a specific group package. The native engine
+/// verifies the selected source against the package before using the index.
+typedef GroupIndexSource = ({String folder, String unit, String kind, String sourceId, String? buildId});
+
+const String kSetGroupPackageIndexes = 'group_set_package_indexes';
+const Set<String> kGroupPackageFolders = {'library', 'libraries', 'maps', 'regions', 'models', 'videos'};
+
+Map<String, Object?> groupPackageIndexArgs(String path, Iterable<GroupIndexSource> sources, List<String> rejected) => {
+  'path': path,
+  'sources': [
+    for (final index in sources.toSet())
+      {'folder': index.folder, 'unit': index.unit, 'kind': index.kind, 'source_id': index.sourceId, 'build_id': index.buildId},
+  ],
+  'rejected': rejected,
+};
+
+/// Find a source's share-relative path without treating a neighboring folder
+/// with the same prefix as part of the share.
+String? shareRelativePath(String? root, String path) {
+  if (root == null) return null;
+  final r = root.replaceAll(r'\', '/');
+  final prefix = r.endsWith('/') ? r : '$r/';
+  final absolute = path.replaceAll(r'\', '/');
+  if (!absolute.startsWith(prefix)) return null;
+  final relative = absolute.substring(prefix.length);
+  return relative.split('/').any((part) => part.isEmpty || part == '.' || part == '..') ? null : relative;
+}
+
 /// What never syncs from it: each index's build (which also holds a publish in progress, renamed into `snap/` in one step), the
 /// core's own notes about this device (`.local/`, such as the snapshots it rejected), and SQLite's working files, which belong to
 /// the device that opened the database.

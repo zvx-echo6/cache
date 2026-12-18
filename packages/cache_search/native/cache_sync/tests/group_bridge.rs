@@ -69,6 +69,45 @@ fn lookup(engine: &SyncEngine, path: &Path) -> Value {
 }
 
 #[test]
+fn group_empty_projection_has_an_unavailable_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(&tmp.path().join("sync"), true);
+    let (group_key, group_id) = group(&engine, "Saved videos");
+    enable(&engine, Circle::group(group_id, Kind::Videos));
+    let videos = tmp.path().join("videos");
+    put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
+    register(&engine, "videos", &videos);
+    engine.rescan_circle_items().unwrap();
+    let item = lookup(&engine, &videos.join("downloads/site/unfinished/video.mp4"));
+    let circle = Circle::group(group_id, Kind::Videos);
+    let mut selection = engine.circles().selection(circle);
+    selection.items.insert(serde_json::from_value(item["id"].clone()).unwrap(), true);
+    engine.circles().set_selection(circle, selection).unwrap();
+    let snapshot = snapshot(&engine);
+    let videos = kind(&snapshot, &group_key, "videos");
+    assert_eq!(videos["status"], "unavailable", "{videos}");
+    assert_eq!(videos["selection"][0]["status"], "unavailable", "{videos}");
+    assert_eq!(videos["selection"][0]["reason"], "empty_projection", "{videos}");
+    engine.close();
+}
+
+#[test]
+fn unfinished_video_is_absent_from_unselected_group_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(&tmp.path().join("sync"), true);
+    let (group_key, group_id) = group(&engine, "Saved videos");
+    enable(&engine, Circle::group(group_id, Kind::Videos));
+    let videos = tmp.path().join("videos");
+    put(&videos.join("downloads/site/unfinished/video.mp4"), b"no sealed download manifest");
+    register(&engine, "videos", &videos);
+    engine.rescan_circle_items().unwrap();
+    let snapshot = snapshot(&engine);
+    let videos = kind(&snapshot, &group_key, "videos");
+    assert_eq!(videos["selection"], json!([]));
+    engine.close();
+}
+
+#[test]
 fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
@@ -79,7 +118,7 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     let package = root.join("libraries/imported");
     let built = root.join("libraries/my-books-2");
     let layer = root.join("layers/store-share/topographic");
-    let area = layer.join("areas/area-1.bin");
+    let layer_snapshot = layer.join("writer.sqlite");
     let live_layer = root.join("layers/store/topographic.sqlite");
     let regions = root.join("regions");
     let model = root.join("models/model.gguf");
@@ -87,12 +126,16 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     for (path, bytes) in [
         (&zim, &b"zim"[..]), (&origin, br#"{"title":"Trail guide"}"#), (&icon, b"icon"),
         (&illustration, b"local illustration"), (&package.join("cache-library.json"), br#"{"title":"Imported book"}"#),
-        (&built.join("policies.pdf"), b"built book"), (&area, b"map area"), (&live_layer, b"local map database"),
-        (&regions.join("tiles/build/tile"), b"region"), (&model, b"weights"),
-        (&video.join("video.mp4"), b"video"), (&video.join("manifest.json"), br#"{"title":"Offline video"}"#),
+        (&built.join("policies.pdf"), b"built book"), (&layer_snapshot, b"map snapshot"), (&live_layer, b"local map database"),
+        (&regions.join("tiles/build/1/000/123.gph"), b"region"), (&model, b"weights"),
+        (&video.join("video.mp4"), b"video"),
+        (&video.join("manifest.json"), br#"{"title":"Offline video","instance":"site","uuid":"video-id","file":"video.mp4"}"#),
     ] {
         put(path, bytes);
     }
+    rusqlite::Connection::open(regions.join("regions.sqlite")).unwrap().execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('build', 'build');"
+    ).unwrap();
 
     #[cfg(unix)]
     let zim_registration = {
@@ -194,11 +237,11 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     assert_eq!(lookup(&engine, &built.join("policies.pdf")), lookup(&engine, &built));
     assert_ne!(lookup(&engine, &package)["id"], lookup(&engine, &built)["id"]);
     let map_item = lookup(&engine, &layer);
-    assert_eq!(map_item, lookup(&engine, &area));
+    assert_eq!(map_item, lookup(&engine, &layer_snapshot));
     assert_eq!(map_item, lookup(&engine, &live_layer));
     assert_eq!(map_item, call(&engine, "group_item_for_path", json!({"unit":{"folder":"maps","name":"topographic"}}))["item"]);
     assert_eq!(map_item["active_circles"].as_array().unwrap().len(), 2);
-    assert_eq!(lookup(&engine, &regions), lookup(&engine, &regions.join("tiles/build/tile")));
+    assert_eq!(lookup(&engine, &regions), lookup(&engine, &regions.join("tiles/build/1/000/123.gph")));
     assert_eq!(lookup(&engine, &model)["kind"], "models");
     assert_eq!(lookup(&engine, &video)["kind"], "videos");
     assert_eq!(lookup(&engine, &video), lookup(&engine, &video.join("video.mp4")));
@@ -371,6 +414,7 @@ fn unreadable_catalogue_never_returns_an_inventory_or_a_negative_lookup() {
         assert_eq!(call(engine, "group_item_status", json!({})), shape);
         assert!(engine.call("group_item_for_path", &json!({"path":file})).is_err());
         assert!(engine.call("register_circle_root", &json!({"folder":"models","path":root})).is_err());
+        assert!(engine.call("group_set_package_indexes", &json!({"path":root,"sources":[],"rejected":[]})).is_err());
         assert!(file.is_file());
     };
     unavailable(&first);

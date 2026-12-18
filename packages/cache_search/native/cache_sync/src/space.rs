@@ -1,24 +1,24 @@
 //! Per-volume admission and in-flight write accounting for group transfers.
 
-use std::{collections::BTreeMap, path::Path, sync::Mutex};
+use std::{collections::BTreeMap, path::Path, sync::{Arc, Mutex}};
 
 pub(crate) const GROUP_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct Ledger {
-    writes: Mutex<BTreeMap<Volume, u64>>,
+    writes: Arc<Mutex<BTreeMap<Volume, u64>>>,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct Volume(String);
 
 impl Ledger {
-    pub(crate) fn reserve(&self, path: &Path, bytes: u64, free: Option<u64>) -> Option<Reservation<'_>> {
+    pub(crate) fn reserve(&self, path: &Path, bytes: u64, free: Option<u64>) -> Option<Reservation> {
         let volume = volume(path)?;
         self.reserve_volume(volume, bytes, free)
     }
 
-    fn reserve_volume(&self, volume: Volume, bytes: u64, free: Option<u64>) -> Option<Reservation<'_>> {
+    fn reserve_volume(&self, volume: Volume, bytes: u64, free: Option<u64>) -> Option<Reservation> {
         let free = free?;
         let mut writes = self.writes.lock().ok()?;
         let already_reserved = writes.get(&volume).copied().unwrap_or_default();
@@ -26,7 +26,7 @@ impl Ledger {
             return None;
         }
         *writes.entry(volume.clone()).or_default() = already_reserved.saturating_add(bytes);
-        Some(Reservation { ledger: self, volume, bytes })
+        Some(Reservation { writes: self.writes.clone(), volume, bytes })
     }
 
     pub(crate) fn reserved(&self, path: &Path) -> u64 {
@@ -38,17 +38,17 @@ pub(crate) fn remaining(size: u64, already_available: u64) -> u64 {
     size.saturating_sub(already_available.min(size))
 }
 
-pub(crate) struct Reservation<'a> {
-    ledger: &'a Ledger,
+pub(crate) struct Reservation {
+    writes: Arc<Mutex<BTreeMap<Volume, u64>>>,
     volume: Volume,
     bytes: u64,
 }
 
-impl Reservation<'_> {
+impl Reservation {
     pub(crate) fn consume(&mut self, bytes: u64) {
         let consumed = bytes.min(self.bytes);
         self.bytes -= consumed;
-        if let Ok(mut writes) = self.ledger.writes.lock() {
+        if let Ok(mut writes) = self.writes.lock() {
             if let Some(total) = writes.get_mut(&self.volume) {
                 *total = total.saturating_sub(consumed);
                 if *total == 0 { writes.remove(&self.volume); }
@@ -57,9 +57,9 @@ impl Reservation<'_> {
     }
 }
 
-impl Drop for Reservation<'_> {
+impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Ok(mut writes) = self.ledger.writes.lock() {
+        if let Ok(mut writes) = self.writes.lock() {
             if let Some(total) = writes.get_mut(&self.volume) {
                 *total = total.saturating_sub(self.bytes);
                 if *total == 0 { writes.remove(&self.volume); }

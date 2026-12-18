@@ -269,6 +269,18 @@ class SharingHost {
           log?.call('sharing: could not register group inventory for ${entry.key}: $e');
         }
       }
+      if (exchange) {
+        final plan = _pendingPackageIndexes ?? _packageIndexes;
+        _pendingPackageIndexes = null;
+        _packageIndexes = null;
+        if (plan != null) {
+          try {
+            await _applyGroupPackageIndexes(core, plan);
+          } catch (e) {
+            log?.call('sharing: group package index selection could not be sent: $e');
+          }
+        }
+      }
       _poll = Timer.periodic(pollEvery, (_) => _tick());
       await _refresh();
     } catch (e) {
@@ -932,6 +944,26 @@ class SharingHost {
         if (_core == null) return;
         await _engine('set_never_fetch', {'id': id, 'never_fetch': sorted});
       });
+
+  Map<String, Object?>? _packageIndexes;
+  Map<String, Object?>? _pendingPackageIndexes;
+
+  Future<void> setGroupPackageIndexes(Map<String, Object?> plan) => _locked(() async {
+        if (engineConfig['group_exchange'] != true) return;
+        final core = _core;
+        if (core == null) {
+          _pendingPackageIndexes = plan;
+          return;
+        }
+        if (jsonEncode(plan) == jsonEncode(_packageIndexes)) return;
+        await _applyGroupPackageIndexes(core, plan);
+      });
+
+  Future<void> _applyGroupPackageIndexes(SyncCoreLike core, Map<String, Object?> plan) async {
+    final result = await core.call(kSetGroupPackageIndexes, plan);
+    if (result['ok'] != true) throw const CacheSearchException('sync', 'The group index selection was refused');
+    _packageIndexes = plan;
+  }
 
   /// The keys for [peer] ({name: key}), held by the engine in memory and sent only to [peer]. Inside the host only: a browser may not
   /// call it (see [invoke]).

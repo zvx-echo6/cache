@@ -1,5 +1,5 @@
 use super::*;
-use crate::group_serving::{ChangeStamp, Component, Deletion, Publication, PublicationVersion, Record, RecordOperation, ScopedFile};
+use crate::group_serving::{ChangeStamp, Component, Deletion, Publication, PublicationVersion, Record, RecordOperation, ScopedFile, VIEW_CHANGED};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ServingStamp {
@@ -97,9 +97,10 @@ impl History {
 }
 
 fn files(item: &Item) -> impl Iterator<Item = (&ManifestFile, Component)> {
-    item.manifest.files.iter().filter_map(|file| {
-        let component = Component::try_from(file.folder).ok()?;
-        (!file.entry.deleted && file.folder.kind() == Some(item.kind) && file.folder.valid(&file.path))
+    item.group_files().iter().filter_map(|file| {
+        let component = Component::from(file.folder);
+        (!file.entry.deleted && file.folder.permits(item.kind) && file.folder.valid(&file.path)
+            && (file.folder != Folder::Indexes || item.projection.is_some() || item.directory.is_some()))
             .then_some((file, component))
     })
 }
@@ -128,7 +129,7 @@ impl CircleState {
             return;
         }
         let visible: BTreeMap<_, _> = items.iter().filter(|(id, item)| {
-            item.kind == self.circle.kind && item.available && visible_in_scope(self, id, item)
+            item.kind == self.circle.kind && item.group_available() && visible_in_scope(self, id, item)
                 && !(item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == self.circle))
                 && files(item).next().is_some()
         }).collect();
@@ -144,7 +145,7 @@ impl CircleState {
                 hash.update(file.entry.hash.as_bytes());
                 hash.update(&file.entry.size.to_le_bytes());
             }
-            for dependency in item.manifest.dependencies.iter().filter(|id| visible.contains_key(id)) {
+            for dependency in item.group_manifest().item_dependencies().filter(|id| visible.contains_key(id)) {
                 hash.update(&(dependency.0.len() as u64).to_le_bytes());
                 hash.update(dependency.0.as_bytes());
             }
@@ -176,13 +177,13 @@ impl CircleState {
                 clock.version = 0;
             }
             clock.version += 1;
-            let file_time = item.manifest.files.iter().map(|file| file.entry.ver.at).max().unwrap_or(0);
+            let file_time = item.group_files().iter().map(|file| file.entry.ver.at).max().unwrap_or(0);
             let changed_at = match old {
                 Some(old) if digest.is_none() || old.digest == digest => old.changed_at.max(file_time),
                 _ => crate::now_ms().max(file_time),
             };
             let digest = digest.or_else(|| old.and_then(|old| old.digest));
-            self.serving.publications.insert(id.clone(), Published { clock, operation, digest, item_revision: item.manifest.version, changed_at });
+            self.serving.publications.insert(id.clone(), Published { clock, operation, digest, item_revision: item.group_manifest().version, changed_at });
             changed.insert(id.clone());
         }
         if same_selection {
@@ -231,11 +232,21 @@ impl Catalogue {
 
     pub(crate) fn serving_records(
         &self, circle: Circle, list: bool, since: u64, stamp: ServingStamp,
-    ) -> Result<Vec<(ItemId, Record)>, Refused> {
+    ) -> Result<Vec<(ItemId, Record)>> {
         let state = self.state.lock().unwrap();
         let scope = state.get(circle).ok_or(Refused)?;
-        if scope.serving.stamp() != stamp {
-            return Err(Refused);
+        ensure!(scope.serving.stamp() == stamp, VIEW_CHANGED);
+        let rejected = packages::package_rejections(&state);
+        if !rejected.is_empty() && scope.serving.records.iter().any(|(id, rev)| {
+            rev.digest.is_some() && state.items.get(id).is_some_and(|item| {
+                packages::manifest_rejected(item.group_manifest(), &rejected)
+            })
+        }) {
+            // The disk list changed after the view opened. A page from this
+            // revision could advance a peer past the temporarily hidden item.
+            drop(state);
+            self.refresh_package_indexes()?;
+            bail!(VIEW_CHANGED);
         }
         let mut out = Vec::new();
         for (id, rev) in scope.serving.records.iter().filter(|(_, rev)| rev.revision >= since) {
@@ -255,9 +266,13 @@ impl Catalogue {
                 }
                 continue;
             }
-            let dependencies: Vec<_> = item.manifest.dependencies.iter().filter_map(|id| {
+            if !item.group_available() {
+                continue;
+            }
+            let dependencies: Vec<_> = item.group_manifest().item_dependencies().filter_map(|id| {
                 scope.serving.records.get(id)?.digest?;
-                Some(publication(id, state.items.get(id)?, circle, &self.me))
+                let item = state.items.get(id)?;
+                item.group_available().then(|| publication(id, item, circle, &self.me))
             }).collect();
             for (file, component) in files(item) {
                 let file = ScopedFile {
@@ -302,7 +317,9 @@ impl Catalogue {
             })
         }.ok_or(Refused)?;
         let rev = scope.serving.records.get(id).ok_or(Refused)?;
-        if !item.available || !visible_in_scope(scope, id, item) || rev.digest.is_none() || rev.revision != revision {
+        if !item.group_available() || !visible_in_scope(scope, id, item) || rev.digest.is_none() || rev.revision != revision
+            || packages::manifest_rejected(item.group_manifest(), &packages::package_rejections(&state))
+        {
             return Err(Refused);
         }
         let (file, _) = files(item).find(|(file, component)| {
@@ -310,6 +327,7 @@ impl Catalogue {
                 && file.entry.size == want.size && file.entry.hash == want.hash.to_hex()
         }).ok_or(Refused)?;
         let path = match item.location {
+            Location::Root { .. } if item.projection.is_some() => self.projection_path(&state, item, file).ok_or(Refused)?,
             Location::Root { .. } => {
                 let root = &state.roots.get(&file.folder).ok_or(Refused)?.path;
                 let path = safe_join_with(root, &file.path, &[]).ok_or(Refused)?;
@@ -322,11 +340,11 @@ impl Catalogue {
                 }
                 path
             }
-            Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path)
-                .map_err(|_| Refused)?,
+            Location::Private => managed_path(&self.item_directory(id, item), file.folder, &file.path).map_err(|_| Refused)?,
         };
         let key = file_key(&path).map_err(|_| Refused)?;
-        if key.0 != want.size || item.seen.get(&file.folder).and_then(|seen| seen.get(&file.path)).is_some_and(|seen| *seen != key) {
+        let generated = item.projection.is_some() && packages::generated_projection(file.folder, &file.path);
+        if key.0 != want.size || (!generated && item.seen.get(&file.folder).and_then(|seen| seen.get(&file.path)).is_some_and(|seen| *seen != key)) {
             return Err(Refused);
         }
         Ok((id.clone(), path))
