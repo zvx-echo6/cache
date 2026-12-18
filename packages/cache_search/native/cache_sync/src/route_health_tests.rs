@@ -286,8 +286,8 @@ fn share_remove_succeeds_and_continues_after_a_tag_delete_fails() {
     assert!(saved.shares.is_empty());
     assert!(!e.inner.index_path("files").exists() && !e.inner.seen_path("files").exists());
     assert_eq!(store.tags_with_prefix(b"f/files/").unwrap(), vec![(failed.to_vec(), added.hash)]);
-    assert!(e.inner.run.lock().unwrap().log.iter().any(|(_, msg)|
-        msg.contains("f/files/a-failed") && msg.contains("injected tag delete failure")));
+    assert!(e.inner.run.lock().unwrap().log.iter().any(|note|
+        note.text.contains("f/files/a-failed") && note.text.contains("injected tag delete failure")));
     drop(round);
     e.close();
 }

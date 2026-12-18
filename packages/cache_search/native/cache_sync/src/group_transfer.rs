@@ -492,28 +492,35 @@ impl Inner {
                 match result {
                     Ok(_) => (),
                     Err(error) if error.downcast_ref::<Refused>().is_some() => {
+                        let stale = !engine.group_hold_binding_is_current(peer, binding);
                         let _update = engine.linked_offer_updates.lock().unwrap();
-                        if let Err(error) = engine.circles.settle_disallowed_hold(&id, &engine.attached_roots()) {
+                        if let Err(error) = engine.circles.settle_disallowed_hold(&id, binding, &engine.attached_roots(), stale) {
                             engine.note(format!("Could not settle a stopped synced deletion: {error:#}"));
                         }
                     }
-                    Err(error) => engine.note(format!("Could not safely hold a synced deletion: {error:#}")),
+                    Err(error) => {
+                        if let Err(settle) = engine.circles.settle_failed_group_hold(&id, binding, &error) {
+                            engine.note(format!("Could not settle an interrupted synced deletion: {settle:#}"));
+                        }
+                        engine.note(format!("Could not safely hold a synced deletion: {error:#}"));
+                    }
                 }
             }
             for held in engine.circles.recovered_deletions_to_announce(true) {
-                if let Audience::Group(group) = held.circle().audience {
-                    let event = json!({"id":held.id(), "message":held.notice(), "recoveryKey":held.key(), "by":held.author(), "by_name":held.name(),
-                        "title":held.item(), "deleted_at":held.at(), "self":false});
-                    if let Err(error) = engine.group_delete_activity(group, held.id(), now_ms(), event) {
-                        engine.note(format!("Could not save the group deletion activity: {error:#}"));
-                        continue;
-                    }
-                }
-                if let Err(error) = engine.announce_held_delete(&held) {
+                if let Err(error) = engine.announce_group_deletion(&held) {
                     engine.note(format!("Could not confirm the deletion alert: {error:#}"));
                 }
             }
         }).await;
+    }
+
+    pub(crate) fn announce_group_deletion(&self, held: &crate::circles::AppliedDeletion) -> Result<()> {
+        if let Audience::Group(group) = held.circle().audience {
+            let event = json!({"id":held.id(), "message":held.notice(), "recoveryKey":held.key(), "by":held.author(), "by_name":held.name(),
+                "title":held.item(), "deleted_at":held.at(), "self":held.author() == self.me});
+            self.group_delete_activity(group, held.id(), now_ms(), event)?;
+        }
+        self.announce_held_delete(held)
     }
 
     pub(crate) async fn sweep_sync_recovery(self: Arc<Self>) {

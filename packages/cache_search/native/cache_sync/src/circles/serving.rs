@@ -68,8 +68,9 @@ impl History {
         });
     }
 
-    pub(super) fn clear_delete(&mut self, id: &ItemId) {
-        if self.received_deletes.remove(id).is_some() {
+    pub(super) fn clear_delete(&mut self, id: &ItemId, stamp: Option<&ChangeStamp>) {
+        if self.received_deletes.get(id).is_some_and(|record| stamp.is_none_or(|stamp| record.change.as_ref() == Some(stamp))) {
+            self.received_deletes.remove(id);
             self.revision += 1;
         }
     }
@@ -80,6 +81,10 @@ impl History {
 
     pub(super) fn has_live_publication(&self, id: &ItemId) -> bool {
         self.publications.get(id).is_some_and(|published| published.operation == RecordOperation::Upsert)
+    }
+
+    pub(super) fn has_delete(&self, id: &ItemId) -> bool {
+        self.received_deletes.contains_key(id)
     }
 
     pub(super) fn published_items(&self) -> impl Iterator<Item = &ItemId> {

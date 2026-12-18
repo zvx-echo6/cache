@@ -404,7 +404,9 @@ impl CircleState {
                     _ => PublicationSource::Local,
                 };
                 (Operation::Publish, source)
-            } else if let Some(old) = old.filter(|old| old.operation == Operation::Publish) {
+            } else if let Some(old) = old.filter(|old| old.operation == Operation::Publish
+                || item.deleted && old.operation == Operation::Withdraw && self.serving.has_delete(id))
+            {
                 (
                     if item.deleted {
                         Operation::Delete
@@ -695,7 +697,7 @@ impl Catalogue {
                 group_hints: Mutex::default(),
         };
         let note = if available {
-            catalogue.finish_interrupted_linked_holds().err().map(|error| format!("Linked recovery could not be completed: {error:#}")).or(note)
+            catalogue.finish_interrupted_holds().err().map(|error| format!("Local recovery could not be completed: {error:#}")).or(note)
         } else {
             note
         };
@@ -1154,31 +1156,16 @@ impl Catalogue {
     /// Mark an explicit deletion in the circles where the item was active.
     /// Filesystem absence alone does not call this method.
     pub fn record_delete(&self, id: &ItemId) -> Result<()> {
-        self.record_item_delete(id, None)
-    }
-
-    pub(crate) fn record_shared_delete(&self, id: &ItemId, current_groups: &BTreeSet<GroupId>) -> Result<()> {
-        self.record_item_delete(id, Some(current_groups))
-    }
-
-    fn record_item_delete(&self, id: &ItemId, current_groups: Option<&BTreeSet<GroupId>>) -> Result<()> {
         let now = crate::now_ms();
         // The legacy group record still carries an authored wire deadline.
         let expires_at = recovery::fixed_deadline(now, None);
         let garbage = self.change(|state| {
-            let active = state.active_group_routes(id);
-            let recorded = state.record_group_delete(id, &active, &self.me, now, expires_at, current_groups);
-            ensure!(current_groups.is_none() || recorded, Refused);
-            let item = state.items.get_mut(id).context("unknown item")?;
-            let mut garbage = None;
-            if !item.deleted {
-                item.deleted = true;
-                item.available = false;
-                item.linked.clear();
-                item.manifest.version += 1;
-                garbage = item.directory.as_ref().map(|_| self.item_directory(id, item));
-                state.refresh(None);
-            }
+            let item = state.items.get(id).context("unknown item")?;
+            if item.deleted { return Ok(None); }
+            let garbage = item.directory.as_ref().map(|_| self.item_directory(id, item));
+            let records = state.group_delete_records(id, &self.me, now, expires_at, None, |_| token());
+            state.record_group_deletes(id, records);
+            state.mark_item_deleted(id);
             Ok(garbage)
         })?;
         if let Some(path) = garbage {
@@ -1280,6 +1267,10 @@ impl Catalogue {
                     _ => None,
                 })
                 .collect();
+            let deleted: BTreeSet<_> = state.items.values().filter_map(|item| match &item.location {
+                Location::Root { folder: f, unit } if *f == folder && item.deleted => Some(unit.clone()),
+                _ => None,
+            }).collect();
             let mut candidates: BTreeMap<&str, Vec<ManifestFile>> = BTreeMap::new();
             for (rel, entry) in scan.files {
                 if !entry.deleted && folder.valid(rel) {
@@ -1310,6 +1301,14 @@ impl Catalogue {
                 if scan.held.contains(unit) || protected.contains(unit) || state.retiring_roots.values().any(|old|
                     old.folder == folder && old.unit == unit && old.root == path)
                 {
+                    continue;
+                }
+                // The linked index or an in-flight inventory scan can still name a package just moved to recovery.
+                if deleted.contains(unit) && files.iter().any(|file| {
+                    safe_join_with(&path, &file.path, &[]).is_none_or(|full| {
+                        !fs::symlink_metadata(full).is_ok_and(|meta| meta.is_file() && meta.len() == file.entry.size)
+                    })
+                }) {
                     continue;
                 }
                 let linked = files

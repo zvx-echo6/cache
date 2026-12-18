@@ -60,6 +60,8 @@ pub(super) struct HeldItem {
     #[serde(default)]
     linked_delete: Option<Entry>,
     pending_move: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_delete: bool,
     #[serde(default)]
     binding: Option<ScopeGeneration>,
     #[serde(default)]
@@ -80,6 +82,8 @@ pub(super) struct HeldItem {
     retry_at: u64,
     #[serde(default)]
     retry_delay: u64,
+    #[serde(default)]
+    move_failures: u8,
     #[serde(default)]
     restoring: Option<RestoreTarget>,
 }
@@ -205,6 +209,21 @@ pub(crate) struct VerifiedHold {
     pieces: Vec<VerifiedPiece>,
 }
 
+pub(crate) struct LocalGroupDelete {
+    row: HeldItem,
+    records: Vec<Record>,
+}
+
+impl LocalGroupDelete {
+    pub(crate) fn id(&self) -> &str { &self.row.deletion.id }
+}
+
+pub(crate) struct VerifiedLocalDelete {
+    delete: LocalGroupDelete,
+    pieces: Vec<VerifiedPiece>,
+    absent: BTreeSet<PathBuf>,
+}
+
 struct VerifiedPiece {
     original: PathBuf,
     held: PathBuf,
@@ -286,9 +305,9 @@ impl Catalogue {
         };
         let held = state.held.entry(deletion.id.clone()).or_insert_with(|| HeldItem {
             item_id: id.clone(), item: item.clone(), publication: deletion.target.clone(), change: change.clone(), deletion: deletion.clone(), actor,
-            root, linked_share: None, linked_delete: None, pending_move: true, binding: Some(binding), member_since: Some(member_since), storage: None, hold: None,
+            root, linked_share: None, linked_delete: None, pending_move: true, local_delete: false, binding: Some(binding), member_since: Some(member_since), storage: None, hold: None,
             interrupted: None, announced: false, private: false,
-            ties: LocalTies::default(), retry_at: 0, retry_delay: 0, restoring: None,
+            ties: LocalTies::default(), retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
         });
         if held.pending_move && held.change == *change && held.deletion == *deletion && held.member_since == Some(member_since) {
             held.binding = Some(binding);
@@ -298,7 +317,8 @@ impl Catalogue {
     pub(super) fn abandon_revoked_deletes(&self, state: &mut State, members: &CurrentMembers) {
         let revoked: Vec<_> = state.held.iter().filter(|(_, row)| {
             let Audience::Group(group) = row.deletion.circle.audience else { return false };
-            row.pending_move && members.get(&group).and_then(|roster| roster.get(&row.change.author)).copied() != row.member_since
+            row.pending_move && !row.local_delete
+                && members.get(&group).and_then(|roster| roster.get(&row.change.author)).copied() != row.member_since
         }).map(|(id, _)| id.clone()).collect();
         for id in revoked {
             if let Some(row) = state.held.get(&id).cloned() {
@@ -340,8 +360,8 @@ impl Catalogue {
     fn same_interrupted_installation(item: &Item, row: &HeldItem) -> bool {
         row.interrupted.is_some() && item.location == row.item.location && item.directory == row.item.directory
             && item.manifest.files.iter().all(|live| row.item.manifest.files.iter().any(|saved| {
-                live.folder == saved.folder && live.path == saved.path && live.entry.hash == saved.entry.hash
-                    && live.entry.size == saved.entry.size
+                live.folder == saved.folder && live.path == saved.path
+                    && (!row.was_held(saved) || live.entry.hash == saved.entry.hash && live.entry.size == saved.entry.size)
             }))
     }
 
@@ -362,9 +382,31 @@ impl Catalogue {
         allowed && attached_root && state.items.get(&row.item_id).is_some_and(|item| item.available && Self::same_installation(item, row))
     }
 
-    pub(crate) fn settle_disallowed_hold(&self, id: &str, attached: &BTreeMap<Folder, PathBuf>) -> Result<()> {
+    pub(crate) fn settle_disallowed_hold(
+        &self, id: &str, binding: ScopeGeneration, attached: &BTreeMap<Folder, PathBuf>, stale: bool,
+    ) -> Result<()> {
         self.change(|state| {
-            if let Some(row) = state.held.get(id).filter(|row| row.pending_move && !self.admits_pending_hold(state, row, attached)).cloned() {
+            if let Some(row) = state.held.get(id).filter(|row| {
+                row.pending_move && row.binding == Some(binding) && (stale || !self.admits_pending_hold(state, row, attached))
+            }).cloned() {
+                self.settle_interrupted_hold(state, &row);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn settle_failed_group_hold(&self, id: &str, binding: ScopeGeneration, error: &anyhow::Error) -> Result<()> {
+        let transient = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).is_some_and(|io| {
+            matches!(io.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                | ErrorKind::ResourceBusy | ErrorKind::StorageFull)
+        });
+        self.change(|state| {
+            let Some(row) = state.held.get(id).filter(|row| row.pending_move && row.binding == Some(binding)
+                && self.recovery_in_progress(row)) else { return Ok(()) };
+            if transient && row.move_failures < 2 {
+                state.held.get_mut(id).expect("pending hold").move_failures += 1;
+            } else {
+                let row = row.clone();
                 self.settle_interrupted_hold(state, &row);
             }
             Ok(())
@@ -399,8 +441,119 @@ impl Catalogue {
     }
 
     pub(super) fn recovery_in_progress(&self, row: &HeldItem) -> bool {
-        row.restoring.is_some() || row.pending_move && row.item.manifest.files.iter().any(|file| {
+        row.restoring.is_some() || row.pending_move && (row.local_delete || row.item.manifest.files.iter().any(|file| {
             self.held_file(row, file).is_ok_and(|path| path.is_file())
+        }))
+    }
+
+    pub(crate) fn prepare_local_group_delete(
+        &self, id: &ItemId, current_groups: &BTreeMap<GroupId, String>, member: String, shares: &BTreeMap<String, PathBuf>,
+    ) -> Result<LocalGroupDelete> {
+        let at = now_ms();
+        let expires_at = fixed_deadline(at, None);
+        self.change(|state| {
+            let records = state.group_delete_records(id, &self.me, at, expires_at, Some(current_groups), |_| token());
+            let record = records.first().ok_or(Refused)?;
+            let item = state.items.get(id).ok_or(Refused)?;
+            ensure!(!state.held.values().any(|row| row.locks_item(id)), Refused);
+            let deletion = record.deletion.as_ref().expect("planned deletion").clone();
+            let Audience::Group(group) = deletion.circle.audience else { return Err(Refused.into()) };
+            let root = match item.location {
+                Location::Root { folder, .. } => Some(state.roots.get(&folder).ok_or(Refused)?.path.clone()),
+                Location::Private => None,
+            };
+            let mut row = HeldItem {
+                item_id: id.clone(), item: item.clone(), publication: deletion.target.clone(),
+                change: record.change.clone().expect("planned deletion stamp"), deletion,
+                actor: DeleteActor { member, group: current_groups[&group].clone() },
+                root, linked_share: None, linked_delete: None, pending_move: true, local_delete: true,
+                binding: None, member_since: None, storage: None, hold: None, interrupted: None, announced: false, private: false,
+                ties: LocalTies::default(), retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
+            };
+            ensure!(Self::local_delete_root_attached(state, &row, shares), Refused);
+            for file in &row.item.manifest.files {
+                if path_exists(&self.original_path(&row, file)?)? {
+                    let roots = state.roots.values().map(|root| root.path.clone()).chain(shares.values().cloned());
+                    row.storage = Some(self.storage_for(row.root.as_deref(), roots)?);
+                    break;
+                }
+            }
+            row.ties = self.capture_local_ties(&row, shares.get("indexes").map(PathBuf::as_path));
+            state.held.insert(row.deletion.id.clone(), row.clone());
+            Ok(LocalGroupDelete { row, records })
+        })
+    }
+
+    fn local_delete_root_attached(state: &State, row: &HeldItem, shares: &BTreeMap<String, PathBuf>) -> bool {
+        match (&row.item.location, &row.root) {
+            (Location::Root { folder, .. }, Some(path)) => state.roots.get(folder).is_some_and(|root| {
+                root.path == *path && (root.standalone || shares.get(folder.name()) == Some(path))
+            }),
+            (Location::Private, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn verify_local_group_delete(&self, delete: LocalGroupDelete) -> Result<VerifiedLocalDelete> {
+        let mut absent = BTreeSet::new();
+        let pieces = self.verify_hold_files(&delete.row, &mut absent)?;
+        Ok(VerifiedLocalDelete { delete, pieces, absent })
+    }
+
+    pub(crate) fn commit_local_group_delete(
+        &self, verified: VerifiedLocalDelete, current_groups: &BTreeMap<GroupId, String>, shares: &BTreeMap<String, PathBuf>,
+    ) -> Result<Option<AppliedDeletion>> {
+        let VerifiedLocalDelete { delete: LocalGroupDelete { mut row, records }, pieces, absent } = verified;
+        let operation = row.deletion.id.clone();
+        // Keep the actual hold time if interrupted after a rename and before the catalogue commit.
+        let hold = self.hold_period();
+        self.change(|state| {
+            let saved = state.held.get_mut(&operation).ok_or(Refused)?;
+            ensure!(saved == &row, Refused);
+            saved.hold = Some(hold);
+            row.hold = Some(hold);
+            Ok(())
+        })?;
+        self.change(|state| {
+            ensure!(state.held.get(&operation) == Some(&row)
+                && state.items.get(&row.item_id).is_some_and(|item| Self::same_installation(item, &row))
+                && Self::local_delete_root_attached(state, &row, shares), Refused);
+            let current = state.group_delete_records(&row.item_id, &self.me, row.change.at, row.deletion.expires_at,
+                Some(current_groups), |circle| {
+                    records.iter().filter_map(|record| record.deletion.as_ref()).find(|delete| delete.circle == circle)
+                        .map_or_else(String::new, |delete| delete.id.clone())
+                });
+            ensure!(current == records, Refused);
+            for path in &absent {
+                ensure!(!path_exists(path)?, "a recovery source appeared during the delete");
+            }
+            ensure!(pieces.is_empty() || row.storage.is_some(), "a recovery source appeared during the delete");
+            self.move_verified_hold(&row, &pieces)?;
+            let held = if pieces.is_empty() {
+                state.held.remove(&operation);
+                None
+            } else {
+                row.pending_move = false;
+                if !absent.is_empty() {
+                    row.interrupted = Some(row.item.manifest.files.iter().filter(|file| {
+                        self.original_path(&row, file).is_ok_and(|path| !absent.contains(&path))
+                    }).map(|file| (file.folder, file.path.clone())).collect());
+                }
+                state.held.insert(operation, row.clone());
+                Some(AppliedDeletion(row.clone()))
+            };
+            state.record_group_deletes(&row.item_id, records);
+            state.mark_item_deleted(&row.item_id);
+            Ok(held)
+        })
+    }
+
+    pub(crate) fn cancel_local_group_delete(&self, id: &str) -> Result<()> {
+        self.change(|state| {
+            if let Some(row) = state.held.get(id).filter(|row| row.pending_move && row.local_delete).cloned() {
+                self.settle_interrupted_hold(state, &row);
+            }
+            Ok(())
         })
     }
 
@@ -517,6 +670,10 @@ impl Catalogue {
     }
 
     fn verify_hold(&self, row: &HeldItem) -> Result<Vec<VerifiedPiece>> {
+        self.verify_hold_files(row, &mut BTreeSet::new())
+    }
+
+    fn verify_hold_files(&self, row: &HeldItem, absent: &mut BTreeSet<PathBuf>) -> Result<Vec<VerifiedPiece>> {
         #[cfg(feature = "test-hooks")]
         if row.deletion.circle.is_group() {
             let marker = self.device_dir().join("hold-group-recovery-hash");
@@ -537,6 +694,9 @@ impl Catalogue {
             let key = if already_held {
                 ensure!(!path_exists(&original)?, "both the original and held file exist");
                 verify_file(self.held_anchor(row), &held, file)?
+            } else if row.local_delete && !path_exists(&original)? {
+                absent.insert(original);
+                continue;
             } else {
                 verify_file(self.original_anchor(row), &original, file)?
             };
@@ -594,8 +754,12 @@ impl Catalogue {
         })
     }
 
-    pub(super) fn finish_interrupted_linked_holds(&self) -> Result<()> {
+    pub(super) fn finish_interrupted_holds(&self) -> Result<()> {
         self.change(|state| {
+            let local: Vec<_> = state.held.values().filter(|row| row.pending_move && row.local_delete).cloned().collect();
+            for row in local {
+                self.settle_interrupted_hold(state, &row);
+            }
             state.held.retain(|_, row| {
                 if !row.pending_move || row.deletion.circle.is_group() { return true; }
                 let Some(file) = row.item.manifest.files.first() else { return false; };
@@ -631,10 +795,10 @@ impl Catalogue {
             // The legacy linked record carries its original time but no retention setting.
             deletion: Deletion { id: id.clone(), circle: Circle::linked(kind), expires_at: fixed_deadline(change.at, None), target: publication },
             change, actor, root: Some(root.to_owned()), linked_share: Some(share_id.to_owned()), linked_delete: Some(delete.clone()),
-            pending_move: true, binding: None, member_since: None, storage: None, hold: None,
+            pending_move: true, local_delete: false, binding: None, member_since: None, storage: None, hold: None,
             interrupted: None, announced: false,
             private, ties: LocalTies::default(),
-            retry_at: 0, retry_delay: 0, restoring: None,
+            retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
         };
         self.change(|state| {
             if let Some(saved) = state.held.get(&id) {
@@ -731,25 +895,38 @@ impl Catalogue {
             item.manifest.files.retain(|file| row.was_held(file));
             item.origin = Origin::Local;
             item.automatic = false;
-        } else if circle.is_group() {
+        } else if circle.is_group() && !row.local_delete {
             item.origin = Origin::Group(GroupPublication { circle, publisher: row.publication.publisher.clone(), item: row.publication.item_id.clone() });
         }
         item.manifest.version = item.manifest.version.saturating_add(1);
         let at = now.max(row.change.at.saturating_add(1));
+        let anchor = target.root.as_deref().unwrap_or_else(|| self.device_dir());
         let mut moves = Vec::new();
-        for file in &item.manifest.files {
-            let from = self.held_file(&row, file)?;
-            let Some(to) = self.restore_destination(&row, file, &target) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
-            if row.was_held(file) && path_exists(&from)? {
+        let mut preserved = BTreeMap::new();
+        for mut file in std::mem::take(&mut item.manifest.files) {
+            let from = self.held_file(&row, &file)?;
+            let Some(to) = self.restore_destination(&row, &file, &target) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
+            if !row.was_held(&file) {
+                // An interrupted hold owns only the moved pieces. Keep any local edit to the others.
+                if !path_exists(&to)? { continue; }
+                let key = recovery_file_key(anchor, &to)?;
+                file.entry.hash = hash_file(&to)?;
+                file.entry.size = key.size;
+                preserved.insert(to, key);
+            } else if path_exists(&from)? {
                 if path_exists(&to)? { return Ok(json!({"ok":false,"reason":"conflict"})); }
-                let Ok(key) = verify_file(self.held_anchor(&row), &from, file) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
+                let Ok(key) = verify_file(self.held_anchor(&row), &from, &file) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
                 moves.push((from, to, key));
-            } else if verify_file(target.root.as_deref().unwrap_or_else(|| self.device_dir()), &to, file).is_err() {
+            } else if verify_file(anchor, &to, &file).is_err() {
                 return Ok(json!({"ok":false,"reason":"missing_files"}));
             }
+            item.manifest.files.push(file);
+        }
+        for (path, key) in &preserved {
+            ensure!(recovery_file_key(anchor, path)? == *key, "an unmoved file changed during restore");
         }
         for (from, to, key) in moves {
-            create_path(target.root.as_deref().unwrap_or_else(|| self.device_dir()), to.parent().expect("restore parent"))?;
+            create_path(anchor, to.parent().expect("restore parent"))?;
             if path_exists(&to)? { return Ok(json!({"ok":false,"reason":"conflict"})); }
             ensure!(recovery_file_key(self.held_anchor(&row), &from)? == key, "held file changed during restore");
             move_durable(&from, &to).context("could not restore held file on this volume")?;
@@ -763,8 +940,12 @@ impl Catalogue {
             if circle.is_group() {
                 state.items.insert(restored_id.clone(), item);
                 if !detached_partial {
-                    if let Some(scope) = state.circles.iter_mut().find(|scope| scope.circle == circle) {
-                        scope.serving.clear_delete(&row.item_id);
+                    for scope in &mut state.circles {
+                        if row.local_delete {
+                            scope.serving.clear_delete(&row.item_id, Some(&row.change));
+                        } else if scope.circle == circle {
+                            scope.serving.clear_delete(&row.item_id, None);
+                        }
                     }
                 }
                 state.refresh(None);
@@ -1180,6 +1361,83 @@ mod tests {
             Ok(binding)
         }).unwrap();
         (catalogue, id, operation, binding)
+    }
+
+    #[test]
+    fn a_scan_midway_through_a_local_group_delete_cannot_republish_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        let (catalogue, id, op, binding) = pending_group_package(temp.path(), &root);
+        let circle = binding.request().circle;
+        let Audience::Group(group) = circle.audience else { unreachable!() };
+        let other = Circle::group([10; 16], Kind::Models);
+        catalogue.set_selection(other, Selection { enabled: true, ..Default::default() }).unwrap();
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        let groups = BTreeMap::from([(group, "Group".to_owned()), ([10; 16], "Other group".to_owned())]);
+        // Keep an inventory snapshot that was made before the delete.
+        let index = catalogue.change(|state| {
+            state.held.remove(&op);
+            let files = state.items[&id].manifest.files.iter().map(|file| {
+                (file.path.clone(), file.entry.clone())
+            }).collect();
+            Ok(Index { files, ..Index::default() })
+        }).unwrap();
+        let scan = || catalogue.observe_linked(Folder::Models, &root, &index, &ViewInputs::default()).unwrap();
+        let initial = catalogue.view(circle);
+        let delete = catalogue.prepare_local_group_delete(&id, &groups, "Local".into(), &shares).unwrap();
+        assert_eq!(catalogue.pending_linked_paths(Folder::Models, &root).len(), 2);
+        scan();
+        assert_eq!(catalogue.view(circle), initial);
+        let verified = catalogue.verify_local_group_delete(delete).unwrap();
+        let held = catalogue.commit_local_group_delete(verified, &groups, &shares).unwrap().unwrap();
+        // A scan that took the old snapshot may reach the catalogue after the delete committed.
+        scan();
+        assert_eq!(catalogue.items(Kind::Models).keys().collect::<Vec<_>>(), vec![&id]);
+        assert!(catalogue.view(circle).changes.is_empty());
+        let latest = catalogue.changes_since(circle, initial.counter);
+        assert_eq!(latest.changes.len(), 1);
+        assert_eq!(latest.changes[0].operation, super::super::Operation::Delete);
+        assert_eq!(catalogue.recovery_list(false, now_ms(), None)["items"][0]["itemId"], json!(id));
+        let stamp = catalogue.serving_stamp(circle).unwrap();
+        assert!(catalogue.serving_records(circle, true, 0, stamp).unwrap().is_empty());
+        let changes = catalogue.serving_records(circle, false, 0, stamp).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1.operation, crate::group_serving::RecordOperation::Delete);
+        assert!(catalogue.view(other).changes.is_empty());
+        assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &shares).unwrap()["ok"], true);
+        for circle in [circle, other] {
+            let stamp = catalogue.serving_stamp(circle).unwrap();
+            let records = catalogue.serving_records(circle, false, 0, stamp).unwrap();
+            assert_eq!(records.len(), 2, "the restored two-file model is shared again in {circle:?}");
+            assert!(records.iter().all(|(published, record)| {
+                *published == id && record.operation == crate::group_serving::RecordOperation::Upsert
+            }));
+        }
+    }
+
+    #[test]
+    fn a_partial_hold_is_unlocked_on_its_third_transient_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        let (catalogue, _, op, binding) = pending_group_package(temp.path(), &root);
+        let row = catalogue.state.lock().unwrap().held[&op].clone();
+        let staged = catalogue.held_file(&row, &row.item.manifest.files[0]).unwrap();
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::rename(root.join("bundle/first.gguf"), staged).unwrap();
+        let busy = anyhow::Error::from(std::io::Error::from(ErrorKind::ResourceBusy));
+
+        for _ in 0..2 {
+            catalogue.settle_failed_group_hold(&op, binding, &busy).unwrap();
+            assert_eq!(catalogue.pending_linked_paths(Folder::Models, &root).len(), 2);
+        }
+        // The attempt counter survives reopening the catalogue.
+        let catalogue = Catalogue::open(temp.path(), catalogue.me.clone()).0;
+        catalogue.settle_failed_group_hold(&op, binding, &busy).unwrap();
+        assert!(catalogue.pending_recovery().is_empty());
+        assert!(catalogue.pending_linked_paths(Folder::Models, &root).is_empty());
+        assert_eq!(catalogue.recovery_list(false, now_ms(), None)["items"][0]["bytes"], 5);
     }
 
     #[test]

@@ -946,7 +946,7 @@ fn schedule(svc: &BuildService, id: &str, now: Instant, wall: u64) -> Option<&'s
 
 #[test]
 fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart() {
-    const THRESHOLD: u64 = 2;
+    const THRESHOLD: u64 = 3;
     let d = TempDir::new("large-timer");
     let (svc, _) = rig_with(&d, BuildConfig::default());
     *lock(&svc.large_library_passages) = THRESHOLD;
@@ -990,7 +990,7 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     let first = epoch();
     {
         let mut st = lock(&svc.st);
-        st.libs[0].first_unpublished_addition = Some(first);
+        st.libs.iter_mut().find(|m| m.id == id).unwrap().first_unpublished_addition = Some(first);
         for clock in st.last_publish.values_mut() {
             *clock = now - Duration::from_secs(600);
         }
@@ -1013,6 +1013,9 @@ fn a_large_addition_batch_uses_its_first_dirty_time_across_arrivals_and_restart(
     assert_eq!(meta.publish_seq, 2, "the last book drains this library even with work for another one");
     assert!(!meta.dirty && meta.first_unpublished_addition.is_none());
     assert!(matches!(svc.run_one(), Run::Ran));
+    let small_passages: u64 = lock(&svc.st).libs.iter().find(|m| m.id == other).unwrap()
+        .books.iter().map(|book| u64::from(book.pieces)).sum();
+    assert!((1..THRESHOLD).contains(&small_passages), "the small library is below the checkpoint threshold");
     assert!(svc.live_dir(&other).join("shard").is_dir(), "the busy small library uses its short timer");
 }
 

@@ -386,13 +386,58 @@ impl Inner {
         Ok(members)
     }
 
+    /// Check whether a queued hold still belongs to this roster and selection, even while its author is offline.
+    pub(crate) fn group_hold_binding_is_current(&self, peer: PublicKey, bound: ScopeGeneration) -> bool {
+        let Audience::Group(group) = bound.circle.audience else { return false };
+        let local = self.device.public();
+        if !self.group_exchange || bound.local != local || bound.peer != peer || !VERSIONS.contains(&bound.version) {
+            return false;
+        }
+        let saved = self.groups.saved.lock().unwrap();
+        current_group(&saved, &group, local, peer).is_some_and(|g| RosterScope::from(g) == bound.roster)
+            && self.circles.check_group_policy(bound.circle, Operation::Receive(Resource::View), Some(bound.selection)).is_ok()
+    }
+
     pub(crate) fn record_local_group_delete(&self, id: &crate::circles::ItemId) -> Result<()> {
+        let member = self.saved.lock().unwrap().name.clone();
+        let pending = self.with_local_delete_authority(|current, shares| {
+            self.circles.prepare_local_group_delete(id, current, member, shares)
+        })?;
+        let operation = pending.id().to_owned();
+        let result = self.circles.verify_local_group_delete(pending).and_then(|verified| {
+            self.with_local_delete_authority(|current, shares| {
+                self.circles.commit_local_group_delete(verified, current, shares)
+            })
+        });
+        match result {
+            Ok(held) => {
+                if let Some(held) = held {
+                    if let Err(error) = self.announce_group_deletion(&held) {
+                        self.note(format!("Could not confirm the deletion alert: {error:#}"));
+                    }
+                }
+                self.wake.notify_one();
+                Ok(())
+            }
+            Err(error) => {
+                if let Err(settle) = self.circles.cancel_local_group_delete(&operation) {
+                    self.note(format!("Could not settle an interrupted local deletion: {settle:#}"));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn with_local_delete_authority<T>(
+        &self, act: impl FnOnce(&BTreeMap<GroupId, String>, &BTreeMap<String, PathBuf>) -> Result<T>,
+    ) -> Result<T> {
         let saved = self.groups.saved.lock().unwrap();
         ensure!(self.group_exchange && !saved.off, Refused);
         let me = self.device.public();
         let current = saved.groups.iter().filter(|group| group.chain.head().member(&me).is_some())
-            .map(|group| group.id()).collect();
-        self.circles.record_shared_delete(id, &current)
+            .map(|group| (group.id(), group.chain.head().name.clone())).collect();
+        let _update = self.linked_offer_updates.lock().unwrap();
+        act(&current, &self.canonical_shares())
     }
 
     pub(crate) fn group_sync_status(&self, group: GroupId) -> Option<(RosterHead, Vec<MemberStatus>)> {

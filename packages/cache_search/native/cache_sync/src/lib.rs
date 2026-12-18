@@ -5814,7 +5814,8 @@ impl SyncEngine {
                 let id = serde_json::from_value(args["id"].clone()).context("item id is required")?;
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
-                    inner.record_local_group_delete(&id)?;
+                    let worker = inner.clone();
+                    tokio::task::spawn_blocking(move || worker.record_local_group_delete(&id)).await??;
                     Ok(json!({"ok":true}))
                 })
             }

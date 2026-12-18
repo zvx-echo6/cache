@@ -190,17 +190,19 @@ impl State {
         }).map(|scope| scope.circle).collect()
     }
 
-    pub(super) fn record_group_delete(
-        &mut self, id: &ItemId, active: &BTreeSet<Circle>, me: &str, at: u64, expires_at: u64, current_groups: Option<&BTreeSet<GroupId>>,
-    ) -> bool {
-        let Some(item) = self.items.get(id).filter(|item| !item.deleted) else { return false };
-        let mut recorded = false;
+    pub(super) fn group_delete_records(
+        &self, id: &ItemId, me: &str, at: u64, expires_at: u64, current_groups: Option<&BTreeMap<GroupId, String>>,
+        operation_id: impl Fn(Circle) -> String,
+    ) -> Vec<Record> {
+        let Some(item) = self.items.get(id).filter(|item| !item.deleted) else { return Vec::new() };
+        let active = self.active_group_routes(id);
+        let mut records = Vec::new();
         let stamp = ChangeStamp { at, author: me.to_owned() };
-        for scope in &mut self.circles {
+        for scope in &self.circles {
             let Audience::Group(group) = scope.circle.audience else { continue };
             let published = scope.selection.enabled && !scope.retired && scope.selected(id, item)
                 && scope.serving.has_live_publication(id);
-            if current_groups.is_some_and(|groups| !groups.contains(&group))
+            if current_groups.is_some_and(|groups| !groups.contains_key(&group))
                 || !crate::group_serving::serves_kind(scope.circle.kind)
                 || (!active.contains(&scope.circle) && !published)
             {
@@ -214,18 +216,35 @@ impl State {
                 let Some((clock, version, _)) = scope.serving.publication_clock(id) else { continue };
                 (serving::publication(id, item, scope.circle, me), clock, version)
             };
-            let operation = token();
+            let operation = operation_id(scope.circle);
             let mut record = Record::delete(Publication { publisher: me.to_owned(), item_id: operation.clone() }, 0);
             record.publication_version = clock;
             record.item_revision = version;
             record.change = Some(stamp.clone());
-            scope.deletes.insert(source.key(), stamp.clone());
             record.deletion = Some(Deletion { id: operation, circle: scope.circle, expires_at, target: source });
-            scope.serving.record_delete(id, record);
-            self.item_deletes.insert(id.clone(), stamp.clone());
-            recorded = true;
+            records.push(record);
         }
-        recorded
+        records
+    }
+
+    pub(super) fn record_group_deletes(&mut self, id: &ItemId, records: Vec<Record>) {
+        for record in records {
+            let deletion = record.deletion.as_ref().expect("planned deletion");
+            let change = record.change.clone().expect("planned deletion stamp");
+            let scope = self.get_or_insert(deletion.circle);
+            scope.deletes.insert(deletion.target.key(), change.clone());
+            scope.serving.record_delete(id, record);
+            self.item_deletes.insert(id.clone(), change);
+        }
+    }
+
+    pub(super) fn mark_item_deleted(&mut self, id: &ItemId) {
+        let item = self.items.get_mut(id).expect("known item");
+        item.deleted = true;
+        item.available = false;
+        item.linked.clear();
+        item.manifest.version += 1;
+        self.refresh(None);
     }
 
     fn id_for_publication(&self, circle: Circle, source: &Publication) -> Option<ItemId> {

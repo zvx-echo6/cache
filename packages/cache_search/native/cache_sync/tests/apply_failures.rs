@@ -380,12 +380,13 @@ fn an_active_replica_can_delete_the_version_it_received() {
             && held(&c)["items"].as_array().unwrap().len() == 1
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
     assert!(copies(&b).is_empty());
-    assert_eq!(held(&b)["items"], json!([]), "the local delete does not enter recovery");
+    assert_eq!(held(&b)["items"][0]["parent"], "Deleted by Receiver · Shared deletion");
 
     let row = held(&a)["items"][0].clone();
     assert_eq!(row["device"], scoped::key(&b).to_string());
     let op = row["id"].as_str().unwrap();
     assert_eq!(held(&c)["items"][0]["id"], op);
+    assert_eq!(held(&b)["items"][0]["id"], op);
     assert_eq!(row["kind"], "Model");
     assert_eq!(row["bytes"], b"active group version".len());
     assert_eq!(row["key"], format!("group:{op}"));
@@ -471,10 +472,144 @@ fn local_group_delete_requires_an_enabled_publication() {
     selection.items.insert(id.clone(), false);
     engine.circles().set_selection(request.circle, selection).unwrap();
     refused(delete());
+    engine.circles().set_selection(request.circle, Selection::default()).unwrap();
+    refused(delete());
     assert_eq!(std::fs::read(&file).unwrap(), b"manual deletion");
     scoped::enable(&engine, request);
     assert_eq!(delete().unwrap(), json!({"ok":true}));
+    engine.rescan_circle_items().unwrap();
+    assert!(!file.exists(), "the engine must hold the original before returning");
     assert!(scoped::installed(&engine, Kind::Models, Folder::Models, "manual.gguf").is_empty());
+    assert_eq!(engine.circles().items(Kind::Models).keys().collect::<Vec<_>>(), vec![&id]);
+    assert_eq!(held(&engine)["items"][0]["parent"], "Deleted by Publisher · Publication");
+    engine.close();
+}
+
+enum HoldInterruption {
+    EditedSecondFile,
+    StaleBinding { moved: bool },
+}
+
+fn interrupted_group_hold(interruption: HoldInterruption) {
+    use cache_sync::circles::{Folder, Kind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let dir = tmp.path().join("receiver");
+    let receiver = scoped::auto_engine(&dir, "Publisher", &hub);
+    let author = scoped::auto_engine(&tmp.path().join("author"), "Deleter", &hub);
+    let group = scoped::group(&receiver, "Before rename");
+    scoped::join(&receiver, &author, group, false);
+    let request = scoped::scope(&receiver, group, Kind::Models);
+    let root = tmp.path().join("models");
+    let first = root.join("bundle/first.gguf");
+    let second = root.join("bundle/second.gguf");
+    scoped::put(&first, b"first");
+    scoped::put(&second, b"second");
+    call(&receiver, "share_add", json!({"id":"models","path":root}));
+    scoped::enable(&receiver, request);
+    scoped::enable(&author, request);
+    scoped::negotiate(&receiver, &author, group);
+    let copies = || scoped::installed(&author, Kind::Models, Folder::Models, "bundle/first.gguf");
+    common::wait("the author receives the two-file model", 60, || copies().len() == 1);
+    let pause = dir.join("hold-group-recovery-hash");
+    std::fs::write(&pause, b"").unwrap();
+    let id = copies().remove(0).0;
+    call(&author, "group_delete_item", json!({"id":id}));
+    let op = held(&author)["items"][0]["id"].as_str().unwrap().to_owned();
+    common::wait("the receiver has queued the delete", 30, || dir.join("group-recovery-hash-waiting").exists());
+    let moved = !matches!(interruption, HoldInterruption::StaleBinding { moved: false });
+    if moved {
+        let held_path = dir.join(".group-recently-deleted").join(&op).join("models/bundle/first.gguf");
+        std::fs::create_dir_all(held_path.parent().unwrap()).unwrap();
+        std::fs::rename(&first, held_path).unwrap();
+    }
+    let stale = matches!(interruption, HoldInterruption::StaleBinding { .. });
+    let mut author = Some(author);
+    if stale {
+        call(&receiver, "test_group_rename_now", json!({"group":data_encoding::HEXLOWER.encode(&group),"name":"After rename"}));
+        author.take().unwrap().close();
+    } else {
+        std::fs::write(&second, b"edited while the first file is held").unwrap();
+    }
+    std::fs::remove_file(pause).unwrap();
+    common::wait_dbg("the interrupted hold releases its locks", 15, || {
+        held(&receiver)["files_pending"] == false && held(&receiver)["items"].as_array().unwrap().len() == usize::from(moved)
+    }, || format!("Recovery: {}\nReceiver: {}", held(&receiver), common::brief(&receiver)));
+    if moved {
+        assert_eq!(held(&receiver)["items"][0]["bytes"], 5);
+        assert_eq!(call(&receiver, "group_recovery_restore", json!({"key":format!("group:{op}")}))["ok"], true);
+    }
+    assert_eq!(std::fs::read(&first).unwrap(), b"first");
+    let expected: &[u8] = if stale { b"second" } else { b"edited while the first file is held" };
+    assert_eq!(std::fs::read(&second).unwrap(), expected);
+    receiver.close();
+    if let Some(author) = author { author.close(); }
+}
+
+#[test]
+fn a_group_hold_with_an_edited_second_file_is_listed_and_restorable() {
+    interrupted_group_hold(HoldInterruption::EditedSecondFile);
+}
+
+#[test]
+fn a_stale_group_hold_settles_renamed_files_while_the_author_is_offline() {
+    interrupted_group_hold(HoldInterruption::StaleBinding { moved: true });
+}
+
+#[test]
+fn a_stale_group_hold_leaves_untouched_files_while_the_author_is_offline() {
+    interrupted_group_hold(HoldInterruption::StaleBinding { moved: false });
+}
+
+#[test]
+fn local_group_delete_records_a_tombstone_after_the_original_is_missing() {
+    use cache_sync::circles::{Folder, Kind, Operation};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let engine = scoped::auto_engine(&tmp.path().join("engine"), "Publisher", &hub);
+    let root = tmp.path().join("models");
+    let file = root.join("manual.gguf");
+    scoped::put(&file, b"manual deletion");
+    engine.register_circle_root(Folder::Models, &root).unwrap();
+    engine.rescan_circle_items().unwrap();
+    let id = scoped::installed(&engine, Kind::Models, Folder::Models, "manual.gguf").remove(0).0;
+    let group = scoped::group(&engine, "Publication");
+    let request = scoped::scope(&engine, group, Kind::Models);
+    scoped::enable(&engine, request);
+    let before = engine.circles().view(request.circle).counter;
+    std::fs::remove_file(&file).unwrap();
+    engine.rescan_circle_items().unwrap();
+    assert_eq!(call(&engine, "group_delete_item", json!({"id":id})), json!({"ok":true}));
+    assert!(engine.circles().changes_since(request.circle, before).changes.iter().any(|change| {
+        change.item == id && change.operation == Operation::Delete
+    }));
+    assert_eq!(held(&engine)["items"], json!([]));
+    engine.close();
+}
+
+#[test]
+fn local_group_delete_is_refused_when_group_exchange_is_disabled() {
+    use cache_sync::circles::{Folder, Kind};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let dir = tmp.path().join("engine");
+    let engine = scoped::auto_engine(&dir, "Publisher", &hub);
+    let root = tmp.path().join("models");
+    let file = root.join("manual.gguf");
+    scoped::put(&file, b"manual deletion");
+    engine.register_circle_root(Folder::Models, &root).unwrap();
+    engine.rescan_circle_items().unwrap();
+    let id = scoped::installed(&engine, Kind::Models, Folder::Models, "manual.gguf").remove(0).0;
+    let group = scoped::group(&engine, "Publication");
+    scoped::enable(&engine, scoped::scope(&engine, group, Kind::Models));
+    engine.close();
+
+    let engine = scoped::configured_engine(&dir, "Publisher", json!({"group_exchange":false}));
+    let error = engine.call("group_delete_item", &json!({"id":id})).unwrap_err();
+    assert_eq!(error.to_string(), "group sync refused");
+    assert!(file.exists());
+    assert_eq!(held(&engine)["items"], json!([]));
     engine.close();
 }
 
