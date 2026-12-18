@@ -110,6 +110,15 @@ struct RestoreTarget {
 }
 
 impl HeldItem {
+    pub(super) fn group_hold_committed(&self) -> bool {
+        self.deletion.circle.is_group() && !self.pending_move
+    }
+
+    pub(super) fn group_restore_id(&self) -> Option<&ItemId> {
+        let target = self.restoring.as_ref().filter(|_| self.group_hold_committed())?;
+        Some(if self.interrupted.is_some() && !target.in_place { &target.directory } else { &self.item_id })
+    }
+
     pub(super) fn private_restore_directory(&self) -> Option<&str> {
         self.restoring.as_ref().filter(|target| target.root.is_none()).map(|target| target.directory.0.as_str())
     }
@@ -1266,7 +1275,7 @@ mod tests {
     #[test]
     fn deadlines_use_the_current_device_preference_and_default_to_thirty_days() {
         let temp = tempfile::tempdir().unwrap();
-        let catalogue = Catalogue::open(temp.path(), "device".into()).0;
+        let catalogue = Catalogue::open(temp.path(), "device".into(), false).0;
         let prefs = temp.path().join("preferences.json");
         let at = 123;
         assert_eq!(catalogue.delete_deadline(at), at + 30 * DAY_MS);
@@ -1313,12 +1322,12 @@ mod tests {
         assert_eq!(notice["count"], 1);
         assert!(notice["latestAt"].as_str().unwrap().ends_with('Z'));
         assert_eq!(early_expiry_log(&removed[0]), format!("held expired early: key=group:{first} reason=space"));
-        let reopened = Catalogue::open(&device, catalogue.me.clone()).0;
+        let reopened = Catalogue::open(&device, catalogue.me.clone(), false).0;
         assert_eq!(reopened.early_expiry_status()["count"], 1);
         assert_eq!(reopened.mark_early_expiry_seen().unwrap(), json!({"ok":true}));
         assert_eq!(reopened.early_expiry_status()["count"], 0);
 
-        let restarted = Catalogue::open(&device, reopened.me.clone()).0;
+        let restarted = Catalogue::open(&device, reopened.me.clone(), false).0;
         assert_eq!(restarted.early_expiry_status()["count"], 0);
     }
 
@@ -1326,7 +1335,7 @@ mod tests {
         let local = SecretKey::generate().public();
         let peer = SecretKey::generate().public();
         let circle = Circle::group([9; 16], Kind::Models);
-        let catalogue = Catalogue::open(device, local.to_string()).0;
+        let catalogue = Catalogue::open(device, local.to_string(), false).0;
         catalogue.register_root(Folder::Models, root).unwrap();
         catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
         let sent = now_ms() - 91 * DAY_MS;
@@ -1433,7 +1442,7 @@ mod tests {
             assert_eq!(catalogue.pending_linked_paths(Folder::Models, &root).len(), 2);
         }
         // The attempt counter survives reopening the catalogue.
-        let catalogue = Catalogue::open(temp.path(), catalogue.me.clone()).0;
+        let catalogue = Catalogue::open(temp.path(), catalogue.me.clone(), false).0;
         catalogue.settle_failed_group_hold(&op, binding, &busy).unwrap();
         assert!(catalogue.pending_recovery().is_empty());
         assert!(catalogue.pending_linked_paths(Folder::Models, &root).is_empty());
@@ -1457,7 +1466,7 @@ mod tests {
         let local = catalogue.me.clone();
         drop(catalogue);
 
-        let catalogue = Catalogue::open(&device, local).0;
+        let catalogue = Catalogue::open(&device, local, false).0;
         let mut selection = catalogue.selection(binding.request().circle);
         selection.items.insert(id.clone(), false);
         catalogue.set_selection(binding.request().circle, selection).unwrap();
@@ -1538,7 +1547,7 @@ mod tests {
         fs::create_dir(&device).unwrap();
         fs::create_dir(&root).unwrap();
         fs::write(root.join("model.gguf"), b"model").unwrap();
-        let catalogue = Catalogue::open(&device, "device".into()).0;
+        let catalogue = Catalogue::open(&device, "device".into(), false).0;
         let at = 123;
         let entry = Entry {
             hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
@@ -1549,7 +1558,7 @@ mod tests {
         let shares = BTreeMap::from([("models".into(), root.clone())]);
         let held = catalogue.hold_linked_file(("models", &root), file.clone(), &delete,
             DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
-        let restarted = Catalogue::open(&device, "device".into()).0;
+        let restarted = Catalogue::open(&device, "device".into(), false).0;
         let replay = restarted.hold_linked_file(("models", &root), file, &delete,
             DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
         assert_eq!(held.key(), replay.key());
@@ -1594,7 +1603,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::write(device.join("preferences.json"), br#"{"deletedItemRetentionDays":7}"#).unwrap();
         fs::write(root.join("late.gguf"), b"model").unwrap();
-        let catalogue = Catalogue::open(&device, "receiver".into()).0;
+        let catalogue = Catalogue::open(&device, "receiver".into(), false).0;
         let sent = now_ms() - 91 * DAY_MS;
         let file = ManifestFile { folder: Folder::Models, path: "late.gguf".into(), entry: Entry {
             hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,

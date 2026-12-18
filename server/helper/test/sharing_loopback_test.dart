@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
 import '../../../app/lib/sharing/settings_log.dart';
 import '../bin/keystore.dart';
@@ -39,6 +40,79 @@ void main() {
   final lib = Platform.environment['CACHE_CORE_LIB'];
   final required = Platform.environment['CACHE_REQUIRE_CORE'] == '1';
   final skip = (lib == null || lib.isEmpty) && !required ? 'CACHE_CORE_LIB is not set' : null;
+
+  test('the native FFI refuses inventory roots outside the app startup allowlist', () async {
+    final tmp = Directory.systemTemp.createTempSync('group_inventory_allowlist');
+    final models = Directory('${tmp.path}/models')..createSync();
+    final videos = Directory('${tmp.path}/videos')..createSync();
+    final home = Directory('${tmp.path}/home')..createSync();
+    final engine = await SyncCore.open({
+      ..._noNetwork,
+      'dir': '${tmp.path}/sync',
+      'reticulum': false,
+      'group_exchange': true,
+      'group_inventory_roots': {'models': models.path, 'videos': videos.path},
+    }, libraryPath: lib);
+    addTearDown(() async {
+      await engine.close();
+      tmp.deleteSync(recursive: true);
+    });
+    for (final (folder, denied) in [('models', '/etc'), ('videos', home.path), ('videos', models.path)]) {
+      await expectLater(
+        engine.call('register_circle_root', {'folder': folder, 'path': denied}),
+        throwsA(isA<CacheSearchException>()),
+        reason: denied,
+      );
+    }
+    expect(await engine.call('register_circle_root', {'folder': 'models', 'path': models.path}), containsPair('ok', true));
+  }, skip: skip);
+
+  test('the browser reads native group inventory on a host with no linked peers', () async {
+    expect(lib, isNotNull, reason: 'CACHE_CORE_LIB must name libcache_search.so');
+    final tmp = Directory.systemTemp.createTempSync('group_inventory_bridge');
+    final data = Directory('${tmp.path}/data')..createSync();
+    final support = Directory('${data.path}/app/support')..createSync(recursive: true);
+    final docs = Directory('${data.path}/app/docs')..createSync(recursive: true);
+    final host = SharingHost(
+      dataDir: data, supportDir: support, docsDir: docs, libraryPath: lib,
+      engineConfig: {..._noNetwork, 'reticulum': true, 'rns_interfaces': <String, Object?>{}, 'group_exchange': true},
+    );
+    addTearDown(() async {
+      await host.stop();
+      tmp.deleteSync(recursive: true);
+    });
+    await host.setUp();
+    Future<Map> call(String method, [Map<String, Object?> args = const {}]) async =>
+        await host.invoke('sharing.call', {'method': method, 'args': args}) as Map;
+    final group = (await call('group_create', {'name': 'Local test group'}))['group'];
+    final before = await call('group_snapshot');
+    expect(before['state'], 'ok');
+    expect((before['groups'] as List).single, containsPair('group', group));
+    final path = '${data.path}/models/model.gguf';
+    File(path)
+      ..writeAsStringSync('test model bytes')
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 10)));
+    await call('sync_now');
+    final inventory = (await call('group_snapshot'))['inventory'] as List;
+    final item = inventory.single as Map;
+    expect(item, containsPair('kind', 'models'));
+    expect(item, containsPair('active_circles', []));
+    expect((await call('group_item_for_path', {'path': path}))['item'], {
+      'id': item['id'], 'kind': 'models', 'active_circles': [],
+    });
+    await expectLater(
+      call('group_item_for_path', {'path': File(path).parent.path}),
+      throwsA(isA<CacheSearchException>()
+          .having((error) => error.code, 'code', 'contains_group_items')
+          .having((error) => error.itemIds, 'item IDs', [item['id']])),
+    );
+    final changes = await call('group_changes_since', {'epoch': before['epoch'], 'cursor': before['cursor']});
+    expect((changes['changes'] as List).single, allOf(containsPair('id', item['id']), containsPair('type', 'install')));
+    expect((await call('group_sync_status', {'group': group}))['members'], isEmpty);
+    final status = host.snapshot()['status'] as Map;
+    expect(status['peers'], isEmpty);
+    expect((status['shares'] as List).map((share) => (share as Map)['id']), isNot(contains('models')));
+  }, timeout: const Timeout(Duration(minutes: 1)), skip: skip);
 
   test('the host links with a second engine and the two keep a shared kind the same; a download in progress is never offered', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');

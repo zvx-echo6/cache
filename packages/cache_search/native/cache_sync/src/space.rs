@@ -1,7 +1,6 @@
 //! Per-volume admission and in-flight write accounting for group transfers.
 
-use std::{collections::{BTreeMap, BTreeSet}, path::Path, sync::Mutex};
-use serde_json::{json, Value};
+use std::{collections::BTreeMap, path::Path, sync::Mutex};
 
 pub(crate) const GROUP_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -37,15 +36,6 @@ impl Ledger {
 
 pub(crate) fn remaining(size: u64, already_available: u64) -> u64 {
     size.saturating_sub(already_available.min(size))
-}
-
-pub(crate) fn apply_waiting_status(status: &mut Value, waiting: &mut BTreeSet<String>) {
-    if let Some(items) = status.get_mut("items").and_then(Value::as_object_mut) {
-        waiting.retain(|id| items.get(id).and_then(Value::as_str) == Some("Downloading"));
-        for id in waiting.iter() {
-            items.insert(id.clone(), json!("Waiting for space"));
-        }
-    }
 }
 
 pub(crate) struct Reservation<'a> {
@@ -177,13 +167,4 @@ mod tests {
         assert!(ledger.reserve(temp.path(), 1, Some(GROUP_RESERVE + 1)).is_some());
     }
 
-    #[test]
-    fn waiting_for_space_uses_the_existing_item_status() {
-        let mut status = json!({"items": {"waiting": "Downloading", "ready": "Up to date"}});
-        let mut waiting = BTreeSet::from(["waiting".to_owned(), "ready".to_owned(), "gone".to_owned()]);
-        apply_waiting_status(&mut status, &mut waiting);
-        assert_eq!(status["items"]["waiting"], "Waiting for space");
-        assert_eq!(status["items"]["ready"], "Up to date");
-        assert_eq!(waiting, BTreeSet::from(["waiting".to_owned()]));
-    }
 }

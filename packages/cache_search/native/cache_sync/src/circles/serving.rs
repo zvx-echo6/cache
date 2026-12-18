@@ -83,6 +83,10 @@ impl History {
         self.publications.get(id).is_some_and(|published| published.operation == RecordOperation::Upsert)
     }
 
+    pub(super) fn publication_operation(&self, id: &ItemId) -> Option<RecordOperation> {
+        self.publications.get(id).map(|published| published.operation)
+    }
+
     pub(super) fn has_delete(&self, id: &ItemId) -> bool {
         self.received_deletes.contains_key(id)
     }

@@ -77,6 +77,47 @@ impl Received {
     fn active(&self) -> bool {
         self.operation == RecordOperation::Upsert && !self.retired
     }
+
+    fn offered(&self, state: &State, scope: &CircleState) -> bool {
+        self.offer.as_ref().is_none_or(|offer| {
+            let row = offer.first();
+            let stamp = row.stamp();
+            scope.deletes.get(&row.publication.key()).is_none_or(|deleted| *deleted < stamp)
+                && state.item_deletes.get(&self.id).is_none_or(|deleted| *deleted < stamp)
+        })
+    }
+
+    fn needs_download(&self, item: Option<&Item>, linked: &BTreeSet<Folder>, wanted: &Manifest) -> bool {
+        self.offer.as_ref().is_some_and(|offer| {
+            item.is_none_or(|item| !item.has_link(linked) && !item.already_has(offer, wanted))
+        })
+    }
+}
+
+pub(super) struct BridgeOffer<'a> {
+    pub id: &'a ItemId,
+    pub operation: RecordOperation,
+    pub active: bool,
+    pub manifest: Option<Manifest>,
+    pub needs_download: bool,
+}
+
+impl CircleState {
+    pub(super) fn bridge_offers<'a>(&'a self, state: &'a State) -> impl Iterator<Item = BridgeOffer<'a>> {
+        self.incoming.values().flat_map(|peer| &peer.publications).map(move |(key, row)| {
+            let deleted = self.deletes.get(key).is_some_and(|deleted| {
+                row.offer.as_ref().is_none_or(|offer| *deleted >= offer.first().stamp())
+            });
+            let active = self.selection.enabled && !self.retired && row.active()
+                && !deleted && row.offered(state, self) && self.selection.items.get(&row.id) != Some(&false);
+            let manifest = row.offer.as_ref().and_then(|offer| offer.manifest(self.circle.kind).ok());
+            let needs_download = active && manifest.as_ref().is_some_and(|wanted| {
+                row.needs_download(state.items.get(&row.id), &state.bridge_linked, wanted)
+            });
+            let operation = if deleted { RecordOperation::Delete } else { row.operation };
+            BridgeOffer { id: &row.id, operation, active, manifest, needs_download }
+        })
+    }
 }
 
 impl Item {
@@ -186,6 +227,19 @@ impl RootRetirement {
 }
 
 impl State {
+    pub(super) fn prune_group_waiting(&mut self) {
+        for index in 0..self.circles.len() {
+            let scope = &self.circles[index];
+            if scope.waiting_space.is_empty() {
+                continue;
+            }
+            let waiting = scope.bridge_offers(self).filter(|offer| {
+                offer.needs_download && scope.waiting_space.contains(offer.id)
+            }).map(|offer| offer.id.clone()).collect();
+            self.circles[index].waiting_space = waiting;
+        }
+    }
+
     pub(super) fn active_group_routes(&self, id: &ItemId) -> BTreeSet<Circle> {
         self.circles.iter().filter(|scope| {
             scope.circle.is_group() && scope.selection.enabled && !scope.retired
@@ -193,7 +247,7 @@ impl State {
                 && (scope.incoming.values().any(|peer| peer.publications.values().any(|p| {
                     p.id == *id && p.active()
                 })) || self.items.get(id).is_some_and(|item| {
-                    item.available && scope.selected(id, item)
+                    item.kind == scope.circle.kind && item.available && scope.selected(id, item)
                         && (!item.incoming || matches!(&item.origin, Origin::Group(source) if source.circle != scope.circle))
                 }))
         }).map(|scope| scope.circle).collect()
@@ -415,7 +469,7 @@ impl Catalogue {
         }).collect()
     }
 
-    pub(crate) fn reconcile_group_members(&self, members: &CurrentMembers) -> Result<()> {
+    pub(crate) fn reconcile_group_members(&self, members: &CurrentMembers, linked: BTreeSet<Folder>) -> Result<()> {
         if !self.available {
             return Ok(());
         }
@@ -424,6 +478,7 @@ impl Catalogue {
             Audience::Linked => false,
         });
         self.change(|state| {
+            state.bridge_linked = linked;
             for scope in &mut state.circles {
                 let Audience::Group(group) = scope.circle.audience else { continue };
                 let roster = members.get(&group);
@@ -619,6 +674,25 @@ impl Catalogue {
         self.state.lock().unwrap().check_transfer(transfer).map(|_| ())
     }
 
+    pub(crate) fn set_group_waiting(&self, transfer: &GroupTransfer, waiting: bool) -> Result<()> {
+        let was_waiting = self.state.lock().unwrap().get(transfer.circle)
+            .is_some_and(|scope| scope.waiting_space.contains(&transfer.id));
+        if was_waiting == waiting {
+            return Ok(());
+        }
+        self.change(|state| {
+            if state.check_transfer(transfer).is_ok() {
+                let items = &mut state.get_or_insert(transfer.circle).waiting_space;
+                if waiting {
+                    items.insert(transfer.id.clone());
+                } else {
+                    items.remove(&transfer.id);
+                }
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn notebook_receipts(&self, circle: Circle) -> Vec<notebooks::NotebookReceipt> {
         let state = self.state.lock().unwrap();
         let Some(scope) = state.get(circle).filter(|scope| scope.selection.enabled && !scope.retired) else {
@@ -722,6 +796,7 @@ impl Catalogue {
         stage.admitted = true;
         let (used, old_dir) = self.change(|state| {
             state.check_transfer(transfer)?;
+            state.get_or_insert(transfer.circle).waiting_space.remove(&transfer.id);
             let mut old_dir = None;
             if let Some(item) = state.items.get(&transfer.id) {
                 if item.already_has(&transfer.offer, &transfer.manifest) {
@@ -798,11 +873,12 @@ impl Catalogue {
         }
     }
 
-    pub(crate) fn group_item_status(&self, linked: &BTreeSet<Folder>) -> serde_json::Value {
+    pub(crate) fn group_item_status(&self) -> serde_json::Value {
         let state = self.state.lock().unwrap();
         let mut known = BTreeSet::new();
         let mut active = BTreeSet::new();
         let mut downloading = BTreeSet::new();
+        let mut waiting = BTreeSet::new();
         for scope in &state.circles {
             if scope.circle.kind == Kind::Notebooks {
                 // The catalogue holds transport copies. Notebooks in the
@@ -817,21 +893,16 @@ impl Catalogue {
                     active.insert(id.clone());
                 }
             }
-            for publication in scope.incoming.values().flat_map(|view| view.publications.values()) {
-                let id = &publication.id;
+            for offer in scope.bridge_offers(&state) {
+                let id = offer.id;
                 known.insert(id.clone());
-                let offered = publication.offer.as_ref().is_none_or(|offer| {
-                    let row = offer.first();
-                    let stamp = row.stamp();
-                    scope.deletes.get(&row.publication.key()).is_none_or(|deleted| *deleted < stamp)
-                        && state.item_deletes.get(id).is_none_or(|deleted| *deleted < stamp)
-                });
-                if enabled && publication.active() && offered && scope.selection.items.get(id) != Some(&false) {
+                if offer.active {
                     active.insert(id.clone());
-                    if publication.offer.as_ref().is_some_and(|offer| offer.manifest(scope.circle.kind).is_ok_and(|wanted| {
-                        state.items.get(id).is_none_or(|item| !item.has_link(linked) && !item.already_has(offer, &wanted))
-                    })) {
+                    if offer.needs_download {
                         downloading.insert(id.clone());
+                        if scope.waiting_space.contains(id) {
+                            waiting.insert(id.clone());
+                        }
                     }
                 }
             }
@@ -839,9 +910,10 @@ impl Catalogue {
         let mut rows = BTreeMap::new();
         for id in known {
             if downloading.contains(&id) {
-                rows.insert(id, "Downloading");
+                let label = if waiting.contains(&id) { "Waiting for space" } else { "Downloading" };
+                rows.insert(id, label);
             } else if state.items.get(&id).is_some_and(|item| item.available && !item.deleted
-                && (active.contains(&id) || item.has_link(linked))) {
+                && (active.contains(&id) || item.has_link(&state.bridge_linked))) {
                 rows.insert(id, "Up to date");
             }
         }
@@ -887,7 +959,7 @@ mod tests {
         let local = SecretKey::generate().public();
         let member = SecretKey::generate().public();
         let circle = Circle::group([5; 16], Kind::Models);
-        let catalogue = Catalogue::open(temp.path(), local.to_string()).0;
+        let catalogue = Catalogue::open(temp.path(), local.to_string(), false).0;
         let enabled = Selection { enabled: true, ..Default::default() };
         catalogue.set_selection(circle, enabled.clone()).unwrap();
         let root = temp.path().join("models");
@@ -958,12 +1030,103 @@ mod tests {
     }
 
     #[test]
+    fn peer_publication_install_withdrawal_and_delete_each_advance_the_bridge() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = SecretKey::generate().public();
+        let publisher = SecretKey::generate().public();
+        let group = [5; 16];
+        let circle = Circle::group(group, Kind::Models);
+        let catalogue = Catalogue::open(temp.path(), local.to_string(), true).0;
+        catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
+        let selection = catalogue.state.lock().unwrap().get(circle).unwrap().selection_generation;
+        let head = RosterHead { version: 1, hash: [8; 32], key_epoch: 2 };
+        let roster_generation = [1u8; 16];
+        let generation = serde_json::from_value(serde_json::json!({
+            "local":local,"peer":publisher,"circle":circle,"version":1,
+            "roster":{"head":head,"generation":roster_generation},"selection":selection
+        })).unwrap();
+        let groups = [bridge::Group { id: group, name: "Models".into(), on: true, update_required: false }];
+        let snapshot = || catalogue.group_snapshot(&groups);
+        let models = |value: &serde_json::Value| value["groups"][0]["kinds"].as_array().unwrap()
+            .iter().find(|row| row["kind"] == "models").unwrap().clone();
+        let first = snapshot();
+        let mut cursor = first["cursor"].as_u64().unwrap();
+        let epoch = first["epoch"].as_str().unwrap();
+        let mut check = |status, publication| {
+            let current = snapshot();
+            let row = models(&current);
+            assert_eq!(row["status"], status);
+            assert_eq!(row["publication"], publication);
+            let delta = catalogue.group_changes_since(epoch, cursor);
+            let next = delta["cursor"].as_u64().unwrap();
+            assert!(next > cursor, "{status} {publication}: {delta}");
+            assert_eq!(Some(next), current["cursor"].as_u64());
+            let changes = delta["changes"].as_array().unwrap();
+            assert_eq!(changes.iter().filter(|row| {
+                row["kind"] == "models" && row["type"] == "publication"
+                    && row["group"] == data_encoding::HEXLOWER.encode(&group)
+            }).count(), 1, "{delta}");
+            cursor = next;
+        };
+        let source = Publication { publisher: publisher.to_string(), item_id: "stable-item".into() };
+        let accept = |record: Record| {
+            let view = ViewRevision { epoch: Hash::new(b"epoch"), fp: Hash::new(b"scope"), revision: record.revision };
+            catalogue.accept_group_view(crate::group_transfer::ReceivedView {
+                peer: publisher, request: Request { circle, head, version: 1 }, generation, member: (1, 1),
+                view, fresh: false, linked: false, actor: DeleteActor { member: "fixture".into(), group: "Models".into() },
+                inline_cap: None, publications: [(record.publication.clone(), vec![record])].into(),
+            }).unwrap();
+            view
+        };
+        let bytes = b"weights";
+        let mut file = Record::upsert(source.clone(), 1, ScopedFile {
+            component: Component::Models, relative_path: "model.gguf".into(),
+            hash: Hash::new(bytes), size: bytes.len() as u64,
+        }, Vec::new());
+        file.publication_version = PublicationVersion { generation: 1, version: 1 };
+        file.item_revision = 1;
+        let view = accept(file);
+        check("downloading", "received");
+
+        let transfer = catalogue.group_transfers(circle, publisher, generation, view, &BTreeSet::new()).pop().unwrap();
+        catalogue.set_group_waiting(&transfer, true).unwrap();
+        check("waiting_for_space", "received");
+        assert_eq!(catalogue.group_item_status()["items"][transfer.id.as_str()], "Waiting for space");
+        catalogue.set_group_waiting(&transfer, false).unwrap();
+        check("downloading", "received");
+        assert_eq!(catalogue.group_item_status()["items"][transfer.id.as_str()], "Downloading");
+        let stage = catalogue.begin_group_install().unwrap();
+        fs::create_dir(stage.path().join("models")).unwrap();
+        fs::write(stage.path().join("models/model.gguf"), bytes).unwrap();
+        let sealed = catalogue.seal_group_install(&transfer, stage).unwrap();
+        catalogue.commit_group_install(&transfer, sealed, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        check("up_to_date", "received");
+        assert_eq!(catalogue.group_item_status()["items"][transfer.id.as_str()], "Up to date");
+
+        let mut withdraw = Record::marker(source.clone(), 2, RecordOperation::Withdraw);
+        withdraw.publication_version = PublicationVersion { generation: 1, version: 2 };
+        withdraw.item_revision = 2;
+        accept(withdraw);
+        check("unavailable", "withdrawn");
+
+        let id = token();
+        let mut delete = Record::delete(Publication { publisher: publisher.to_string(), item_id: id.clone() }, 3);
+        delete.publication_version = PublicationVersion { generation: 1, version: 2 };
+        delete.item_revision = 2;
+        let at = now_ms();
+        delete.change = Some(ChangeStamp { at, author: publisher.to_string() });
+        delete.deletion = Some(Deletion { id, circle, expires_at: at + 30 * 86_400_000, target: source });
+        accept(delete);
+        check("unavailable", "deleted");
+    }
+
+    #[test]
     fn an_older_withdrawal_and_another_members_withdrawal_cannot_retire_a_new_offer() {
         let temp = tempfile::tempdir().unwrap();
         let local = SecretKey::generate().public();
         let publisher = SecretKey::generate().public();
         let other_member = SecretKey::generate().public();
-        let catalogue = Catalogue::open(temp.path(), local.to_string()).0;
+        let catalogue = Catalogue::open(temp.path(), local.to_string(), false).0;
         let circle = Circle::group([5; 16], Kind::Models);
         catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
         let selection = catalogue.state.lock().unwrap().get(circle).unwrap().selection_generation;
@@ -989,6 +1152,12 @@ mod tests {
         upsert.publication_version = PublicationVersion { generation: 2, version: 1 };
         upsert.item_revision = 7;
         catalogue.accept_group_view(make_view(publisher, 1, upsert.clone())).unwrap();
+        let groups = [bridge::Group { id: [5; 16], name: "Models".into(), on: true, update_required: false }];
+        let snapshot = || catalogue.group_snapshot(&groups);
+        let status = |value: &serde_json::Value| value["groups"][0]["kinds"].as_array().unwrap()
+            .iter().find(|row| row["kind"] == "models").unwrap().clone();
+        let downloading = status(&snapshot());
+        assert_eq!(downloading["status"], "downloading");
         let mut stale = Record::marker(source.clone(), 2, RecordOperation::Withdraw);
         stale.publication_version = PublicationVersion { generation: 1, version: 100 };
         catalogue.accept_group_view(make_view(publisher, 2, stale.clone())).unwrap();

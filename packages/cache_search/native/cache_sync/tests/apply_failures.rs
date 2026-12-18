@@ -104,8 +104,12 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     let hub = common::hub();
     let client_dir = tmp.path().join("client");
     let root = tmp.path().join("models");
-    let provider = scoped::auto_engine(&tmp.path().join("provider"), "Publisher", &hub);
+    std::fs::create_dir(&root).unwrap();
+    let provider = scoped::configured_engine(&tmp.path().join("provider"), "Publisher", json!({
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false}, "group_inventory_roots":{"models":root},
+    }));
     let client = scoped::auto_engine(&client_dir, "Receiver", &hub);
+    let initial = call(&client, "group_snapshot", json!({}));
     let group = scoped::group(&provider, "Models");
     scoped::join(&provider, &client, group, false);
     let request = scoped::scope(&provider, group, Kind::Models);
@@ -113,7 +117,7 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     let second = common::random(19 * 1024, 102);
     scoped::put(&root.join("package/model.gguf"), &first);
     scoped::put(&root.join("package/settings.json"), b"first settings");
-    provider.register_circle_root(Folder::Models, &root).unwrap();
+    assert_eq!(call(&provider, "register_circle_root", json!({"folder":"models","path":root}))["ok"], true);
     scoped::enable(&provider, request);
     scoped::enable(&client, request);
     scoped::negotiate(&provider, &client, group);
@@ -123,6 +127,12 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     let (id, bytes) = models(&client).remove(0);
     assert_eq!(bytes, first);
     assert_eq!(settings(&client), vec![(id.clone(), b"first settings".to_vec())]);
+    let first_snapshot = call(&client, "group_snapshot", json!({}));
+    let old_file = client.circles().file_path(&id, Folder::Models, "package/model.gguf").unwrap();
+    assert_eq!(first_snapshot["inventory"][0]["id"], json!(id));
+    assert_eq!(first_snapshot["inventory"][0]["managed"], true);
+    assert_eq!(call(&client, "group_changes_since", json!({"epoch":initial["epoch"],"cursor":initial["cursor"]}))["changes"].as_array().unwrap()
+        .iter().filter(|change| change["type"] == "install").count(), 1);
 
     std::fs::write(client_dir.join("fail-group-install"), b"").unwrap();
     scoped::put(&root.join("package/model.gguf"), &second);
@@ -130,6 +140,10 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     common::wait("an interrupted group install", 90, || client_dir.join("group-install-interrupted").exists());
     assert_eq!(models(&client), vec![(id.clone(), first)]);
     assert_eq!(settings(&client), vec![(id.clone(), b"first settings".to_vec())]);
+    let after_interruption = call(&client, "group_changes_since", json!({
+        "epoch":first_snapshot["epoch"],"cursor":first_snapshot["cursor"]
+    }));
+    assert!(after_interruption["changes"].as_array().unwrap().iter().all(|row| row["type"] == "publication"));
     client.close();
     std::fs::remove_file(client_dir.join("fail-group-install")).unwrap();
     let client = scoped::auto_engine(&client_dir, "Receiver", &hub);
@@ -138,6 +152,15 @@ fn a_group_package_restarts_with_the_last_complete_version_visible() {
     assert_eq!(settings(&client), vec![(id.clone(), b"second settings".to_vec())]);
     assert_eq!(std::fs::read_dir(client_dir.join(".circle-items/items")).unwrap().count(), 1);
     let local_file = client.circles().file_path(&id, Folder::Models, "package/model.gguf").unwrap();
+    let changes = call(&client, "group_changes_since", json!({"epoch":first_snapshot["epoch"],"cursor":first_snapshot["cursor"]}));
+    let updates: Vec<_> = changes["changes"].as_array().unwrap().iter().filter(|row| row["type"] == "update").collect();
+    assert_eq!(updates.len(), 1, "{changes}");
+    let update = &updates[0];
+    assert_eq!(update["type"], "update");
+    assert_eq!(update["id"], json!(id));
+    assert_eq!(update["previous_files"][0]["path"], json!(old_file));
+    assert_eq!(update["files"][0]["path"], json!(local_file));
+    assert_eq!(call(&client, "group_item_for_path", json!({"path":local_file}))["item"]["id"], json!(id));
     let local_edit = common::random(20 * 1024, 103);
     scoped::put(&local_file, &local_edit);
     client.rescan_circle_items().unwrap();
@@ -209,6 +232,13 @@ fn offline_members_catch_up_on_withdrawals_and_deliberate_deletes() {
     });
     assert_eq!(keep(&client), vec![(client_id.clone(), local.to_vec())]);
     assert_eq!(off(&client), vec![(off_id.clone(), b"item off locally".to_vec())]);
+    let snapshot = call(&client, "group_snapshot", json!({}));
+    let id = json!(client_id);
+    assert!(snapshot["inventory"].as_array().unwrap().iter().any(|row| row["id"] == id));
+    let models = snapshot["groups"][0]["kinds"].as_array().unwrap().iter().find(|row| row["kind"] == "models").unwrap();
+    let kept = models["selection"].as_array().unwrap().iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(kept["active_circles"], json!([]));
+    assert_eq!(kept["status"], "unavailable");
     receiver_selection.items.insert(off_id, true);
     client.circles().set_selection(request.circle, receiver_selection).unwrap();
     common::wait("turning an item back on reconciles its deletion", 90, || {

@@ -77,6 +77,13 @@ fn authorization_checks_the_requested_group_and_current_item_policy() {
         Compatibility::Unknown
     );
     assert_eq!(discover(&host, linked, req, None), Err(Refused));
+    let scope = host.inner.sync_scope(group, peer.public()).unwrap();
+    host.inner.observe_sync(group, peer.public(), scope, std::time::Instant::now(), Some(&[99]));
+    let snapshot = host.call("group_snapshot", &json!({})).unwrap();
+    let group_snapshot = snapshot["groups"].as_array().unwrap().iter()
+        .find(|row| row["group"] == hex(&group)).unwrap();
+    let library = group_snapshot["kinds"].as_array().unwrap().iter().find(|row| row["kind"] == "library").unwrap();
+    assert_eq!(library["status"], "update_required");
     negotiate(&host, group, peer.public());
     negotiate(&host, elsewhere, other.public());
     assert_eq!(discover(&host, linked, req, None), discover(&host, member, req, None));

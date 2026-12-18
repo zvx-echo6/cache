@@ -23,6 +23,7 @@ use std::{
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
 pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
 
+pub(crate) mod bridge;
 mod recovery;
 pub(crate) mod notebooks;
 mod serving;
@@ -346,6 +347,8 @@ struct CircleState {
     incoming: BTreeMap<String, PeerView>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     deletes: BTreeMap<String, crate::group_serving::ChangeStamp>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    waiting_space: BTreeSet<ItemId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -366,6 +369,7 @@ impl CircleState {
             serving: serving::History::default(),
             incoming: BTreeMap::new(),
             deletes: BTreeMap::new(),
+            waiting_space: BTreeSet::new(),
             retired: false,
             notebook_choices: BTreeMap::new(),
             notebook_aliases: BTreeMap::new(),
@@ -493,6 +497,10 @@ struct State {
     early_expired_seen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     early_expired_latest_at: Option<String>,
+    #[serde(default, skip_serializing_if = "bridge::History::is_empty")]
+    bridge: bridge::History,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    bridge_linked: BTreeSet<Folder>,
 }
 
 impl State {
@@ -560,7 +568,7 @@ fn read_catalogue(path: &Path) -> Result<Option<(State, Vec<u8>)>> {
     Ok(Some((serde_json::from_slice(&bytes)?, bytes)))
 }
 
-fn load_catalogue(private: &Path, path: &Path) -> Result<(State, Option<String>)> {
+fn load_catalogue(private: &Path, path: &Path, bridge_enabled: bool) -> Result<(State, Option<String>)> {
     match fs::symlink_metadata(private) {
         Ok(meta) => ensure!(meta.is_dir(), "the private item root is not a real directory"),
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok((State::default(), None)),
@@ -581,6 +589,9 @@ fn load_catalogue(private: &Path, path: &Path) -> Result<(State, Option<String>)
             for circle in state.circles.iter_mut().filter(|s| s.circle.is_group()) {
                 circle.selection_generation = rand::random();
             }
+            if state.bridge.recover()? {
+                replace_catalogue(&path.with_extension("json.bak"), &serde_json::to_vec(&state)?)?;
+            }
             replace_catalogue(path, &serde_json::to_vec(&state)?)?;
             Ok((
                 state,
@@ -588,10 +599,26 @@ fn load_catalogue(private: &Path, path: &Path) -> Result<(State, Option<String>)
             ))
         }
         backup => {
-            let note = (damaged || backup.is_err()).then(|| {
-                "The circle catalogue could not be read and had no good copy. The catalogue starts empty".into()
-            });
-            Ok((State::default(), note))
+            if !bridge_enabled {
+                let note = (damaged || backup.is_err()).then(|| {
+                    "The circle catalogue could not be read and had no good copy. The catalogue starts empty".into()
+                });
+                return Ok((State::default(), note));
+            }
+            ensure!(!damaged && backup.is_ok(), "the circle catalogue had no good copy");
+            // The first save creates the directory before writing either copy.
+            // A stop in that interval can leave only an uncommitted temp file.
+            for entry in fs::read_dir(private)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                ensure!(
+                    entry.file_type()?.is_file()
+                        && (name.starts_with("catalogue.tmp.") || name.starts_with("catalogue.json.tmp.")),
+                    "the circle catalogue had no good copy"
+                );
+            }
+            Ok((State::default(), None))
         }
     }
 }
@@ -626,8 +653,14 @@ fn save_catalogue(path: &Path, state: &State) -> Result<()> {
     if saved_backup.is_err() {
         keep_damaged(&backup)?;
     }
-    if let Some((_, previous)) = previous {
-        replace_catalogue(&backup, &previous)?;
+    if let Some((mut old, previous)) = previous {
+        // The backup contains the previous inventory. Fence its history at the
+        // cursor about to be committed so recovery cannot reuse an issued cursor.
+        if old.bridge.fence_for(&state.bridge) {
+            replace_catalogue(&backup, &serde_json::to_vec(&old)?)?;
+        } else {
+            replace_catalogue(&backup, &previous)?;
+        }
     } else if !matches!(saved_backup, Ok(Some(_))) {
         // The first successful write has a backup too.
         replace_catalogue(&backup, &bytes)?;
@@ -669,6 +702,8 @@ pub struct Catalogue {
     private: PathBuf,
     me: String,
     available: bool,
+    bridge_enabled: bool,
+    bridge_primary: Mutex<Option<bridge::FileStamp>>,
     state: Mutex<State>,
     pub(crate) group_wake: tokio::sync::Notify,
     group_hints: Mutex<GroupHints>,
@@ -679,11 +714,20 @@ pub struct Catalogue {
 type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::group_serving::ViewRevision)>;
 
 impl Catalogue {
-    pub(crate) fn open(dir: &Path, me: String) -> (Self, Option<String>) {
+    pub(crate) fn open(dir: &Path, me: String, bridge_enabled: bool) -> (Self, Option<String>) {
         let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
         let private = dir.join(PRIVATE_ITEMS);
         let state_path = private.join("catalogue.json");
-        let (mut state, available, note) = match load_catalogue(&private, &state_path) {
+        let loaded = load_catalogue(&private, &state_path, bridge_enabled).and_then(|(mut state, note)| {
+            if bridge_enabled && !state.bridge.has_epoch() {
+                // A pre-bridge catalogue gives callers a durable baseline.
+                // Its earlier inventory cannot satisfy a future replay.
+                state.bridge.start_epoch();
+                save_catalogue(&state_path, &state)?;
+            }
+            Ok((state, note))
+        });
+        let (mut state, available, note) = match loaded {
             Ok((state, note)) => (state, true, note),
             Err(error) => (
                 State::default(),
@@ -696,11 +740,14 @@ impl Catalogue {
         for circle in &mut state.circles {
             circle.refresh_serving(&state.items);
         }
+        let bridge_primary = bridge::FileStamp::read(&state_path).ok().flatten().filter(|_| available);
         let catalogue = Self {
                 state_path,
                 private,
                 me,
                 available,
+                bridge_enabled,
+                bridge_primary: Mutex::new(bridge_primary),
                 state: Mutex::new(state),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
@@ -723,12 +770,19 @@ impl Catalogue {
         let mut next = current.clone();
         let result = apply(&mut next)?;
         if next != *current {
+            if self.bridge_enabled || !current.bridge.is_empty() {
+                next.prune_group_waiting();
+                self.record_bridge_changes(&current, &mut next)?;
+            }
             let serving_changed = next.circles.iter().any(|scope| {
                 scope.circle.is_group() && current.get(scope.circle).is_none_or(|old| {
                     old.serving.stamp() != scope.serving.stamp() || old.selection != scope.selection
                 })
             });
             save_catalogue(&self.state_path, &next)?;
+            if self.bridge_enabled {
+                *self.bridge_primary.lock().unwrap() = bridge::FileStamp::read(&self.state_path).ok().flatten();
+            }
             *current = next;
             if serving_changed {
                 self.group_wake.notify_one();
@@ -1202,8 +1256,15 @@ impl Catalogue {
             return None;
         }
         match item.location {
-            Location::Root { .. } => safe_join_with(&state.roots.get(&folder)?.path, relative, &[]),
+            Location::Root { .. } => self.catalogued_file_path(&state, id, item, folder, relative),
             Location::Private => managed_path(&self.item_directory(id, item), folder, relative).ok(),
+        }
+    }
+
+    fn catalogued_file_path(&self, state: &State, id: &ItemId, item: &Item, folder: Folder, relative: &str) -> Option<PathBuf> {
+        match item.location {
+            Location::Root { .. } => safe_join_with(&state.roots.get(&folder)?.path, relative, &[]),
+            Location::Private => managed_location(&self.item_directory(id, item), folder, relative),
         }
     }
 
@@ -1713,16 +1774,7 @@ fn scan_entry(
 }
 
 fn managed_path(base: &Path, folder: Folder, relative: &str) -> Result<PathBuf> {
-    let hidden = if folder == Folder::Indexes {
-        vec![
-            "*/*/snap/*/.managed.json".to_string(),
-            "*/*/snap/*/.tantivy-meta.lock".to_string(),
-        ]
-    } else {
-        Vec::new()
-    };
-    let root = base.join(folder.name());
-    let path = safe_join_with(&root, relative, &hidden).context("invalid manifest path")?;
+    let path = managed_location(base, folder, relative).context("invalid manifest path")?;
     // Reject intermediate symlinks too. A manifest cannot point back at
     // the legacy exporter or at a different item's files.
     for parent in path.ancestors().skip(1).take_while(|p| *p != base.parent().unwrap()) {
@@ -1733,6 +1785,18 @@ fn managed_path(base: &Path, folder: Folder, relative: &str) -> Result<PathBuf> 
     }
     file_key(&path)?;
     Ok(path)
+}
+
+fn managed_location(base: &Path, folder: Folder, relative: &str) -> Option<PathBuf> {
+    let hidden = if folder == Folder::Indexes {
+        vec![
+            "*/*/snap/*/.managed.json".to_string(),
+            "*/*/snap/*/.tantivy-meta.lock".to_string(),
+        ]
+    } else {
+        Vec::new()
+    };
+    safe_join_with(&base.join(folder.name()), relative, &hidden)
 }
 
 fn check_item_unit(kind: Kind, files: &[ManifestFile]) -> Result<()> {
