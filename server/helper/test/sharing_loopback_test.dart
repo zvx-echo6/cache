@@ -1,11 +1,14 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
 import '../../../app/lib/sharing/settings_log.dart';
 import '../bin/keystore.dart';
+import '../bin/line_protocol.dart';
 import '../bin/server_settings_sync.dart';
 import '../bin/sharing_host.dart';
 
@@ -73,10 +76,11 @@ void main() {
     final data = Directory('${tmp.path}/data')..createSync();
     final support = Directory('${data.path}/app/support')..createSync(recursive: true);
     final docs = Directory('${data.path}/app/docs')..createSync(recursive: true);
-    final host = SharingHost(
+    SharingHost makeHost() => SharingHost(
       dataDir: data, supportDir: support, docsDir: docs, libraryPath: lib,
       engineConfig: {..._noNetwork, 'reticulum': true, 'rns_interfaces': <String, Object?>{}, 'group_exchange': true},
     );
+    var host = makeHost();
     addTearDown(() async {
       await host.stop();
       tmp.deleteSync(recursive: true);
@@ -100,18 +104,52 @@ void main() {
     expect((await call('group_item_for_path', {'path': path}))['item'], {
       'id': item['id'], 'kind': 'models', 'active_circles': [],
     });
-    await expectLater(
-      call('group_item_for_path', {'path': File(path).parent.path}),
-      throwsA(isA<CacheSearchException>()
-          .having((error) => error.code, 'code', 'contains_group_items')
-          .having((error) => error.itemIds, 'item IDs', [item['id']])),
-    );
     final changes = await call('group_changes_since', {'epoch': before['epoch'], 'cursor': before['cursor']});
     expect((changes['changes'] as List).single, allOf(containsPair('id', item['id']), containsPair('type', 'install')));
     expect((await call('group_sync_status', {'group': group}))['members'], isEmpty);
     final status = host.snapshot()['status'] as Map;
     expect(status['peers'], isEmpty);
     expect((status['shares'] as List).map((share) => (share as Map)['id']), isNot(contains('models')));
+
+    final other = File('${data.path}/models/not-selected.gguf')
+      ..writeAsStringSync('model outside the group')
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 10)));
+    await call('sync_now');
+    final otherId = ((await call('group_item_for_path', {'path': other.path}))['item'] as Map)['id'];
+    await host.stop();
+    // Seed one saved choice. The browser intentionally has no write call for this policy.
+    final catalogueFile = File('${host.syncDir.path}/.circle-items/catalogue.json');
+    final catalogue = jsonDecode(catalogueFile.readAsStringSync()) as Map;
+    final groupId = group as String;
+    (catalogue['circles'] as List).add({
+      'circle': {
+        'audience': {'Group': [for (var i = 0; i < groupId.length; i += 2) int.parse(groupId.substring(i, i + 2), radix: 16)]},
+        'kind': 'Models',
+      },
+      'selection': {'enabled': true, 'items': {otherId: false}, 'settings_mode': 'Off', 'settings': [], 'key_names': []},
+      'counter': 0,
+      'revisions': {},
+      'mirrors': {},
+    });
+    catalogueFile.writeAsStringSync(jsonEncode(catalogue));
+    host = makeHost();
+    await host.init();
+    expect((await call('group_item_for_path', {'path': path}))['item'], containsPair('active_circles', [
+      {'group': group, 'kind': 'models'},
+    ]));
+    expect((await call('group_item_for_path', {'path': other.path}))['item'], containsPair('active_circles', []));
+    final response = await handleLine(
+      jsonEncode({
+        'id': 4, 'op': 'sharing.call',
+        'args': {'method': 'group_item_for_path', 'args': {'path': other.parent.path}},
+      }),
+      CoreDispatcher(() => throw StateError('sharing requests run through the host')),
+      handlers: [SharingOps(host)],
+    );
+    expect(jsonDecode(response), {
+      'id': 4, 'ok': false,
+      'error': {'code': 'contains_group_items', 'message': 'contains_group_items', 'items': [item['id']]},
+    });
   }, timeout: const Timeout(Duration(minutes: 1)), skip: skip);
 
   test('the host links with a second engine and the two keep a shared kind the same; a download in progress is never offered', () async {

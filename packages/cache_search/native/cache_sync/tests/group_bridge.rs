@@ -301,7 +301,7 @@ fn cursor_tracks_same_status_updates_holds_restores_and_selection_across_restart
     let committed = changes(&first_engine, &before);
     first_engine.close();
 
-    let engine = engine(&dir, true);
+    let engine = engine_with_roots(&dir, true, json!({"models":root}));
     assert_eq!(snapshot(&engine)["cursor"], off["cursor"]);
     assert_eq!(snapshot(&engine)["epoch"], off["epoch"]);
     assert_eq!(changes(&engine, &before), committed);
@@ -415,16 +415,88 @@ fn flag_off_dispatches_before_validation_and_has_no_inventory_side_effects() {
 }
 
 #[test]
+fn saved_inventory_stops_scanning_outside_the_allowlist_and_can_be_repointed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sync");
+    let old_root = tmp.path().join("old-models");
+    let new_root = tmp.path().join("new-models");
+    let original = old_root.join("original.gguf");
+    let later = old_root.join("later.gguf");
+    let replacement = new_root.join("moved.gguf");
+    put(&original, b"original");
+    put(&replacement, b"replacement");
+    let original_engine = engine_with_roots(&dir, true, json!({"models":old_root}));
+    let (_, group_id) = group(&original_engine, "Models");
+    enable(&original_engine, Circle::group(group_id, Kind::Models));
+    register(&original_engine, "models", &old_root);
+    original_engine.rescan_circle_items().unwrap();
+    let before = snapshot(&original_engine);
+    assert_eq!(before["inventory"].as_array().unwrap().len(), 1);
+    original_engine.close();
+
+    put(&later, b"outside the new allowlist");
+    let reopened = engine_with_roots(&dir, true, json!({"models":new_root}));
+    reopened.rescan_circle_items().unwrap();
+    let after = snapshot(&reopened);
+    assert_eq!(after["inventory"], json!([]), "{after}");
+    assert!(lookup(&reopened, &later).is_null());
+    assert!(reopened.call("register_circle_root", &json!({"folder":"models","path":old_root})).is_err());
+    assert!(changes(&reopened, &before)["changes"].as_array().unwrap().iter()
+        .any(|row| row["id"] == before["inventory"][0]["id"] && row["type"] == "unavailable"));
+    register(&reopened, "models", &new_root);
+    reopened.rescan_circle_items().unwrap();
+    let after = snapshot(&reopened);
+    assert_eq!(after["inventory"].as_array().unwrap().len(), 1, "{after}");
+    let moved = lookup(&reopened, &replacement);
+    assert_eq!(moved["id"], after["inventory"][0]["id"]);
+    assert_eq!(moved["active_circles"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read(original).unwrap(), b"original");
+    assert_eq!(fs::read(later).unwrap(), b"outside the new allowlist");
+    reopened.close();
+}
+
+#[test]
 fn an_empty_private_directory_after_interrupted_initialisation_opens_fresh() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     fs::create_dir(dir.join(".circle-items")).unwrap();
+    put(&dir.join(".circle-items.tmp"), b"leftover beside the empty catalogue folder");
     let engine = engine(dir, true);
     let value = snapshot(&engine);
     assert_eq!(value["state"], "ok", "{value}");
     assert_eq!(value["inventory"], json!([]));
     assert!(dir.join(".circle-items/catalogue.json").is_file());
     assert!(dir.join(".circle-items/catalogue.json.bak").is_file());
+    engine.close();
+}
+
+#[test]
+fn damaged_leftovers_keep_the_catalogue_unavailable_and_a_baseline_temp_alone_can_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let damaged_dir = tmp.path().join("damaged");
+    let private = damaged_dir.join(".circle-items");
+    let artifact = private.join("catalogue.json.damaged.AAAAAAAAAAAAAAAAAAAAAAAAAA");
+    put(&artifact, b"damaged copy kept for recovery");
+    let engine = engine_with_roots(&damaged_dir, true, json!({}));
+    assert_eq!(snapshot(&engine)["state"], "unavailable");
+    assert!(!private.join("catalogue.json").exists());
+    assert_eq!(fs::read(&artifact).unwrap(), b"damaged copy kept for recovery");
+    engine.close();
+
+    let mislabeled_dir = tmp.path().join("mislabeled");
+    put(&mislabeled_dir.join(".circle-items/catalogue.tmp.damaged"), b"unrecognized leftover");
+    let engine = engine_with_roots(&mislabeled_dir, true, json!({}));
+    assert_eq!(snapshot(&engine)["state"], "unavailable");
+    engine.close();
+
+    let fresh_dir = tmp.path().join("fresh");
+    let private = fresh_dir.join(".circle-items");
+    fs::create_dir_all(&private).unwrap();
+    put(&private.join("catalogue.tmp.AAAAAAAAAAAAAAAAAAAAAAAAAA"), b"interrupted first save");
+    let engine = engine_with_roots(&fresh_dir, true, json!({}));
+    let fresh = snapshot(&engine);
+    assert_eq!(fresh["state"], "ok", "{fresh}");
+    assert_eq!(fresh["inventory"], json!([]));
     engine.close();
 }
 

@@ -1048,6 +1048,19 @@ impl Run {
 /// What one linked device last sent of its secrets: their digest, and the secrets until the app takes them.
 type Received = (String, Option<BTreeMap<String, String>>);
 
+struct InventoryRoot {
+    configured: PathBuf,
+    canonical: Option<PathBuf>,
+}
+
+fn inventory_root_path(path: &Path, device: &Path) -> Result<PathBuf> {
+    anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
+    let path = path.canonicalize().with_context(|| format!("could not resolve inventory root {}", path.display()))?;
+    anyhow::ensure!(path.is_dir(), "inventory root is not a directory");
+    anyhow::ensure!(!path.starts_with(device) && !device.starts_with(&path), "sync storage cannot be a group inventory root");
+    Ok(path)
+}
+
 struct Inner {
     #[cfg(feature = "diagnostics")]
     diagnostic_generation: u64,
@@ -1060,7 +1073,7 @@ struct Inner {
     /// Local group-sync choices and item provenance.
     circles: circles::Catalogue,
     group_exchange: bool,
-    group_inventory_roots: BTreeMap<circles::Folder, PathBuf>,
+    group_inventory_roots: Mutex<BTreeMap<circles::Folder, InventoryRoot>>,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -5393,27 +5406,50 @@ impl SyncEngine {
         std::fs::create_dir_all(&cfg.dir)?;
         // Read before anything is written: if the links cannot be read now, nothing here may be changed.
         let (mut saved, saved_note) = load_saved(&cfg.dir.join("sync.json"))?;
-        let group_inventory_roots = if cfg.group_exchange {
-            let device = cfg.dir.canonicalize()?;
-            cfg.group_inventory_roots.iter().map(|(&folder, path)| {
-                anyhow::ensure!(circles::bridge::inventory_folder(folder), "unsupported group inventory folder");
-                anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
-                let path = path.canonicalize().with_context(|| format!("could not resolve {} inventory root", folder.name()))?;
-                anyhow::ensure!(path.is_dir(), "inventory root is not a directory");
-                anyhow::ensure!(!path.starts_with(&device) && !device.starts_with(&path), "sync storage cannot be a group inventory root");
-                Ok((folder, path))
-            }).collect::<Result<BTreeMap<_, _>>>()?
-        } else {
-            BTreeMap::new()
-        };
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
         let (circles, mut catalogue_note) = circles::Catalogue::open(&cfg.dir, secret.public().to_string(), cfg.group_exchange);
+        let mut inventory_notes = Vec::new();
+        let mut group_inventory_roots = BTreeMap::new();
+        let mut allowed_roots = BTreeMap::new();
+        if cfg.group_exchange {
+            let device = cfg.dir.canonicalize()?;
+            for (&folder, path) in &cfg.group_inventory_roots {
+                let checked = if circles::bridge::inventory_folder(folder) {
+                    inventory_root_path(path, &device).and_then(|path| {
+                        circles.protect_root(&path)?;
+                        Ok(path)
+                    })
+                } else {
+                    Err(anyhow!("unsupported group inventory folder"))
+                };
+                let canonical = match checked {
+                    Ok(path) => {
+                        allowed_roots.insert(folder, path.clone());
+                        Some(path)
+                    }
+                    Err(error) => {
+                        inventory_notes.push(format!("Ignored {} group inventory root: {error:#}", folder.name()));
+                        None
+                    }
+                };
+                group_inventory_roots.insert(folder, InventoryRoot { configured: path.clone(), canonical });
+            }
+        }
         for share in &saved.shares {
             circles.protect_root(&share.path)?;
         }
-        if let Err(error) = circles.retain_linked(&saved.shares.iter().filter_map(|sh| circles::Folder::from_share(&sh.id)).collect()) {
+        let linked_roots = saved.shares.iter().filter_map(|share| {
+            let folder = circles::Folder::from_share(&share.id)?;
+            let path = if cfg.group_exchange {
+                share.path.canonicalize().unwrap_or_else(|_| share.path.clone())
+            } else {
+                share.path.clone()
+            };
+            Some((folder, path))
+        }).collect();
+        if let Err(error) = circles.restore_roots(&linked_roots, &allowed_roots) {
             catalogue_note = Some(format!("Could not restore linked catalogue selections: {error:#}"));
         }
         if saved.name.is_empty() {
@@ -5482,7 +5518,7 @@ impl SyncEngine {
             groups: groups_state,
             circles,
             group_exchange: cfg.group_exchange,
-            group_inventory_roots,
+            group_inventory_roots: Mutex::new(group_inventory_roots),
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -5602,6 +5638,9 @@ impl SyncEngine {
         }
         if let Some(n) = catalogue_note {
             inner.note(n);
+        }
+        for note in inventory_notes {
+            inner.note(note);
         }
         if let Some(n) = off_note {
             inner.note(n);
@@ -5843,12 +5882,17 @@ impl SyncEngine {
                 let folder = serde_json::from_value(args["folder"].clone()).context("inventory folder is required")?;
                 anyhow::ensure!(circles::bridge::inventory_folder(folder), "unsupported group inventory folder");
                 let path = s("path").context("inventory path is required")?;
-                let path = Path::new(&path);
-                anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
-                let allowed = inner.group_inventory_roots.get(&folder).context("inventory folder was not configured at start-up")?;
-                let canonical = path.canonicalize()?;
-                anyhow::ensure!(&canonical == allowed, "inventory path does not match the app's configured root");
+                let device = inner.dir.canonicalize()?;
+                let mut roots = inner.group_inventory_roots.lock().unwrap();
+                let allowed = roots.get_mut(&folder).context("inventory folder was not configured at start-up")?;
+                let canonical = inventory_root_path(Path::new(&path), &device)?;
+                let configured = match &allowed.canonical {
+                    Some(path) => path.clone(),
+                    None => inventory_root_path(&allowed.configured, &device)?,
+                };
+                anyhow::ensure!(canonical == configured, "inventory path does not match the app's configured root");
                 self.register_circle_root(folder, &canonical)?;
+                allowed.canonical = Some(canonical.clone());
                 Ok(json!({"enabled": true, "ok": true, "folder": folder, "path": canonical}))
             }
             m if m.starts_with("group_notebook_") => groups::notebook_call(inner, m, args),

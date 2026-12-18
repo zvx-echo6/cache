@@ -575,13 +575,11 @@ impl Catalogue {
         ensure!(path.is_absolute(), "an absolute item path is required");
         let resolved = path.canonicalize().with_context(|| format!("could not resolve item path {}", path.display()))?;
         let state = self.state.lock().unwrap();
-        let items: Vec<_> = state.items.iter().filter(|(id, item)| {
-            !item.deleted || state.held.values().any(|row| row.locks_item(id))
-        })
+        let items: Vec<_> = state.items.iter().filter(|(_, item)| item.available)
             .filter_map(|(id, item)| {
                 let unit = self.item_unit(&state, id, item).filter(|unit| inventory_folder(unit.folder))?;
-                (unit.path != resolved && (unit.path.starts_with(&resolved) || unit.path.starts_with(path)))
-                    .then(|| id.as_str().to_owned())
+                (unit.path != resolved && (unit.path.starts_with(&resolved) || unit.path.starts_with(path))
+                    && !active_routes(&state, id).is_empty()).then(|| id.as_str().to_owned())
             }).collect();
         if !items.is_empty() {
             return Err(ContainsGroupItems { items }.into());

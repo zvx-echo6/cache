@@ -470,6 +470,9 @@ struct Root {
     path: PathBuf,
     /// Standalone inventory may be registered even when the linked kind is off.
     standalone: bool,
+    /// This process did not authorize the saved path for standalone scans.
+    #[serde(skip)]
+    inventory_disabled: bool,
 }
 
 struct RootScan<'a> {
@@ -522,10 +525,13 @@ impl State {
         }
     }
 
-    fn clear_linked(&mut self, folder: Folder) {
+    fn detach_root_items(&mut self, folder: Folder, unavailable: bool) {
         for item in self.items.values_mut() {
             if matches!(item.location, Location::Root { folder: f, .. } if f == folder) {
                 item.linked.clear();
+                if unavailable {
+                    item.available = false;
+                }
             }
         }
     }
@@ -612,11 +618,10 @@ fn load_catalogue(private: &Path, path: &Path, bridge_enabled: bool) -> Result<(
                 let entry = entry?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                ensure!(
-                    entry.file_type()?.is_file()
-                        && (name.starts_with("catalogue.tmp.") || name.starts_with("catalogue.json.tmp.")),
-                    "the circle catalogue had no good copy"
-                );
+                let token = name.strip_prefix("catalogue.tmp.").or_else(|| name.strip_prefix("catalogue.json.tmp."));
+                ensure!(entry.file_type()?.is_file() && token.is_some_and(|token| {
+                    data_encoding::BASE32_NOPAD.decode(token.as_bytes()).is_ok_and(|bytes| bytes.len() == 16)
+                }), "the circle catalogue had no good copy");
             }
             Ok((State::default(), None))
         }
@@ -1273,24 +1278,32 @@ impl Catalogue {
             return Ok(());
         }
         self.change(|state| {
-            state.clear_linked(folder);
+            state.detach_root_items(folder, state.roots.get(&folder).is_some_and(|root| root.inventory_disabled));
             state.retiring_roots.retain(|_, retirement| retirement.folder != folder);
             state.refresh(None);
             Ok(())
         })
     }
 
-    pub(crate) fn retain_linked(&self, active: &BTreeSet<Folder>) -> Result<()> {
+    pub(crate) fn restore_roots(&self, linked: &BTreeMap<Folder, PathBuf>, allowed: &BTreeMap<Folder, PathBuf>) -> Result<()> {
         if !self.available {
             return Ok(());
+        }
+        if self.bridge_enabled {
+            // Set the runtime scan guard even if writing the reconciliation fails.
+            for (folder, root) in &mut self.state.lock().unwrap().roots {
+                root.inventory_disabled = allowed.get(folder) != Some(&root.path);
+            }
         }
         self.change(|state| {
             for item in state.items.values_mut().filter(|item| item.deleted) {
                 item.linked.clear();
             }
-            for folder in state.roots.keys().copied().collect::<Vec<_>>() {
-                if !active.contains(&folder) {
-                    state.clear_linked(folder);
+            for (folder, root) in state.roots.clone() {
+                let linked_path = linked.get(&folder);
+                let detached = root.inventory_disabled && linked_path != Some(&root.path);
+                if linked_path.is_none() || detached {
+                    state.detach_root_items(folder, detached);
                 }
             }
             state.refresh(None);
@@ -1323,11 +1336,15 @@ impl Catalogue {
             let root = state.roots.entry(folder).or_insert_with(|| Root {
                 path: path.clone(),
                 standalone: false,
+                inventory_disabled: false,
             });
             ensure!(
-                !root.standalone || path == root.path,
+                !root.standalone || root.inventory_disabled || path == root.path,
                 "registered inventory and linked share use different paths"
             );
+            if root.inventory_disabled && scan.linked_view.is_none() {
+                return Ok(Vec::new());
+            }
             root.path = path.clone();
             state.get_or_insert(Circle::linked(kind));
             let protected: BTreeSet<_> = state.held.values().filter(|row| row.locks_root(folder, &path) && self.recovery_in_progress(row))
@@ -1481,18 +1498,31 @@ impl Catalogue {
                 !state
                     .roots
                     .iter()
-                    .any(|(f, root)| *f != folder && (path.starts_with(&root.path) || root.path.starts_with(&path))),
+                    .any(|(f, root)| *f != folder && !root.inventory_disabled
+                        && (path.starts_with(&root.path) || root.path.starts_with(&path))),
                 "inventory roots overlap"
             );
             let root = state.roots.entry(folder).or_insert_with(|| Root {
                 path: path.clone(),
                 standalone: true,
+                inventory_disabled: false,
             });
             ensure!(
-                root.path == path,
+                root.path == path || root.inventory_disabled,
                 "inventory already has a different root for this folder"
             );
+            if root.path != path {
+                root.path = path.clone();
+                // Paths in the manifest are relative. The next scan must read
+                // the new files even if sizes and modification times match.
+                for item in state.items.values_mut().filter(|item| {
+                    matches!(item.location, Location::Root { folder: f, .. } if f == folder)
+                }) {
+                    item.seen.clear();
+                }
+            }
             root.standalone = true;
+            root.inventory_disabled = false;
             Ok(())
         })
     }
@@ -1519,7 +1549,7 @@ impl Catalogue {
         let mut errors = Vec::new();
         for (folder, root) in roots {
             let in_use = root.standalone || folder.kind().is_some_and(|kind| active_kinds.contains(&kind));
-            if in_use && !active_linked.contains(&folder) {
+            if in_use && !root.inventory_disabled && !active_linked.contains(&folder) {
                 let extra = exclude.get(folder.name()).map_or(&[][..], Vec::as_slice);
                 if let Err(error) = self.scan_root(folder, &root.path, extra, legacy_index(folder)) {
                     errors.push(format!("{}: {error:#}", folder.name()));
@@ -1558,6 +1588,9 @@ impl Catalogue {
         let mut seen = Seen::new();
         {
             let state = self.state.lock().unwrap();
+            if state.roots.get(&folder).is_none_or(|saved| saved.path != root || saved.inventory_disabled) {
+                return Ok(());
+            }
             for item in state.items.values().filter(|item| {
                 !item.deleted && matches!(item.location, Location::Root { folder: f, .. } if f == folder)
             }) {
