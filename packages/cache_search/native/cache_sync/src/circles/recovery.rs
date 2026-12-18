@@ -107,6 +107,8 @@ struct RestoreTarget {
     root: Option<PathBuf>,
     #[serde(default)]
     in_place: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
 }
 
 impl HeldItem {
@@ -132,8 +134,23 @@ impl HeldItem {
             && matches!(self.item.location, Location::Root { folder: location, .. } if location == folder)
     }
 
-    pub(super) fn manifest_paths(&self) -> impl Iterator<Item = &str> {
-        self.item.manifest.files.iter().map(|file| file.path.as_str())
+    pub(super) fn restoring_group_unit(&self) -> Option<(Folder, &str, &Origin)> {
+        let target = self.restoring.as_ref().filter(|target| target.root.is_some())?;
+        let Location::Root { folder, unit } = &self.item.location else { return None };
+        Some((*folder, target.unit.as_deref().unwrap_or(unit), &self.item.origin))
+    }
+
+    pub(super) fn live_manifest_paths(&self) -> impl Iterator<Item = String> + '_ {
+        self.item.manifest.files.iter().map(|file| {
+            if let (Some(to), Location::Root { unit, .. }) = (
+                self.restoring.as_ref().and_then(|target| target.unit.as_deref()), &self.item.location,
+            ) {
+                if let Some(remainder) = file.path.strip_prefix(unit) {
+                    return format!("{to}{remainder}");
+                }
+            }
+            file.path.clone()
+        })
     }
 
     fn kind(&self) -> &'static str {
@@ -383,12 +400,14 @@ impl Catalogue {
         });
         let attached_root = match (&row.root, &row.item.location) {
             (Some(path), Location::Root { folder, .. }) => attached.get(folder) == Some(path)
+                || state.rooted_group_items.contains(&row.item_id) && self.approved_root(state, *folder).as_ref() == Some(path)
                 || row.publication.publisher == self.me
                     && state.roots.get(folder).is_some_and(|root| root.path == *path && root.standalone),
             (None, Location::Private) => true,
             _ => false,
         };
-        allowed && attached_root && state.items.get(&row.item_id).is_some_and(|item| item.available && Self::same_installation(item, row))
+        allowed && attached_root && !state.installing.contains_key(&row.item_id)
+            && state.items.get(&row.item_id).is_some_and(|item| item.available && Self::same_installation(item, row))
     }
 
     pub(crate) fn settle_disallowed_hold(
@@ -446,7 +465,7 @@ impl Catalogue {
     pub(crate) fn pending_linked_paths(&self, folder: Folder, root: &Path) -> BTreeSet<String> {
         let Ok(root) = fs::canonicalize(root) else { return BTreeSet::new() };
         self.state.lock().unwrap().held.values().filter(|row| row.locks_root(folder, &root) && self.recovery_in_progress(row))
-            .flat_map(HeldItem::manifest_paths).map(str::to_owned).collect()
+            .flat_map(HeldItem::live_manifest_paths).collect()
     }
 
     pub(super) fn recovery_in_progress(&self, row: &HeldItem) -> bool {
@@ -461,6 +480,7 @@ impl Catalogue {
         let at = now_ms();
         let expires_at = fixed_deadline(at, None);
         self.change(|state| {
+            ensure!(!state.installing.contains_key(id), Refused);
             let records = state.group_delete_records(id, &self.me, at, expires_at, Some(current_groups), |_| token());
             let record = records.first().ok_or(Refused)?;
             let item = state.items.get(id).ok_or(Refused)?;
@@ -594,6 +614,9 @@ impl Catalogue {
 
     fn restore_destination(&self, row: &HeldItem, file: &ManifestFile, target: &RestoreTarget) -> Option<PathBuf> {
         let root = target.root.clone().unwrap_or_else(|| self.private.join("items").join(&target.directory.0).join(file.folder.name()));
+        if let (Some(to), Location::Root { unit, .. }) = (&target.unit, &row.item.location) {
+            return recovery_path(row, &root, &format!("{to}{}", file.path.strip_prefix(unit)?));
+        }
         recovery_path(row, &root, &file.path)
     }
 
@@ -846,23 +869,26 @@ impl Catalogue {
         let plan = self.change(|state| {
             let Some(row) = state.held.get(id).filter(|row| row.matches_key(key)) else { return Ok(Err("missing")) };
             if row.restoring.is_none() && row.expires_at() <= now { return Ok(Err("expired")); }
-            if row.pending_move { return Ok(Err("pending")); }
+            if row.pending_move || state.installing.contains_key(&row.item_id) { return Ok(Err("pending")); }
+            let projected = state.rooted_group_items.contains(&row.item_id);
+            let occupied = row.restoring.is_none() && row.root.is_some() && row.item.manifest.files.iter().filter(|file| row.was_held(file)).any(|file| {
+                self.original_path(row, file).is_ok_and(|p| fs::symlink_metadata(p).is_ok())
+            });
             if state.items.get(&row.item_id).is_some_and(|item| (item.available || !item.deleted)
-                && !Self::same_interrupted_installation(item, row))
-                || row.restoring.is_none() && row.root.is_some() && row.item.manifest.files.iter().filter(|file| row.was_held(file)).any(|file| {
-                    self.original_path(row, file).is_ok_and(|p| fs::symlink_metadata(p).is_ok())
-                })
+                && !Self::same_interrupted_installation(item, row)) || occupied && (!projected || row.interrupted.is_some())
             {
                 return Ok(Err("conflict"));
             }
             let root = row.root.clone().filter(|path| {
                 let Location::Root { folder, .. } = row.item.location else { return false };
                 let link = row.linked_share.as_deref().unwrap_or(folder.name());
-                attached.get(link) == Some(path) || row.deletion.circle.is_group()
+                attached.get(link) == Some(path) || projected && self.approved_root(state, folder).as_ref() == Some(path)
+                    || row.deletion.circle.is_group()
                     && state.roots.get(&folder).is_some_and(|root| root.standalone && &root.path == path)
                     && (row.interrupted.is_some()
                         || state.get(row.deletion.circle).is_some_and(|scope| !scope.retired && scope.selected(&row.item_id, &row.item)))
             });
+            if projected && row.root.is_some() && root.is_none() { return Ok(Err("conflict")); }
             if !row.deletion.circle.is_group() && root.is_none() { return Ok(Err("conflict")); }
             if row.restoring.as_ref().is_some_and(|target| target.root.is_some() && target.root != root) {
                 return Ok(Err("conflict"));
@@ -876,15 +902,23 @@ impl Catalogue {
             } else {
                 ItemId(format!("{RESTORE_DIRECTORY}{}", token()))
             };
+            let unit = if let (true, None, Some(root), Location::Root { folder, unit }) =
+                (projected && !in_place, &row.restoring, &root, &row.item.location)
+            {
+                let empty = !occupied && !root_install::unit_occupied(root, unit)?;
+                let candidate = root_install::unused_unit(state, &row.item_id, *folder, root, unit, empty)?;
+                (candidate != *unit).then_some(candidate)
+            } else {
+                None
+            };
             let row = state.held.get_mut(id).expect("known hold");
-            let target = row.restoring.get_or_insert(RestoreTarget { directory, root, in_place }).clone();
+            let target = row.restoring.get_or_insert(RestoreTarget { directory, root, in_place, unit }).clone();
             Ok(Ok((row.clone(), target)))
         })?;
         let (row, target) = match plan {
             Ok(plan) => plan,
             Err(reason) => return Ok(json!({"ok":false,"reason":reason})),
         };
-        let base = self.private.join("items").join(&target.directory.0);
         let mut item = row.item.clone();
         let circle = row.deletion.circle;
         let detached_partial = row.interrupted.is_some() && !target.in_place;
@@ -941,9 +975,17 @@ impl Catalogue {
             move_durable(&from, &to).context("could not restore held file on this volume")?;
         }
         for file in &mut item.manifest.files {
-            let path = if target.root.is_some() { self.original_path(&row, file)? } else { managed_path(&base, file.folder, &file.path)? };
+            let path = self.restore_destination(&row, file, &target).context("invalid restore destination")?;
             item.seen.entry(file.folder).or_default().insert(file.path.clone(), file_key(&path)?);
             file.entry = file.entry.next(&self.me, at, file.entry.hash.clone(), file.entry.size, false);
+        }
+        if let (Some(to), Location::Root { unit, .. }) = (&target.unit, &mut item.location) {
+            root_install::rebase_manifest(&mut item.manifest, &mut item.seen, unit, to)?;
+            unit.clone_from(to);
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.device_dir().join("fail-group-root-restore").exists() {
+            bail!("test: group restore stopped after moving files");
         }
         self.change(|state| {
             if circle.is_group() {
@@ -1235,7 +1277,7 @@ fn move_durable(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-fn create_path(root: &Path, path: &Path) -> Result<()> {
+pub(super) fn create_path(root: &Path, path: &Path) -> Result<()> {
     ensure!(path.starts_with(root), "recovery directory is outside its root");
     if path == root {
         ensure!(fs::symlink_metadata(root)?.is_dir(), "recovery root is unavailable");

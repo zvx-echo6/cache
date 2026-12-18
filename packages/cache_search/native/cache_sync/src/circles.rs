@@ -1,5 +1,5 @@
 //! Local item catalogue and circle histories. Linked files are indexed by the legacy
-//! scanner and referenced in place. Group imports live in private, item-ID directories.
+//! scanner and referenced in place. Group imports use the app's inventory when available.
 //! This module has no transport or blob-serving entry point.
 
 use crate::{
@@ -17,14 +17,16 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicU64, Mutex},
+    sync::{atomic::AtomicU64, Arc, Mutex, RwLock},
 };
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
 pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
+pub(crate) const ROOT_STAGING: &str = ".circle-install";
 
 pub(crate) mod bridge;
 mod recovery;
+mod root_install;
 pub(crate) mod notebooks;
 mod serving;
 mod transfer;
@@ -134,7 +136,7 @@ impl Folder {
         })
     }
 
-    fn unit(self, path: &str) -> Option<&str> {
+    pub(crate) fn unit(self, path: &str) -> Option<&str> {
         let head = path.split('/').next()?;
         match self {
             Self::Library => {
@@ -242,6 +244,10 @@ pub enum Origin {
     Local,
     Linked,
     Group(GroupPublication),
+}
+
+fn linked_may_publish(origin: &Origin) -> bool {
+    !matches!(origin, Origin::Group(_))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -501,9 +507,42 @@ struct State {
     bridge: bridge::History,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     bridge_linked: BTreeSet<Folder>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    installing: BTreeMap<ItemId, root_install::Install>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    rooted_group_items: BTreeSet<ItemId>,
 }
 
 impl State {
+    fn root_blocks_linked(&self, id: &ItemId, item: &Item) -> bool {
+        // A linked copy can carry a group publication ID after E4 adoption.
+        // Only a group installation in the app inventory carries this mark.
+        self.rooted_group_items.contains(id) && !linked_may_publish(&item.origin)
+    }
+
+    fn linked_group_units(&self) -> BTreeMap<Folder, Arc<BTreeSet<String>>> {
+        let mut units = BTreeMap::<Folder, BTreeSet<String>>::new();
+        for (id, item) in &self.items {
+            if item.deleted || !self.root_blocks_linked(id, item) {
+                continue;
+            }
+            if let Location::Root { folder, unit } = &item.location {
+                units.entry(*folder).or_default().insert(unit.clone());
+            }
+        }
+        for install in self.installing.values().filter(|install| !linked_may_publish(&install.item.origin)) {
+            if let Location::Root { folder, unit } = &install.item.location {
+                units.entry(*folder).or_default().insert(unit.clone());
+            }
+        }
+        for held in self.held.values().filter(|held| self.rooted_group_items.contains(&held.item_id)) {
+            if let Some((folder, unit, _)) = held.restoring_group_unit().filter(|(_, _, origin)| !linked_may_publish(origin)) {
+                units.entry(folder).or_default().insert(unit.to_owned());
+            }
+        }
+        units.into_iter().map(|(folder, units)| (folder, Arc::new(units))).collect()
+    }
+
     fn get(&self, circle: Circle) -> Option<&CircleState> {
         self.circles.iter().find(|state| state.circle == circle)
     }
@@ -537,6 +576,7 @@ pub struct StagedItem {
     id: ItemId,
     path: PathBuf,
     admitted: bool,
+    root: Option<PathBuf>,
 }
 
 pub(crate) struct SealedGroupInstall {
@@ -705,6 +745,8 @@ pub struct Catalogue {
     bridge_enabled: bool,
     bridge_primary: Mutex<Option<bridge::FileStamp>>,
     state: Mutex<State>,
+    linked_group_units: RwLock<BTreeMap<Folder, Arc<BTreeSet<String>>>>,
+    root_install_allowlist: RwLock<BTreeMap<Folder, PathBuf>>,
     pub(crate) group_wake: tokio::sync::Notify,
     group_hints: Mutex<GroupHints>,
     pub(crate) notebook_revision: AtomicU64,
@@ -748,6 +790,8 @@ impl Catalogue {
                 available,
                 bridge_enabled,
                 bridge_primary: Mutex::new(bridge_primary),
+                linked_group_units: RwLock::new(state.linked_group_units()),
+                root_install_allowlist: RwLock::default(),
                 state: Mutex::new(state),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
@@ -769,6 +813,7 @@ impl Catalogue {
         let mut current = self.state.lock().unwrap();
         let mut next = current.clone();
         let result = apply(&mut next)?;
+        next.clear_inactive_root_origins(self.bridge_enabled);
         if next != *current {
             if self.bridge_enabled || !current.bridge.is_empty() {
                 next.prune_group_waiting();
@@ -783,12 +828,18 @@ impl Catalogue {
             if self.bridge_enabled {
                 *self.bridge_primary.lock().unwrap() = bridge::FileStamp::read(&self.state_path).ok().flatten();
             }
+            let mut linked_units = self.linked_group_units.write().unwrap();
+            *linked_units = next.linked_group_units();
             *current = next;
             if serving_changed {
                 self.group_wake.notify_one();
             }
         }
         Ok(result)
+    }
+
+    pub(crate) fn linked_group_units(&self, folder: Folder) -> Option<Arc<BTreeSet<String>>> {
+        self.linked_group_units.read().unwrap().get(&folder).cloned()
     }
 
     pub fn items(&self, kind: Kind) -> BTreeMap<ItemId, Item> {
@@ -1113,6 +1164,7 @@ impl Catalogue {
                         id,
                         path,
                         admitted: false,
+                        root: None,
                     })
                 }
                 Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
@@ -1331,8 +1383,8 @@ impl Catalogue {
             root.path = path.clone();
             state.get_or_insert(Circle::linked(kind));
             let protected: BTreeSet<_> = state.held.values().filter(|row| row.locks_root(folder, &path) && self.recovery_in_progress(row))
-                .flat_map(|row| row.manifest_paths().filter_map(|path| folder.unit(path)))
-                .map(str::to_owned).collect();
+                .flat_map(|row| row.live_manifest_paths().filter_map(|path| folder.unit(&path).map(str::to_owned)))
+                .collect();
             let known: BTreeMap<String, ItemId> = state
                 .items
                 .iter()
@@ -1367,6 +1419,13 @@ impl Catalogue {
                 candidates.retain(|unit, files| files.iter().any(|file| file.path == *unit));
             }
             for (unit, id) in &known {
+                if scan.linked_view.is_some() && state.root_blocks_linked(id, &state.items[id]) {
+                    let item = state.items.get_mut(id).unwrap();
+                    item.available = item.manifest.files.iter().all(|file| {
+                        safe_join_with(&path, &file.path, &[]).is_some_and(|path| file_key(&path).is_ok())
+                    });
+                    continue;
+                }
                 if !candidates.contains_key(unit.as_str()) && !scan.held.contains(unit) && !protected.contains(unit) {
                     let item = state.items.get_mut(id).unwrap();
                     item.available = false;
@@ -1396,6 +1455,9 @@ impl Catalogue {
                     .map(|file| file.path.clone())
                     .collect();
                 let id = known.get(unit).cloned().unwrap_or_else(|| ItemId(token()));
+                if scan.linked_view.is_some() && state.items.get(&id).is_some_and(|item| state.root_blocks_linked(&id, item)) {
+                    continue;
+                }
                 let item = state.items.entry(id).or_insert_with(|| Item {
                     kind,
                     origin: Origin::Local,

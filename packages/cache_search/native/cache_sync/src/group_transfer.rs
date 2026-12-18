@@ -278,20 +278,20 @@ impl Inner {
         let _keep = WantedGroupFiles::new(&self.group_wanted, hashes);
         let required = self.group_remaining_bytes(transfer)?;
         let space_path = self.dir.join("store");
-        let free = Inner::free_bytes(&space_path);
-        let reservation = self.group_space.reserve(&space_path, required, free).or_else(|| {
-            if let Some(free) = free {
-                let available = free.saturating_sub(self.group_space.reserved(&space_path));
-                let need = required.saturating_add(space::GROUP_RESERVE).saturating_sub(available);
-                if let Ok(keys) = self.circles.expire_held_for_space(need, &space_path, now_ms()) {
-                    for key in keys { self.note(circles::early_expiry_log(&key)); }
-                }
-            }
-            self.group_space.reserve(&space_path, required, Inner::free_bytes(&space_path))
-        });
-        let Some(mut reservation) = reservation else {
+        let Some(mut reservation) = self.reserve_group_stage(&space_path, required) else {
             self.circles.set_group_waiting(transfer, true)?;
             bail!("Waiting for space");
+        };
+        let destination = self.circles.group_stage_root(&transfer.manifest);
+        let root_reservation = if let Some(root) = &destination {
+            let bytes = transfer.manifest.files.iter().fold(0u64, |total, file| total.saturating_add(file.entry.size));
+            let Some(reservation) = self.reserve_group_stage(root, bytes) else {
+                self.circles.set_group_waiting(transfer, true)?;
+                bail!("Waiting for space");
+            };
+            Some(reservation)
+        } else {
+            None
         };
         self.circles.set_group_waiting(transfer, false)?;
         let mut route = view.route;
@@ -301,7 +301,10 @@ impl Inner {
         view.confirm(self).await?;
         self.validate_transfer(view, transfer)?;
         self.check_group_space(transfer)?;
-        let stage = self.circles.begin_group_install()?;
+        let stage = match destination {
+            Some(root) => self.circles.begin_group_root_install(&root)?,
+            None => self.circles.begin_group_install()?,
+        };
         let engine = self.clone();
         let transfer = transfer.clone();
         let target = view.target;
@@ -324,6 +327,7 @@ impl Inner {
             let sealed = engine.circles.seal_group_install(&transfer, stage)?;
             Ok((transfer, sealed))
         }).await??;
+        drop(root_reservation);
         view.confirm(self).await?;
         let engine = self.clone();
         // Rotate the catalogue and repair any linked root under the same
@@ -335,10 +339,25 @@ impl Inner {
                 ensure!(engine.circles.group_view_current(transfer.circle, transfer.peer, notice, transfer.view), VIEW_CHANGED);
                 let _update = engine.linked_offer_updates.lock().unwrap();
                 let attached = engine.attached_roots();
-                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)
+                engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)?;
+                Ok(())
             })
         }).await??;
         Ok(())
+    }
+
+    fn reserve_group_stage(&self, root: &Path, required: u64) -> Option<space::Reservation<'_>> {
+        let free = Inner::free_bytes(root);
+        self.group_space.reserve(root, required, free).or_else(|| {
+            if let Some(free) = free {
+                let available = free.saturating_sub(self.group_space.reserved(root));
+                let need = required.saturating_add(space::GROUP_RESERVE).saturating_sub(available);
+                if let Ok(keys) = self.circles.expire_held_for_space(need, root, now_ms()) {
+                    for key in keys { self.note(circles::early_expiry_log(&key)); }
+                }
+            }
+            self.group_space.reserve(root, required, Inner::free_bytes(root))
+        })
     }
 
     fn group_remaining_bytes(&self, transfer: &GroupTransfer) -> Result<u64> {

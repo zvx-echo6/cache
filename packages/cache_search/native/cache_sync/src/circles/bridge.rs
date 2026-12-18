@@ -631,6 +631,7 @@ impl Catalogue {
                 continue;
             }
             ensure!(!state.held.values().any(|row| row.locks_item(id)), "item recovery is in progress");
+            ensure!(!state.installing.contains_key(id), "item installation is in progress");
             if item.deleted {
                 continue;
             }
