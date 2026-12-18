@@ -398,7 +398,7 @@ class _SharingPageState extends State<SharingPage> {
       final destination = shortLinkDestination(body);
       if (destination == null) return null;
       // Keep the single-peer fallback for older engines whose peer status reports no destination.
-      if (appeared.length == 1 && appeared.single['rns_dest'] == null) return appeared.single;
+      if (appeared.length == 1 && !appeared.single.containsKey('rns_dest')) return appeared.single;
       return appeared.where((p) {
         final peerDestination = p['rns_dest'];
         return peerDestination is String && peerDestination.toLowerCase() == destination;

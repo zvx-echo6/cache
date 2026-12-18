@@ -231,15 +231,15 @@ void main() {
     if (!olderEngine) 'rns_dest': destination,
   };
 
-  for (final (caseName, peers) in [
+  for (final (caseName, peers, accepted) in [
     ('the matching destination among new peers', [
       peerStatus('unrelated-short-peer', 'Unrelated', destination: unrelatedDestination),
       peerStatus('short-peer', 'Short Desk', destination: shortDestination),
-    ]),
-    ('one peer whose destination is null', [peerStatus('short-peer', 'Short Desk')]),
-    ('one peer whose older status omits the destination', [peerStatus('short-peer', 'Short Desk', olderEngine: true)]),
+    ], true),
+    ('one peer whose destination is null', [peerStatus('short-peer', 'Short Desk')], false),
+    ('one peer whose older status omits the destination', [peerStatus('short-peer', 'Short Desk', olderEngine: true)], true),
   ]) {
-    testWidgets('a short code accepts $caseName', (tester) async {
+    testWidgets('a short code ${accepted ? 'accepts' : 'does not accept'} $caseName', (tester) async {
       final r = await open(tester);
       await enterCode(tester, shortCode);
       r.sync.peers = peers;
@@ -249,8 +249,8 @@ void main() {
       r.sync.linkGate!.complete();
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
       await tester.pump(const Duration(milliseconds: 500));
-      expect(find.text('Linked with Short Desk'), findsOneWidget);
-      expect(find.byKey(const ValueKey('link-error')), findsNothing);
+      expect(find.text('Linked with Short Desk'), accepted ? findsOneWidget : findsNothing);
+      expect(find.byKey(const ValueKey('link-error')), accepted ? findsNothing : findsOneWidget);
       await r.dispose(tester);
     });
   }
