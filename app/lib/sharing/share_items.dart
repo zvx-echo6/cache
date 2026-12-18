@@ -85,6 +85,7 @@ ShareItem? modelRemoteItem(String share, String path, int bytes) => path.toLower
 /// sync and sharing" is on.
 List<ShareItem> notebookItems(NotebookState notebooks) => [
   for (final n in notebooks.notebooks)
+    if (n.groupOrigin == null)
     ShareItem(
       share: 'notebooks',
       path: NotebookSync.folderNameOf(n),

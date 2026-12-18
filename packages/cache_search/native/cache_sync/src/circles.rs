@@ -17,13 +17,14 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{atomic::AtomicU64, Mutex},
 };
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
 pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
 
 mod recovery;
+pub(crate) mod notebooks;
 mod serving;
 mod transfer;
 pub(crate) use recovery::{early_expiry_log, AppliedDeletion, DeleteActor};
@@ -347,6 +348,10 @@ struct CircleState {
     deletes: BTreeMap<String, crate::group_serving::ChangeStamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    notebook_choices: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    notebook_aliases: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl CircleState {
@@ -362,6 +367,8 @@ impl CircleState {
             incoming: BTreeMap::new(),
             deletes: BTreeMap::new(),
             retired: false,
+            notebook_choices: BTreeMap::new(),
+            notebook_aliases: BTreeMap::new(),
         }
     }
 
@@ -665,6 +672,8 @@ pub struct Catalogue {
     state: Mutex<State>,
     pub(crate) group_wake: tokio::sync::Notify,
     group_hints: Mutex<GroupHints>,
+    pub(crate) notebook_revision: AtomicU64,
+    notebook_projected: Mutex<BTreeSet<Circle>>,
 }
 
 type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::group_serving::ViewRevision)>;
@@ -695,6 +704,8 @@ impl Catalogue {
                 state: Mutex::new(state),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
+                notebook_revision: AtomicU64::new(0),
+                notebook_projected: Mutex::default(),
         };
         let note = if available {
             catalogue.finish_interrupted_holds().err().map(|error| format!("Local recovery could not be completed: {error:#}")).or(note)
@@ -803,6 +814,10 @@ impl Catalogue {
         let scope = state.get(circle).ok_or(Refused)?;
         let selection = &scope.selection;
         if scope.retired || bound.is_some_and(|generation| generation != scope.selection_generation) {
+            return Err(Refused);
+        }
+        if circle.kind == Kind::Notebooks && matches!(operation, GroupOperation::Send(_))
+            && !self.notebook_projected.lock().unwrap().contains(&circle) {
             return Err(Refused);
         }
         if !selection.enabled {
@@ -1546,7 +1561,9 @@ impl Catalogue {
         let errors = self.change(|state| {
             let mut errors = Vec::new();
             for (id, item) in &mut state.items {
-                if item.location != Location::Private || item.deleted || state.held.values().any(|held| held.locks_item(id) && self.recovery_in_progress(held)) {
+                if item.location != Location::Private || item.deleted
+                    || (item.kind == Kind::Notebooks && notebooks::unit(&item.manifest.files).is_some())
+                    || state.held.values().any(|held| held.locks_item(id) && self.recovery_in_progress(held)) {
                     continue;
                 }
                 let base = self.item_directory(id, item);

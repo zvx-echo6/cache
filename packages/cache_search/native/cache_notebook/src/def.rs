@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 /// The most visible fields a notebook has (When and Notes are not fields).
 pub const MAX_FIELDS: usize = 12;
 pub const FIELD_TYPES: [&str; 6] = ["text", "number", "yes_no", "choice", "place", "photo"];
-const MAX_NAME: usize = 80;
+pub(crate) const MAX_NAME: usize = 80;
 const MAX_LABEL: usize = 60;
 const MAX_UNIT: usize = 20;
 const MAX_CHOICE: usize = 100;
@@ -104,6 +104,21 @@ pub fn validate_due_every(s: &str) -> bool {
 }
 
 impl NotebookDef {
+    /// Group definitions carry stable field IDs from their originating store.
+    /// Keep the local constraints on existing fields and their stored values.
+    pub(crate) fn merge_group(self, old: Option<&Self>, has_entries: bool, has_values: impl FnMut(&str) -> bool) -> Result<Self> {
+        let mut base = old.cloned().unwrap_or_else(|| Self { fields: Vec::new(), ..self.clone() });
+        for field in &self.fields {
+            if !field.fid.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0 && n < u32::MAX / 2) {
+                return Err(Error::bad("invalid group field ID"));
+            }
+            if base.field(&field.fid).is_none() {
+                base.fields.push(field.clone());
+            }
+        }
+        self.merge(Some(&base), has_entries, has_values)
+    }
+
     /// The definition as given by the app (or a template): fields may lack `fid`, which [`NotebookDef::merge`] assigns.
     pub fn parse(v: &Value) -> Result<NotebookDef> {
         let o = v.as_object().ok_or_else(|| Error::bad("def must be an object"))?;

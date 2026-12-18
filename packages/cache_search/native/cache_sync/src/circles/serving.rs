@@ -100,6 +100,10 @@ fn files(item: &Item) -> impl Iterator<Item = (&ManifestFile, Component)> {
     })
 }
 
+fn visible_in_scope(scope: &CircleState, id: &ItemId, item: &Item) -> bool {
+    scope.selected(id, item) && (scope.circle.kind != Kind::Notebooks || scope.notebook_visible(item))
+}
+
 pub(super) fn publication(id: &ItemId, item: &Item, circle: Circle, me: &str) -> Publication {
     match &item.origin {
         Origin::Group(source) if source.circle == circle => Publication {
@@ -120,7 +124,7 @@ impl CircleState {
             return;
         }
         let visible: BTreeMap<_, _> = items.iter().filter(|(id, item)| {
-            item.kind == self.circle.kind && item.available && self.selected(id, item)
+            item.kind == self.circle.kind && item.available && visible_in_scope(self, id, item)
                 && !(item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == self.circle))
                 && files(item).next().is_some()
         }).collect();
@@ -153,7 +157,7 @@ impl CircleState {
             let old = self.serving.publications.get(id).copied();
             let operation = match (old, digest) {
                 (_, Some(_)) => RecordOperation::Upsert,
-                (Some(old), None) if old.operation == RecordOperation::Upsert && !self.selected(id, item) => RecordOperation::Withdraw,
+                (Some(old), None) if old.operation == RecordOperation::Upsert && !visible_in_scope(self, id, item) => RecordOperation::Withdraw,
                 (Some(old), None) if old.operation == RecordOperation::Upsert && item.deleted => {
                     if self.serving.received_deletes.contains_key(id) { RecordOperation::Delete } else { RecordOperation::Withdraw }
                 }
@@ -294,7 +298,7 @@ impl Catalogue {
             })
         }.ok_or(Refused)?;
         let rev = scope.serving.records.get(id).ok_or(Refused)?;
-        if !item.available || !scope.selected(id, item) || rev.digest.is_none() || rev.revision != revision {
+        if !item.available || !visible_in_scope(scope, id, item) || rev.digest.is_none() || rev.revision != revision {
             return Err(Refused);
         }
         let (file, _) = files(item).find(|(file, component)| {

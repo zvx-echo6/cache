@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 mod source;
+pub(crate) mod group_sync;
 pub(crate) mod recovery;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
@@ -62,6 +63,7 @@ pub fn open(path: &Path) -> Result<Connection> {
          CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(title, body, values_text, place_label, notebook_name, file_names,
              tokenize = 'porter unicode61 remove_diacritics 2');",
     )?;
+    group_sync::init(&c)?;
     let have: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
     match have.as_deref() {
         None | Some("2" | "3") => recovery::migrate(&c)?,
@@ -405,6 +407,9 @@ fn notebook_json(c: &Connection, n: &NotebookRow) -> Result<Value> {
     if saved_places_id(c)?.as_deref() == Some(n.id.as_str()) {
         m.insert("saved_places".into(), json!(true));
     }
+    if let Some(origin) = group_sync::origin(c, &n.id)? {
+        m.insert("group_origin".into(), json!(origin));
+    }
     Ok(Value::Object(m))
 }
 
@@ -540,6 +545,10 @@ pub fn notebook_save(c: &mut Connection, args: &Value) -> Result<Value> {
 
 /// [`notebook_save`] inside a transaction the caller owns (and commits).
 pub(crate) fn notebook_save_in(tx: &Connection, args: &Value) -> Result<Value> {
+    save_notebook_definition(tx, args, false)
+}
+
+fn save_notebook_definition(tx: &Connection, args: &Value, group: bool) -> Result<Value> {
     check_keys(args, &["id", "template", "def", "private", "map", "template_ref"])?;
     let given = NotebookDef::parse(args.get("def").ok_or_else(|| Error::bad("def is missing"))?)?;
     let template = match args.get("template") {
@@ -567,13 +576,19 @@ pub(crate) fn notebook_save_in(tx: &Connection, args: &Value) -> Result<Value> {
     }
     let has_entries: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM entries WHERE notebook_id=?1)", [&id], |r| r.get(0))?;
     let mut probe_err = None;
-    let def = given.merge(old.as_ref().map(|o| &o.def), has_entries, |fid| match field_has_values(tx, &id, fid) {
+    let prior = old.as_ref().map(|o| &o.def);
+    let has_values = |fid: &str| match field_has_values(tx, &id, fid) {
         Ok(b) => b,
         Err(e) => {
             probe_err = Some(e);
             true
         }
-    })?;
+    };
+    let def = if group {
+        given.merge_group(prior, has_entries, has_values)?
+    } else {
+        given.merge(prior, has_entries, has_values)?
+    };
     if let Some(e) = probe_err {
         return Err(e);
     }
@@ -700,6 +715,9 @@ fn entry_json_for_batch(c: &Connection, id: &str, batch: Option<&str>) -> Result
     let Some((mut m, tail, props)) = row else { return Ok(None) };
     m.insert("photos".into(), Value::Array(attached_list(c, id, "photo", batch)?.iter().map(Attached::to_json).collect()));
     m.insert("files".into(), Value::Array(attached_list(c, id, "file", batch)?.iter().map(Attached::to_json).collect()));
+    if let Some(origin) = group_sync::entry_origin(c, id)? {
+        m.insert("group_origin".into(), json!(origin));
+    }
     if let Some(Value::Object(mut p)) = props.and_then(|p| serde_json::from_str::<Value>(&p).ok()) {
         p.remove("saved_place_copy");
         m.insert("props".into(), Value::Object(p));

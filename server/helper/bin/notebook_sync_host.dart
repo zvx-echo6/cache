@@ -6,6 +6,7 @@ import '../../../app/lib/files.dart' show writeStringAtomic, writeStringAtomicSy
 import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/lib/notebook/recovery_preferences.dart';
 import '../../../app/lib/notebook/sync/folder.dart';
+import '../../../app/lib/notebook/sync/group_notebook_sync.dart';
 import '../../../app/lib/notebook/sync/photo_gate.dart';
 import '../../../app/lib/notebook/sync/sync_engine_core.dart';
 import '../../../app/lib/notebook/templates_model.dart';
@@ -49,6 +50,8 @@ class NotebookSyncHost {
     this.every = const Duration(minutes: 2),
     this.lock,
     this.log,
+    this.groupExchange,
+    this.holdGroupDelete,
   }) {
     // The switches are read at once (a file of a few ids): the sharing host asks for them as soon as it starts, before any pass.
     _readTargets();
@@ -79,6 +82,8 @@ class NotebookSyncHost {
   /// Shared with the notes folders' sync ([FolderConnections]): one pass at a time across both, as on the phone.
   final PassLock? lock;
   final void Function(String message)? log;
+  final GroupNotebookCall? groupExchange;
+  final HoldGroupNotebookDelete? holdGroupDelete;
 
   Directory get _dir => Directory('${support.path}/notebook-sync');
   File get _targets => File('${_dir.path}/targets.json');
@@ -187,7 +192,7 @@ class NotebookSyncHost {
 
   /// A linked device's change settled in the shares [ids]: for `notebooks`, a pass (import).
   Future<void> shareChanged(Set<String> ids) async {
-    if (ids.contains('notebooks')) await run();
+    if (ids.contains('notebooks') || ids.contains('group-notebooks')) await run();
   }
 
   /// The core's notebooks were written (by a browser): a pass in [debounce] (export).
@@ -218,6 +223,19 @@ class NotebookSyncHost {
   }
 
   Future<void> _pass() async {
+    final exchange = groupExchange;
+    final coreStore = store;
+    if (exchange != null && coreStore is CoreNotebookStore) {
+      try {
+        await GroupNotebookSync(
+          notebooks: coreStore, core: coreStore.groupSyncCall, exchange: exchange,
+          directory: _dir, linkedFolder: shareDir, storePhoto: coreStore.storePhoto,
+          holdDelete: holdGroupDelete, activity: onHeldDelete, log: log, clock: clock,
+        ).run();
+      } catch (error) {
+        log?.call('Group notebook sync deferred (${error.runtimeType})');
+      }
+    }
     if (!shareOn()) return;
     passes++;
     try {
@@ -448,6 +466,10 @@ class NotebookWriteHook implements CoreHook {
   @override
   void after(String op, Map<String, dynamic> args) {
     then?.after(op, args);
+    if (op == 'savePlace' || op == 'deleteSavedPlace' || op == 'placeSave' || op == 'placeDelete') {
+      _changed();
+      return;
+    }
     if (op != 'notebook') return;
     final inner = args['op'];
     if (inner is String && inner.startsWith('recovery_purge')) recoveryPurged?.call();

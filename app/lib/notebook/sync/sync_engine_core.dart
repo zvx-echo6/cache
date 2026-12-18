@@ -478,9 +478,11 @@ class NotebookSyncCore {
 
   String get _nowWall => wallTime(_now().toIso8601String());
 
-  bool _included(Notebook n, NbEntry e) => !e.draft && (includePrivate || !e.private || privateBooks.contains(n.id));
+  bool _included(Notebook n, NbEntry e) =>
+      !e.draft && (kind != SyncKind.share || e.groupOrigin == null) && (includePrivate || !e.private || privateBooks.contains(n.id));
 
-  bool _bookIncluded(Notebook n) => includePrivate || !n.private || privateBooks.contains(n.id);
+  bool _bookIncluded(Notebook n) =>
+      (kind != SyncKind.share || n.groupOrigin == null) && (includePrivate || !n.private || privateBooks.contains(n.id));
 
   // ---- the folder ----
 
@@ -1579,7 +1581,7 @@ class NotebookSyncCore {
     }
     _heldPhotoIds = reservations.attachments;
     _heldNotebookIds = reservations.notebooks;
-    final books = notebook.notebooks.toList();
+    final books = notebook.notebooks.where((book) => kind != SyncKind.share || book.groupOrigin == null).toList();
     if (reservationsRead && kind == SyncKind.share) {
       _bookDeletes.removeWhere((_, deletion) => deletion.pending && !reservations.notebooks.contains(deletion.localId));
       _bookDeletes.updateAll((_, deletion) => (
@@ -1589,18 +1591,25 @@ class NotebookSyncCore {
     final byName = {for (final n in books) n.name: n};
     final cache = <String, (Notebook, NbEntry)>{};
     final bookEntries = <String, List<NbEntry>>{};
+    final groupEntries = <String>{};
     final localPhotos = <String>{};
     Future<void> readEntries(Notebook n) async {
-      final entries = bookEntries[n.id] = await notebook.entries(n.id);
+      final entries = await notebook.entries(n.id);
+      final groupBook = kind == SyncKind.share && n.groupOrigin != null;
+      if (!groupBook) bookEntries[n.id] = entries;
       for (final e in entries) {
-        if (_included(n, e)) cache[e.id] = (n, e);
+        if (kind == SyncKind.share && (groupBook || e.groupOrigin != null)) {
+          groupEntries.add(e.id);
+        } else if (_included(n, e)) {
+          cache[e.id] = (n, e);
+        }
         if (reservations.sharedPhotos.isNotEmpty) {
           localPhotos.addAll(e.photos.map((p) => p.id));
           localPhotos.addAll(e.values.values.whereType<List>().expand((ids) => ids.whereType<String>()));
         }
       }
     }
-    for (final n in books) {
+    for (final n in notebook.notebooks) {
       await readEntries(n);
     }
     final newOutside = <_Unit>[];
@@ -1709,7 +1718,8 @@ class NotebookSyncCore {
       versions: shareVersions, writers: markerWriters, report: r);
     _heldNotebookIds.addAll(whole.gone);
     final heldBooks = {
-      for (final book in reservations.heldBooks.values) book.id: book,
+      for (final book in reservations.heldBooks.values)
+        if (kind != SyncKind.share || book.groupOrigin == null) book.id: book,
       for (final book in books) if (whole.gone.contains(book.id)) book.id: book,
     };
     final retiredRenames = <String>{};
@@ -1733,6 +1743,7 @@ class NotebookSyncCore {
     final held = <String>{};
     for (final id in ids) {
       try {
+        if (groupEntries.contains(id)) continue;
         if (_stopped.contains(id)) continue;
         if (whole.gone.contains(cache[id]?.$1.id) || whole.deferred.contains(id)) continue;
         if (open.contains(id)) {
@@ -2039,6 +2050,7 @@ class NotebookSyncCore {
     for (final u in _ownFilesOnly ? const <_Unit>[] : newOutside) {
       try {
         if (u.origId != null) {
+          if (groupEntries.contains(u.origId)) continue;
           await _conflictCopy(u, byName, r);
           continue;
         }

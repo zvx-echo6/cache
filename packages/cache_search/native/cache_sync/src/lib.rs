@@ -5799,6 +5799,7 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            m if m.starts_with("group_notebook_") => groups::notebook_call(inner, m, args),
             "group_item_status" => {
                 if !inner.group_exchange {
                     return Ok(json!({"items": {}}));
@@ -6740,7 +6741,7 @@ impl SyncEngine {
             let now = inner.code_now();
             inner.short.lock().unwrap().as_ref().filter(|c| c.expires_ms > now).map(|c| (c.expires_ms - now) / 1000)
         };
-        json!({
+        let mut status = json!({
             "id": inner.me,
             "name": saved.name,
             "network": inner.network.load(Ordering::Relaxed),
@@ -6767,7 +6768,12 @@ impl SyncEngine {
                 if let Some(key) = &note.recovery_key { row["recoveryKey"] = json!(key); }
                 row
             }).collect::<Vec<_>>(),
-        })
+        });
+        if inner.group_exchange {
+            let revision = inner.circles.notebook_revision.load(Ordering::Relaxed);
+            status["group_notebooks_rev"] = json!(format!("{}:{revision}", inner.groups.groups_rev()));
+        }
+        status
     }
 
     /// Stops the rounds, closes connections and flushes the store.

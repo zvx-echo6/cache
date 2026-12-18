@@ -11,6 +11,8 @@ import '../notebook_state.dart';
 import 'folder.dart';
 import 'folder_access.dart';
 import 'formats.dart';
+import 'group_notebook_media.dart';
+import 'group_notebook_sync.dart';
 import 'sync_engine.dart';
 import '../../platform/app_log.dart';
 
@@ -83,7 +85,9 @@ abstract interface class SyncConnections implements Listenable {
 /// change, when Cache comes back to the screen; never in the background), their status lines and the decisions they wait for.
 /// Errors never block Notebooks.
 class NotebookConnections extends ChangeNotifier implements PrivateSharing, SyncConnections {
-  NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor, this.onActivity, this.onHeldDelete, this.prepareShare, this.readShareVersions, DateTime Function()? clock})
+  NotebookConnections({required this.notebook, required this.dir, this.shareFolder, this.shareOn, this.storePhoto, this.folderFor,
+      this.onActivity, this.onHeldDelete, this.prepareShare, this.readShareVersions,
+      this.groupExchange, this.holdGroupDelete, DateTime Function()? clock})
     : _now = clock ?? DateTime.now;
 
   /// The time now: for the "Synced" line and for what each sync stamps (a fixed clock in tests and the guide's pictures).
@@ -109,7 +113,9 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
   final bool Function()? shareOn;
 
   /// Stores a photo that came from a folder under its own id.
-  final Future<void> Function(String id, Uint8List bytes)? storePhoto;
+  final StoreGroupNotebookPhoto? storePhoto;
+  final GroupNotebookCall? groupExchange;
+  final HoldGroupNotebookDelete? holdGroupDelete;
 
   @override
   Future<({String path, String display})?> Function(BuildContext context)? get ownPicker => null;
@@ -392,6 +398,19 @@ class NotebookConnections extends ChangeNotifier implements PrivateSharing, Sync
     try {
       do {
         _again = false;
+        final exchange = groupExchange;
+        final photo = storePhoto;
+        if (exchange != null && photo != null) {
+          try {
+            await GroupNotebookSync(
+              notebooks: notebook, core: notebook.groupSyncCall, exchange: exchange,
+              directory: await dir(), linkedFolder: shareFolder?.call(), storePhoto: photo,
+              holdDelete: holdGroupDelete, activity: onHeldDelete, log: logInfo, clock: _now,
+            ).run();
+          } catch (error) {
+            logError('Group notebook sync', error: error);
+          }
+        }
         final share = shareOn?.call() == true ? _shareTarget() : null;
         for (final t in [..._targets.where((t) => t.kind != SyncKind.share), ?share]) {
           // While Ask answers, the next folder waits (the one syncing finishes); sync goes on where it left off.

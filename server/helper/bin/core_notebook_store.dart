@@ -26,6 +26,8 @@ class CoreNotebookStore with NotebookRecovery implements NotebookStore, Permanen
 
   final NotebookCall call;
 
+  Future<Map<String, dynamic>> groupSyncCall(String op, Map<String, dynamic> args) => Future.sync(() => call(op, args));
+
   /// The folder of `photos/`, `thumbs/` and `files/` (the core's `media_dir`).
   final Directory mediaDir;
 

@@ -28,7 +28,7 @@ const MAX_WINDOW_HEADER: usize = 2048;
 pub(crate) const VIEW_CHANGED: &str = "group sync view changed";
 
 pub(crate) fn serves_kind(kind: Kind) -> bool {
-    matches!(kind, Kind::Library | Kind::Maps | Kind::Models | Kind::Videos)
+    matches!(kind, Kind::Library | Kind::Maps | Kind::Models | Kind::Videos | Kind::Notebooks)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -40,6 +40,7 @@ pub enum Component {
     Regions,
     Models,
     Videos,
+    Notebooks,
 }
 
 impl TryFrom<Folder> for Component {
@@ -53,6 +54,7 @@ impl TryFrom<Folder> for Component {
             Folder::Regions => Self::Regions,
             Folder::Models => Self::Models,
             Folder::Videos => Self::Videos,
+            Folder::Notebooks => Self::Notebooks,
             _ => return Err(Refused),
         })
     }
@@ -67,6 +69,7 @@ impl Component {
             Self::Regions => Folder::Regions,
             Self::Models => Folder::Models,
             Self::Videos => Folder::Videos,
+            Self::Notebooks => Folder::Notebooks,
         }
     }
 

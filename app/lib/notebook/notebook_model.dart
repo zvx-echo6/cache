@@ -242,6 +242,7 @@ class NbEntry {
     this.updated = 0,
     this.rev = 0,
     this.props = const {},
+    this.groupOrigin,
     this.syncExtras = const {},
   });
 
@@ -263,6 +264,7 @@ class NbEntry {
   final int created;
   final int updated;
   final int rev;
+  final String? groupOrigin;
 
   /// The app's own properties of the entry: a place's marker colour (`color`) and whether it is drawn on the map (`on_map`).
   final Map<String, dynamic> props;
@@ -298,6 +300,7 @@ class NbEntry {
         updated: (j['updated'] as num?)?.toInt() ?? 0,
         rev: (j['rev'] as num?)?.toInt() ?? 0,
         props: j['props'] is Map ? (j['props'] as Map).cast<String, dynamic>() : const {},
+        groupOrigin: j['group_origin'] as String?,
         syncExtras: {
           for (final e in (j['sync_extras'] as Map? ?? const {}).entries)
             if (e.key is String && e.value is List) (e.key as String): (e.value as List).whereType<String>().toList(),
@@ -316,11 +319,14 @@ class Notebook {
     this.templateRef,
     this.created = 0,
     this.lastUsed,
+    this.updated = 0,
+    this.rev = 0,
     this.entryCount = 0,
     this.fileCount = 0,
     this.placeCount = 0,
     this.lastEntry,
     this.savedPlaces = false,
+    this.groupOrigin,
   });
 
   final String id;
@@ -336,6 +342,7 @@ class Notebook {
   /// `starters/<template id>@<version>` for a log made from a starter.
   final String? templateRef;
   final int created;
+  final int updated, rev;
 
   /// When an entry was last saved to it (Unix ms).
   final int? lastUsed;
@@ -348,6 +355,10 @@ class Notebook {
 
   /// The Places notebook that holds the saved places (each entry is a saved place, with weather and alerts).
   final bool savedPlaces;
+
+  /// The group that introduced this local notebook. Linked export requires
+  /// an independent selection for a notebook introduced by a group.
+  final String? groupOrigin;
 
   /// Made from the Places template: listed with coloured markers, and each place is edited on the place screen.
   bool get isPlaces => template == 'places';
@@ -369,11 +380,14 @@ class Notebook {
         templateRef: j['template_ref'] as String?,
         created: (j['created'] as num?)?.toInt() ?? 0,
         lastUsed: (j['last_used'] as num?)?.toInt(),
+        updated: (j['updated'] as num?)?.toInt() ?? 0,
+        rev: (j['rev'] as num?)?.toInt() ?? 0,
         entryCount: (j['entries'] as num?)?.toInt() ?? 0,
         fileCount: (j['files'] as num?)?.toInt() ?? 0,
         placeCount: (j['places'] as num?)?.toInt() ?? 0,
         lastEntry: j['last_entry'] is Map ? NbEntry.fromJson(j['last_entry'] as Map) : null,
         savedPlaces: j['saved_places'] == true,
+        groupOrigin: j['group_origin'] as String?,
       );
 }
 

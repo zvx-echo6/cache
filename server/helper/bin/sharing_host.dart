@@ -609,9 +609,21 @@ class SharingHost {
 
   /// Last settled totals and index revision. Older cores omit the revision; their totals remain the fallback.
   final Map<String, (int, int, String?)> _settled = {};
+  String? _groupNotebookRevision;
+
+  Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
+    final core = _core;
+    if (core == null || status['group_notebooks_rev'] == null) return {'circles': const []};
+    return core.call(method, args);
+  }
 
   void _noteShareChanges() {
     final changed = <String>{};
+    final groupRev = status['group_notebooks_rev'] as String?;
+    if (groupRev != _groupNotebookRevision) {
+      _groupNotebookRevision = groupRev;
+      changed.add('group-notebooks');
+    }
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
