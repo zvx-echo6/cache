@@ -873,12 +873,14 @@ void main() {
       'models': '${data.path}/models',
       'videos': '${docs.path}/videos',
     });
+    expect(core.config['group_inventory_roots'], roots);
     expect(disk.shares.map((share) => share['id']).toSet().intersection(roots.keys.toSet()), isEmpty);
+    final zim = File('${docs.path}/zims/test.zim')..writeAsStringSync('test');
 
     final calls = <String, Map<String, Object?>>{
       'group_snapshot': {},
-      'group_changes_since': {'cursor': 42},
-      'group_item_for_path': {'path': '${docs.path}/zims/test.zim'},
+      'group_changes_since': {'epoch': 'published-epoch', 'cursor': 42},
+      'group_item_for_path': {'path': zim.path},
       'group_item_status': {},
       'group_sync_status': {'group': 'group-1'},
       'group_delete_item': {'id': 'item-1'},
@@ -889,11 +891,29 @@ void main() {
       expect(core.argsOf(entry.key), [entry.value], reason: entry.key);
     }
 
-    await expectLater(
-      h.invoke('sharing.call', {'method': 'group_item_for_path', 'args': {'path': '${tmp.path}/outside'}}),
-      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')),
-    );
+    final outside = File('${tmp.path}/outside')..writeAsStringSync('outside');
+    final sibling = File('${docs.path}/zimsX/test.zim')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('outside');
+    final escape = Link('${docs.path}/zims/escape.zim')..createSync(outside.path);
+    for (final path in [outside.path, sibling.path, '${docs.path}/zims/../zimsX/test.zim', escape.path]) {
+      await expectLater(
+        h.invoke('sharing.call', {'method': 'group_item_for_path', 'args': {'path': path}}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')),
+        reason: path,
+      );
+    }
     expect(core.argsOf('group_item_for_path'), hasLength(1));
+    core.failures['group_item_for_path'] =
+        const CacheSearchException('contains_group_items', 'contains_group_items', itemIds: ['zim-1', 'zim-2']);
+    final error = await handleLine(
+      jsonEncode({'id': 1, 'op': 'sharing.call', 'args': {'method': 'group_item_for_path', 'args': {'path': zim.parent.path}}}),
+      CoreDispatcher(() => FakeNative()), handlers: [SharingOps(h)],
+    );
+    expect(jsonDecode(error), {
+      'id': 1, 'ok': false,
+      'error': {'code': 'contains_group_items', 'message': 'contains_group_items', 'items': ['zim-1', 'zim-2']},
+    });
     for (final method in ['register_circle_root', 'group_notebook_select', 'group_select', 'share_add']) {
       final before = core.names(method).length;
       await expectLater(

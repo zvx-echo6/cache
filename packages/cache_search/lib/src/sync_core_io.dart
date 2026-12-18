@@ -112,10 +112,11 @@ class SyncCore {
       // `kind` (when the engine gives one) is the stable name of a failure the app tells apart; the text is only for people.
       // Bluetooth session health is part of the successful status payload (`health_message` and per-part state).
       if (j['error'] is String) {
-        throw CacheSearchException(
-          j['kind'] is String ? j['kind'] as String : 'sync',
-          j['error'] as String,
-        );
+        throw CacheSearchException.fromWire({
+          'code': j['kind'] is String ? j['kind'] : 'sync',
+          'message': j['error'],
+          'items': j['items'],
+        });
       }
       return j;
     } finally {

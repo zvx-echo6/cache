@@ -76,6 +76,7 @@ class SharingHost {
   final ShareTable table;
 
   SyncCoreLike? _core;
+  Set<String> _groupLookupRoots = const {};
   bool _enabled = false;
   bool _starting = false;
   bool _stopped = false;
@@ -218,6 +219,12 @@ class SharingHost {
     _resetBluetooth();
     try {
       syncDir.createSync(recursive: true);
+      final exchange = engineConfig['group_exchange'] == true;
+      final inventoryRoots = exchange ? _prepareGroupInventory() : const <String, String>{};
+      _groupLookupRoots = exchange ? {
+        ...inventoryRoots.values,
+        '${syncDir.resolveSymbolicLinksSync()}/.circle-items/items',
+      } : const {};
       final open = opener ?? _openReal;
       // The engine's lines about this open reach the log whether the open works or not.
       // What each device builds for itself inside a shared folder never syncs (a library's search index).
@@ -246,6 +253,7 @@ class SharingHost {
         // Linux has no install marker (no phone backups travel here), so the copy is used without an install-id check.
         'identity_keep': keepDir.path,
         ...engineConfig,
+        if (exchange) 'group_inventory_roots': inventoryRoots,
       }).whenComplete(_drain);
       _core = core;
       // The server is always online: sync uses the network (the phone's rule for Wi-Fi).
@@ -254,7 +262,13 @@ class SharingHost {
       await _keepOwnLog();
       await _retire();
       await _addFolders([...table.always.map((a) => (a.id, a.name, a.dir)), ...table.links.map((l) => (l.id, l.name, l.dir))]);
-      if (engineConfig['group_exchange'] == true) await _registerGroupInventory(core);
+      for (final entry in inventoryRoots.entries) {
+        try {
+          await core.call('register_circle_root', {'folder': entry.key, 'path': entry.value});
+        } catch (e) {
+          log?.call('sharing: could not register group inventory for ${entry.key}: $e');
+        }
+      }
       _poll = Timer.periodic(pollEvery, (_) => _tick());
       await _refresh();
     } catch (e) {
@@ -342,31 +356,32 @@ class SharingHost {
         if (_inventoryFolderIds.contains(entry.key)) entry.key: entry.value,
   };
 
-  Future<void> _registerGroupInventory(SyncCoreLike core) async {
+  Map<String, String> _prepareGroupInventory() {
+    final roots = <String, String>{};
     for (final entry in _groupInventoryRoots.entries) {
       try {
         final dir = Directory(entry.value)..createSync(recursive: true);
-        await core.call('register_circle_root', {'folder': entry.key, 'path': dir.absolute.path});
+        roots[entry.key] = dir.resolveSymbolicLinksSync();
       } catch (e) {
-        log?.call('sharing: could not register group inventory for ${entry.key}: $e');
+        log?.call('sharing: could not prepare group inventory for ${entry.key}: $e');
       }
     }
+    return roots;
   }
 
   void _checkInventoryLookupPath(Object? path) {
     if (path is! String) return; // The engine validates the request and also accepts a named unit.
-    final roots = [..._groupInventoryRoots.values, '${syncDir.path}/.circle-items/items'];
-    final inside = !path.split('/').contains('..') && roots.map(Directory.new).any((directory) {
-      final root = directory.absolute.path;
-      if (path == root || path.startsWith('$root/')) return true;
-      try {
-        final canonical = directory.resolveSymbolicLinksSync();
-        return path == canonical || path.startsWith('$canonical/');
-      } on FileSystemException {
-        return false;
-      }
-    });
-    if (!inside) throw const CacheSearchException('bad_args', 'Item path is outside this device’s content folders');
+    bool inside(String path, String root) => path == root || path.startsWith('$root/');
+    const outside = CacheSearchException('bad_args', 'Item path is outside this device’s content folders');
+    final roots = {..._groupLookupRoots, ..._groupInventoryRoots.values, '${syncDir.path}/.circle-items/items'};
+    if (path.split('/').contains('..') || !roots.any((root) => inside(path, root))) throw outside;
+    final String resolved;
+    try {
+      resolved = File(path).resolveSymbolicLinksSync();
+    } on FileSystemException {
+      throw const CacheSearchException('bad_args', 'Could not resolve the item path');
+    }
+    if (!_groupLookupRoots.any((root) => inside(resolved, root))) throw outside;
   }
 
   // ---- this server's fixed location

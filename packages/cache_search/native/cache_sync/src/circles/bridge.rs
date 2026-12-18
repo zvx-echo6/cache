@@ -11,6 +11,20 @@ const KINDS: [Kind; 7] = [
 const MAX_BATCHES: usize = 128;
 const MAX_HISTORY_BYTES: usize = 2 * 1024 * 1024;
 
+/// A folder-wide lookup cannot authorize deleting any of the units beneath it.
+#[derive(Debug)]
+pub struct ContainsGroupItems {
+    pub items: Vec<String>,
+}
+
+impl std::fmt::Display for ContainsGroupItems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("contains_group_items")
+    }
+}
+
+impl std::error::Error for ContainsGroupItems {}
+
 #[derive(PartialEq)]
 pub(super) struct FileStamp {
     size: u64,
@@ -90,6 +104,7 @@ enum ChangeType {
     Restore,
     Unavailable,
     Selection,
+    Publication,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -111,6 +126,8 @@ struct Batch {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct History {
+    #[serde(default, skip_serializing_if = "no_generation")]
+    epoch: [u8; 16],
     cursor: u64,
     batches: VecDeque<Batch>,
 }
@@ -124,7 +141,29 @@ impl History {
         self.cursor
     }
 
-    pub(super) fn reset_to(&mut self, cursor: u64) {
+    pub(super) fn has_epoch(&self) -> bool {
+        !no_generation(&self.epoch)
+    }
+
+    fn epoch(&self) -> String {
+        data_encoding::HEXLOWER.encode(&self.epoch)
+    }
+
+    pub(super) fn start_epoch(&mut self) {
+        self.epoch = rand::random();
+        self.reset_to(1);
+    }
+
+    pub(super) fn fence_for(&mut self, next: &Self) -> bool {
+        if self.epoch != next.epoch || self.cursor < next.cursor {
+            self.epoch = next.epoch;
+            self.reset_to(next.cursor);
+            return true;
+        }
+        false
+    }
+
+    fn reset_to(&mut self, cursor: u64) {
         self.cursor = cursor;
         self.batches.clear();
     }
@@ -156,20 +195,34 @@ impl History {
         Ok(())
     }
 
-    fn since(&self, cursor: u64) -> Value {
+    fn since(&self, epoch: &str, cursor: u64) -> Value {
+        let current_epoch = self.epoch();
         let oldest = self.batches.front().map_or(self.cursor, |batch| batch.cursor.saturating_sub(1));
-        let reset = cursor < oldest || cursor > self.cursor;
+        let reset = epoch != current_epoch || cursor < oldest || cursor > self.cursor;
         let changes: Vec<_> = self.batches.iter().filter(|batch| !reset && batch.cursor > cursor)
             .flat_map(|batch| batch.changes.iter().map(|change| {
                 let mut row = json!(change);
                 row["cursor"] = json!(batch.cursor);
+                row["epoch"] = json!(current_epoch);
                 row
             })).collect();
-        json!({"enabled": true, "state": "ok", "cursor": self.cursor, "reset": reset, "changes": changes})
+        json!({"enabled": true, "state": "ok", "epoch": current_epoch, "cursor": self.cursor, "reset": reset, "changes": changes})
     }
 }
 
 impl Change {
+    fn scope(circle: Circle, group: GroupId, change_type: ChangeType) -> Self {
+        let group = data_encoding::HEXLOWER.encode(&group);
+        Self {
+            kind: kind_name(circle.kind).into(),
+            id: group.clone(),
+            change_type,
+            group: Some(group),
+            files: Vec::new(),
+            previous_files: Vec::new(),
+        }
+    }
+
     fn size(&self) -> usize {
         // Bound retained path data as well as the number of commits. A single
         // large install can require a snapshot refresh instead of a delta.
@@ -211,16 +264,38 @@ fn circle_refs(circles: BTreeSet<Circle>) -> Vec<Value> {
     circles.into_iter().map(circle_ref).collect()
 }
 
+impl CircleState {
+    fn download_status(&self, id: &ItemId) -> Status {
+        if self.waiting_space.contains(id) { Status::WaitingForSpace } else { Status::Downloading }
+    }
+
+    fn transfer_statuses<'a>(&'a self, state: &'a State) -> BTreeMap<&'a ItemId, Status> {
+        let mut statuses = BTreeMap::<_, Status>::new();
+        for offer in self.bridge_offers(state).filter(|offer| offer.active) {
+            let status = if offer.needs_download {
+                self.download_status(offer.id)
+            } else if state.items.get(offer.id).is_some_and(|item| item.available && !item.deleted) {
+                Status::UpToDate
+            } else {
+                Status::Unavailable
+            };
+            let current = statuses.entry(offer.id).or_default();
+            *current = (*current).max(status);
+        }
+        statuses
+    }
+}
+
 pub(crate) fn snapshot_off() -> Value {
-    json!({"enabled": false, "state": "ok", "cursor": null, "groups": [], "inventory": []})
+    json!({"enabled": false, "state": "ok", "epoch": null, "cursor": null, "groups": [], "inventory": []})
 }
 
 pub(crate) fn changes_off() -> Value {
-    json!({"enabled": false, "state": "ok", "cursor": null, "reset": false, "changes": []})
+    json!({"enabled": false, "state": "ok", "epoch": null, "cursor": null, "reset": false, "changes": []})
 }
 
 pub(crate) fn unavailable() -> Value {
-    json!({"enabled": true, "state": "unavailable", "cursor": null})
+    json!({"enabled": true, "state": "unavailable", "epoch": null, "cursor": null})
 }
 
 fn unit_name(folder: Folder, unit: &str) -> &str {
@@ -251,8 +326,12 @@ fn display_title(value: &Value) -> Option<String> {
 }
 
 fn title_from_metadata(folder: Folder, unit: &str, files: &[FileLocation]) -> Option<String> {
+    if folder == Folder::Library {
+        let zim = files.iter().find(|file| file.folder == folder && file.relative_path == unit)?;
+        let sidecar = zim.path.with_file_name(format!("{unit}.origin.json"));
+        return display_title(&read_title_metadata(&sidecar)?["title"]);
+    }
     let relative = match folder {
-        Folder::Library => format!("{unit}.origin.json"),
         Folder::Libraries => format!("{unit}/cache-library.json"),
         Folder::Videos => format!("{unit}/manifest.json"),
         _ => return None,
@@ -367,6 +446,8 @@ impl Catalogue {
             });
         }
 
+        let transfer_inputs_changed = old.items != new.items || old.item_deletes != new.item_deletes
+            || old.bridge_linked != new.bridge_linked;
         for scope in &new.circles {
             let Audience::Group(group) = scope.circle.audience else { continue };
             let previous = old.get(scope.circle);
@@ -377,24 +458,29 @@ impl Catalogue {
                     || previous.notebook_choices != scope.notebook_choices || previous.notebook_aliases != scope.notebook_aliases,
             );
             if policy_changed {
-                let group = data_encoding::HEXLOWER.encode(&group);
-                changes.push(Change {
-                    kind: kind_name(scope.circle.kind).into(), id: group.clone(), change_type: ChangeType::Selection,
-                    group: Some(group), files: Vec::new(), previous_files: Vec::new(),
-                });
+                changes.push(Change::scope(scope.circle, group, ChangeType::Selection));
+            }
+            let publication_changed = serves_kind(scope.circle.kind) && previous.map_or_else(
+                || !scope.incoming.is_empty() || !scope.serving.is_empty() || !scope.deletes.is_empty(),
+                |previous| previous.incoming != scope.incoming || previous.serving != scope.serving
+                    || previous.deletes != scope.deletes || previous.waiting_space != scope.waiting_space
+                    || (transfer_inputs_changed && previous.transfer_statuses(old) != scope.transfer_statuses(new)),
+            );
+            if publication_changed {
+                changes.push(Change::scope(scope.circle, group, ChangeType::Publication));
             }
         }
         new.bridge.push(changes)
     }
 
-    pub(crate) fn group_changes_since(&self, cursor: u64) -> Value {
+    pub(crate) fn group_changes_since(&self, epoch: &str, cursor: u64) -> Value {
         if !self.bridge_available() {
             return unavailable();
         }
-        self.state.lock().unwrap().bridge.since(cursor)
+        self.state.lock().unwrap().bridge.since(epoch, cursor)
     }
 
-    pub(crate) fn group_snapshot(&self, groups: &[Group], linked: &BTreeSet<Folder>, waiting: &BTreeSet<String>) -> Value {
+    pub(crate) fn group_snapshot(&self, groups: &[Group]) -> Value {
         if !self.bridge_available() {
             return unavailable();
         }
@@ -422,7 +508,7 @@ impl Catalogue {
                 let mut items = Vec::new();
                 if let Some(scope) = scope.filter(|_| serves_kind(kind)) {
                     let mut offered: BTreeMap<&ItemId, Vec<_>> = BTreeMap::new();
-                    for offer in scope.bridge_offers(&state, linked) {
+                    for offer in scope.bridge_offers(&state) {
                         offered.entry(offer.id).or_default().push(offer);
                     }
                     let ids: BTreeSet<_> = state.items.iter().filter(|(_, item)| item.kind == kind)
@@ -453,7 +539,7 @@ impl Catalogue {
                         }
                         let active = active_routes(&state, id);
                         let item_status = if on && offers.iter().any(|offer| offer.needs_download) {
-                            if waiting.contains(id.as_str()) { Status::WaitingForSpace } else { Status::Downloading }
+                            scope.download_status(id)
                         } else if active.contains(&circle) && inventory.contains_key(id) {
                             Status::UpToDate
                         } else if selected && group.update_required {
@@ -480,7 +566,8 @@ impl Catalogue {
             }).collect();
             json!({"group": data_encoding::HEXLOWER.encode(&group.id), "name": group.name, "on": group.on, "kinds": kinds})
         }).collect();
-        json!({"enabled": true, "state": "ok", "cursor": state.bridge.cursor(), "groups": groups, "inventory": inventory.values().collect::<Vec<_>>()})
+        json!({"enabled": true, "state": "ok", "epoch": state.bridge.epoch(), "cursor": state.bridge.cursor(),
+            "groups": groups, "inventory": inventory.values().collect::<Vec<_>>()})
     }
 
     pub(crate) fn group_item_for_path(&self, path: &Path) -> Result<Value> {
@@ -488,6 +575,17 @@ impl Catalogue {
         ensure!(path.is_absolute(), "an absolute item path is required");
         let resolved = path.canonicalize().with_context(|| format!("could not resolve item path {}", path.display()))?;
         let state = self.state.lock().unwrap();
+        let items: Vec<_> = state.items.iter().filter(|(id, item)| {
+            !item.deleted || state.held.values().any(|row| row.locks_item(id))
+        })
+            .filter_map(|(id, item)| {
+                let unit = self.item_unit(&state, id, item).filter(|unit| inventory_folder(unit.folder))?;
+                (unit.path != resolved && (unit.path.starts_with(&resolved) || unit.path.starts_with(path)))
+                    .then(|| id.as_str().to_owned())
+            }).collect();
+        if !items.is_empty() {
+            return Err(ContainsGroupItems { items }.into());
+        }
         let item = self.lookup_item(&state, |unit| {
             let matches = |path: &Path| {
                 if unit.folder == Folder::Library {

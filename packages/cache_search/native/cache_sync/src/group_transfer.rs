@@ -290,17 +290,17 @@ impl Inner {
             self.group_space.reserve(&space_path, required, Inner::free_bytes(&space_path))
         });
         let Some(mut reservation) = reservation else {
-            self.group_waiting_space.lock().unwrap().insert(transfer.id.as_str().to_owned());
+            self.circles.set_group_waiting(transfer, true)?;
             bail!("Waiting for space");
         };
+        self.circles.set_group_waiting(transfer, false)?;
         let mut route = view.route;
         for row in &transfer.offer.rows {
             self.fetch_group_file(view, transfer, row, &mut route, &mut reservation).await.context("fetching an admitted file")?;
         }
         view.confirm(self).await?;
         self.validate_transfer(view, transfer)?;
-        self.check_group_space(transfer.id.as_str())?;
-        let item_id = transfer.id.as_str().to_owned();
+        self.check_group_space(transfer)?;
         let stage = self.circles.begin_group_install()?;
         let engine = self.clone();
         let transfer = transfer.clone();
@@ -338,7 +338,6 @@ impl Inner {
                 engine.circles.commit_group_install(&transfer, stage, &engine.active_linked_folders(), &attached)
             })
         }).await??;
-        self.group_waiting_space.lock().unwrap().remove(&item_id);
         Ok(())
     }
 
@@ -383,13 +382,13 @@ impl Inner {
             Status::Partial { size, have } if size == file.size => have,
             _ => ChunkRanges::empty(),
         };
-        self.check_group_space(transfer.id.as_str())?;
+        self.check_group_space(transfer)?;
         if let Some(bytes) = row.inline_bytes()? {
             *route = view.confirm(self).await?;
             if self.group_inline_allowed(*route, file) && transfer.offer.inline_cap.is_none_or(|cap| file.size <= cap) {
                 let _writer = self.round.lock().await;
                 self.validate_transfer(view, transfer)?;
-                self.check_group_space(transfer.id.as_str())?;
+                self.check_group_space(transfer)?;
                 ensure!(store.add_bytes(&bytes)?.hash == file.hash, Refused);
                 reservation.consume(file.size);
                 return Ok(());
@@ -419,7 +418,7 @@ impl Inner {
                     start_chunk: start, end_chunk: next,
                 };
                 let ranges = want.ranges()?;
-                self.check_group_space(transfer.id.as_str())?;
+                self.check_group_space(transfer)?;
                 let (Reply::Window(bytes), used, _) = view.target.ask(self, view.generation, Query::Window { view: view.view, file: want })
                     .await.context("asking for a group window")? else {
                     bail!(Refused)
@@ -427,7 +426,7 @@ impl Inner {
                 *route = used;
                 let _writer = self.round.lock().await;
                 self.validate_transfer(view, transfer).context("checking the received window")?;
-                self.check_group_space(transfer.id.as_str())?;
+                self.check_group_space(transfer)?;
                 store.import_ranges(&file.hash, &ranges, &bytes).context("saving a verified group window")?;
                 reservation.consume((next - start).saturating_mul(CHUNK).min(file.size));
                 bootstrap = false;
@@ -439,11 +438,11 @@ impl Inner {
         Ok(())
     }
 
-    fn check_group_space(&self, item_id: &str) -> Result<()> {
+    fn check_group_space(&self, transfer: &GroupTransfer) -> Result<()> {
         let path = self.dir.join("store");
         let free = Inner::free_bytes(&path);
         if free.is_none_or(|free| free < space::GROUP_RESERVE.saturating_add(self.group_space.reserved(&path))) {
-            self.group_waiting_space.lock().unwrap().insert(item_id.to_owned());
+            self.circles.set_group_waiting(transfer, true)?;
             bail!("Waiting for space");
         }
         Ok(())

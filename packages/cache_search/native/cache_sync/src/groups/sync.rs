@@ -386,7 +386,7 @@ impl Inner {
             .map(|group| (group.id(), group.chain.head().members.iter().filter(|member| member.dev != me)
                 .map(|member| (member.dev.to_string(), (member.added_at, member.seniority))).collect()))
             .collect();
-        self.circles.reconcile_group_members(&members)?;
+        self.circles.reconcile_group_members(&members, self.active_linked_folders())?;
         Ok(members)
     }
 
@@ -410,8 +410,7 @@ impl Inner {
                 bridge::Group { id, name: group.chain.head().name.clone(), on: !saved.off, update_required }
             }).collect::<Vec<_>>()
         };
-        let waiting = self.group_waiting_space.lock().unwrap().clone();
-        Ok(self.circles.group_snapshot(&groups, &self.active_linked_folders(), &waiting))
+        Ok(self.circles.group_snapshot(&groups))
     }
 
     pub(crate) fn group_bridge_lookup(&self, args: &Value) -> Result<Value> {

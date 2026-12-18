@@ -167,7 +167,7 @@ Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function
     }
     return jsonEncode({'id': id, 'ok': true, 'result': wireEncode(result)});
   } on CacheSearchException catch (e) {
-    return _error(id, e.code, e.message);
+    return _error(id, e.code, e.message, itemIds: e.itemIds);
   } on FormatException catch (e) {
     log?.call('bad request line: $e');
     return _error(id, 'bad_json', e.message);
@@ -177,5 +177,5 @@ Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function
   }
 }
 
-String _error(Object? id, String code, String message) =>
-    jsonEncode({'id': id, 'ok': false, 'error': {'code': code, 'message': message}});
+String _error(Object? id, String code, String message, {List<String>? itemIds}) =>
+    jsonEncode({'id': id, 'ok': false, 'error': {'code': code, 'message': message, 'items': ?itemIds}});

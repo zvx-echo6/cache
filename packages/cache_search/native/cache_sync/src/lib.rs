@@ -37,6 +37,7 @@ mod route_health_tests;
 pub mod test_round_trace;
 mod groups;
 pub use groups::sync as group_sync;
+pub use circles::bridge::ContainsGroupItems;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 mod rns_transport;
 mod space;
@@ -276,6 +277,9 @@ pub struct Config {
     /// must check this flag before accepting requests or sending group data.
     #[serde(default)]
     pub group_exchange: bool,
+    /// The app's own inventory directories, fixed when this engine opens.
+    #[serde(default)]
+    pub group_inventory_roots: BTreeMap<circles::Folder, PathBuf>,
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
@@ -1056,6 +1060,7 @@ struct Inner {
     /// Local group-sync choices and item provenance.
     circles: circles::Catalogue,
     group_exchange: bool,
+    group_inventory_roots: BTreeMap<circles::Folder, PathBuf>,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -1089,7 +1094,6 @@ struct Inner {
     wanted: Arc<Mutex<HashSet<Hash>>>,
     group_wanted: Arc<Mutex<HashMap<Hash, usize>>>,
     group_space: space::Ledger,
-    group_waiting_space: Mutex<BTreeSet<String>>,
     wake: Notify,
     wake_sync: Notify,
     /// The round interval, and when each asking device last woke a round: a device that asks may have changes, so a round comes
@@ -5389,6 +5393,19 @@ impl SyncEngine {
         std::fs::create_dir_all(&cfg.dir)?;
         // Read before anything is written: if the links cannot be read now, nothing here may be changed.
         let (mut saved, saved_note) = load_saved(&cfg.dir.join("sync.json"))?;
+        let group_inventory_roots = if cfg.group_exchange {
+            let device = cfg.dir.canonicalize()?;
+            cfg.group_inventory_roots.iter().map(|(&folder, path)| {
+                anyhow::ensure!(circles::bridge::inventory_folder(folder), "unsupported group inventory folder");
+                anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
+                let path = path.canonicalize().with_context(|| format!("could not resolve {} inventory root", folder.name()))?;
+                anyhow::ensure!(path.is_dir(), "inventory root is not a directory");
+                anyhow::ensure!(!path.starts_with(&device) && !device.starts_with(&path), "sync storage cannot be a group inventory root");
+                Ok((folder, path))
+            }).collect::<Result<BTreeMap<_, _>>>()?
+        } else {
+            BTreeMap::new()
+        };
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
@@ -5465,6 +5482,7 @@ impl SyncEngine {
             groups: groups_state,
             circles,
             group_exchange: cfg.group_exchange,
+            group_inventory_roots,
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -5486,7 +5504,6 @@ impl SyncEngine {
             wanted,
             group_wanted,
             group_space: space::Ledger::default(),
-            group_waiting_space: Mutex::new(BTreeSet::new()),
             wake: Notify::new(),
             wake_sync: Notify::new(),
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
@@ -5811,8 +5828,10 @@ impl SyncEngine {
             "group_changes_since" => {
                 if !inner.group_exchange { return Ok(circles::bridge::changes_off()); }
                 if !inner.circles.bridge_available() { return Ok(circles::bridge::unavailable()); }
+                let epoch = args["epoch"].as_str().context("a group change epoch is required")?;
                 let cursor = args["cursor"].as_u64().context("a group change cursor is required")?;
-                Ok(inner.circles.group_changes_since(cursor))
+                inner.reconcile_group_routes()?;
+                Ok(inner.circles.group_changes_since(epoch, cursor))
             }
             "group_item_for_path" => {
                 if !inner.group_exchange { return Ok(json!({"enabled": false, "item": null})); }
@@ -5826,9 +5845,9 @@ impl SyncEngine {
                 let path = s("path").context("inventory path is required")?;
                 let path = Path::new(&path);
                 anyhow::ensure!(path.is_absolute(), "an absolute inventory path is required");
+                let allowed = inner.group_inventory_roots.get(&folder).context("inventory folder was not configured at start-up")?;
                 let canonical = path.canonicalize()?;
-                let device = inner.dir.canonicalize()?;
-                anyhow::ensure!(!canonical.starts_with(&device) && !device.starts_with(&canonical), "sync storage cannot be a group inventory root");
+                anyhow::ensure!(&canonical == allowed, "inventory path does not match the app's configured root");
                 self.register_circle_root(folder, &canonical)?;
                 Ok(json!({"enabled": true, "ok": true, "folder": folder, "path": canonical}))
             }
@@ -5839,11 +5858,7 @@ impl SyncEngine {
                 }
                 if !inner.circles.bridge_available() { return Ok(circles::bridge::unavailable()); }
                 inner.reconcile_group_routes()?;
-                let linked = inner.active_linked_folders();
-                let mut result = inner.circles.group_item_status(&linked);
-                let mut waiting = inner.group_waiting_space.lock().unwrap();
-                space::apply_waiting_status(&mut result, &mut waiting);
-                Ok(result)
+                Ok(inner.circles.group_item_status())
             }
             "group_delete_item" => {
                 let id = serde_json::from_value(args["id"].clone()).context("item id is required")?;

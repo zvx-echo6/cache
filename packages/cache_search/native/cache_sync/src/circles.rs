@@ -138,8 +138,7 @@ impl Folder {
         let head = path.split('/').next()?;
         match self {
             Self::Library => {
-                let name = path.strip_suffix(".icon.png")
-                    .or_else(|| path.strip_suffix(".origin.json")).unwrap_or(path);
+                let name = path.strip_suffix(".icon.png").unwrap_or(path);
                 (!name.contains('/') && name.to_ascii_lowercase().ends_with(".zim")).then_some(name)
             }
             Self::Libraries | Self::Models => Some(head),
@@ -348,6 +347,8 @@ struct CircleState {
     incoming: BTreeMap<String, PeerView>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     deletes: BTreeMap<String, crate::group_serving::ChangeStamp>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    waiting_space: BTreeSet<ItemId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -368,6 +369,7 @@ impl CircleState {
             serving: serving::History::default(),
             incoming: BTreeMap::new(),
             deletes: BTreeMap::new(),
+            waiting_space: BTreeSet::new(),
             retired: false,
             notebook_choices: BTreeMap::new(),
             notebook_aliases: BTreeMap::new(),
@@ -497,6 +499,8 @@ struct State {
     early_expired_latest_at: Option<String>,
     #[serde(default, skip_serializing_if = "bridge::History::is_empty")]
     bridge: bridge::History,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    bridge_linked: BTreeSet<Folder>,
 }
 
 impl State {
@@ -595,20 +599,25 @@ fn load_catalogue(private: &Path, path: &Path, bridge_enabled: bool) -> Result<(
             ))
         }
         backup => {
-            // The app bridge gives a fresh device a durable baseline before
-            // exposing its first cursor. An existing directory without either
-            // copy cannot safely supply an empty inventory.
-            ensure!(!bridge_enabled, "the circle catalogue had no good copy");
-            // A previous open may already have moved the damaged primary aside.
-            let has_damaged = fs::read_dir(private)?.any(|entry| {
-                entry.is_ok_and(|entry| entry.file_name().to_string_lossy().starts_with("catalogue.json.damaged."))
-            });
-            let has_items = match fs::read_dir(private.join("items")) {
-                Ok(mut items) => items.next().is_some(),
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            ensure!(!damaged && !has_damaged && !has_items && backup.is_ok(), "the circle catalogue had no good copy");
+            if !bridge_enabled {
+                let note = (damaged || backup.is_err()).then(|| {
+                    "The circle catalogue could not be read and had no good copy. The catalogue starts empty".into()
+                });
+                return Ok((State::default(), note));
+            }
+            ensure!(!damaged && backup.is_ok(), "the circle catalogue had no good copy");
+            // The first save creates the directory before writing either copy.
+            // A stop in that interval can leave only an uncommitted temp file.
+            for entry in fs::read_dir(private)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                ensure!(
+                    entry.file_type()?.is_file()
+                        && (name.starts_with("catalogue.tmp.") || name.starts_with("catalogue.json.tmp.")),
+                    "the circle catalogue had no good copy"
+                );
+            }
             Ok((State::default(), None))
         }
     }
@@ -647,8 +656,7 @@ fn save_catalogue(path: &Path, state: &State) -> Result<()> {
     if let Some((mut old, previous)) = previous {
         // The backup contains the previous inventory. Fence its history at the
         // cursor about to be committed so recovery cannot reuse an issued cursor.
-        if old.bridge.cursor() < state.bridge.cursor() {
-            old.bridge.reset_to(state.bridge.cursor());
+        if old.bridge.fence_for(&state.bridge) {
             replace_catalogue(&backup, &serde_json::to_vec(&old)?)?;
         } else {
             replace_catalogue(&backup, &previous)?;
@@ -711,10 +719,10 @@ impl Catalogue {
         let private = dir.join(PRIVATE_ITEMS);
         let state_path = private.join("catalogue.json");
         let loaded = load_catalogue(&private, &state_path, bridge_enabled).and_then(|(mut state, note)| {
-            if bridge_enabled && state.bridge.is_empty() {
+            if bridge_enabled && !state.bridge.has_epoch() {
                 // A pre-bridge catalogue gives callers a durable baseline.
                 // Its earlier inventory cannot satisfy a future replay.
-                state.bridge.reset_to(1);
+                state.bridge.start_epoch();
                 save_catalogue(&state_path, &state)?;
             }
             Ok((state, note))
@@ -763,6 +771,7 @@ impl Catalogue {
         let result = apply(&mut next)?;
         if next != *current {
             if self.bridge_enabled || !current.bridge.is_empty() {
+                next.prune_group_waiting();
                 self.record_bridge_changes(&current, &mut next)?;
             }
             let serving_changed = next.circles.iter().any(|scope| {

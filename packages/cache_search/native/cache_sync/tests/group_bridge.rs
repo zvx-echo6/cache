@@ -1,6 +1,6 @@
 use cache_sync::{
-    circles::{Circle, Kind, Selection, SettingsMode},
-    Config, SyncEngine,
+    circles::{Circle, Folder, Kind, Selection, SettingsMode},
+    Config, ContainsGroupItems, SyncEngine,
 };
 use serde_json::{json, Value};
 use std::{
@@ -10,12 +10,17 @@ use std::{
 };
 
 fn engine(dir: &Path, exchange: bool) -> SyncEngine {
+    engine_with_roots(dir, exchange, json!({}))
+}
+
+fn engine_with_roots(dir: &Path, exchange: bool, roots: Value) -> SyncEngine {
     let config: Config = serde_json::from_value(json!({
         "dir": dir,
         "reticulum": true,
         "rns_interfaces": {},
         "interval_secs": 3600,
         "group_exchange": exchange,
+        "group_inventory_roots": roots,
     })).unwrap();
     SyncEngine::open(config).unwrap()
 }
@@ -28,8 +33,8 @@ fn snapshot(engine: &SyncEngine) -> Value {
     call(engine, "group_snapshot", json!({}))
 }
 
-fn changes(engine: &SyncEngine, cursor: &Value) -> Value {
-    call(engine, "group_changes_since", json!({"cursor": cursor}))
+fn changes(engine: &SyncEngine, position: &Value) -> Value {
+    call(engine, "group_changes_since", json!({"epoch": position["epoch"], "cursor": position["cursor"]}))
 }
 
 fn kind<'a>(snapshot: &'a Value, group: &str, kind: &str) -> &'a Value {
@@ -67,14 +72,6 @@ fn lookup(engine: &SyncEngine, path: &Path) -> Value {
 fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let engine = engine(&root.join("sync"), true);
-    let (group_key, group_id) = group(&engine, "Weekend");
-    let (other_key, other_id) = group(&engine, "Maps");
-    for kind in [Kind::Library, Kind::Maps, Kind::Models, Kind::Videos, Kind::Settings, Kind::ApiKeys] {
-        enable(&engine, Circle::group(group_id, kind));
-    }
-    enable(&engine, Circle::group(other_id, Kind::Maps));
-
     let zim = root.join("zims/guide.ZIM");
     let origin = root.join("zims/guide.ZIM.origin.json");
     let icon = root.join("zims/guide.ZIM.icon.png");
@@ -105,6 +102,18 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     };
     #[cfg(not(unix))]
     let zim_registration = zim.parent().unwrap().to_path_buf();
+
+    let engine = engine_with_roots(&root.join("sync"), true, json!({
+        "library":zim.parent().unwrap(), "libraries":package.parent().unwrap(),
+        "maps":root.join("layers"), "regions":regions, "models":model.parent().unwrap(),
+        "videos":root.join("videos"),
+    }));
+    let (group_key, group_id) = group(&engine, "Weekend");
+    let (other_key, other_id) = group(&engine, "Maps");
+    for kind in [Kind::Library, Kind::Maps, Kind::Models, Kind::Videos, Kind::Settings, Kind::ApiKeys] {
+        enable(&engine, Circle::group(group_id, kind));
+    }
+    enable(&engine, Circle::group(other_id, Kind::Maps));
 
     for (folder, path) in [
         ("library", zim_registration.as_path()), ("libraries", package.parent().unwrap()),
@@ -180,7 +189,7 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     assert_eq!(lookup(&engine, &zim_registration.join("guide.ZIM")), zim_item);
     let zim_row = value["inventory"].as_array().unwrap().iter().find(|row| row["id"] == zim_item["id"]).unwrap();
     assert_eq!(zim_row["title"], "Trail guide");
-    assert_eq!(zim_row["files"].as_array().unwrap().len(), 3);
+    assert_eq!(zim_row["files"].as_array().unwrap().len(), 2);
     assert_eq!(lookup(&engine, &package.join("cache-library.json")), lookup(&engine, &package));
     assert_eq!(lookup(&engine, &built.join("policies.pdf")), lookup(&engine, &built));
     assert_ne!(lookup(&engine, &package)["id"], lookup(&engine, &built)["id"]);
@@ -193,6 +202,20 @@ fn snapshot_resolves_all_kinds_and_paths_without_linked_shares() {
     assert_eq!(lookup(&engine, &model)["kind"], "models");
     assert_eq!(lookup(&engine, &video)["kind"], "videos");
     assert_eq!(lookup(&engine, &video), lookup(&engine, &video.join("video.mp4")));
+    for (parent, children) in [
+        (video.parent().unwrap(), vec![&video]),
+        (model.parent().unwrap(), vec![&model]),
+        (package.parent().unwrap(), vec![&package, &built]),
+        (zim.parent().unwrap(), vec![&zim]),
+    ] {
+        let error = engine.call("group_item_for_path", &json!({"path":parent})).unwrap_err();
+        let error = error.downcast_ref::<ContainsGroupItems>().unwrap();
+        let mut expected: Vec<_> = children.into_iter().map(|path| {
+            lookup(&engine, path)["id"].as_str().unwrap().to_owned()
+        }).collect();
+        expected.sort();
+        assert_eq!(error.items, expected);
+    }
     for path in [&zim, &package, &built, &layer, &regions, &model, &video] {
         let item = lookup(&engine, path);
         assert!(item["id"].is_string(), "{path:?}: {item}");
@@ -223,7 +246,7 @@ fn cursor_tracks_same_status_updates_holds_restores_and_selection_across_restart
     let dir = tmp.path().join("sync");
     let path = root.join("model.gguf");
     put(&path, b"first");
-    let first_engine = engine(&dir, true);
+    let first_engine = engine_with_roots(&dir, true, json!({"models":root}));
     let (group, group_id) = group(&first_engine, "Models");
     let circle = Circle::group(group_id, Kind::Models);
     enable(&first_engine, circle);
@@ -231,24 +254,23 @@ fn cursor_tracks_same_status_updates_holds_restores_and_selection_across_restart
     first_engine.rescan_circle_items().unwrap();
     let before = snapshot(&first_engine);
     let id = lookup(&first_engine, &path)["id"].clone();
-    let before_cursor = &before["cursor"];
 
     put(&path, b"second version");
     first_engine.rescan_circle_items().unwrap();
     let after = snapshot(&first_engine);
     assert_eq!(kind(&before, &group, "models")["status"], "up_to_date");
     assert_eq!(kind(&before, &group, "models"), kind(&after, &group, "models"));
-    assert!(after["cursor"].as_u64() > before_cursor.as_u64());
-    let delta = changes(&first_engine, before_cursor);
-    assert_eq!(delta["changes"].as_array().unwrap().len(), 1);
+    assert!(after["cursor"].as_u64() > before["cursor"].as_u64());
+    let delta = changes(&first_engine, &before);
+    assert_eq!(delta["changes"].as_array().unwrap().len(), 2);
     assert_eq!(delta["changes"][0], json!({
-        "cursor":after["cursor"], "kind":"models", "id":id, "type":"update", "group":null,
+        "epoch":after["epoch"], "cursor":after["cursor"], "kind":"models", "id":id, "type":"update", "group":null,
         "files":[{"folder":"models","relative_path":"model.gguf","path":path}], "previous_files":[],
     }));
 
     assert_eq!(call(&first_engine, "group_delete_item", json!({"id":id})), json!({"ok":true}));
     assert!(!path.exists());
-    let held = changes(&first_engine, &after["cursor"]);
+    let held = changes(&first_engine, &after);
     let hold = &held["changes"][0];
     assert_eq!(hold["type"], "hold");
     assert_eq!(hold["id"], id);
@@ -260,28 +282,31 @@ fn cursor_tracks_same_status_updates_holds_restores_and_selection_across_restart
     let key = &recovery["items"][0]["key"];
     assert_eq!(call(&first_engine, "group_recovery_restore", json!({"id":key}))["ok"], true);
     assert_eq!(fs::read(&path).unwrap(), b"second version");
-    let restored = changes(&first_engine, &held["cursor"]);
+    let restored = changes(&first_engine, &held);
+    let types: Vec<_> = restored["changes"].as_array().unwrap().iter().map(|row| row["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["restore", "publication"]);
     assert_eq!(restored["changes"][0]["type"], "restore");
     assert_eq!(restored["changes"][0]["id"], id);
     assert_eq!(restored["changes"][0]["files"][0]["path"], json!(path));
 
     first_engine.circles().set_selection(circle, Selection::default()).unwrap();
     let off = snapshot(&first_engine);
-    let selection = changes(&first_engine, &restored["cursor"]);
+    let selection = changes(&first_engine, &restored);
     assert_eq!(selection["changes"][0], json!({
-        "cursor":off["cursor"], "kind":"models", "id":group, "type":"selection", "group":group,
+        "epoch":off["epoch"], "cursor":off["cursor"], "kind":"models", "id":group, "type":"selection", "group":group,
         "files":[], "previous_files":[],
     }));
     assert_eq!(lookup(&first_engine, &path)["active_circles"], json!([]));
     assert_eq!(off["inventory"][0]["id"], id);
-    let committed = changes(&first_engine, before_cursor);
+    let committed = changes(&first_engine, &before);
     first_engine.close();
 
     let engine = engine(&dir, true);
     assert_eq!(snapshot(&engine)["cursor"], off["cursor"]);
-    assert_eq!(changes(&engine, before_cursor), committed);
-    assert_eq!(changes(&engine, &off["cursor"])["changes"], json!([]));
-    assert!(changes(&engine, &json!(u64::MAX))["reset"] == true);
+    assert_eq!(snapshot(&engine)["epoch"], off["epoch"]);
+    assert_eq!(changes(&engine, &before), committed);
+    assert_eq!(changes(&engine, &off)["changes"], json!([]));
+    assert_eq!(changes(&engine, &json!({"epoch":off["epoch"],"cursor":u64::MAX}))["reset"], true);
     engine.close();
 }
 
@@ -292,17 +317,17 @@ fn old_cursors_reset_and_backup_recovery_fences_the_previous_history() {
     let first = engine(dir, true);
     let (_, group_id) = group(&first, "Policy");
     let circle = Circle::group(group_id, Kind::Settings);
-    let start = snapshot(&first)["cursor"].clone();
+    let start = snapshot(&first);
     for i in 0..132 {
         first.circles().set_selection(circle, Selection {
             enabled: true, settings_mode: if i % 2 == 0 { SettingsMode::Match } else { SettingsMode::SendMine },
             ..Default::default()
         }).unwrap();
     }
-    let latest = snapshot(&first)["cursor"].clone();
+    let latest = snapshot(&first);
     assert_eq!(changes(&first, &start)["reset"], true);
     assert_eq!(changes(&first, &start)["changes"], json!([]));
-    let last = json!(latest.as_u64().unwrap() - 1);
+    let last = json!({"epoch":latest["epoch"],"cursor":latest["cursor"].as_u64().unwrap() - 1});
     assert_eq!(changes(&first, &last)["changes"].as_array().unwrap().len(), 1);
     first.close();
 
@@ -313,9 +338,10 @@ fn old_cursors_reset_and_backup_recovery_fences_the_previous_history() {
         let recovered = engine(dir, true);
         let value = snapshot(&recovered);
         assert_eq!(value["state"], "ok");
-        assert!(value["cursor"].as_u64() > last_good.as_u64());
+        assert_eq!(value["epoch"], last_good["epoch"]);
+        assert!(value["cursor"].as_u64() > last_good["cursor"].as_u64());
         assert_eq!(changes(&recovered, &last_good)["reset"], true);
-        last_good = value["cursor"].clone();
+        last_good = value;
         recovered.close();
     }
 }
@@ -327,7 +353,7 @@ fn unreadable_catalogue_never_returns_an_inventory_or_a_negative_lookup() {
     let file = root.join("model.gguf");
     put(&file, b"weights");
     let dir = tmp.path().join("sync");
-    let first = engine(&dir, true);
+    let first = engine_with_roots(&dir, true, json!({"models":root}));
     let healthy = snapshot(&first);
     assert_eq!(healthy["state"], "ok");
     assert_eq!(healthy["inventory"], json!([]));
@@ -339,9 +365,9 @@ fn unreadable_catalogue_never_returns_an_inventory_or_a_negative_lookup() {
     fs::write(&primary, b"bad primary").unwrap();
     fs::write(primary.with_extension("json.bak"), b"bad backup").unwrap();
     let unavailable = |engine: &SyncEngine| {
-        let shape = json!({"enabled":true,"state":"unavailable","cursor":null});
+        let shape = json!({"enabled":true,"state":"unavailable","epoch":null,"cursor":null});
         assert_eq!(snapshot(engine), shape);
-        assert_eq!(changes(engine, &json!(0)), shape);
+        assert_eq!(call(engine, "group_changes_since", Value::Null), shape);
         assert_eq!(call(engine, "group_item_status", json!({})), shape);
         assert!(engine.call("group_item_for_path", &json!({"path":file})).is_err());
         assert!(engine.call("register_circle_root", &json!({"folder":"models","path":root})).is_err());
@@ -354,15 +380,6 @@ fn unreadable_catalogue_never_returns_an_inventory_or_a_negative_lookup() {
         unavailable(&engine);
         engine.close();
     }
-    for entry in fs::read_dir(primary.parent().unwrap()).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_type().unwrap().is_file() {
-            fs::remove_file(entry.path()).unwrap();
-        }
-    }
-    let engine = engine(&dir, true);
-    unavailable(&engine);
-    engine.close();
 }
 
 #[test]
@@ -371,10 +388,18 @@ fn flag_off_dispatches_before_validation_and_has_no_inventory_side_effects() {
     let root = tmp.path().join("models");
     put(&root.join("model.gguf"), b"weights");
     let dir = tmp.path().join("sync");
+    let seeded = engine_with_roots(&dir, true, json!({"models":root}));
+    let start = snapshot(&seeded);
+    register(&seeded, "models", &root);
+    seeded.rescan_circle_items().unwrap();
+    assert!(!changes(&seeded, &start)["changes"].as_array().unwrap().is_empty());
+    seeded.close();
+    let catalogue = dir.join(".circle-items/catalogue.json");
+    let before = fs::read(&catalogue).unwrap();
     let engine = engine(&dir, false);
-    assert_eq!(snapshot(&engine), json!({"enabled":false,"state":"ok","cursor":null,"groups":[],"inventory":[]}));
+    assert_eq!(snapshot(&engine), json!({"enabled":false,"state":"ok","epoch":null,"cursor":null,"groups":[],"inventory":[]}));
     assert_eq!(call(&engine, "group_changes_since", Value::Null), json!({
-        "enabled":false,"state":"ok","cursor":null,"reset":false,"changes":[]
+        "enabled":false,"state":"ok","epoch":null,"cursor":null,"reset":false,"changes":[]
     }));
     assert_eq!(call(&engine, "group_item_for_path", Value::Null), json!({"enabled":false,"item":null}));
     assert_eq!(call(&engine, "register_circle_root", json!({"folder":"models","path":root})),
@@ -383,8 +408,97 @@ fn flag_off_dispatches_before_validation_and_has_no_inventory_side_effects() {
     assert_eq!(call(&engine, "group_item_status", json!({})), json!({"items":{}}));
     assert!(engine.call("group_delete_item", &json!({"id":"unavailable"})).is_err());
     engine.rescan_circle_items().unwrap();
-    assert!(!dir.join(".circle-items/catalogue.json").exists());
+    assert_eq!(fs::read(catalogue).unwrap(), before);
     assert_eq!(call(&engine, "status", json!({}))["shares"], json!([]));
     assert!(root.join("model.gguf").is_file());
     engine.close();
+}
+
+#[test]
+fn an_empty_private_directory_after_interrupted_initialisation_opens_fresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::create_dir(dir.join(".circle-items")).unwrap();
+    let engine = engine(dir, true);
+    let value = snapshot(&engine);
+    assert_eq!(value["state"], "ok", "{value}");
+    assert_eq!(value["inventory"], json!([]));
+    assert!(dir.join(".circle-items/catalogue.json").is_file());
+    assert!(dir.join(".circle-items/catalogue.json.bak").is_file());
+    engine.close();
+}
+
+#[test]
+fn damaged_catalogue_starts_empty_and_can_be_rebuilt_with_exchange_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sync");
+    let catalogue = dir.join(".circle-items/catalogue.json");
+    put(&catalogue, b"broken primary");
+    put(&catalogue.with_extension("json.bak"), b"broken backup");
+    let root = tmp.path().join("models");
+    put(&root.join("model.gguf"), b"weights");
+
+    let engine = engine(&dir, false);
+    let status = call(&engine, "status", json!({}));
+    let note = "The circle catalogue could not be read and had no good copy. The catalogue starts empty";
+    assert!(status["log"].as_array().unwrap().iter().any(|row| row["text"] == note), "{status}");
+    assert!(engine.circles().items(Kind::Models).is_empty());
+    engine.register_circle_root(Folder::Models, &root).unwrap();
+    engine.rescan_circle_items().unwrap();
+    assert_eq!(engine.circles().items(Kind::Models).len(), 1);
+    engine.close();
+}
+
+#[test]
+fn flag_off_zim_origin_never_changes_an_existing_library_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sync");
+    let root = tmp.path().join("zims");
+    put(&root.join("guide.zim"), b"zim");
+    put(&root.join("guide.zim.icon.png"), b"icon");
+    let seeded = engine(&dir, false);
+    seeded.register_circle_root(Folder::Library, &root).unwrap();
+    seeded.rescan_circle_items().unwrap();
+    let manifest = seeded.circles().items(Kind::Library).into_values().next().unwrap().manifest;
+    assert_eq!(manifest.files.len(), 2);
+    seeded.close();
+
+    put(&root.join("guide.zim.origin.json"), br#"{"title":"Guide"}"#);
+    let file = dir.join(".circle-items/catalogue.json");
+    let recorded = fs::read(&file).unwrap();
+    let upgraded = engine(&dir, false);
+    upgraded.rescan_circle_items().unwrap();
+    let actual = upgraded.circles().items(Kind::Library).into_values().next().unwrap().manifest;
+    assert_eq!(actual, manifest);
+    assert_eq!(fs::read(file).unwrap(), recorded);
+    upgraded.close();
+}
+
+#[test]
+fn small_cursors_reset_after_catalogue_recreation_or_rewrite_by_an_older_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let opened = engine(dir, true);
+    let first = snapshot(&opened);
+    opened.close();
+
+    let private = dir.join(".circle-items");
+    fs::remove_dir_all(&private).unwrap();
+    let opened = engine(dir, true);
+    let second = snapshot(&opened);
+    assert_eq!(second["cursor"], first["cursor"]);
+    let delta = call(&opened, "group_changes_since", json!({"epoch":first["epoch"],"cursor":first["cursor"]}));
+    assert_eq!(delta["reset"], true, "{delta}");
+    assert_ne!(second["epoch"], first["epoch"]);
+    opened.close();
+
+    let path = private.join("catalogue.json");
+    let mut contents: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    contents.as_object_mut().unwrap().remove("bridge");
+    fs::write(&path, serde_json::to_vec(&contents).unwrap()).unwrap();
+    let opened = engine(dir, true);
+    let delta = call(&opened, "group_changes_since", json!({"epoch":second["epoch"],"cursor":second["cursor"]}));
+    assert_eq!(delta["reset"], true, "{delta}");
+    assert_ne!(delta["epoch"], second["epoch"]);
+    opened.close();
 }
