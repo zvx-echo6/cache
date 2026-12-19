@@ -183,6 +183,10 @@ Future<void> main() async {
       call: notebookRecovery.call,
       mediaDir: Directory('${dirs.support.path}/notebook'),
     );
+    host.notebookShareIdentity = (id) async {
+      final identities = (await notebookStore.groupSyncCall('group_sync_identities', const {}))['identities'] as List;
+      return identities.cast<Map>().where((row) => row['local_id'] == id).firstOrNull?['sync_id'] as String?;
+    };
     final nb = NotebookSyncHost(
       support: dirs.support,
       store: notebookStore,

@@ -1342,7 +1342,7 @@ class _CacheAppState extends State<CacheApp> {
   );
   late final NotebookDeps notebookDeps = NotebookDeps(
       notebook: notebooks, places: notebookPlaces, layout: layout, placesDeps: placeNotebookDeps, userLayers: userLayers, connections: connections, deviceConnections: deviceConnections, pin: kAppLockEnabled ? appPin : null,
-      shareAvailable: () => sharing.enabled, icons: MapIconSetup.of(maps));
+      shareAvailable: () => sharing.enabled, sharing: sharing, icons: MapIconSetup.of(maps));
   // In a browser, Obsidian and Logseq are folders of the computer Cache runs on, which Cache there keeps in step with the notebooks
   // (Notebooks > Connections); the phone's connections below are folders of the phone.
   late final ServerConnections? deviceConnections = plat.isWeb ? ServerConnections(HttpTransport()) : null;

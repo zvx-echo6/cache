@@ -331,6 +331,14 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     return result;
   }
 
+  Future<String> groupShareIdentity(String notebookId) async {
+    final reply = await groupSyncCall('group_sync_identities', const {});
+    final row = (reply['identities'] as List).cast<Map>().where((row) => row['local_id'] == notebookId).firstOrNull;
+    final identity = row?['sync_id'] as String?;
+    if (identity == null || identity.isEmpty) throw const CacheSearchException('unavailable', 'The notebook’s group identity is unavailable');
+    return identity;
+  }
+
   // ---- notebooks ----
 
   /// Makes a notebook (no [id], or an id not used here yet) or replaces its definition and switches. A name another notebook has
@@ -340,7 +348,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   /// fields it has, hidden ones included, whatever [def] lists. Its name, icon, color, Due again and switches still change. A new
   /// notebook gets [def]'s fields.
   @override
-  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef}) =>
+  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef, String? fresh}) =>
       _change(() async {
         final have = id == null ? null : await _stored(id);
         return Notebook.fromJson(await backend.call('notebook_save', {
@@ -350,6 +358,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
           'private': ?private,
           'map': ?map,
           'template_ref': ?templateRef,
+          'fresh': ?fresh,
         }));
       });
 

@@ -4,13 +4,37 @@ import '../screens/settings/widgets.dart' show say;
 import 'device_lock.dart';
 import 'fresh_auth.dart';
 
-/// Proof that the owner is at the screen, for a removal from a group or an unlink. [fresh] is Cache Server's one-use token (a browser);
+/// Proof that the owner is at the screen. [fresh] is Cache Server's one-use token (a browser);
 /// null on a phone, where the screen lock was the proof.
 class OwnerProof {
   const OwnerProof({this.fresh});
 
   final String? fresh;
 }
+
+typedef AskOwner = Future<OwnerProof?> Function();
+
+const kSharingScreenLockRequired = 'Set a screen lock to widen sharing.';
+
+/// Uses the same platform owner check for sharing, pairing and notebook edits.
+Future<OwnerProof?> confirmSharingOwner(
+  BuildContext context, {
+  required bool browser,
+  required String title,
+  required String action,
+  Future<DeviceLockResult> Function(String, String)? lock,
+  Future<FreshAuthAnswer> Function(String)? serverPassword,
+  VoidCallback? onNoLock,
+}) => confirmOwner(
+  context,
+  title: title,
+  description: browser ? 'Type the Cache Server password to $action.' : "Confirm it's you to $action.",
+  noLock: 'Set a screen lock to $action.',
+  noPassword: 'Set a Cache Server sign-in password to $action.',
+  lock: lock,
+  serverPassword: browser ? (serverPassword ?? (password) => confirmServerPassword(password)) : null,
+  onNoLock: onNoLock,
+);
 
 /// Said when the browser's sign-in ran out while the password was asked for again.
 const String kSignedOutFresh = 'Your sign-in to Cache Server ran out. Sign in again, then try again.';
@@ -30,6 +54,7 @@ Future<OwnerProof?> confirmOwner(
   Future<DeviceLockResult> Function(String title, String description)? lock,
   Future<FreshAuthAnswer> Function(String password)? serverPassword,
   VoidCallback? onCancelled,
+  VoidCallback? onNoLock,
 }) async {
   if (serverPassword != null) {
     return _askPassword(context, title: title, description: description, noPassword: noPassword, check: serverPassword, onCancelled: onCancelled);
@@ -40,6 +65,7 @@ Future<OwnerProof?> confirmOwner(
     case DeviceLockResult.ok:
       return const OwnerProof();
     case DeviceLockResult.none:
+      onNoLock?.call();
       say(context, noLock);
       return null;
     case DeviceLockResult.cancelled:

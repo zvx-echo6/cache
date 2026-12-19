@@ -16,9 +16,13 @@ import '../settings/space.dart' show reserveFor, totalBytesOnDisk;
 import '../platform/app_log.dart';
 import '../platform/multicast_lock.dart';
 import '../platform/bluetooth.dart';
+import '../platform/device_lock.dart';
+import '../platform/owner_check.dart';
+import '../notebook/sync/group_notebook_state.dart' show groupDerivedUuid;
 import 'bluetooth_session.dart';
 import '../groups/group_place_events.dart';
 import 'groups_models.dart';
+import 'group_share_choices.dart';
 import 'identity_keep.dart';
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
@@ -111,6 +115,29 @@ class SharingState extends ChangeNotifier {
   bool? _hostGroupExchange;
   bool? _hostSharingConfigured;
   bool get groupExchange => _remote == null ? _phoneGroupExchange : _hostGroupExchange == true;
+  bool get groupChoicesEnabled => _groupSyncAllowed;
+
+  String? _groupWideningBlockedReason;
+  String? get groupWideningBlockedReason => _groupWideningBlockedReason;
+
+  Future<void> refreshGroupWideningAvailability() async {
+    if (onServer || !groupChoicesEnabled) return;
+    final available = await DeviceLock.available();
+    if (_disposed || available == null) return;
+    if (available) {
+      if (_groupWideningBlockedReason == null) return;
+      _groupWideningBlockedReason = null;
+      _changed();
+    } else {
+      groupWideningScreenLockAbsent();
+    }
+  }
+
+  void groupWideningScreenLockAbsent() {
+    if (_groupWideningBlockedReason == kSharingScreenLockRequired) return;
+    _groupWideningBlockedReason = kSharingScreenLockRequired;
+    _changed();
+  }
   final Future<Map<String, String>> Function()? groupInventoryRoots;
   Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
   GroupSyncSnapshot _groupSync = const GroupSyncSnapshot.unavailable();
@@ -741,10 +768,40 @@ class SharingState extends ChangeNotifier {
   /// An engine call that does not refresh the status after it: what the Nearby page asks every half second (see nearby.dart).
   Future<Map<String, dynamic>> callQuiet(String method, [Map<String, Object?> args = const {}]) => _driver.callQuiet(method, args);
 
-  Future<String> linkCode() async => (await _call('link_code'))['code'] as String;
+  /// The installing flag also gates the new pairing policy, so existing Linked
+  /// behavior is preserved while exchange is disabled.
+  Future<OwnerProof?> checkLinkOwner(AskOwner ask) => groupExchange ? _ownerProof(ask) : Future.value(const OwnerProof());
+
+  Future<OwnerProof?> _ownerProof(AskOwner ask) async {
+    final proof = await ask();
+    if (_disposed || proof == null || (onServer && (proof.fresh?.isEmpty ?? true))) return null;
+    return proof;
+  }
+
+  void _requireLinkOwner(OwnerProof? proof) {
+    if (groupExchange && (proof == null || (onServer && (proof.fresh?.isEmpty ?? true)))) {
+      throw const CacheSearchException('proof_required', 'Confirm the owner check to link a device');
+    }
+  }
+
+  Future<String> linkCode({OwnerProof? proof}) async {
+    _requireLinkOwner(proof);
+    return (await _driver.callFresh('link_code', const {}, groupExchange ? proof?.fresh : null))['code'] as String;
+  }
 
   /// Links with the device that showed [code]: its key and its name.
-  Future<({String peer, String name})> link(String code) => _driver.link(code);
+  Future<({String peer, String name})> link(String code, {OwnerProof? proof}) {
+    _requireLinkOwner(proof);
+    return _driver.link(code, fresh: groupExchange ? proof?.fresh : null);
+  }
+
+  /// Discovery is read-only. Starting a Nearby link and agreeing to its words
+  /// use the same proof path as entering a code.
+  Future<void> linkNearby(String method, Map<String, Object?> args, OwnerProof proof) async {
+    if (method != 'nearby_link' && method != 'nearby_answer') throw ArgumentError.value(method, 'method');
+    _requireLinkOwner(proof);
+    await _driver.callFresh(method, args, groupExchange ? proof.fresh : null, refresh: false);
+  }
 
   /// Unlinks [peer]. [fresh]: a browser's one-use proof that the sign-in password was just typed (see [SharingDriver.callFresh]).
   Future<void> unlink(String peer, {String? fresh}) => _driver.callFresh('unlink', {'peer': peer}, fresh);
@@ -775,6 +832,124 @@ class SharingState extends ChangeNotifier {
 
   /// The groups this device is in.
   Future<List<Group>> groups() async => Group.listFrom(await _driver.callQuiet('groups'));
+
+  Future<GroupShareChoices> groupShareChoices(String group) async {
+    _requireGroupChoices();
+    final choices = GroupShareChoices.fromJson(await _driver.callQuiet('group_share_state', {'group': group}));
+    if (choices.group != group) throw const FormatException('Invalid group share state');
+    return choices;
+  }
+
+  Future<String> serverNotebookShareIdentity(String notebookId) async {
+    _requireGroupChoices();
+    final remote = _remote;
+    if (remote == null) throw StateError('Cache Server is required');
+    final reply = await remote.call('sharing.notebook_identity', {'notebook': notebookId});
+    final id = reply is Map ? reply['sync_id'] : null;
+    if (id is! String || id.isEmpty) throw const CacheSearchException('unavailable', 'The notebook’s group identity is unavailable');
+    return id;
+  }
+
+  /// Where an existing notebook would travel if its whole-book privacy flag
+  /// were removed. Compare portable IDs and origin policy, never titles.
+  Future<List<Group>> publicNotebookRecipients({
+    required bool savedPlaces,
+    required String? origin,
+    required Future<String> Function() portableId,
+  }) async {
+    if (!groupChoicesEnabled) return const [];
+    if (!running && await _sharingNeverSetUp()) return const [];
+    _requireGroupChoices();
+    final memberships = await groups();
+    final choices = await Future.wait(memberships.map((group) => groupShareChoices(group.id)));
+    final enabled = <(Group, GroupShareKindChoices)>[];
+    for (var i = 0; i < memberships.length; i++) {
+      final notebooks = choices[i].kinds[GroupSyncKind.notebooks];
+      if (notebooks == null) throw const FormatException('Missing group notebook choices');
+      if (notebooks.draft.enabled) {
+        if (!notebooks.inventoryAvailable) throw const CacheSearchException('unavailable', 'Group notebook choices are unavailable');
+        enabled.add((memberships[i], notebooks));
+      }
+    }
+    if (enabled.isEmpty) return const [];
+    final id = savedPlaces ? null : await portableId();
+    return [
+      for (final (group, choices) in enabled)
+        if (_publicNotebookAllowed(group.id, choices.draft, id ?? groupDerivedUuid('cache-saved-places-v1', [group.id]), origin)) group,
+    ];
+  }
+
+  bool _publicNotebookAllowed(String group, GroupShareDraft draft, String id, String? origin) =>
+      draft.items[id] != false && (origin == null || origin == group || draft.items[id] == true || draft.includePrivate.contains(id));
+
+  Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft) async {
+    _requireGroupChoices();
+    return GroupSharePreview.fromJson(group, kind, draft, await _driver.callQuiet('group_share_preview', {
+      'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson(),
+    }));
+  }
+
+  void _requireGroupChoices() {
+    if (!groupChoicesEnabled || !running) throw const CacheSearchException('unavailable', 'Group sharing choices are unavailable');
+  }
+
+  (GroupSharePreview, Future<GroupShareResult>)? _groupShareInFlight;
+  final _completedGroupShare = Expando<GroupShareResult>();
+
+  /// Apply precisely the preview shown by the caller. A stale response replaces
+  /// that preview for display. Only a later explicit action may accept it.
+  Future<GroupShareResult> commitGroupShare(GroupSharePreview preview, {required AskOwner askOwner}) {
+    if (!preview.widening) return narrowGroupShare(preview.group, preview.kind, preview.draft);
+    final complete = _completedGroupShare[preview];
+    if (complete != null) return Future.value(complete);
+    final pending = _groupShareInFlight;
+    if (pending != null) {
+      return identical(pending.$1, preview) ? pending.$2 : Future.value(const GroupShareResult(GroupShareOutcome.busy));
+    }
+    final work = Future<GroupShareResult>.microtask(() async {
+      try {
+        if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
+        if (_groupWideningBlockedReason != null) return const GroupShareResult(GroupShareOutcome.noProof);
+        final proof = await _ownerProof(askOwner);
+        if (proof == null) return const GroupShareResult(GroupShareOutcome.noProof);
+        final result = await _applyGroupShare(preview.group, preview.kind, preview.draft, preview: preview, proof: proof);
+        if (result.outcome == GroupShareOutcome.applied || result.outcome == GroupShareOutcome.stale) _completedGroupShare[preview] = result;
+        return result;
+      } finally {
+        _groupShareInFlight = null;
+      }
+    });
+    _groupShareInFlight = (preview, work);
+    return work;
+  }
+
+  /// Removal and Off are immediate. The engine refuses any draft that would
+  /// widen current sharing, including if the choices changed since display.
+  Future<GroupShareResult> narrowGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft) =>
+      _applyGroupShare(group, kind, draft);
+
+  Future<GroupShareResult> _applyGroupShare(
+    String group, GroupSyncKind kind, GroupShareDraft draft, {GroupSharePreview? preview, OwnerProof? proof}
+  ) async {
+    if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
+    final args = {'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson()};
+    try {
+      final reply = preview == null
+          ? await _driver.callQuiet('group_share_narrow', args)
+          : await _driver.callFresh('group_share_commit', {
+              ...args,
+              'preview': preview.token,
+              if (!onServer) 'owner_checked': true,
+            }, proof!.fresh, refresh: false);
+      final choices = GroupShareChoices.fromJson(reply);
+      if (choices.group != group) throw const FormatException('Invalid group share state');
+      _changed();
+      return GroupShareResult(GroupShareOutcome.applied, choices: choices);
+    } on CacheSearchException catch (error) {
+      if (error.code != 'stale' && error.code != 'widening') rethrow;
+      return GroupShareResult(GroupShareOutcome.stale, preview: await previewGroupShare(group, kind, draft));
+    }
+  }
 
   /// A new group with this device as its only member; its id.
   Future<String> createGroup(String name) async => (await _call('group_create', {'name': name}))['group'] as String;
@@ -1048,8 +1223,8 @@ abstract class SharingDriver {
 
   /// [call] with Cache Server's one-use proof that the owner just typed the sign-in password ([fresh]; a browser's removal or unlink).
   /// The phone's engine needs none (its screen lock was asked): there it is [call].
-  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh);
-  Future<({String peer, String name})> link(String code);
+  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh, {bool refresh = true});
+  Future<({String peer, String name})> link(String code, {String? fresh});
   Future<void> setShared(DataKind k, bool on);
   Future<void> setItem(DataKind k, ShareItem it, bool on);
 
@@ -1797,7 +1972,8 @@ class _PhoneDriver implements SharingDriver {
   }
 
   @override
-  Future<Map<String, dynamic>> callFresh(String m, Map<String, Object?> a, String? fresh) => call(m, a);
+  Future<Map<String, dynamic>> callFresh(String m, Map<String, Object?> a, String? fresh, {bool refresh = true}) =>
+      refresh ? call(m, a) : callQuiet(m, a);
 
   @override
   Future<Map<String, dynamic>> callQuiet(String m, [Map<String, Object?> a = const {}]) async {
@@ -1807,7 +1983,7 @@ class _PhoneDriver implements SharingDriver {
   }
 
   @override
-  Future<({String peer, String name})> link(String code) async {
+  Future<({String peer, String name})> link(String code, {String? fresh}) async {
     final r = await call('link', {'code': code});
     return (peer: r['peer'] as String? ?? '', name: r['name'] as String? ?? 'the other device');
   }
@@ -2037,10 +2213,10 @@ class _WebDriver implements SharingDriver {
   }
 
   @override
-  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh) async {
+  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh, {bool refresh = true}) async {
     if (!_running) throw const CacheSearchException('sync', 'Sharing is not set up');
     final r = await _op('sharing.call', {'method': method, 'args': args, 'fresh': ?fresh});
-    await refresh();
+    if (refresh) await this.refresh();
     return r;
   }
 
@@ -2052,9 +2228,9 @@ class _WebDriver implements SharingDriver {
 
   /// Starts the link on the server (which returns at once) and reads its progress until it is done or has failed.
   @override
-  Future<({String peer, String name})> link(String code) async {
+  Future<({String peer, String name})> link(String code, {String? fresh}) async {
     if (!_running) throw const CacheSearchException('sync', 'Sharing is not set up');
-    await _op('sharing.link_start', {'code': code});
+    await _op('sharing.link_start', {'code': code, 'fresh': ?fresh});
     final waited = Stopwatch()..start();
     while (waited.elapsed < kLinkWait && !_disposed) {
       await Future<void>.delayed(const Duration(milliseconds: 500));

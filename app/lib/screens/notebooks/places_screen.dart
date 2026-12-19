@@ -226,7 +226,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
       case 'import':
         await importPlacesInto(context, nb, notebookId: book.id, now: widget.deps.now);
       case 'edit':
-        await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookEditor(notebook: nb, existing: book, icons: widget.deps.icons)));
+        await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookEditor(notebook: nb, existing: book, icons: widget.deps.icons, sharing: widget.deps.sharing)));
       case 'map':
         await nb.setOnMap(book, !book.map);
       case 'home':

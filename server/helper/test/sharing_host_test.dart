@@ -838,6 +838,23 @@ void main() {
     expect(h.snapshot()['sharing_configured'], isTrue);
   });
 
+  test('the notebook editor can resolve one portable group ID only with exchange enabled', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    final resolved = <String>[];
+    h.notebookShareIdentity = (id) async {
+      resolved.add(id);
+      return id == 'local-notebook' ? 'portable-notebook' : null;
+    };
+    await h.setUp();
+    expect(await h.invoke('sharing.notebook_identity', {'notebook': 'local-notebook'}), {'sync_id': 'portable-notebook'});
+    expect(await h.invoke('sharing.notebook_identity', {'notebook': 'unknown'}), {'sync_id': null});
+    expect(resolved, ['local-notebook', 'unknown']);
+
+    final disabled = host()..notebookShareIdentity = (_) async => fail('exchange is disabled');
+    await expectLater(disabled.invoke('sharing.notebook_identity', {'notebook': 'local-notebook'}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'unavailable')));
+  });
+
   test('exchange off reports host config and preserves legacy notebook signals', () async {
     final h = host(engineConfig: {'group_exchange': false}, poll: const Duration(milliseconds: 20));
     final signals = <String>[];

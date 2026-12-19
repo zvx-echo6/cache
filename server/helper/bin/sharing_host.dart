@@ -832,6 +832,9 @@ class SharingHost {
   List<String> Function()? privateIncluded;
   Future<void> Function(String notebookId, bool on)? setPrivateIncluded;
 
+  /// Resolves the editor's local notebook ID without exposing sync receipts.
+  Future<String?> Function(String notebookId)? notebookShareIdentity;
+
   /// The paths switched off in the share [id] of [k], as the engine's patterns: the items switched off, and the private items not
   /// switched on.
   List<String> _offOf(ShareKind k, String id) => ({
@@ -1269,6 +1272,13 @@ class SharingHost {
         return snapshot();
       case 'sharing.link_start':
         return await linkStart(_str(a, 'code'));
+      case 'sharing.notebook_identity':
+        final resolve = notebookShareIdentity;
+        if (engineConfig['group_exchange'] != true || resolve == null) {
+          throw const CacheSearchException('unavailable', 'Group notebook identity is unavailable');
+        }
+        _needCore();
+        return {'sync_id': await resolve(_str(a, 'notebook'))};
       case 'sharing.call':
         final args = a['args'];
         // `fresh_ok` is set only by the server, after the password was given again just now (POST /auth/confirm); see [freshMethods].
@@ -1301,7 +1311,7 @@ class SharingOps implements OpHandler {
 
   final SharingHost host;
 
-  static const Set<String> ops = {'sharing.state', 'sharing.setup', 'sharing.bluetooth', 'sharing.set_kind', 'sharing.set_item', 'sharing.set_private', 'sharing.link_start', 'sharing.call'};
+  static const Set<String> ops = {'sharing.state', 'sharing.setup', 'sharing.bluetooth', 'sharing.set_kind', 'sharing.set_item', 'sharing.set_private', 'sharing.link_start', 'sharing.notebook_identity', 'sharing.call'};
 
   @override
   bool handles(String op) => op.startsWith('sharing.');

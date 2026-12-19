@@ -1,9 +1,27 @@
 import 'package:flutter/material.dart';
 
+import '../../platform/device_lock.dart';
+import '../../platform/fresh_auth.dart';
+import '../../platform/owner_check.dart';
 import '../../sharing/settings_sync.dart';
+import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import 'widgets.dart';
 import '../../guide/place_link.dart' show LinkText;
+
+Future<OwnerProof?> checkDeviceLinkOwner(
+  BuildContext context,
+  SharingState sharing, {
+  Future<DeviceLockResult> Function(String, String)? lock,
+  Future<FreshAuthAnswer> Function(String)? serverPassword,
+}) => sharing.checkLinkOwner(() => confirmSharingOwner(
+  context,
+  browser: sharing.onServer,
+  title: 'Link a device',
+  action: 'link a device',
+  lock: lock,
+  serverPassword: serverPassword,
+));
 
 /// A linked device's page, its Settings section: how settings go between the two (Match both ways, Send mine, Take theirs, Off), then What's included
 /// and API keys while they go. The device it is chosen on is where settings come from. On the device that follows the other's

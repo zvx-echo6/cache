@@ -36,7 +36,7 @@ const kSharingPageLinkWait = Duration(seconds: 75);
 class SharingPage extends StatefulWidget {
   const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword, this.linkTimeout = kSharingPageLinkWait});
 
-  /// The owner check before an unlink (see [SharingDevicePage]); null: the groups' own, else the phone's screen lock or, in a browser,
+  /// The owner check before linking or unlinking. Null uses the groups' own, else the phone's screen lock or, in a browser,
   /// the server's sign-in password. Tests give theirs.
   final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
   final Future<FreshAuthAnswer> Function(String password)? serverPassword;
@@ -263,15 +263,29 @@ class _SharingPageState extends State<SharingPage> {
   Future<void> _showCode() async {
     String? linked;
     await _run(() async {
-      final code = await s.linkCode();
+      final proof = await _checkLinkOwner();
+      if (proof == null || !mounted) return;
+      final code = await s.linkCode(proof: proof);
       if (!mounted) return;
-      linked = await Navigator.of(context).push<String>(MaterialPageRoute<String>(builder: (_) => LinkCodePage(sharing: s, code: code, share: widget.share)));
+      linked = await Navigator.of(context).push<String>(MaterialPageRoute<String>(builder: (_) => LinkCodePage(
+        sharing: s,
+        code: code,
+        share: widget.share,
+        confirmLock: widget.confirmLock ?? widget.groups?.confirmLock,
+        serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
+      )));
     });
     if (linked != null) {
       if (mounted) say(context, 'Linked with ${s.peerOf(linked!)?['name'] ?? 'the other device'}');
       await _ask(linked!);
     }
   }
+
+  Future<OwnerProof?> _checkLinkOwner() => checkDeviceLinkOwner(
+    context, s,
+    lock: widget.confirmLock ?? widget.groups?.confirmLock,
+    serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
+  );
 
   /// "Enter a link code". [initial] fills the box (a code that came in as a link). The clipboard is read only when Paste is tapped.
   Future<void> _enterCode({String? initial}) async {
@@ -356,7 +370,7 @@ class _SharingPageState extends State<SharingPage> {
     _activeLinkAttempt = attempt;
     setState(() {
       _busy = true;
-      _linking = true;
+      _linking = !s.groupExchange;
       _linkError = null;
       _linkNewer = false;
       _linkCode = code;
@@ -423,7 +437,16 @@ class _SharingPageState extends State<SharingPage> {
     }
     try {
       // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
-      final linkFuture = s.link(_checked(linkCodeFrom(code)));
+      final checked = _checked(linkCodeFrom(code));
+      if (!mounted) return;
+      final proof = await _checkLinkOwner();
+      if (!mounted || _activeLinkAttempt != attempt) return;
+      if (proof == null) {
+        _cancelLink();
+        return;
+      }
+      if (!_linking) setState(() => _linking = true);
+      final linkFuture = s.link(checked, proof: proof);
       // Observe the source future too: Future.timeout stops waiting but cannot cancel the engine's link.
       linkFuture.then<void>(
         (result) {

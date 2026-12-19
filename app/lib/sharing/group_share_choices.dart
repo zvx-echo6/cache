@@ -1,0 +1,137 @@
+import 'groups_models.dart';
+
+extension GroupShareKindWire on GroupSyncKind {
+  String get shareWireName => this == GroupSyncKind.apiKeys ? 'api_keys' : name;
+}
+
+/// A complete proposed choice for one kind. Seed edits from the current kind's
+/// draft so that choices outside the edited row are preserved.
+class GroupShareDraft {
+  GroupShareDraft({
+    required this.enabled,
+    Map<String, bool> items = const {},
+    Iterable<String> includePrivate = const [],
+    this.settingsMode = 'Off',
+    Iterable<String> settings = const [],
+    Iterable<String> keyNames = const [],
+  }) : items = Map.unmodifiable(items),
+       includePrivate = Set.unmodifiable(includePrivate),
+       settings = Set.unmodifiable(settings),
+       keyNames = Set.unmodifiable(keyNames);
+
+  final bool enabled;
+  final Map<String, bool> items;
+  final Set<String> includePrivate, settings, keyNames;
+  final String settingsMode;
+
+  Map<String, Object?> toJson() => {
+    'enabled': enabled,
+    'items': items,
+    'include_private': includePrivate.toList(),
+    'settings_mode': settingsMode,
+    'settings': settings.toList(),
+    'key_names': keyNames.toList(),
+  };
+}
+
+class GroupShareItem {
+  GroupShareItem.fromJson(Map json)
+    : id = json['id'] as String,
+      name = json['name'] as String,
+      size = json['size'] as int,
+      sizeEstimated = json['size_estimated'] as bool,
+      private = json['private'] as bool,
+      privateIncluded = json['private_included'] as bool,
+      savedPlaces = json['saved_places'] as bool,
+      selected = json['selected'] as bool,
+      wouldSend = json['would_send'] as bool;
+
+  final String id, name;
+  final int size;
+  final bool sizeEstimated,
+      private,
+      privateIncluded,
+      savedPlaces,
+      selected,
+      wouldSend;
+}
+
+List<GroupShareItem> _items(Object? json) =>
+    List.unmodifiable((json as List).cast<Map>().map(GroupShareItem.fromJson));
+
+class GroupShareKindChoices {
+  GroupShareKindChoices.fromJson(Map json)
+    : generation = json['selection_generation'] as String,
+      inventoryAvailable = json['inventory_available'] as bool,
+      items = _items(json['items']),
+      draft = GroupShareDraft(
+        enabled: json['enabled'] as bool,
+        items: (json['item_choices'] as Map).cast<String, bool>(),
+        includePrivate: (json['include_private'] as List).cast<String>(),
+        settingsMode: json['settings_mode'] as String,
+        settings: (json['settings'] as List).cast<String>(),
+        keyNames: (json['key_names'] as List).cast<String>(),
+      );
+
+  final String generation;
+  final bool inventoryAvailable;
+  final List<GroupShareItem> items;
+  final GroupShareDraft draft;
+}
+
+class GroupShareChoices {
+  GroupShareChoices.fromJson(Map<String, dynamic> json)
+    : group = json['group'] as String,
+      rosterVersion = json['roster_version'] as int,
+      kinds = Map.unmodifiable({
+        for (final kind in (json['kinds'] as List).cast<Map>())
+          GroupSyncKind.fromWire(kind['kind']): GroupShareKindChoices.fromJson(
+            kind,
+          ),
+      });
+
+  final String group;
+  final int rosterVersion;
+  final Map<GroupSyncKind, GroupShareKindChoices> kinds;
+}
+
+/// The exact immutable draft and opaque token corresponding to what the UI shows.
+class GroupSharePreview {
+  GroupSharePreview.fromJson(
+    this.group,
+    this.kind,
+    this.draft,
+    Map<String, dynamic> json,
+  ) : token = json['preview'] as String,
+      widening = json['widening'] as bool,
+      rosterVersion = json['roster_version'] as int,
+      generation = json['selection_generation'] as String,
+      items = _items(json['items']),
+      totalBytes = json['total_bytes'] as int,
+      newItemsIncluded = json['new_items_included'] as bool,
+      placesWarning = json['places_warning'] as bool {
+    if (json['group'] != group ||
+        json['kind'] != kind.shareWireName ||
+        json['enabled'] != draft.enabled ||
+        token.isEmpty) {
+      throw const FormatException('Invalid group share preview');
+    }
+  }
+
+  final String group, generation, token;
+  final GroupSyncKind kind;
+  final GroupShareDraft draft;
+  final int rosterVersion, totalBytes;
+  final bool widening, newItemsIncluded, placesWarning;
+  final List<GroupShareItem> items;
+}
+
+enum GroupShareOutcome { applied, stale, noProof, unavailable, busy }
+
+class GroupShareResult {
+  const GroupShareResult(this.outcome, {this.choices, this.preview});
+
+  final GroupShareOutcome outcome;
+  final GroupShareChoices? choices;
+  final GroupSharePreview? preview;
+}
