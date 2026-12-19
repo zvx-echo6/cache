@@ -3,6 +3,7 @@
 
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/sharing/nearby.dart';
+import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -16,6 +17,52 @@ Future<void> tick(WidgetTester tester, [int ms = 600]) async {
 }
 
 void main() {
+  test('single-use Nearby accepts words for a link started by the other device', () async {
+    var phase = 'idle';
+    var answers = 0;
+    final controller = NearbyController((method, [args = const {}]) async {
+      if (method == 'nearby_state') return {'state': phase, 'words': ['one', 'two', 'three']};
+      if (method == 'nearby_answer') {
+        expect(args['ok'], isTrue);
+        answers++;
+        phase = 'linked';
+      }
+      return {};
+    }, singleLink: true);
+    addTearDown(controller.dispose);
+    await controller.open();
+    phase = 'words';
+    await controller.poll();
+    await controller.answer(true);
+    expect(answers, 1);
+    expect(controller.state.phase, NearbyPhase.linked);
+    expect(controller.available, isFalse);
+  });
+
+  for (final refused in [false, true]) {
+    test('single-use Nearby ends after ${refused ? 'a refused request' : 'an unobserved attempt'}', () async {
+      final calls = <String>[];
+      final dropped = <String?>[];
+      final controller = NearbyController((method, [args = const {}]) async {
+        calls.add(method);
+        if (method == 'nearby_link' && refused) {
+          throw const CacheSearchException('proof_required', 'Open a new link code.');
+        }
+        return {'state': 'idle'};
+      }, singleLink: true)..onDropped = dropped.add;
+      addTearDown(controller.dispose);
+      await controller.open();
+      const peer = NearbyDevice(id: 'neighbor');
+      await controller.link(peer);
+      expect(controller.available, isFalse);
+      expect(controller.linking, isNull);
+      expect(calls.where((call) => call == 'pairing_close'), hasLength(1));
+      expect(dropped, [null]);
+      await controller.link(peer);
+      expect(calls.where((call) => call == 'nearby_link'), hasLength(1));
+    });
+  }
+
   Future<SettingsRig> openCodePage(WidgetTester tester, {void Function(SettingsRig r)? script}) async {
     tester.view.physicalSize = const Size(900, 2400);
     tester.view.devicePixelRatio = 1;

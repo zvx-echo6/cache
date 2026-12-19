@@ -5,6 +5,7 @@ import '../nav/notification_access.dart' show NotificationPermission;
 import '../sharing/groups_models.dart' show FixedLocation;
 import '../platform/device_lock.dart';
 import '../platform/fresh_auth.dart' show FreshAuthAnswer;
+import '../platform/owner_check.dart';
 import '../settings/location_access.dart';
 import '../sharing/link_scan.dart';
 import '../sharing/nearby.dart';
@@ -49,12 +50,25 @@ class GroupsEnv {
   /// The Nearby list for "Add devices"; one on the sharing engine when null.
   final NearbyController Function()? nearby;
 
-  /// The screen lock before a device is removed; the real one when null.
+  /// The screen lock before removing a device or widening sharing.
   final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
 
   /// Cache on Linux (a browser): checks the server's sign-in password typed again before a removal (no screen lock there); null on a
   /// phone, where [confirmLock] is asked.
   final Future<FreshAuthAnswer> Function(String password)? serverPassword;
+
+  Future<OwnerProof?> confirmShare(BuildContext context, String groupName) {
+    final sharing = groups.sharing;
+    return confirmSharingOwner(
+      context,
+      browser: sharing.onServer,
+      title: 'Share with $groupName',
+      action: 'add to sharing with $groupName',
+      lock: confirmLock,
+      serverPassword: serverPassword,
+      onNoLock: sharing.groupWideningScreenLockAbsent,
+    );
+  }
 
   /// The iPhone wording of the location explainer; null: this platform's.
   final bool? ios;

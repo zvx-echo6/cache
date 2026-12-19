@@ -254,7 +254,7 @@ class _SharingPageState extends State<SharingPage> {
       sync,
       peer,
       s.peerOf(peer)?['name'] as String? ?? 'the other device',
-      openDevice: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: peer, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword))),
+      openDevice: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: peer, settingsSync: widget.settingsSync, groups: widget.groups, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword))),
     );
   }
 
@@ -566,7 +566,7 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   Future<void> _peer(Map<String, dynamic> p) =>
-      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword)));
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync, groups: widget.groups, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword)));
 
   Future<void> _kind(DataKind k) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingKindPage(
     sharing: s, kind: k, onOpenItem: widget.onOpenItem, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
@@ -709,6 +709,8 @@ class _SharingPageState extends State<SharingPage> {
                   ),
               ],
             ),
+            if (s.groupChoicesEnabled && widget.groups != null)
+              SharedGroupsSection(env: widget.groups!),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
@@ -1068,12 +1070,13 @@ class _ItemRow extends StatelessWidget {
 /// how settings go between the two (Settings), Sync now with it alone, Rename (what
 /// this device calls it) and Unlink.
 class SharingDevicePage extends StatefulWidget {
-  const SharingDevicePage({super.key, required this.sharing, required this.peer, this.settingsSync, this.confirmLock, this.serverPassword});
+  const SharingDevicePage({super.key, required this.sharing, required this.peer, this.settingsSync, this.groups, this.confirmLock, this.serverPassword});
 
   final SharingState sharing;
 
   /// Settings between linked devices; null where the app has none (tests).
   final SettingsSync? settingsSync;
+  final GroupsEnv? groups;
 
   /// The device's key.
   final String peer;
@@ -1209,6 +1212,8 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
                 busy: _busy,
                 label: 'This link',
               ),
+            if (s.groupChoicesEnabled && widget.groups != null)
+              SharedGroupsSection(key: ValueKey(widget.peer), env: widget.groups!, peer: widget.peer),
             SettingsGroup(
               rows: [
                 SettingsRow(

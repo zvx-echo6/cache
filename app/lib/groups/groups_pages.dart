@@ -25,6 +25,7 @@ import 'device_location_page.dart';
 import 'group_place_notices.dart' show ArrivalNoticesRow;
 import 'groups_controller.dart';
 import 'group_requests.dart';
+import 'group_sync_rows.dart';
 import 'groups_env.dart';
 import 'groups_sheets.dart';
 import 'groups_text.dart';
@@ -794,7 +795,10 @@ class _GroupPageState extends State<GroupPage> {
         ),
         SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name, openPlace: widget.env.openPlace))))]),
         ArrivalNoticesRow(key: const ValueKey('arrival-notices-row'), sharing: _s, group: widget.groupId),
-        const NoteText('Notebooks, places, library and more are coming.'),
+        if (_s.groupChoicesEnabled)
+          GroupSyncRows(key: ValueKey('group-choices-${g.id}'), env: widget.env, group: g)
+        else
+          const NoteText('Notebooks, places, library and more are coming.'),
         SettingsGroup(
           rows: [
             SettingsRow(key: const ValueKey('rename-group'), icon: Icons.edit_outlined, title: 'Rename group', onTap: _busy ? null : () => _rename(g)),

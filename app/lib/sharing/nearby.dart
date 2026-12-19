@@ -103,7 +103,7 @@ class NearbyController extends ChangeNotifier {
 
   NearbyState _raw = NearbyState.idle;
   bool _hidden = false, _answered = false, _ownCancel = false;
-  bool _answering = false, _attempted = false;
+  bool _answering = false, _attempted = false, _outgoingStarted = false;
 
   /// Told once when a link ended without linking.
   void Function(String? reason)? onDropped;
@@ -148,6 +148,7 @@ class NearbyController extends ChangeNotifier {
     _ticking = true;
     try {
       final list = await _call('nearby_list');
+      final outgoingStarted = _outgoingStarted;
       final st = await _call('nearby_state');
       if (_closed) return;
       devices = [
@@ -165,7 +166,9 @@ class NearbyController extends ChangeNotifier {
         if (!(_ownCancel && _raw.reason == 'cancelled')) onDropped?.call(_raw.reason);
         _ownCancel = false;
       }
-      if (_attempted && (_raw.phase == NearbyPhase.linked || _raw.phase == NearbyPhase.dropped || !_raw.active && before != NearbyPhase.idle)) {
+      final returnedToIdle = _raw.phase == NearbyPhase.idle && (outgoingStarted || before != NearbyPhase.idle);
+      if (singleLink && _attempted && (_raw.phase == NearbyPhase.linked || _raw.phase == NearbyPhase.dropped || returnedToIdle)) {
+        if (returnedToIdle) onDropped?.call(null);
         _finishSingleLink();
       }
       if (_raw.phase != NearbyPhase.idle) linking = null;
@@ -190,6 +193,7 @@ class NearbyController extends ChangeNotifier {
     notifyListeners();
     try {
       await _call('nearby_link', {'id': d.id});
+      _outgoingStarted = true;
       await poll();
     } catch (_) {
       if (!_closed) {

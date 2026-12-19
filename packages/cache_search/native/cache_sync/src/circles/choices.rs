@@ -764,6 +764,15 @@ pub(crate) fn call<'a>(
         }
         let empty = CircleState::new(circle);
         let current = state.get(circle).unwrap_or(&empty);
+        if method == "group_share_narrow"
+            && draft.enabled
+            && args.get("selection_generation").is_some_and(|expected| {
+                expected.as_str()
+                    != Some(data_encoding::HEXLOWER.encode(&current.selection_generation).as_str())
+            })
+        {
+            return Err(ChoiceError::Stale);
+        }
         let (selection, notebooks) = draft.policy(current, inventory)?;
         let mut proposed = CircleState::new(circle);
         proposed.selection = selection;

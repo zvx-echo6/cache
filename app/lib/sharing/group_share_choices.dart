@@ -24,6 +24,29 @@ class GroupShareDraft {
   final Set<String> includePrivate, settings, keyNames;
   final String settingsMode;
 
+  GroupShareDraft copyWith({
+    bool? enabled,
+    Map<String, bool>? items,
+    Iterable<String>? includePrivate,
+    String? settingsMode,
+    Iterable<String>? settings,
+    Iterable<String>? keyNames,
+  }) => GroupShareDraft(
+    enabled: enabled ?? this.enabled,
+    items: items ?? this.items,
+    includePrivate: includePrivate ?? this.includePrivate,
+    settingsMode: settingsMode ?? this.settingsMode,
+    settings: settings ?? this.settings,
+    keyNames: keyNames ?? this.keyNames,
+  );
+
+  GroupShareDraft withItem(GroupShareItem item, bool on) {
+    final private = {...includePrivate};
+    if (!on) private.remove(item.id);
+    if (on && item.private) private.add(item.id);
+    return copyWith(items: {...items, item.id: on}, includePrivate: private);
+  }
+
   bool allowsPublicNotebook(String group, String id, String? origin) =>
       items[id] != false && (origin == null || origin == group || items[id] == true || includePrivate.contains(id));
 

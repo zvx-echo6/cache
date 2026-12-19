@@ -181,6 +181,7 @@ class _NotebookEditorState extends State<NotebookEditor> {
 
   Future<void> _save() async {
     if (_saving) return;
+    var savedSuccessfully = false;
     setState(() {
       _saving = true;
       _error = null;
@@ -242,6 +243,7 @@ class _NotebookEditorState extends State<NotebookEditor> {
           await ps.setIncluded(saved.id, include);
         }
       }
+      savedSuccessfully = true;
       if (mounted) await Navigator.of(context).maybePop(true);
     } catch (e) {
       if (mounted) {
@@ -250,7 +252,7 @@ class _NotebookEditorState extends State<NotebookEditor> {
         });
       }
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (mounted && !savedSuccessfully) setState(() => _saving = false);
     }
   }
 

@@ -11,7 +11,18 @@ import '../sources/libraries_state.dart';
 import '../sources/sources_state.dart';
 import '../video/video_state.dart';
 import '../search/indexes_fetch.dart';
+import 'groups_models.dart' show GroupSyncKind;
 import 'share_rules.dart';
+
+String groupShareKindLabel(GroupSyncKind kind) => switch (kind) {
+  GroupSyncKind.maps => 'Maps',
+  GroupSyncKind.library => 'Libraries',
+  GroupSyncKind.models => 'Models',
+  GroupSyncKind.videos => 'Videos',
+  GroupSyncKind.notebooks => 'Notebooks',
+  GroupSyncKind.settings => 'Settings',
+  GroupSyncKind.apiKeys => 'API keys',
+};
 
 /// The items of each kind under "Shared with linked devices", as the app lists them on this device, and what a path a linked
 /// device lists is ([DataKind.items], [DataKind.remoteItem]). An item's path is where it sits in its shared folder, as a sync

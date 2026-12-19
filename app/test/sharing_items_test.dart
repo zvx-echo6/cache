@@ -9,6 +9,7 @@ import 'dart:io';
 import 'package:cache/platform/device_lock.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/data_kinds.dart';
+import 'package:cache/sharing/group_share_choices.dart';
 import 'package:cache/sharing/share_items.dart';
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/sources/sources_state.dart' show kZimNotShared;
@@ -120,6 +121,22 @@ class _Rig {
 Future<_Rig> _rig() async => _Rig(await Directory.systemTemp.createTemp('sharing-items'));
 
 void main() {
+  test('a group private tick uses a private grant and preserves the other item choices', () {
+    final item = GroupShareItem.fromJson({
+      'id': 'book', 'name': 'Journal', 'size': 32, 'size_estimated': true,
+      'private': true, 'private_included': false, 'saved_places': false,
+      'selected': false, 'would_send': false,
+    });
+    final original = GroupShareDraft(enabled: true, items: {'other': false}, includePrivate: ['kept']);
+    final included = original.withItem(item, true);
+    expect(original.items, {'other': false});
+    expect(included.items, {'other': false, 'book': true});
+    expect(included.includePrivate, {'kept', 'book'});
+    final excluded = included.withItem(item, false);
+    expect(excluded.items, {'other': false, 'book': false});
+    expect(excluded.includePrivate, {'kept'});
+  });
+
   test('notebook sync metadata is not listed as a notebook', () {
     expect(notebookRemoteItem('notebooks', 'photos', 10), isNull);
     expect(notebookRemoteItem('notebooks', '_deleted', 20), isNull);

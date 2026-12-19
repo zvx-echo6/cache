@@ -918,13 +918,12 @@ class SharingState extends ChangeNotifier {
     ];
   }
 
-  /// Pass the choices the edit started from when they were already displayed.
-  Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis}) async {
+  /// Bind the edit to the choices displayed when it started.
+  Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {required GroupShareKindChoices basis}) async {
     _requireGroupChoices();
-    final original = basis ?? _kindChoices(await groupShareChoices(group), kind);
     return GroupSharePreview.fromJson(group, kind, draft, await _driver.callQuiet('group_share_preview', {
       'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson(),
-    }), basis: original);
+    }), basis: basis);
   }
 
   GroupShareKindChoices _kindChoices(GroupShareChoices choices, GroupSyncKind kind) =>
@@ -969,21 +968,26 @@ class SharingState extends ChangeNotifier {
 
   /// Removal and Off are immediate. The engine refuses any draft that would
   /// widen current sharing, including if the choices changed since display.
-  Future<GroupShareResult> narrowGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis}) =>
+  Future<GroupShareResult> narrowGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {required GroupShareKindChoices basis}) =>
       _applyGroupShare(group, kind, draft, basis: basis);
 
   Future<GroupShareResult> _applyGroupShare(
-    String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis, GroupSharePreview? preview, OwnerProof? proof}
+    String group, GroupSyncKind kind, GroupShareDraft draft, {required GroupShareKindChoices basis, GroupSharePreview? preview, OwnerProof? proof}
   ) async {
     if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
-    if (basis == null && draft.enabled) basis = _kindChoices(await groupShareChoices(group), kind);
-    if (preview != null && preview.generation != preview.basis.generation) {
-      return _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale);
-    }
     final args = {'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson()};
     try {
+      if (proof == null && draft.enabled) {
+        final current = _kindChoices(await groupShareChoices(group), kind);
+        if (current.generation != basis.generation) {
+          return _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale);
+        }
+      }
       final reply = proof == null
-          ? await _driver.callQuiet('group_share_narrow', args)
+          ? await _driver.callQuiet('group_share_narrow', {
+              ...args,
+              if (draft.enabled) 'selection_generation': basis.generation,
+            })
           : await _driver.callFresh('group_share_commit', {
               ...args,
               'preview': preview!.token,
@@ -994,24 +998,22 @@ class SharingState extends ChangeNotifier {
       _changed();
       return GroupShareResult(GroupShareOutcome.applied, choices: choices);
     } on CacheSearchException catch (error) {
-      final outcome = switch (error.code) {
-        'stale' || 'widening' => GroupShareOutcome.stale,
-        'proof_required' || 'fresh_auth_required' => GroupShareOutcome.noProof,
-        _ => null,
+      return switch (error.code) {
+        'stale' || 'widening' => _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale),
+        'proof_required' || 'fresh_auth_required' => _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.noProof),
+        _ => const GroupShareResult(GroupShareOutcome.unavailable),
       };
-      if (outcome == null) rethrow;
-      return _retryGroupShare(group, kind, draft, basis, outcome);
     }
   }
 
   Future<GroupShareResult> _retryGroupShare(
-    String group, GroupSyncKind kind, GroupShareDraft draft, GroupShareKindChoices? basis, GroupShareOutcome outcome,
+    String group, GroupSyncKind kind, GroupShareDraft draft, GroupShareKindChoices basis, GroupShareOutcome outcome,
   ) async {
     GroupShareChoices? choices;
     try {
       choices = await groupShareChoices(group);
       final current = _kindChoices(choices, kind);
-      final updated = basis == null ? GroupShareDraft(enabled: false) : draft.rebase(basis.draft, current.draft);
+      final updated = draft.rebase(basis.draft, current.draft);
       final preview = await previewGroupShare(group, kind, updated, basis: current);
       return GroupShareResult(outcome, choices: choices, preview: preview);
     } catch (_) {

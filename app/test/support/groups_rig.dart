@@ -328,21 +328,21 @@ Map<String, Object?> position(String dev, String name, {String state = 'live', S
 
 /// A SharingState on [GroupsFake], with the groups controller, the screens' environment and the map state over it.
 class GroupsRig {
-  GroupsRig._(this.r);
+  GroupsRig._(this.r, this.fake);
 
   final SettingsRig r;
-  final GroupsFake fake = GroupsFake();
+  final GroupsFake fake;
   late final SharingState sharing;
   late final GroupsController groups;
   late final GroupsEnv env;
   late final GroupsMapState map;
   DateTime clock = DateTime.now();
 
-  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv}) async {
+  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, GroupsFake? fake, bool groupExchange = false}) async {
     final r = await SettingsRig.create(tester);
-    final g = GroupsRig._(r);
+    final g = GroupsRig._(r, fake ?? GroupsFake());
     g.fake.clock = () => g.clock;
-    g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake);
+    g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake, groupExchange: groupExchange);
     await tester.runAsync(g.sharing.setUp);
     return g;
   }

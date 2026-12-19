@@ -162,6 +162,16 @@ fn preview_totals_commit_proof_narrowing_and_automatic_future_models() {
     let proposed = preview(&engine, &group, "models", &fewer);
     assert_eq!(proposed["total_bytes"], 8);
     assert_eq!(proposed["widening"], false);
+    let stale_narrow = call(
+        &engine,
+        "group_share_narrow",
+        json!({
+            "group": group, "kind": "models", "draft": fewer,
+            "selection_generation": kind(&initial, "models")["selection_generation"],
+        }),
+    );
+    assert_eq!(stale_narrow["kind"], "stale");
+    assert_eq!(state(&engine, &group), live);
     let result = commit(
         &engine,
         &group,

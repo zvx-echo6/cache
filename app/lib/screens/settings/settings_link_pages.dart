@@ -1,5 +1,10 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 
+import '../../groups/group_sync_rows.dart';
+import '../../groups/groups_env.dart';
 import '../../platform/device_lock.dart';
 import '../../platform/fresh_auth.dart';
 import '../../platform/owner_check.dart';
@@ -22,6 +27,84 @@ Future<OwnerProof?> checkDeviceLinkOwner(
   lock: lock,
   serverPassword: serverPassword,
 ));
+
+/// Group choices stay under the named group on Sharing and on a member's
+/// link page. A link never grants access to a group's sharing.
+class SharedGroupsSection extends StatefulWidget {
+  const SharedGroupsSection({super.key, required this.env, this.peer});
+
+  final GroupsEnv env;
+  final String? peer;
+
+  @override
+  State<SharedGroupsSection> createState() => _SharedGroupsSectionState();
+}
+
+class _SharedGroupsSectionState extends State<SharedGroupsSection> {
+  Map<String, int> _rosters = const {};
+  Set<String> _common = const {};
+  String? _open;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.env.groups.addListener(_changed);
+    _changed();
+  }
+
+  @override
+  void dispose() {
+    widget.env.groups.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    final rosters = {for (final group in widget.env.groups.groups) group.id: group.version};
+    if (mapEquals(rosters, _rosters)) {
+      setState(() {});
+      return;
+    }
+    setState(() {
+      _rosters = rosters;
+      _common = const {};
+    });
+    final peer = widget.peer;
+    if (peer != null) unawaited(_findCommon(rosters, peer));
+  }
+
+  Future<void> _findCommon(Map<String, int> rosters, String peer) async {
+    final common = await Future.wait(rosters.keys.map((id) async {
+      try {
+        if ((await widget.env.groups.members(id)).any((member) => member.dev == peer)) return id;
+      } catch (_) {}
+      return null;
+    }));
+    if (mounted && identical(rosters, _rosters)) {
+      setState(() => _common = common.nonNulls.toSet());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final groups = widget.env.groups.groups.where((group) => widget.peer == null || _common.contains(group.id));
+    if (groups.isEmpty) return const SizedBox.shrink();
+    return SettingsGroup(
+      label: widget.peer == null ? 'Shared with groups' : 'Groups with this device',
+      rows: [
+        for (final group in groups) ...[
+          SettingsRow(
+            key: ValueKey('share-group-${group.id}'),
+            title: group.name,
+            icon: Icons.group_outlined,
+            trailing: Icon(_open == group.id ? Icons.expand_less : Icons.expand_more),
+            onTap: () => setState(() => _open = _open == group.id ? null : group.id),
+          ),
+          if (_open == group.id) GroupSyncRows(key: ValueKey(group.id), env: widget.env, group: group),
+        ],
+      ],
+    );
+  }
+}
 
 /// A linked device's page, its Settings section: how settings go between the two (Match both ways, Send mine, Take theirs, Off), then What's included
 /// and API keys while they go. The device it is chosen on is where settings come from. On the device that follows the other's

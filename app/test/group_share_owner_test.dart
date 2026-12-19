@@ -213,8 +213,13 @@ Future<SharingState> _phone(
   _ChoicesEngine engine, {
   bool flag = true,
   bool groupsOff = false,
+  bool stoppedWithGroup = false,
 }) async {
   final dir = Directory.systemTemp.createTempSync('a2-phone');
+  if (stoppedWithGroup) {
+    final store = Directory('${dir.path}/sync')..createSync();
+    File('${store.path}/groups.json').writeAsStringSync('{"groups":[{}]}');
+  }
   final sharing = SharingState(
     policy: testPolicy(),
     supportDir: () async => dir,
@@ -229,9 +234,12 @@ Future<SharingState> _phone(
     sharing.dispose();
     dir.deleteSync(recursive: true);
   });
-  await sharing.setUp();
+  if (!stoppedWithGroup) await sharing.setUp();
   return sharing;
 }
+
+Future<GroupShareKindChoices> _models(SharingState sharing) async =>
+    (await sharing.groupShareChoices(_family)).kinds[GroupSyncKind.models]!;
 
 Future<SharingState> _phoneWidget(
   WidgetTester tester,
@@ -254,6 +262,7 @@ void main() {
       _family,
       GroupSyncKind.models,
       GroupShareDraft(enabled: true, items: items),
+      basis: await _models(sharing),
     );
     final check = Completer<OwnerProof?>();
     var prompts = 0;
@@ -297,6 +306,7 @@ void main() {
           _family,
           GroupSyncKind.models,
           GroupShareDraft(enabled: true),
+          basis: await _models(sharing),
         );
         final result = await sharing.commitGroupShare(
           preview,
@@ -324,6 +334,7 @@ void main() {
       _family,
       GroupSyncKind.models,
       GroupShareDraft(enabled: false, items: {'x': true, 'y': true}),
+      basis: await _models(sharing),
     );
     var prompts = 0;
     final result = await sharing.commitGroupShare(
@@ -342,26 +353,44 @@ void main() {
     expect(prompts, 1);
   });
 
-  test(
-    'fix round: proof-required returns a fresh preview without retrying the write',
-    () async {
-      final engine = _ChoicesEngine()..refuseWrite = 'proof_required';
-      final sharing = await _phone(engine);
-      final preview = await sharing.previewGroupShare(
-        _family,
-        GroupSyncKind.models,
-        GroupShareDraft(enabled: true),
-      );
-      final result = await sharing.commitGroupShare(
-        preview,
-        askOwner: () async => const OwnerProof(),
-      );
-      expect(result.outcome, GroupShareOutcome.noProof);
-      expect(result.preview!.token, isNot(preview.token));
-      expect(engine.previews, 2);
-      expect(engine.writes, hasLength(1));
-    },
-  );
+  for (final refusal in ['proof_required', 'fresh_auth_required']) {
+    test(
+      '$refusal returns a fresh preview without retrying the write',
+      () async {
+        final engine = _ChoicesEngine()..refuseWrite = refusal;
+        final sharing = await _phone(engine);
+        final preview = await sharing.previewGroupShare(
+          _family,
+          GroupSyncKind.models,
+          GroupShareDraft(enabled: true),
+          basis: await _models(sharing),
+        );
+        final result = await sharing.commitGroupShare(
+          preview,
+          askOwner: () async => const OwnerProof(),
+        );
+        expect(result.outcome, GroupShareOutcome.noProof);
+        expect(result.preview!.token, isNot(preview.token));
+        expect(engine.previews, 2);
+        expect(engine.writes, hasLength(1));
+      },
+    );
+  }
+
+  test('a refused basis lookup during narrowing becomes an outcome', () async {
+    final engine = _ChoicesEngine();
+    final sharing = await _phone(engine);
+    final basis = await _models(sharing);
+    engine.refuseChoices = true;
+    final result = await sharing.narrowGroupShare(
+      _family,
+      GroupSyncKind.models,
+      GroupShareDraft(enabled: true, items: {'item': false}),
+      basis: basis,
+    );
+    expect(result.outcome, GroupShareOutcome.unavailable);
+    expect(engine.writes, isEmpty);
+  });
 
   test('Off and narrowing call the narrow API without a proof', () async {
     final engine = _ChoicesEngine()..widening = false;
@@ -372,6 +401,7 @@ void main() {
       _family,
       GroupSyncKind.models,
       GroupShareDraft(enabled: true, items: {'item': false}),
+      basis: state.kinds[GroupSyncKind.models]!,
     );
     expect(
       (await sharing.commitGroupShare(
@@ -385,6 +415,7 @@ void main() {
         _family,
         GroupSyncKind.models,
         GroupShareDraft(enabled: false),
+        basis: preview.basis,
       )).outcome,
       GroupShareOutcome.applied,
     );
@@ -417,6 +448,7 @@ void main() {
         _family,
         GroupSyncKind.models,
         draft,
+        basis: await _models(sharing),
       );
       expect(
         (await sharing.commitGroupShare(
@@ -434,6 +466,7 @@ void main() {
         _family,
         GroupSyncKind.models,
         draft,
+        basis: await _models(sharing),
       );
       final refused = await sharing.commitGroupShare(next, askOwner: ask);
       expect(refused.outcome, GroupShareOutcome.noProof);
@@ -684,6 +717,7 @@ void main() {
     'groups off',
     'refused choices',
     'stopped host',
+    'stopped phone',
     'starting host',
     'unloaded host',
     'unloaded empty host',
@@ -718,6 +752,7 @@ void main() {
           : (await tester.runAsync(
               () => _phone(
                 engine,
+                stoppedWithGroup: scenario == 'stopped phone',
                 groupsOff:
                     scenario == 'groups off' ||
                     scenario == 'cancel' ||
@@ -768,13 +803,35 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      if (scenario == 'stopped phone') {
+        expect(sharing.running, isFalse);
+        final recipients = await tester.runAsync(
+          () => sharing.publicNotebookRecipients(
+            savedPlaces: false,
+            origin: null,
+            portableId: () async =>
+                fail('A stopped engine uses stored group presence'),
+          ),
+        );
+        expect(recipients, isNull);
+        await tester.pump(const Duration(seconds: 2));
+        await tester.pumpAndSettle();
+      }
       final subtitle = find.textContaining(
         'may be shared with your groups when Groups is on',
       );
       final warnedBeforeSave = subtitle.evaluate().isNotEmpty;
       await tester.tap(find.byKey(const ValueKey('notebook-private')));
       await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('notebook-save')));
+      final save = find.byKey(const ValueKey('notebook-save'));
+      if (scenario == 'stopped phone') {
+        await tester.runAsync(() async {
+          tester.widget<TextButton>(save).onPressed!();
+          await Future<void>.delayed(const Duration(milliseconds: 40));
+        });
+      } else {
+        await tester.tap(save);
+      }
       await tester.pumpAndSettle();
       if (browser && !empty) {
         expect(find.byKey(const ValueKey('owner-password')), findsOneWidget);
@@ -789,6 +846,14 @@ void main() {
       expect(prompts, empty ? 0 : 1);
       expect(warnedBeforeSave, !empty);
       expect(notebook.notebooks.single.private, scenario == 'cancel');
+      if (scenario != 'cancel') {
+        expect(
+          tester
+              .widget<TextButton>(find.byKey(const ValueKey('notebook-save')))
+              .onPressed,
+          isNull,
+        );
+      }
       expect(
         backend.calls.where((op) => op == 'notebook_save'),
         hasLength(scenario == 'cancel' ? 0 : 1),
@@ -860,6 +925,9 @@ void main() {
         _family,
         GroupSyncKind.models,
         GroupShareDraft(enabled: false),
+        basis: GroupShareChoices.fromJson(
+          engine.state(_family),
+        ).kinds[GroupSyncKind.models]!,
       )).outcome,
       GroupShareOutcome.unavailable,
     );
