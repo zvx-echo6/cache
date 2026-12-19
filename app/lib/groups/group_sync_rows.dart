@@ -372,7 +372,7 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       },
     );
     if (!mounted) return;
-    await _showResult(result);
+    await _showResult(result, fromAdd: true);
     if (!mounted) return;
     if (result.outcome == GroupShareOutcome.applied) {
       final basis = _choices?.kinds[preview.kind];
@@ -383,17 +383,36 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
     }
   });
 
-  Future<void> _showResult(GroupShareResult result) async {
+  Future<void> _showResult(
+    GroupShareResult result, {
+    bool fromAdd = false,
+  }) async {
     if (result.outcome == GroupShareOutcome.refreshRequired) {
       await _refreshAfterRefusal();
       return;
     }
     _choices = result.choices ?? _choices;
     final replacement = result.preview;
-    if (result.outcome == GroupShareOutcome.noProof && replacement == null) {
-      _notice = _sharing.groupWideningBlockedReason;
-      return;
-    }
+    _notice = switch (result.outcome) {
+      GroupShareOutcome.applied => null,
+      GroupShareOutcome.stale =>
+        replacement == null
+            ? 'Sharing changed. Open the choices again.'
+            : 'Sharing changed. Review the updated choices before adding.',
+      GroupShareOutcome.noProof =>
+        replacement == null
+            ? _sharing.groupWideningBlockedReason
+            : 'Confirm the owner check again to add these choices.',
+      GroupShareOutcome.refreshRequired ||
+      GroupShareOutcome.unavailable => 'Sharing choices are unavailable.',
+      GroupShareOutcome.busy => 'Another sharing change is in progress.',
+    };
+    final keepDraft = switch (result.outcome) {
+      GroupShareOutcome.noProof => true,
+      GroupShareOutcome.unavailable || GroupShareOutcome.busy => fromAdd,
+      _ => false,
+    };
+    if (replacement == null && keepDraft) return;
     _expand(replacement?.kind);
     final preferences = replacement == null
         ? null
@@ -402,18 +421,6 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
     _preview = replacement;
     _preferences = preferences;
     _pending = replacement != null;
-    _notice = switch (result.outcome) {
-      GroupShareOutcome.applied => null,
-      GroupShareOutcome.stale =>
-        replacement == null
-            ? 'Sharing changed. Open the choices again.'
-            : 'Sharing changed. Review the updated choices before adding.',
-      GroupShareOutcome.noProof =>
-        'Confirm the owner check again to add these choices.',
-      GroupShareOutcome.refreshRequired ||
-      GroupShareOutcome.unavailable => 'Sharing choices are unavailable.',
-      GroupShareOutcome.busy => 'Another sharing change is in progress.',
-    };
   }
 
   Widget _kindRow(GroupSyncKind kind) {

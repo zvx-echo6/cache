@@ -70,11 +70,14 @@ class _SharedGroupsSectionState extends State<SharedGroupsSection> {
   }
 
   Future<void> _findCommon(Map<String, int> rosters, String peer) async {
+    final previous = _common;
     final common = await Future.wait(rosters.keys.map((id) async {
       try {
-        if ((await widget.env.groups.members(id)).any((member) => member.dev == peer)) return id;
-      } catch (_) {}
-      return null;
+        final members = await widget.env.groups.members(id);
+        return members.any((member) => member.dev == peer) ? id : null;
+      } catch (_) {
+        return previous.contains(id) ? id : null;
+      }
     }));
     if (mounted && identical(rosters, _rosters)) {
       setState(() => _common = common.nonNulls.toSet());

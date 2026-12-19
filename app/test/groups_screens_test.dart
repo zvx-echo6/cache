@@ -9,8 +9,11 @@ import 'package:cache/layout/layout_state.dart';
 import 'package:cache/layout/modules_screen.dart';
 import 'package:cache/location/position_source.dart' show LocationPermissionState;
 import 'package:cache/platform/device_lock.dart';
+import 'package:cache/platform/owner_check.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/location_access.dart';
+import 'package:cache/sharing/group_share_choices.dart';
+import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/nearby.dart';
 import 'package:cache/sharing/settings_sync.dart';
 import 'package:cache/theme.dart';
@@ -988,6 +991,10 @@ class _SharingGroupsFake extends GroupsFake {
         final group = args['group'] as String;
         final kind = args['kind'] as String;
         final draft = args['draft'] as Map;
+        if (draft['remove_key'] != null &&
+            (kind != 'api_keys' || draft['enabled'] == true)) {
+          throw const CacheSearchException('invalid_draft', 'Invalid share choices');
+        }
         if (kind == 'notebooks' && !notebooksAvailable && draft['enabled'] == true) {
           throw CacheSearchException(notebookPreviewError, 'Notebook inventory read failed');
         }
@@ -1157,6 +1164,62 @@ void _sharingChoices() {
     expect(prompts, 2);
     expect(engine.calls.where((method) => method == 'set_link' || method == 'set_secrets'), isEmpty);
     expect(find.text(_SharingGroupsFake.unrenderedValue), findsNothing);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 residual an unticked draft key does not block the next tick', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'SendMine'};
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-api_keys');
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    expect(ticked(tester, 'search.kagi.key'), isFalse);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    expect(find.text('Sharing choices are unavailable.'), findsNothing);
+    expect(ticked(tester, 'live.key.forecast'), isTrue);
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    await tapKey(tester, rig, add);
+    final committed = engine.writes.single.$2['draft'] as Map;
+    expect(committed['remove_key'], isNull);
+    expect(committed['key_names'], ['live.key.forecast']);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 residual a rebased draft drops an applied key removal', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'SendMine'};
+    engine.drafts[('g1', 'api_keys')] = {'enabled': true, 'key_names': ['search.kagi.key']};
+    final previews = <Map>[];
+    engine.beforeChoice = (method, args) async {
+      if (method == 'group_share_preview' && args['kind'] == 'api_keys') {
+        previews.add(args['draft'] as Map);
+      }
+    };
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-api_keys');
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    engine.generations[('g1', 'api_keys')] = 1;
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    await tapKey(tester, rig, add);
+    expect(find.text('Sharing changed. Review the updated choices before adding.'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+
+    // The replacement is pending, with the saved key as its only tick.
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    final removal = engine.writes.single;
+    expect(removal.$1, 'group_share_narrow');
+    expect((removal.$2['draft'] as Map)['remove_key'], 'search.kagi.key');
+    expect(previews.last['enabled'], isFalse);
+    expect(previews.last['remove_key'], isNull);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    expect(ticked(tester, 'live.key.forecast'), isTrue);
+    expect(engine.writes, hasLength(1));
+    await tapKey(tester, rig, add);
+    expect((engine.writes.last.$2['draft'] as Map)['key_names'], ['live.key.forecast']);
     await rig.dispose(tester);
   });
 
@@ -1483,6 +1546,54 @@ void _sharingChoices() {
     await rig.dispose(tester);
   });
 
+  for (final busy in [false, true]) {
+    testWidgets('A3 residual Add keeps its draft when ${busy ? 'busy' : 'unavailable'}', (tester) async {
+      var prompts = 0;
+      final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+        prompts++;
+        return DeviceLockResult.ok;
+      });
+      await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+      await tapKey(tester, rig, 'group-share-switch-models');
+      final submitted = <Object?>[];
+      engine.beforeChoice = (method, args) async {
+        if (method == 'group_share_commit') {
+          submitted.add(args['preview']);
+          if (!busy && submitted.length == 1) {
+            throw const CacheSearchException('unavailable', 'Sharing temporarily unavailable');
+          }
+        }
+      };
+
+      final owner = Completer<OwnerProof?>();
+      addTearDown(() { if (!owner.isCompleted) owner.complete(); });
+      Future<GroupShareResult>? other;
+      if (busy) {
+        final choices = await rig.sharing.groupShareChoices('g1');
+        final preview = await rig.sharing.previewGroupShare(
+          'g1', GroupSyncKind.maps, GroupShareDraft(enabled: true),
+          basis: choices.kinds[GroupSyncKind.maps]!,
+        );
+        expect(preview.widening, isTrue);
+        other = rig.sharing.commitGroupShare(preview, askOwner: () => owner.future);
+      }
+      await tapKey(tester, rig, add);
+      expect(find.text(busy ? 'Another sharing change is in progress.' : 'Sharing choices are unavailable.'), findsOneWidget);
+      expect(byKey(add), findsOneWidget);
+      expect(ticked(tester, 'ridge'), isTrue);
+      expect(engine.writes, isEmpty);
+      expect(prompts, busy ? 0 : 1);
+      owner.complete();
+      await other;
+      await tapKey(tester, rig, add);
+      expect(engine.writes.single.$1, 'group_share_commit');
+      if (!busy) expect(submitted, [submitted.first, submitted.first]);
+      expect(prompts, busy ? 1 : 2);
+      expect(byKey(add), findsNothing);
+      await rig.dispose(tester);
+    });
+  }
+
   testWidgets('A3 fix a link page keeps the draft during a roster lookup', (tester) async {
     final (:rig, :engine) = await setup(tester);
     engine.peers.add({'id': 'iph', 'name': 'iPhone'});
@@ -1510,6 +1621,42 @@ void _sharingChoices() {
     await rig.settle(tester);
     expect(byKey(add), findsOneWidget);
     expect(engine.writes, isEmpty);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 residual a failed roster lookup retains the draft until membership is known', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.peers.add({'id': 'iph', 'name': 'iPhone'});
+    await tester.runAsync(rig.sharing.refresh);
+    await show(tester, rig, SharingDevicePage(sharing: rig.sharing, peer: 'iph', groups: rig.env));
+    await tapKey(tester, rig, 'share-group-g1');
+    await tapKey(tester, rig, 'group-share-switch-maps');
+    expect(byKey(add), findsOneWidget);
+
+    var denied = 0;
+    engine.before = (method, _) async {
+      if (method == 'group_members') {
+        denied++;
+        throw const CacheSearchException('unavailable', 'Roster temporarily unavailable');
+      }
+    };
+    engine.groups.single['version'] = 2;
+    engine.bump();
+    await tester.runAsync(rig.sharing.refresh);
+    await rig.settle(tester);
+    expect(denied, greaterThan(0));
+    expect(byKey('share-group-g1'), findsOneWidget);
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, isEmpty);
+
+    engine.before = null;
+    engine.members['g1'] = family().where((row) => row['dev'] != 'iph').toList();
+    engine.groups.single['version'] = 3;
+    engine.bump();
+    await tester.runAsync(rig.sharing.refresh);
+    await rig.settle(tester);
+    expect(byKey('share-group-g1'), findsNothing);
+    expect(byKey(add), findsNothing);
     await rig.dispose(tester);
   });
 

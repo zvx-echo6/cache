@@ -76,6 +76,7 @@ class GroupShareDraft {
       ? GroupSettingsMode.fromWire(settingsMode)
       : GroupSettingsMode.off;
 
+  /// Carries a key removal only when it is supplied for this edit.
   GroupShareDraft copyWith({
     bool? enabled,
     Map<String, bool>? items,
@@ -83,6 +84,7 @@ class GroupShareDraft {
     String? settingsMode,
     Iterable<String>? settings,
     Iterable<String>? keyNames,
+    String? removeKey,
   }) => GroupShareDraft(
     enabled: enabled ?? this.enabled,
     items: items ?? this.items,
@@ -123,7 +125,8 @@ class GroupShareDraft {
 
   /// Apply only changes from [original] to this draft onto [current].
   GroupShareDraft rebase(GroupShareDraft original, GroupShareDraft current) {
-    if (removeKey != null) return this;
+    // Keep a new removal for a retry. An applied removal is already in current.
+    if (removeKey != null && removeKey != original.removeKey) return this;
     final rebasedItems = Map.of(current.items);
     for (final id in {...original.items.keys, ...items.keys}) {
       final choice = items[id];
