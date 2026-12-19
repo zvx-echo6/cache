@@ -452,6 +452,9 @@ pub trait Serve: Send + Sync + 'static {
     fn blob_access(&self, _peer: &str, _hash: &str, _speed: Speed) -> cache_rns::blobs::Access {
         cache_rns::blobs::Access::Missing
     }
+    fn linked_sync(&self) -> bool {
+        true
+    }
     fn group_exchange(&self) -> bool {
         false
     }

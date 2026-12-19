@@ -414,8 +414,11 @@ impl Inner {
     }
 
     pub(crate) fn group_bridge_lookup(&self, args: &Value) -> Result<Value> {
-        ensure!(self.circles.bridge_available(), "circle catalogue unavailable");
         let saved = self.groups.saved.lock().unwrap();
+        if saved.off {
+            return Ok(json!({"enabled":true,"item":null}));
+        }
+        ensure!(self.circles.bridge_available(), "circle catalogue unavailable");
         self.reconcile_group_routes_locked(&saved)?;
         match (args.get("path"), args.get("unit")) {
             (Some(path), None) => {

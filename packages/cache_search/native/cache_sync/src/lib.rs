@@ -286,6 +286,9 @@ pub struct Config {
     /// must check this flag before accepting requests or sending group data.
     #[serde(default)]
     pub group_exchange: bool,
+    /// Run group sync without starting or serving Linked sync on this engine.
+    #[serde(default)]
+    pub group_only: bool,
     /// The app's own inventory directories, fixed when this engine opens.
     #[serde(default)]
     pub group_inventory_roots: BTreeMap<circles::Folder, PathBuf>,
@@ -1082,6 +1085,7 @@ struct Inner {
     /// Local group-sync choices and item provenance.
     circles: circles::Catalogue,
     group_exchange: bool,
+    group_only: bool,
     group_inventory_roots: Mutex<BTreeMap<circles::Folder, InventoryRoot>>,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
@@ -1864,7 +1868,7 @@ impl Inner {
         self.launch_route_check(epoch,deadline,connector_change);
     }
     fn launch_route_check(self:&Arc<Self>,epoch:Arc<()>,deadline:tokio::time::Instant,connector_change:bool) {
-        if !self.network.load(Ordering::Relaxed) || tokio::time::Instant::now()>=deadline{return;}
+        if self.group_only || !self.network.load(Ordering::Relaxed) || tokio::time::Instant::now()>=deadline{return;}
         let peers:Vec<String>=self.saved.lock().unwrap().peers.iter().filter(|p|!p.unconfirmed || p.rns.is_none()).map(|p|p.id.clone()).collect();
         let run=self.run.lock().unwrap();
         if !Arc::ptr_eq(&run.connector,&epoch) || tokio::time::Instant::now()>=deadline{return;}
@@ -2113,6 +2117,7 @@ impl Inner {
     }
 
     fn refresh_linked_offers(&self, share: &str) {
+        if self.group_only { return; }
         let index = self.load_index(share);
         let files = linked_offers(&index, &self.view_inputs(share));
         let modes = self.with.lock().unwrap().get(share).cloned();
@@ -3865,8 +3870,12 @@ impl Inner {
     }
 
     async fn rescan_circle_items(self: &Arc<Self>) -> Result<()> {
-        let active = self.saved.lock().unwrap().shares.iter()
-            .filter_map(|share| circles::Folder::from_share(&share.id)).collect();
+        let active = if self.group_only {
+            BTreeSet::new()
+        } else {
+            self.saved.lock().unwrap().shares.iter()
+                .filter_map(|share| circles::Folder::from_share(&share.id)).collect()
+        };
         let inner = self.clone();
         tokio::task::spawn_blocking(move || {
             if inner.group_exchange {
@@ -3884,6 +3893,7 @@ impl Inner {
     #[cfg_attr(feature="diagnostics", tracing::instrument(target="cache::diagnostics", name="sync_round", skip_all, fields(operationCode=17u64, engineGeneration=self.diagnostic_generation,objectKindCode=1u64,objectGeneration=self.diagnostic_generation)))]
     async fn round_with(self: &Arc<Self>, scope: &Scope, requested: Option<Arc<sync_request::RoundReport>>, from_loop: bool) {
         use sync_request::{Blocked, Contact};
+        if self.group_only { return; }
         #[cfg(all(feature = "test-hooks", debug_assertions))]
         self.trace_round_phase(test_round_trace::Phase::Queued, scope.counts());
         let _one = self.round.lock().await;
@@ -4979,6 +4989,9 @@ impl Serve for Inner {
         }
     }
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
+    fn linked_sync(&self) -> bool {
+        !self.group_only
+    }
     fn group_exchange(&self) -> bool {
         self.group_exchange
     }
@@ -5321,6 +5334,7 @@ impl SyncEngine {
         let inner2 = inner.clone();
         let every = Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5));
         rt.spawn(async move {
+            if inner2.group_only { return; }
             // What woke the loop: a round asked for (the first, a change, Sync now, a device that asked) covers every device; the
             // timer and a due device cover those that need a round ([`Inner::loop_scope`]).
             let mut asked_for = true;
@@ -5414,11 +5428,11 @@ impl SyncEngine {
         rt.spawn(async move { notices_start.group_notice_loop().await });
         let places_start = inner.clone();
         rt.spawn(async move { places_start.place_out_loop().await });
-        let inner5 = inner.clone();
-        rt.spawn(async move { inner5.notice_loop().await });
-        let inner6 = inner.clone();
-        rt.spawn(async move { inner6.resume_loop().await });
-        let recovery=inner.clone();rt.spawn(async move{recovery.liveness_loop().await;});
+        if !inner.group_only {
+            rt.spawn(inner.clone().notice_loop());
+            rt.spawn(inner.clone().resume_loop());
+            rt.spawn(inner.clone().liveness_loop());
+        }
         if let Some(secs) = cfg.lifetime_secs {
             let inner4 = inner.clone();
             let net4 = inner.net.clone();
@@ -5555,6 +5569,7 @@ impl SyncEngine {
             groups: groups_state,
             circles,
             group_exchange: cfg.group_exchange,
+            group_only: cfg.group_only,
             group_inventory_roots: Mutex::new(group_inventory_roots),
             net,
             store: store.clone(),
@@ -5855,6 +5870,12 @@ impl SyncEngine {
         let inner = &self.inner;
         let expected: Vec<String> = inner.saved.lock().unwrap().peers.iter()
             .filter(|p| scope.has_peer(&p.id)).map(|p| p.id.clone()).collect();
+        if inner.group_only {
+            inner.circles.group_wake.notify_one();
+            let report = sync_request::RoundReport::new(scope.clone());
+            report.blocked(sync_request::Blocked::GroupOnly);
+            return self.rt.block_on(report.reply(scope, expected, deadline));
+        }
         let (report, start) = {
             // Check stop while admitting the request so shutdown cannot drain the queue just before this request enters it.
             let mut reports = inner.round_reports.lock().unwrap();

@@ -76,6 +76,7 @@ impl Inner {
             tokio::select! {
                 _ = tokio::time::sleep(self.every) => (),
                 _ = self.circles.group_wake.notified() => (),
+                _ = self.wake.notified(), if self.group_only => (),
             }
         }
     }
@@ -83,13 +84,20 @@ impl Inner {
     async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
         {
             let _writer = self.round.lock().await;
-            let engine = self.clone();
-            tokio::task::spawn_blocking(move || {
-                if let Err(error) = engine.circles.rescan_rooted_groups() {
-                    engine.note(format!("Group inventory roots could not be refreshed: {error:#}"));
+            if self.group_only && self.store_ready.load(Ordering::SeqCst) {
+                // The regular Linked round is absent, so refresh group inventory here.
+                if let Err(error) = self.rescan_circle_items().await {
+                    self.note(format!("Group inventory roots could not be refreshed: {error:#}"));
                 }
-                for note in engine.circles.take_root_notes() { engine.note(note); }
-            }).await?;
+            } else {
+                let engine = self.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(error) = engine.circles.rescan_rooted_groups() {
+                        engine.note(format!("Group inventory roots could not be refreshed: {error:#}"));
+                    }
+                    for note in engine.circles.take_root_notes() { engine.note(note); }
+                }).await?;
+            }
         }
         let engine = self.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.refresh_package_indexes()).await? {
@@ -215,7 +223,7 @@ impl Inner {
             let Audience::Group(group) = target.request.circle.audience else { bail!(Refused) };
             let mut snapshot = ReceivedView {
                 peer: target.peer, request: target.request, generation, member: target.member, view,
-                fresh: known.is_none(), linked: self.contact_allowed(&target.peer.to_string()),
+                fresh: known.is_none(), linked: !self.group_only && self.contact_allowed(&target.peer.to_string()),
                 actor: self.group_delete_actor(group, &target.peer.to_string()),
                 inline_cap: None, publications: BTreeMap::new(),
             };
@@ -526,6 +534,7 @@ impl Inner {
     }
 
     pub(crate) fn active_linked_folders(&self) -> BTreeSet<Folder> {
+        if self.group_only { return BTreeSet::new(); }
         let (shares, peers) = {
             let saved = self.saved.lock().unwrap();
             (saved.shares.clone(), saved.peers.clone())
