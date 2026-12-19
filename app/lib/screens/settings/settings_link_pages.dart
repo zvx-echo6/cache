@@ -4,11 +4,13 @@ import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 
 import '../../groups/group_sync_rows.dart';
+import '../../groups/group_sync_status_lines.dart';
 import '../../groups/groups_env.dart';
 import '../../platform/device_lock.dart';
 import '../../platform/fresh_auth.dart';
 import '../../platform/owner_check.dart';
 import '../../sharing/settings_sync.dart';
+import '../../sharing/groups_models.dart';
 import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import 'widgets.dart';
@@ -426,7 +428,19 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                   SettingsRow(
                     key: ValueKey('setting-${s.key}'),
                     title: s.label,
-                    status: _status(s),
+                    statusWidget: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        statusText(context, _status(s), maxLines: null),
+                        GroupSyncStatusLine(
+                          sharing: sync.sharing,
+                          kind: GroupSyncKind.settings,
+                          itemTitle: s.label,
+                          higherPriorityStatus: s.key == kModelSettingKey && sync.waiting(s.key) != null,
+                        ),
+                      ],
+                    ),
                     statusLines: null,
                     onTap: () => sync.setSettingOn(widget.peer, s.key, !sync.settingOn(widget.peer, s.key), askOwner: linkedSharingOwner(context)),
                     trailing: Row(

@@ -7,6 +7,9 @@ import '../theme.dart';
 import 'model_search_screen.dart';
 import '../browse/zim_download.dart' show freeBytesOnDisk;
 import '../downloads/download_row.dart';
+import '../groups/group_sync_status_lines.dart';
+import '../sharing/groups_models.dart';
+import '../sharing/sharing_state.dart';
 import '../models/search_model.dart' show kSearchModel;
 import '../platform/memory.dart' show modelMemoryNeed;
 import 'download_confirm.dart';
@@ -28,7 +31,7 @@ void openModels(BuildContext context, AppState app) {
 /// downloads it), then "Search Hugging Face" and "Choose a file…", then the models already on this phone. No model is ever
 /// chosen for the user.
 class ModelsScreen extends StatefulWidget {
-  const ModelsScreen({super.key, required this.app, this.recommended, this.memory});
+  const ModelsScreen({super.key, required this.app, this.recommended, this.memory, this.sharing});
 
   final AppState app;
 
@@ -37,6 +40,9 @@ class ModelsScreen extends StatefulWidget {
 
   /// The phone's memory for the fit check; read from the phone when null.
   final int? memory;
+
+  /// The group reserve status source; null on isolated model chooser fixtures.
+  final SharingState? sharing;
 
   @override
   State<ModelsScreen> createState() => _ModelsScreenState();
@@ -292,6 +298,14 @@ class _ModelsScreenState extends State<ModelsScreen> {
                         Text(m.fileName, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: k.secondary)),
                         const SizedBox(height: 2),
                         Text('${_sizeLine(m)} · $status', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: statusColor)),
+                        if (widget.sharing case final sharing?)
+                          GroupSyncStatusLine(
+                            sharing: sharing,
+                            kind: GroupSyncKind.models,
+                            folder: 'models',
+                            name: m.fileName,
+                            higherPriorityStatus: isLoading,
+                          ),
                       ],
                     ),
                   ),

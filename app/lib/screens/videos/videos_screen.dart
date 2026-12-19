@@ -5,6 +5,9 @@ import 'package:flutter/material.dart';
 
 import '../../desktop/desktop.dart';
 import '../../downloads/download_row.dart';
+import '../../groups/group_sync_status_lines.dart';
+import '../../sharing/groups_models.dart';
+import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import '../../video/caption_search.dart';
 import '../../video/format.dart';
@@ -40,7 +43,7 @@ const double kVideoTwoAcrossWidth = 1400;
 /// are found. From [kVideoSearchFrom] saved videos a search matches titles, channels and the words said in them (the captions
 /// index); a caption match opens the player at that moment.
 class VideosScreen extends StatefulWidget {
-  const VideosScreen({super.key, required this.video, this.zims, this.showSites = true, this.title = 'Videos'});
+  const VideosScreen({super.key, required this.video, this.zims, this.showSites = true, this.title = 'Videos', this.sharing});
 
   final VideoState video;
 
@@ -50,6 +53,7 @@ class VideosScreen extends StatefulWidget {
   /// The video sites part (left out where only the saved videos are wanted: Settings > Storage).
   final bool showSites;
   final String title;
+  final SharingState? sharing;
 
   @override
   State<VideosScreen> createState() => _VideosScreenState();
@@ -297,6 +301,14 @@ class _VideosScreenState extends State<VideosScreen> {
                   Text(d.title, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: k.text)),
                   const SizedBox(height: 4),
                   Text(meta, style: TextStyle(fontSize: 14, color: k.secondary)),
+                  if (widget.sharing case final sharing?)
+                    GroupSyncStatusLine(
+                      sharing: sharing,
+                      kind: GroupSyncKind.videos,
+                      folder: 'videos',
+                      name: '${d.instance}/${d.uuid}',
+                      higherPriorityStatus: video.tasks.any((task) => task.instance == d.instance && task.uuid == d.uuid && task.phase != DownloadPhase.done),
+                    ),
                   if (hit != null) _hitLine(context, hit),
                 ],
               ),
