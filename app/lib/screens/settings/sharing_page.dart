@@ -265,14 +265,14 @@ class _SharingPageState extends State<SharingPage> {
     await _run(() async {
       final proof = await _checkLinkOwner();
       if (proof == null || !mounted) return;
-      final code = await s.linkCode(proof: proof);
+      final flow = await s.openLinkCode(proof: proof);
       if (!mounted) return;
       linked = await Navigator.of(context).push<String>(MaterialPageRoute<String>(builder: (_) => LinkCodePage(
         sharing: s,
-        code: code,
+        code: flow.code,
+        nearbyCall: flow.nearby,
+        singleNearbyLink: flow.singleLink,
         share: widget.share,
-        confirmLock: widget.confirmLock ?? widget.groups?.confirmLock,
-        serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
       )));
     });
     if (linked != null) {

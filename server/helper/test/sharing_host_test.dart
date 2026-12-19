@@ -855,6 +855,18 @@ void main() {
         throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'unavailable')));
   });
 
+  test('a stopped sharing host reports whether it has stored groups', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': false});
+    final saved = File('${h.syncDir.path}/groups.json')..createSync(recursive: true);
+    saved.writeAsStringSync('{"groups":[{}],"off":true}');
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': true});
+    saved.writeAsStringSync('{"groups":[]}');
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': false});
+    saved.writeAsStringSync('{unreadable');
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': null});
+  });
+
   test('exchange off reports host config and preserves legacy notebook signals', () async {
     final h = host(engineConfig: {'group_exchange': false}, poll: const Duration(milliseconds: 20));
     final signals = <String>[];

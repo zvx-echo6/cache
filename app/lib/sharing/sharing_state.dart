@@ -23,7 +23,9 @@ import 'bluetooth_session.dart';
 import '../groups/group_place_events.dart';
 import 'groups_models.dart';
 import 'group_share_choices.dart';
+import 'stored_group_presence.dart';
 import 'identity_keep.dart';
+import 'nearby.dart' show EngineCall;
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
 import 'share_rules.dart' show kGroupPackageFolders, kLibraryHidden, kLibraryLast, kSetGroupPackageIndexes, kSettingsShareId;
@@ -116,6 +118,9 @@ class SharingState extends ChangeNotifier {
   bool? _hostSharingConfigured;
   bool get groupExchange => _remote == null ? _phoneGroupExchange : _hostGroupExchange == true;
   bool get groupChoicesEnabled => _groupSyncAllowed;
+
+  /// Until the browser has its first host snapshot, group exchange may be on.
+  bool get notebookPrivacyMayAffectGroups => onServer ? _hostGroupExchange != false : groupExchange;
 
   String? _groupWideningBlockedReason;
   String? get groupWideningBlockedReason => _groupWideningBlockedReason;
@@ -784,23 +789,29 @@ class SharingState extends ChangeNotifier {
     }
   }
 
-  Future<String> linkCode({OwnerProof? proof}) async {
+  Future<String> linkCode({OwnerProof? proof}) async => (await openLinkCode(proof: proof)).code;
+
+  /// The password proof is used by link_code. E9 can return a separate
+  /// page-scoped pairing session for the browser's Nearby calls.
+  Future<({String code, EngineCall nearby, bool singleLink})> openLinkCode({OwnerProof? proof}) async {
     _requireLinkOwner(proof);
-    return (await _driver.callFresh('link_code', const {}, groupExchange ? proof?.fresh : null))['code'] as String;
+    final singleLink = groupExchange;
+    final result = await _driver.callFresh('link_code', const {}, singleLink ? proof?.fresh : null);
+    final session = result['pairing_session'];
+    Future<Map<String, dynamic>> nearby(String method, [Map<String, Object?> args = const {}]) {
+      if (!singleLink || !onServer) return callQuiet(method, args);
+      if (session is! String || session.isEmpty) {
+        throw const CacheSearchException('unavailable', 'Nearby linking is unavailable on this server');
+      }
+      return callQuiet(method, {...args, 'pairing_session': session});
+    }
+    return (code: result['code'] as String, nearby: nearby, singleLink: singleLink);
   }
 
   /// Links with the device that showed [code]: its key and its name.
   Future<({String peer, String name})> link(String code, {OwnerProof? proof}) {
     _requireLinkOwner(proof);
     return _driver.link(code, fresh: groupExchange ? proof?.fresh : null);
-  }
-
-  /// Discovery is read-only. Starting a Nearby link and agreeing to its words
-  /// use the same proof path as entering a code.
-  Future<void> linkNearby(String method, Map<String, Object?> args, OwnerProof proof) async {
-    if (method != 'nearby_link' && method != 'nearby_answer') throw ArgumentError.value(method, 'method');
-    _requireLinkOwner(proof);
-    await _driver.callFresh(method, args, groupExchange ? proof.fresh : null, refresh: false);
   }
 
   /// Unlinks [peer]. [fresh]: a browser's one-use proof that the sign-in password was just typed (see [SharingDriver.callFresh]).
@@ -852,15 +863,40 @@ class SharingState extends ChangeNotifier {
 
   /// Where an existing notebook would travel if its whole-book privacy flag
   /// were removed. Compare portable IDs and origin policy, never titles.
-  Future<List<Group>> publicNotebookRecipients({
+  Future<List<Group>?> publicNotebookRecipients({
     required bool savedPlaces,
     required String? origin,
     required Future<String> Function() portableId,
   }) async {
-    if (!groupChoicesEnabled) return const [];
-    if (!running && await _sharingNeverSetUp()) return const [];
-    _requireGroupChoices();
-    final memberships = await groups();
+    if (!notebookPrivacyMayAffectGroups) return const [];
+    if (_disposed) return null;
+    try {
+      if (!running || starting) {
+        final remote = _remote;
+        if (remote == null) {
+          final dir = Directory('${(await supportDir()).path}/sync');
+          return await storedGroupPresence(dir) == false ? const [] : null;
+        }
+        final reply = await remote.call('sharing.group_presence', const {});
+        return reply is Map && reply['has_groups'] == false ? const [] : null;
+      }
+      final reply = await _driver.callQuiet('groups');
+      if (reply['groups'] is! List) return null;
+      final memberships = Group.listFrom(reply);
+      if (memberships.isEmpty) return const [];
+      if (!groupChoicesEnabled) return null;
+      return await _notebookRecipients(memberships, savedPlaces: savedPlaces, origin: origin, portableId: portableId);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<Group>> _notebookRecipients(
+    List<Group> memberships, {
+    required bool savedPlaces,
+    required String? origin,
+    required Future<String> Function() portableId,
+  }) async {
     final choices = await Future.wait(memberships.map((group) => groupShareChoices(group.id)));
     final enabled = <(Group, GroupShareKindChoices)>[];
     for (var i = 0; i < memberships.length; i++) {
@@ -882,12 +918,17 @@ class SharingState extends ChangeNotifier {
   bool _publicNotebookAllowed(String group, GroupShareDraft draft, String id, String? origin) =>
       draft.items[id] != false && (origin == null || origin == group || draft.items[id] == true || draft.includePrivate.contains(id));
 
-  Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft) async {
+  /// Pass the choices the edit started from when they were already displayed.
+  Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis}) async {
     _requireGroupChoices();
+    final original = basis ?? _kindChoices(await groupShareChoices(group), kind);
     return GroupSharePreview.fromJson(group, kind, draft, await _driver.callQuiet('group_share_preview', {
       'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson(),
-    }));
+    }), basis: original);
   }
+
+  GroupShareKindChoices _kindChoices(GroupShareChoices choices, GroupSyncKind kind) =>
+      choices.kinds[kind] ?? (throw const FormatException('Missing group sharing choices'));
 
   void _requireGroupChoices() {
     if (!groupChoicesEnabled || !running) throw const CacheSearchException('unavailable', 'Group sharing choices are unavailable');
@@ -899,7 +940,7 @@ class SharingState extends ChangeNotifier {
   /// Apply precisely the preview shown by the caller. A stale response replaces
   /// that preview for display. Only a later explicit action may accept it.
   Future<GroupShareResult> commitGroupShare(GroupSharePreview preview, {required AskOwner askOwner}) {
-    if (!preview.widening) return narrowGroupShare(preview.group, preview.kind, preview.draft);
+    if (!preview.widening) return _applyGroupShare(preview.group, preview.kind, preview.draft, basis: preview.basis, preview: preview);
     final complete = _completedGroupShare[preview];
     if (complete != null) return Future.value(complete);
     final pending = _groupShareInFlight;
@@ -909,11 +950,14 @@ class SharingState extends ChangeNotifier {
     final work = Future<GroupShareResult>.microtask(() async {
       try {
         if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
+        if (preview.generation != preview.basis.generation) {
+          return _retryGroupShare(preview.group, preview.kind, preview.draft, preview.basis, GroupShareOutcome.stale);
+        }
         if (_groupWideningBlockedReason != null) return const GroupShareResult(GroupShareOutcome.noProof);
         final proof = await _ownerProof(askOwner);
         if (proof == null) return const GroupShareResult(GroupShareOutcome.noProof);
-        final result = await _applyGroupShare(preview.group, preview.kind, preview.draft, preview: preview, proof: proof);
-        if (result.outcome == GroupShareOutcome.applied || result.outcome == GroupShareOutcome.stale) _completedGroupShare[preview] = result;
+        final result = await _applyGroupShare(preview.group, preview.kind, preview.draft, basis: preview.basis, preview: preview, proof: proof);
+        if (result.outcome == GroupShareOutcome.applied || result.preview != null) _completedGroupShare[preview] = result;
         return result;
       } finally {
         _groupShareInFlight = null;
@@ -925,29 +969,53 @@ class SharingState extends ChangeNotifier {
 
   /// Removal and Off are immediate. The engine refuses any draft that would
   /// widen current sharing, including if the choices changed since display.
-  Future<GroupShareResult> narrowGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft) =>
-      _applyGroupShare(group, kind, draft);
+  Future<GroupShareResult> narrowGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis}) =>
+      _applyGroupShare(group, kind, draft, basis: basis);
 
   Future<GroupShareResult> _applyGroupShare(
-    String group, GroupSyncKind kind, GroupShareDraft draft, {GroupSharePreview? preview, OwnerProof? proof}
+    String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis, GroupSharePreview? preview, OwnerProof? proof}
   ) async {
     if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
+    if (basis == null && draft.enabled) basis = _kindChoices(await groupShareChoices(group), kind);
+    if (preview != null && preview.generation != preview.basis.generation) {
+      return _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale);
+    }
     final args = {'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson()};
     try {
-      final reply = preview == null
+      final reply = proof == null
           ? await _driver.callQuiet('group_share_narrow', args)
           : await _driver.callFresh('group_share_commit', {
               ...args,
-              'preview': preview.token,
+              'preview': preview!.token,
               if (!onServer) 'owner_checked': true,
-            }, proof!.fresh, refresh: false);
+            }, proof.fresh, refresh: false);
       final choices = GroupShareChoices.fromJson(reply);
       if (choices.group != group) throw const FormatException('Invalid group share state');
       _changed();
       return GroupShareResult(GroupShareOutcome.applied, choices: choices);
     } on CacheSearchException catch (error) {
-      if (error.code != 'stale' && error.code != 'widening') rethrow;
-      return GroupShareResult(GroupShareOutcome.stale, preview: await previewGroupShare(group, kind, draft));
+      final outcome = switch (error.code) {
+        'stale' || 'widening' => GroupShareOutcome.stale,
+        'proof_required' || 'fresh_auth_required' => GroupShareOutcome.noProof,
+        _ => null,
+      };
+      if (outcome == null) rethrow;
+      return _retryGroupShare(group, kind, draft, basis, outcome);
+    }
+  }
+
+  Future<GroupShareResult> _retryGroupShare(
+    String group, GroupSyncKind kind, GroupShareDraft draft, GroupShareKindChoices? basis, GroupShareOutcome outcome,
+  ) async {
+    GroupShareChoices? choices;
+    try {
+      choices = await groupShareChoices(group);
+      final current = _kindChoices(choices, kind);
+      final updated = basis == null ? GroupShareDraft(enabled: false) : draft.rebase(basis.draft, current.draft);
+      final preview = await previewGroupShare(group, kind, updated, basis: current);
+      return GroupShareResult(outcome, choices: choices, preview: preview);
+    } catch (_) {
+      return GroupShareResult(outcome, choices: choices);
     }
   }
 
@@ -2079,7 +2147,12 @@ class _WebDriver implements SharingDriver {
   /// Takes what the host says as the state: whether sharing is set up and running, the engine's status, the items switched off.
   void _apply(Map<String, dynamic> snap) {
     if (_disposed) return;
-    s._hostGroupExchange = snap['group_exchange'] == true;
+    final exchange = snap['group_exchange'];
+    if (exchange is bool) {
+      s._hostGroupExchange = exchange;
+    } else if (snap['running'] is bool) {
+      s._hostGroupExchange = false;
+    }
     s._hostSharingConfigured = snap['sharing_configured'] as bool?;
     _enabled = snap['enabled'] == true;
     _running = snap['running'] == true;

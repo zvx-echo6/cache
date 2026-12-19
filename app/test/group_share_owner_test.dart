@@ -6,6 +6,7 @@ import 'package:cache/platform/device_lock.dart';
 import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/platform/owner_check.dart';
 import 'package:cache/screens/notebooks/notebook_editor.dart';
+import 'package:cache/screens/notebooks/icon_picker.dart' show MapIconSetup;
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/sharing/group_share_choices.dart';
 import 'package:cache/sharing/groups_models.dart';
@@ -34,6 +35,10 @@ class _ChoicesEngine extends FakeSync {
   int previews = 0;
   bool notebookKindOn = true;
   bool excludeNotebook = false;
+  bool noGroups = false;
+  bool refuseChoices = false;
+  String? refuseWrite;
+  final modelChoices = <String, bool>{};
   final writes = <(String, Map<String, Object?>)>[];
 
   Map<String, dynamic> state(String group) => {
@@ -48,6 +53,7 @@ class _ChoicesEngine extends FakeSync {
           'inventory_available': true,
           'items': <Object?>[],
           'item_choices': <String, bool>{
+            if (kind == 'models') ...modelChoices,
             if (kind == 'notebooks' && excludeNotebook) _portable: false,
           },
           'include_private': <String>[],
@@ -70,10 +76,13 @@ class _ChoicesEngine extends FakeSync {
       case 'groups':
         return {
           'groups': [
-            {'group': _family, 'name': 'Family'},
+            if (!noGroups) {'group': _family, 'name': 'Family'},
           ],
         };
       case 'group_share_state':
+        if (refuseChoices) {
+          throw const CacheSearchException('forbidden', 'Choices unavailable');
+        }
         return state(args['group'] as String);
       case 'group_share_preview':
         return {
@@ -92,6 +101,9 @@ class _ChoicesEngine extends FakeSync {
       case 'group_share_commit':
       case 'group_share_narrow':
         writes.add((method, Map.of(args)));
+        if (refuseWrite case final code?) {
+          throw CacheSearchException(code, 'Try again');
+        }
         if (stale) {
           stale = false;
           throw const CacheSearchException('stale', 'Preview again');
@@ -109,6 +121,11 @@ class _OneUseHost extends FakeSharingHost {
   final engine = _ChoicesEngine();
   final fresh = {'server-proof'};
   int consumed = 0;
+  bool stopped = false;
+  bool starting = false;
+  final nearbyRequests = <Map<String, dynamic>>[];
+  bool nearbyStarted = false;
+  bool nearbyFinished = false;
 
   void takeProof(Object? token) {
     if (!fresh.remove(token)) {
@@ -123,13 +140,45 @@ class _OneUseHost extends FakeSharingHost {
   @override
   Future<dynamic> call(String op, Map<String, dynamic> args) async {
     if (op == 'sharing.state') {
-      return {...((await super.call(op, args)) as Map), 'group_exchange': true};
+      return {
+        ...((await super.call(op, args)) as Map),
+        'group_exchange': true,
+        'sharing_configured': true,
+        if (stopped || starting) 'running': false,
+        if (starting) 'starting': true,
+      };
     }
     if (op == 'sharing.notebook_identity') return {'sync_id': _portable};
+    if (op == 'sharing.group_presence') return {'has_groups': !engine.noGroups};
     final method = args['method'];
     if (op == 'sharing.link_start' ||
         (op == 'sharing.call' && method == 'link_code')) {
       takeProof(args['fresh']);
+    }
+    if (op == 'sharing.call' && method == 'link_code') {
+      return {
+        ...((await super.call(op, args)) as Map),
+        'pairing_session': 'nearby-page',
+      };
+    }
+    if (op == 'sharing.call' &&
+        method is String &&
+        (method.startsWith('nearby_') || method.startsWith('pairing_'))) {
+      final body = Map<String, Object?>.of((args['args'] as Map).cast());
+      if (method == 'nearby_link' || method == 'nearby_answer') {
+        nearbyRequests.add(Map.of(args));
+        expect(args.containsKey('fresh'), isFalse);
+        expect(body['pairing_session'], 'nearby-page');
+        expect(nearbyFinished, isFalse);
+        if (method == 'nearby_link') {
+          expect(nearbyStarted, isFalse);
+          nearbyStarted = true;
+        } else {
+          expect(nearbyStarted, isTrue);
+          nearbyFinished = true;
+        }
+      }
+      return engine.call(method, body..remove('pairing_session'));
     }
     if (op == 'sharing.call' &&
         method is String &&
@@ -188,7 +237,11 @@ class _Scanner implements LinkScanner {
   Future<void> openSettings() async {}
 }
 
-Future<SharingState> _phone(_ChoicesEngine engine, {bool flag = true}) async {
+Future<SharingState> _phone(
+  _ChoicesEngine engine, {
+  bool flag = true,
+  bool groupsOff = false,
+}) async {
   final dir = Directory.systemTemp.createTempSync('a2-phone');
   final sharing = SharingState(
     policy: testPolicy(),
@@ -196,6 +249,7 @@ Future<SharingState> _phone(_ChoicesEngine engine, {bool flag = true}) async {
     kinds: const [],
     opener: (_) async => engine,
     groupExchange: flag,
+    groupsOffAtStart: () => groupsOff,
     reticulum: false,
     log: (_) {},
   );
@@ -289,29 +343,53 @@ void main() {
     );
   }
 
-  test('a stale commit only prepares a fresh preview', () async {
-    final engine = _ChoicesEngine()..stale = true;
+  test('fix round: a stale preview reapplies only the edited choice', () async {
+    final engine = _ChoicesEngine()
+      ..stale = true
+      ..modelChoices['x'] = true;
     final sharing = await _phone(engine);
     final preview = await sharing.previewGroupShare(
       _family,
       GroupSyncKind.models,
-      GroupShareDraft(enabled: true),
+      GroupShareDraft(enabled: false, items: {'x': true, 'y': true}),
     );
     var prompts = 0;
     final result = await sharing.commitGroupShare(
       preview,
       askOwner: () async {
         prompts++;
+        engine.modelChoices['x'] = false;
         return const OwnerProof();
       },
     );
     expect(result.outcome, GroupShareOutcome.stale);
     expect(result.preview!.token, isNot(preview.token));
-    expect(result.preview!.draft, same(preview.draft));
+    expect(result.preview!.draft.items, {'x': false, 'y': true});
     expect(engine.previews, 2);
     expect(engine.writes, hasLength(1));
     expect(prompts, 1);
   });
+
+  test(
+    'fix round: proof-required returns a fresh preview without retrying the write',
+    () async {
+      final engine = _ChoicesEngine()..refuseWrite = 'proof_required';
+      final sharing = await _phone(engine);
+      final preview = await sharing.previewGroupShare(
+        _family,
+        GroupSyncKind.models,
+        GroupShareDraft(enabled: true),
+      );
+      final result = await sharing.commitGroupShare(
+        preview,
+        askOwner: () async => const OwnerProof(),
+      );
+      expect(result.outcome, GroupShareOutcome.noProof);
+      expect(result.preview!.token, isNot(preview.token));
+      expect(engine.previews, 2);
+      expect(engine.writes, hasLength(1));
+    },
+  );
 
   test('Off and narrowing call the narrow API without a proof', () async {
     final engine = _ChoicesEngine()..widening = false;
@@ -385,16 +463,9 @@ void main() {
         GroupSyncKind.models,
         draft,
       );
-      await expectLater(
-        sharing.commitGroupShare(next, askOwner: ask),
-        throwsA(
-          isA<CacheSearchException>().having(
-            (e) => e.code,
-            'code',
-            'proof_required',
-          ),
-        ),
-      );
+      final refused = await sharing.commitGroupShare(next, askOwner: ask);
+      expect(refused.outcome, GroupShareOutcome.noProof);
+      expect(refused.preview!.token, isNot(next.token));
       expect(host.consumed, 1);
       expect(host.engine.writes, hasLength(1));
     },
@@ -588,7 +659,7 @@ void main() {
   }
 
   testWidgets(
-    'Nearby requires proof for starting a link and for accepting the words',
+    'fix round: one owner check covers the code page and one Nearby link',
     (tester) async {
       tester.view.physicalSize = const Size(900, 2200);
       tester.view.devicePixelRatio = 1;
@@ -596,20 +667,16 @@ void main() {
       final engine = _ChoicesEngine()
         ..nearbyDevices.add({'id': 'neighbor', 'name': 'Desk'});
       final sharing = await _phoneWidget(tester, engine);
-      final checks = [
-        DeviceLockResult.ok,
-        DeviceLockResult.cancelled,
-        DeviceLockResult.ok,
-        DeviceLockResult.cancelled,
-        DeviceLockResult.ok,
-      ];
       var prompts = 0;
       await tester.pumpWidget(
         MaterialApp(
           theme: buildTheme(CacheThemeId.dark),
           home: SharingPage(
             sharing: sharing,
-            confirmLock: (_, _) async => checks[prompts++],
+            confirmLock: (_, _) async {
+              prompts++;
+              return DeviceLockResult.ok;
+            },
           ),
         ),
       );
@@ -622,9 +689,6 @@ void main() {
       final link = find.byKey(const ValueKey('nearby-link-neighbor'));
       await tester.tap(link);
       await _settleLink(tester);
-      expect(engine.calls, isNot(contains('nearby_link')));
-      await tester.tap(link);
-      await _settleLink(tester);
       expect(engine.argsOf['nearby_link'], hasLength(1));
       engine.nearbyState = {
         'state': 'words',
@@ -635,11 +699,235 @@ void main() {
       final confirm = find.byKey(const ValueKey('nearby-confirm'));
       await tester.tap(confirm);
       await _settleLink(tester);
-      expect(engine.calls, isNot(contains('nearby_answer')));
-      await tester.tap(confirm);
-      await _settleLink(tester);
       expect(engine.argsOf['nearby_answer']!.single, {'ok': true});
-      expect(prompts, 5);
+      expect(prompts, 1);
+      engine.nearbyState = {'state': 'dropped', 'reason': 'timeout'};
+      await _settleLink(tester);
+      expect(link.hitTestable(), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  for (final scenario in [
+    'groups off',
+    'refused choices',
+    'stopped host',
+    'starting host',
+    'unloaded host',
+    'unloaded empty host',
+    'cancel',
+    'no groups',
+  ]) {
+    testWidgets('fix round: Private off with $scenario', (tester) async {
+      final browser = [
+        'refused choices',
+        'stopped host',
+        'starting host',
+        'unloaded host',
+        'unloaded empty host',
+      ].contains(scenario);
+      final empty =
+          scenario == 'no groups' || scenario == 'unloaded empty host';
+      final host = _OneUseHost()
+        ..stopped = scenario == 'stopped host'
+        ..starting = scenario == 'starting host';
+      host.engine.refuseChoices = scenario == 'refused choices';
+      host.engine.noGroups = empty;
+      final engine = _ChoicesEngine()
+        ..noGroups = scenario == 'no groups'
+        ..refuseChoices = scenario == 'refused choices';
+      final sharing = browser
+          ? SharingState(
+              policy: testPolicy(),
+              supportDir: () async => Directory.systemTemp,
+              kinds: const [],
+              remote: host,
+            )
+          : (await tester.runAsync(
+              () => _phone(
+                engine,
+                groupsOff:
+                    scenario == 'groups off' ||
+                    scenario == 'cancel' ||
+                    scenario == 'no groups',
+              ),
+            ))!;
+      if (browser) {
+        addTearDown(sharing.dispose);
+        if (!scenario.startsWith('unloaded')) {
+          await tester.runAsync(sharing.init);
+        }
+      }
+      final backend = _NotebookBackend(
+        requireFresh: browser && !empty ? host.takeProof : null,
+      );
+      final notebook = NotebookState(
+        backend: backend,
+        mediaDir: () async => Directory.systemTemp,
+      );
+      addTearDown(notebook.dispose);
+      await notebook.start();
+      final before = notebook.notebooks.single;
+      final book = await notebook.saveNotebook(
+        id: before.id,
+        def: before.def,
+        private: true,
+      );
+      backend.calls.clear();
+      var prompts = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(CacheThemeId.dark),
+          home: NotebookEditor(
+            notebook: notebook,
+            existing: book,
+            sharing: sharing,
+            confirmLock: (_, _) async {
+              prompts++;
+              return scenario == 'cancel'
+                  ? DeviceLockResult.cancelled
+                  : DeviceLockResult.ok;
+            },
+            serverPassword: (_) async {
+              prompts++;
+              return const FreshAuthAnswer(FreshAuthOutcome.ok, 'server-proof');
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final subtitle = find.textContaining(
+        'may be shared with your groups when Groups is on',
+      );
+      final warnedBeforeSave = subtitle.evaluate().isNotEmpty;
+      await tester.tap(find.byKey(const ValueKey('notebook-private')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('notebook-save')));
+      await tester.pumpAndSettle();
+      if (browser && !empty) {
+        expect(find.byKey(const ValueKey('owner-password')), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const ValueKey('owner-password')),
+          'test-password',
+        );
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('owner-confirm')));
+        await tester.pumpAndSettle();
+      }
+      expect(prompts, empty ? 0 : 1);
+      expect(warnedBeforeSave, !empty);
+      expect(notebook.notebooks.single.private, scenario == 'cancel');
+      expect(
+        backend.calls.where((op) => op == 'notebook_save'),
+        hasLength(scenario == 'cancel' ? 0 : 1),
+      );
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  testWidgets('fix round: Save is enabled again if the color question throws', (
+    tester,
+  ) async {
+    final notebook = NotebookState(
+      backend: _NotebookBackend(),
+      mediaDir: () async => Directory.systemTemp,
+    );
+    addTearDown(notebook.dispose);
+    await notebook.start();
+    final before = notebook.notebooks.single;
+    final book = await notebook.saveNotebook(
+      id: before.id,
+      def: before.def.copyWith(color: 'blue'),
+    );
+    await notebook.saveEntry(
+      notebookId: book.id,
+      occurredAt: '2026-12-19',
+      title: 'Colored place',
+      props: {'color': 'green'},
+    );
+    // The editor can be built above the navigator, where asking a dialog fails.
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme(CacheThemeId.dark),
+        builder: (_, _) => Overlay(
+          initialEntries: [
+            OverlayEntry(
+              builder: (_) => NotebookEditor(
+                notebook: notebook,
+                existing: book,
+                icons: MapIconSetup.fixed(),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    final color = find.byKey(const ValueKey('nb-color-purple'));
+    await tester.ensureVisible(color);
+    await tester.tap(color);
+    await tester.pumpAndSettle();
+    final save = find.byKey(const ValueKey('notebook-save'));
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextButton>(save).onPressed, isNotNull);
+    expect(tester.takeException(), isNull);
+    expect(notebook.notebooks.single.def.color, 'blue');
+  });
+
+  testWidgets(
+    'fix round: browser Nearby uses the code page session without replaying password proof',
+    (tester) async {
+      tester.view.physicalSize = const Size(900, 2200);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final host = _OneUseHost()..enabled = true;
+      host.engine.nearbyDevices.add({'id': 'neighbor', 'name': 'Desk'});
+      final sharing = SharingState(
+        policy: testPolicy(),
+        supportDir: () async => Directory.systemTemp,
+        kinds: const [],
+        remote: host,
+      );
+      addTearDown(sharing.dispose);
+      await tester.runAsync(sharing.init);
+      var prompts = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildTheme(CacheThemeId.dark),
+          home: SharingPage(
+            sharing: sharing,
+            serverPassword: (_) async {
+              prompts++;
+              return const FreshAuthAnswer(FreshAuthOutcome.ok, 'server-proof');
+            },
+          ),
+        ),
+      );
+      final password = find.byKey(const ValueKey('owner-password'));
+      await tester.tap(find.byKey(const ValueKey('show-code')));
+      await _settleLink(tester);
+      await tester.enterText(password, 'test-password');
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('owner-confirm')));
+      await _settleLink(tester);
+      await tester.tap(find.byKey(const ValueKey('nearby-link-neighbor')));
+      await _settleLink(tester);
+      expect(password, findsNothing);
+      host.engine.nearbyState = {
+        'state': 'words',
+        'name': 'Desk',
+        'words': ['maple', 'river', 'seven'],
+      };
+      await _settleLink(tester);
+      await tester.tap(find.byKey(const ValueKey('nearby-confirm')));
+      await _settleLink(tester);
+      expect(password, findsNothing);
+      expect(host.nearbyRequests.map((request) => request['method']), [
+        'nearby_link',
+        'nearby_answer',
+      ]);
+      expect(prompts, 1);
+      expect(host.consumed, 1);
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );

@@ -5,20 +5,17 @@ import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../platform/share_or_copy.dart' show shareOrCopy;
-import '../../platform/device_lock.dart';
-import '../../platform/fresh_auth.dart';
 import '../../sharing/link_url.dart';
 import '../../sharing/nearby.dart';
 import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import 'sharing_page.dart' show LinkQr;
-import 'settings_link_pages.dart' show checkDeviceLinkOwner;
 import 'widgets.dart';
 
 /// "Show my link code": this device's code and QR (as the old sheet gave), and Nearby, the Cache devices that have this page open
 /// too, each with a Link button. Pops with the id of the device that linked (a code entered over there, or a Nearby link), or null.
 class LinkCodePage extends StatefulWidget {
-  const LinkCodePage({super.key, required this.sharing, required this.code, this.share, this.nearby, this.confirmLock, this.serverPassword});
+  const LinkCodePage({super.key, required this.sharing, required this.code, required this.nearbyCall, required this.singleNearbyLink, this.share});
 
   final SharingState sharing;
   final String code;
@@ -26,25 +23,15 @@ class LinkCodePage extends StatefulWidget {
   /// Sends text through the phone's share sheet; the real one unless a test gives one.
   final Future<void> Function(String text)? share;
 
-  /// The Nearby side; one on the sharing engine unless a test gives its own.
-  final NearbyController? nearby;
-  final Future<DeviceLockResult> Function(String, String)? confirmLock;
-  final Future<FreshAuthAnswer> Function(String)? serverPassword;
+  final EngineCall nearbyCall;
+  final bool singleNearbyLink;
 
   @override
   State<LinkCodePage> createState() => _LinkCodePageState();
 }
 
 class _LinkCodePageState extends State<LinkCodePage> {
-  late final NearbyController _nearby = widget.nearby ?? NearbyController(widget.sharing.callQuiet, authorize: _authorizeNearby);
-
-  Future<NearbyWrite?> _authorizeNearby() async {
-    final proof = await checkDeviceLinkOwner(context, widget.sharing, lock: widget.confirmLock, serverPassword: widget.serverPassword);
-    if (!mounted) return null;
-    _sharingChanged();
-    if (proof == null || _closing) return null;
-    return (method, args) => widget.sharing.linkNearby(method, args, proof);
-  }
+  late final NearbyController _nearby = NearbyController(widget.nearbyCall, singleLink: widget.singleNearbyLink);
   /// Who was linked, and since when, as the page opened.
   late final Map<Object?, Object?> _before;
   BuildContext? _dialog;
@@ -69,7 +56,7 @@ class _LinkCodePageState extends State<LinkCodePage> {
     _nearby.removeListener(_changed);
     _nearby.onDropped = null;
     _nearby.close();
-    if (widget.nearby == null) _nearby.dispose();
+    _nearby.dispose();
     super.dispose();
   }
 

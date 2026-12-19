@@ -32,6 +32,42 @@ class GroupShareDraft {
     'settings': settings.toList(),
     'key_names': keyNames.toList(),
   };
+
+  /// Apply only changes from [original] to this draft onto [current].
+  GroupShareDraft rebase(GroupShareDraft original, GroupShareDraft current) {
+    final rebasedItems = Map.of(current.items);
+    for (final id in {...original.items.keys, ...items.keys}) {
+      final choice = items[id];
+      if (choice == original.items[id]) continue;
+      if (choice == null) {
+        rebasedItems.remove(id);
+      } else {
+        rebasedItems[id] = choice;
+      }
+    }
+    return GroupShareDraft(
+      enabled: enabled == original.enabled ? current.enabled : enabled,
+      items: rebasedItems,
+      includePrivate: _rebaseSet(
+        original.includePrivate,
+        includePrivate,
+        current.includePrivate,
+      ),
+      settingsMode: settingsMode == original.settingsMode
+          ? current.settingsMode
+          : settingsMode,
+      settings: _rebaseSet(original.settings, settings, current.settings),
+      keyNames: _rebaseSet(original.keyNames, keyNames, current.keyNames),
+    );
+  }
+
+  static Set<String> _rebaseSet(
+    Set<String> original,
+    Set<String> edited,
+    Set<String> current,
+  ) => current
+      .difference(original.difference(edited))
+      .union(edited.difference(original));
 }
 
 class GroupShareItem {
@@ -101,15 +137,16 @@ class GroupSharePreview {
     this.group,
     this.kind,
     this.draft,
-    Map<String, dynamic> json,
-  ) : token = json['preview'] as String,
-      widening = json['widening'] as bool,
-      rosterVersion = json['roster_version'] as int,
-      generation = json['selection_generation'] as String,
-      items = _items(json['items']),
-      totalBytes = json['total_bytes'] as int,
-      newItemsIncluded = json['new_items_included'] as bool,
-      placesWarning = json['places_warning'] as bool {
+    Map<String, dynamic> json, {
+    required this.basis,
+  }) : token = json['preview'] as String,
+       widening = json['widening'] as bool,
+       rosterVersion = json['roster_version'] as int,
+       generation = json['selection_generation'] as String,
+       items = _items(json['items']),
+       totalBytes = json['total_bytes'] as int,
+       newItemsIncluded = json['new_items_included'] as bool,
+       placesWarning = json['places_warning'] as bool {
     if (json['group'] != group ||
         json['kind'] != kind.shareWireName ||
         json['enabled'] != draft.enabled ||
@@ -121,6 +158,7 @@ class GroupSharePreview {
   final String group, generation, token;
   final GroupSyncKind kind;
   final GroupShareDraft draft;
+  final GroupShareKindChoices basis;
   final int rosterVersion, totalBytes;
   final bool widening, newItemsIncluded, placesWarning;
   final List<GroupShareItem> items;

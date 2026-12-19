@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../../../app/lib/sharing/share_rules.dart';
 import '../../../app/lib/sharing/groups_models.dart';
+import '../../../app/lib/sharing/stored_group_presence.dart';
 import '../../../app/lib/search/indexes_dir.dart' show kIndexesDirName;
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
@@ -1279,6 +1280,9 @@ class SharingHost {
         }
         _needCore();
         return {'sync_id': await resolve(_str(a, 'notebook'))};
+      case 'sharing.group_presence':
+        if (engineConfig['group_exchange'] != true) return {'has_groups': false};
+        return {'has_groups': await storedGroupPresence(syncDir)};
       case 'sharing.call':
         final args = a['args'];
         // `fresh_ok` is set only by the server, after the password was given again just now (POST /auth/confirm); see [freshMethods].
@@ -1311,7 +1315,7 @@ class SharingOps implements OpHandler {
 
   final SharingHost host;
 
-  static const Set<String> ops = {'sharing.state', 'sharing.setup', 'sharing.bluetooth', 'sharing.set_kind', 'sharing.set_item', 'sharing.set_private', 'sharing.link_start', 'sharing.notebook_identity', 'sharing.call'};
+  static const Set<String> ops = {'sharing.state', 'sharing.setup', 'sharing.bluetooth', 'sharing.set_kind', 'sharing.set_item', 'sharing.set_private', 'sharing.link_start', 'sharing.notebook_identity', 'sharing.group_presence', 'sharing.call'};
 
   @override
   bool handles(String op) => op.startsWith('sharing.');
