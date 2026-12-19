@@ -96,7 +96,7 @@ impl History {
     }
 }
 
-fn files(item: &Item) -> impl Iterator<Item = (&ManifestFile, Component)> {
+pub(super) fn files(item: &Item) -> impl Iterator<Item = (&ManifestFile, Component)> {
     item.group_files().iter().filter_map(|file| {
         let component = Component::from(file.folder);
         (!file.entry.deleted && file.folder.permits(item.kind) && file.folder.valid(&file.path)

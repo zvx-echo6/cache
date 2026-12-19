@@ -107,7 +107,8 @@ impl Plan {
         let claims_foreign = {
             let state = catalogue.state.lock().unwrap();
             self.placements.iter().any(|file| file.replaced_hash.is_some()
-                || file.previous.is_some() && borrows(&state, id, file.folder, &file.relative))
+                || file.previous.is_some() && (borrows(&state, id, file.folder, &file.relative)
+                    || file.directory && borrows_unit(&state, id, file.folder, &file.relative)))
         };
         if claims_foreign {
             return self.abort(catalogue, id, install, anyhow!("a previous install claimed a foreign writer"));
@@ -309,7 +310,7 @@ fn writer_aliases(
         for file in &files {
             let path = inventory_file(root, folder, &file.path)?;
             if identity(&path)?.is_none() { continue; }
-            let used_by_group = state.rooted_group_items.iter().any(|other| {
+            let used_by_group = state.rooted_group_items.iter().chain(state.released_group_items.keys()).any(|other| {
                 (other != id || !marked) && state.items.get(other).is_some_and(|item| !item.deleted
                     && item.manifest.files.iter().any(|part| part.folder == folder && part.path == file.path))
             });
@@ -402,6 +403,54 @@ fn region_path(path: &str) -> bool {
     path.starts_with("tiles/") || path.starts_with("offroad/") || writer(path, Folder::Regions).is_some()
 }
 
+fn standalone_aliases(
+    state: &State, id: &ItemId, folder: Folder, manifest: &Manifest, root: &Path,
+) -> Result<BTreeMap<String, String>> {
+    if !matches!(folder, Folder::Maps | Folder::Regions) { return Ok(BTreeMap::new()); }
+    let mut units = BTreeMap::<_, Vec<_>>::new();
+    for file in manifest.files.iter().filter(|file| file.folder == folder && writer(&file.path, folder).is_none()) {
+        // Keep the routing tile addresses together in a valid build directory.
+        let unit = file.path.strip_prefix("tiles/").and_then(|tail| tail.split_once('/'))
+            .map_or(file.path.as_str(), |(build, _)| &file.path[.."tiles/".len() + build.len()]);
+        units.entry(unit).or_default().push(file);
+    }
+    let previous = state.root_component_paths.get(id).and_then(|folders| folders.get(&folder));
+    let mut aliases = BTreeMap::new();
+    for (unit, files) in units {
+        let prior = previous.and_then(|paths| paths.iter().find_map(|(installed, source)| {
+            files.iter().find(|file| &file.path == source).and_then(|_| installed.strip_suffix(&source[unit.len()..]))
+        }));
+        let paths_for = |destination: &str| files.iter().map(|file| (file.path.clone(), format!("{destination}{}", &file.path[unit.len()..])))
+            .collect::<Vec<_>>();
+        let mut conflicts = false;
+        for file in &files {
+            let path = format!("{}{}", prior.unwrap_or(unit), &file.path[unit.len()..]);
+            if borrows(state, id, folder, &path) {
+                let target = inventory_file(root, folder, &path)?;
+                conflicts |= identity(&target)?.is_some() && !unchanged(&target, file).unwrap_or(false);
+            }
+        }
+        if !conflicts {
+            if let Some(prior) = prior { aliases.extend(paths_for(prior)); }
+            continue;
+        }
+        let mut available = None;
+        for attempt in 0..1000 {
+            let candidate = suffix(folder, unit, id, attempt)?;
+            let overlaps = |path: &str| path == candidate || path.strip_prefix(&candidate).is_some_and(|tail| tail.starts_with('/'));
+            if !manifest.files.iter().any(|file| file.folder == folder && overlaps(&file.path))
+                && !aliases.values().any(|path| overlaps(path))
+                && identity(&inventory_file(root, folder, &candidate)?)?.is_none()
+            {
+                available = Some(candidate);
+                break;
+            }
+        }
+        aliases.extend(paths_for(&available.context("no free name for a borrowed group component")?));
+    }
+    Ok(aliases)
+}
+
 /// Linked applies data before deletion records. Index readers use their seal
 /// last, and the caption and ZIM index readers require a saved parent.
 pub(super) fn activation_order(manifest: &Manifest, parent: Folder, unit: &str, file: &ManifestFile) -> u8 {
@@ -436,7 +485,8 @@ impl Catalogue {
         source_unit: &str, root: PathBuf, root_identity: Identity,
     ) -> Result<Install> {
         let old = self.previous_root_item(state, id);
-        let writer_paths = writer_aliases(state, id, &item.manifest, &root)?;
+        let mut component_paths = writer_aliases(state, id, &item.manifest, &root)?;
+        component_paths.extend(standalone_aliases(state, id, folder, &item.manifest, &root)?);
         let index_paths = if item.manifest.files.iter().any(|file| file.folder == Folder::Indexes) {
             let indexes = self.approved_root(state, Folder::Indexes).context("group index root is unavailable")?;
             index_aliases(state, id, &item.manifest, &indexes)?
@@ -446,7 +496,7 @@ impl Catalogue {
         let alias_for = |file: &ManifestFile| if file.folder == Folder::Indexes {
             index_paths.get(&file.path)
         } else {
-            writer_paths.get(&file.path)
+            component_paths.get(&file.path)
         };
         let destination = match folder {
             Folder::Maps | Folder::Regions => source_unit.to_owned(),
@@ -455,7 +505,11 @@ impl Catalogue {
                     matches!(location, Location::Root { folder: old_folder, .. } if *old_folder == folder)
                 }) {
                     debug_assert_eq!(*old_folder, folder);
-                    let still_fits = folder != Folder::Library || item.manifest.files.iter().filter(|file| file.folder == folder)
+                    // An atomic directory exchange replaces every component,
+                    // even identical ones that belong to the user.
+                    let borrowed_directory = matches!(folder, Folder::Libraries | Folder::Videos)
+                        && borrows_unit(state, id, folder, unit);
+                    let still_fits = !borrowed_directory && item.manifest.files.iter().filter(|file| file.folder == folder)
                         .all(|file| file.path.strip_prefix(source_unit).is_some_and(|tail| {
                             let relative = format!("{unit}{tail}");
                             !borrows(state, id, folder, &relative)
@@ -560,7 +614,7 @@ impl Catalogue {
                 file.path.clone_from(relative);
             }
         }
-        item.manifest.project_dependencies();
+        item.manifest.project_dependencies_at(Some(&plan.aliases));
         item.manifest.files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
         item.location = Location::Root { folder, unit: destination };
         item.directory = None;

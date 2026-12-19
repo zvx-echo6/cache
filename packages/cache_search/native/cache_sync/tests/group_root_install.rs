@@ -162,6 +162,24 @@ fn received_group_files_use_the_app_roots_and_linked_origin_policy() {
     });
     assert_eq!(fs::read(&published_model).unwrap(), b"later edit on publisher");
     assert_eq!(common::call(&publisher, "group_recovery_list", json!({}))["items"], json!([]));
+    let live = fs::read_dir(&roots["models"]).unwrap().flatten().map(|entry| entry.path())
+        .find(|path| {
+            fs::read(path).is_ok_and(|bytes| bytes == b"later edit on publisher")
+                && common::call(&receiver, "group_item_for_path", json!({"path":path}))["item"]["active_circles"]
+                    .as_array().is_some_and(|circles| !circles.is_empty())
+        }).unwrap();
+    let group = data_encoding::HEXLOWER.encode(&group);
+    let narrowed = common::call(&receiver, "group_share_narrow", json!({"group":group,"kind":"models","draft":{"enabled":false}}));
+    assert!(narrowed.get("error").is_none(), "{narrowed}");
+    assert_eq!(fs::read(&live).unwrap(), b"later edit on publisher");
+    let catalogue = receiver.circles().items(Kind::Models);
+    let relative = live.file_name().unwrap().to_str().unwrap();
+    assert!(catalogue.values().any(|item| {
+        item.origin == cache_sync::circles::Origin::Local && item.manifest.files.iter().any(|file| file.path == relative)
+    }));
+    settled(&live);
+    let offered = receiver.test_scan_share("models", &roots["models"]).unwrap();
+    assert!(offered["files"][relative].is_object(), "{offered}");
     receiver.close();
     publisher.close();
 }
@@ -244,4 +262,99 @@ fn group_only_runs_group_transfers_without_linked_rounds() {
     assert!(receiver_dir.join("index/files.json").is_file());
     receiver.close();
     sender.close();
+}
+
+#[test]
+fn restoring_a_locally_deleted_linked_copy_offers_it_to_its_peer_again() {
+    use cache_sync::circles::{Origin, Selection};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let author = group::auto_engine(&tmp.path().join("author-sync"), "Author", &hub);
+    let replica = group::auto_engine(&tmp.path().join("replica-sync"), "Replica", &hub);
+    group::link(&author, &replica);
+    let a = tmp.path().join("author");
+    let b = tmp.path().join("replica");
+    let name = "linked.gguf";
+    let bytes = b"weights from Linked";
+    fs::create_dir(&b).unwrap();
+    group::put(&a.join(name), bytes);
+    common::call(&author, "share_add", json!({"id":"models","path":a}));
+    common::call(&replica, "share_add", json!({"id":"models","path":b}));
+    common::wait("the Linked model to be catalogued on the replica", 90, || {
+        fs::read(b.join(name)).is_ok_and(|found| found == bytes)
+            && replica.circles().items(Kind::Models).values().any(|item| item.origin == Origin::Linked)
+    });
+    let id = group::installed(&replica, Kind::Models, Folder::Models, name).remove(0).0;
+    let group_id = group::group(&replica, "Restore fixture");
+    let circle = group::scope(&replica, group_id, Kind::Models).circle;
+    replica.circles().set_selection(circle, Selection {
+        enabled: true, items: [(id.clone(), true)].into(), ..Default::default()
+    }).unwrap();
+    for engine in [&author, &replica] {
+        common::call(engine, "set_policy", json!({"network":false}));
+    }
+    assert_eq!(common::call(&replica, "group_delete_item", json!({"id":id}))["ok"], true);
+    assert!(!b.join(name).exists());
+    let held = common::call(&replica, "group_recovery_list", json!({}));
+    assert_eq!(common::call(&replica, "group_recovery_restore", json!({"key":held["items"][0]["key"]}))["ok"], true);
+    assert_eq!(replica.circles().items(Kind::Models)[&id].origin, Origin::Linked);
+    settled(&b.join(name));
+    common::call(&replica, "test_round", json!({}));
+    let view = common::call(&replica, "test_view", json!({"peer":group::key(&author)}));
+    let file = view["shares"].as_array().unwrap().iter().find(|share| share["id"] == "models")
+        .expect("the Linked models share")["index"]["files"][name].clone();
+    assert!(file.is_object() && file["d"] != true, "{view}");
+    assert_eq!(fs::read(a.join(name)).unwrap(), bytes);
+    assert_eq!(fs::read(b.join(name)).unwrap(), bytes);
+    let updated = b"edit after restoring the Linked model";
+    group::put(&b.join(name), updated);
+    for engine in [&author, &replica] {
+        common::call(engine, "set_policy", json!({"network":true}));
+    }
+    common::wait("a restored model's edit to reach its Linked peer", 90, || {
+        fs::read(a.join(name)).is_ok_and(|found| found == updated)
+    });
+    replica.close();
+    author.close();
+}
+
+#[test]
+fn device_groups_off_then_on_reuses_an_identical_rooted_model() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a = tmp.path().join("a-models");
+    let b = tmp.path().join("b-models");
+    let path = b.join("same.gguf");
+    group::put(&a.join("same.gguf"), b"one group model");
+    fs::create_dir(&b).unwrap();
+    let source = group::auto_engine(&tmp.path().join("source"), "Source", &hub);
+    let receiver = group::configured_engine(&tmp.path().join("receiver"), "Receiver", json!({
+        "group_inventory_roots":{"models":b},
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+    }));
+    source.register_circle_root(Folder::Models, &a).unwrap();
+    receiver.register_circle_root(Folder::Models, &b).unwrap();
+    let id = group::group(&source, "Reuse fixture");
+    group::join(&source, &receiver, id, false);
+    group::enable(&source, group::scope(&source, id, Kind::Models));
+    group::enable(&receiver, group::scope(&receiver, id, Kind::Models));
+    group::negotiate(&source, &receiver, id);
+    common::wait("the first group installation", 90, || {
+        receiver.call("group_item_for_path", &json!({"path":path})).is_ok_and(|row| row["item"]["id"].is_string())
+    });
+    let item = common::call(&receiver, "group_item_for_path", json!({"path":path}))["item"]["id"].clone();
+    common::call(&receiver, "groups_set_enabled", json!({"on":false}));
+    assert_eq!(common::call(&receiver, "group_item_for_path", json!({"path":path}))["item"], json!(null));
+    receiver.rescan_circle_items().unwrap();
+    common::call(&receiver, "groups_set_enabled", json!({"on":true}));
+    let model_count = || fs::read_dir(&b).unwrap().flatten().filter(|entry| entry.path().extension().is_some_and(|ext| ext == "gguf")).count();
+    common::wait("re-enable settles on an active item or creates a second copy", 60, || {
+        model_count() > 1 || receiver.circles().items(Kind::Models).iter().any(|(id, found)| {
+            json!(id) == item && matches!(found.origin, cache_sync::circles::Origin::Group(_))
+        })
+    });
+    assert_eq!(model_count(), 1);
+    assert_eq!(common::call(&receiver, "group_item_for_path", json!({"path":path}))["item"]["id"], item);
+    receiver.close();
+    source.close();
 }

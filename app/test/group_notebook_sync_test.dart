@@ -179,6 +179,24 @@ void main() {
     expect(b.hardDeletes, isEmpty);
   });
 
+  test('a public choice for a book from another group keeps private entries off', () async {
+    final book = a.book('From another group');
+    a.books[book.id]!['group_origin'] = 'other-group';
+    final uuid = a.uuid(book.id);
+    a.identities[book.id] = {'local_id': book.id, 'sync_id': uuid, 'origin_group': 'other-group'};
+    final visible = a.entry(book, 'visible');
+    a.entries[visible.id]!['group_origin'] = 'other-group';
+    a.entry(book, 'private', private: true);
+    await a.pass();
+    expect(network.offers['a'], isEmpty);
+    a.select({}, public: {uuid});
+    await a.pass();
+    final offers = network.offers['a']!;
+    expect(offers.keys, [uuid]);
+    final body = notebookJson(jsonDecode(offers[uuid]!['body'] as String));
+    expect(notebookJson(body['entries']).keys, [visible.id]);
+  });
+
   test('missing package media completes with the notebook and cannot borrow a local private photo', () async {
     final public = a.book('Camp');
     final private = b.book('Private archive', private: true);

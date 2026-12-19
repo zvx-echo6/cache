@@ -13,6 +13,7 @@
 
 mod def;
 mod store;
+pub use store::share_inventory::{group_places_uuid, share_inventory, ShareEntry, ShareNotebook};
 mod time;
 
 pub use def::{validate_due_every, NotebookDef};

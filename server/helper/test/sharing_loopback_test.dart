@@ -116,22 +116,25 @@ void main() {
       ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 10)));
     await call('sync_now');
     final otherId = ((await call('group_item_for_path', {'path': other.path}))['item'] as Map)['id'];
+    final choices = <String, dynamic>{
+      'group': group,
+      'kind': 'models',
+      'draft': {'enabled': true, 'items': {otherId: false}},
+    };
+    final preview = await host.call('group_share_preview', choices, trusted: true);
+    expect(preview['total_bytes'], 'test model bytes'.length);
+    expect(preview['widening'], isTrue);
+    final commit = {...choices, 'preview': preview['preview']};
+    await expectLater(
+      host.call('group_share_commit', commit, trusted: true),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
+    );
+    await expectLater(
+      call('group_share_commit', {...commit, 'owner_checked': true}),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')),
+    );
+    await host.call('group_share_commit', {...commit, 'owner_checked': true}, trusted: true);
     await host.stop();
-    // Seed one saved choice. The browser intentionally has no write call for this policy.
-    final catalogueFile = File('${host.syncDir.path}/.circle-items/catalogue.json');
-    final catalogue = jsonDecode(catalogueFile.readAsStringSync()) as Map;
-    final groupId = group as String;
-    (catalogue['circles'] as List).add({
-      'circle': {
-        'audience': {'Group': [for (var i = 0; i < groupId.length; i += 2) int.parse(groupId.substring(i, i + 2), radix: 16)]},
-        'kind': 'Models',
-      },
-      'selection': {'enabled': true, 'items': {otherId: false}, 'settings_mode': 'Off', 'settings': [], 'key_names': []},
-      'counter': 0,
-      'revisions': {},
-      'mirrors': {},
-    });
-    catalogueFile.writeAsStringSync(jsonEncode(catalogue));
     host = makeHost();
     await host.init();
     expect((await call('group_item_for_path', {'path': path}))['item'], containsPair('active_circles', [

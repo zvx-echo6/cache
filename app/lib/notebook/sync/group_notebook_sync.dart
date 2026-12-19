@@ -21,10 +21,12 @@ class _Scope {
     : group = json['group'] as String,
       generation = json['generation'] as String,
       roster = json['roster'] as String,
-      choices = notebookJson(json['choices']).cast<String, bool>();
+      choices = notebookJson(json['choices']).cast<String, bool>(),
+      publicChoices = (json['public_choices'] as List? ?? const []).cast<String>().toSet();
 
   final String group, generation, roster;
   final Map<String, bool> choices;
+  final Set<String> publicChoices;
 
   String get places => groupDerivedUuid('cache-saved-places-v1', [group]);
 
@@ -34,7 +36,8 @@ class _Scope {
 
   bool admits(Iterable<String> ids, {required bool private, String? origin}) =>
       !ids.any((id) => choices[id] == false) &&
-      ((!private && (origin == null || origin == group)) || explicitlyIncludes(ids));
+      ((!private && (origin == null || origin == group || ids.any(publicChoices.contains))) ||
+          explicitlyIncludes(ids));
 }
 
 class _Package {

@@ -1114,10 +1114,11 @@ impl Catalogue {
             item.manifest.files.retain(|file| row.was_held(file));
             item.origin = Origin::Local;
             item.automatic = false;
-        } else if circle.is_group() {
+        } else if circle.is_group() && !row.local_delete {
             item.automatic &= !matches!(row.item.origin, Origin::Linked);
             item.origin = Origin::Group(GroupPublication { circle, publisher: row.publication.publisher.clone(), item: row.publication.item_id.clone() });
         }
+        let rooted_group = circle.is_group() && target.root.is_some() && matches!(item.origin, Origin::Group(_));
         if circle.is_group() {
             item.manifest.project_dependencies();
         }
@@ -1193,7 +1194,7 @@ impl Catalogue {
         }
         for file in &mut item.manifest.files {
             let path = self.restore_destination(&row, file, &target).context("invalid restore destination")?;
-            let key = if circle.is_group() && target.root.is_some() {
+            let key = if rooted_group {
                 rooted_file_key(&regular_file(&path)?)
             } else {
                 file_key(&path)?
@@ -1212,12 +1213,15 @@ impl Catalogue {
         }
         self.change(|state| {
             if circle.is_group() {
+                item.manifest.project_dependencies_at(state.root_component_paths.get(&restored_id));
                 item.index_rejected = packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state),
                     state.root_component_paths.get(&restored_id));
                 state.items.insert(restored_id.clone(), item);
                 state.root_issues.remove(&restored_id);
-                if target.root.is_some() {
+                if rooted_group {
                     state.rooted_group_items.insert(restored_id.clone());
+                } else {
+                    state.rooted_group_items.remove(&restored_id);
                 }
                 if !detached_partial {
                     for scope in &mut state.circles {

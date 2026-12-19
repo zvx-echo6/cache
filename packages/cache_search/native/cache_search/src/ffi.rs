@@ -1159,8 +1159,15 @@ pub unsafe extern "C" fn cs_layers_tile(h: *mut Handle, layer: *const c_char, z:
 #[no_mangle]
 pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut cache_sync::SyncEngine {
     match guarded(|| {
-        let cfg: cache_sync::Config = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
-        cache_sync::SyncEngine::open(cfg).map_err(|e| Error::internal(format!("{e:#}")))
+        #[derive(serde::Deserialize)]
+        struct SyncOpen {
+            #[serde(flatten)]
+            engine: cache_sync::Config,
+            group_notebook_db: Option<std::path::PathBuf>,
+        }
+        let cfg: SyncOpen = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
+        cache_sync::SyncEngine::open(cfg.engine).map(|engine| engine.with_group_notebook_db(cfg.group_notebook_db))
+            .map_err(|e| Error::internal(format!("{e:#}")))
     }) {
         Ok(e) => Box::into_raw(Box::new(e)),
         Err(e) => {

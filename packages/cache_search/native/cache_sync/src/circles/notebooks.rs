@@ -54,7 +54,7 @@ impl CircleState {
         self.selection.enabled && !self.retired && self.notebook_choice(uuid) != Some(false)
     }
 
-    fn notebook_choice(&self, uuid: &str) -> Option<bool> {
+    pub(super) fn notebook_choice(&self, uuid: &str) -> Option<bool> {
         let aliases = self.notebook_aliases.values().find(|ids| ids.contains(uuid));
         let mut included = false;
         for id in aliases.into_iter().flatten().map(String::as_str).chain(std::iter::once(uuid)) {
@@ -67,6 +67,11 @@ impl CircleState {
         included.then_some(true)
     }
 
+    pub(super) fn explicitly_shares_public_notebook(&self, uuid: &str) -> bool {
+        self.notebook_public_choices.contains(uuid) || self.notebook_aliases.values()
+            .any(|ids| ids.contains(uuid) && !ids.is_disjoint(&self.notebook_public_choices))
+    }
+
     pub(super) fn notebook_visible(&self, item: &Item) -> bool {
         matches!(&item.origin, Origin::Group(src) if src.circle == self.circle)
             && self.admits_notebook_manifest(&item.manifest.files)
@@ -76,6 +81,12 @@ impl CircleState {
         unit(files).is_some_and(|uuid| self.allows_notebook(uuid)
             && (!private(files) || self.notebook_choice(uuid) == Some(true)))
     }
+}
+
+pub(crate) struct NotebookPolicy {
+    pub generation: [u8; 16],
+    pub choices: BTreeMap<String, bool>,
+    pub public_choices: BTreeSet<String>,
 }
 
 pub(crate) struct NotebookReceipt {
@@ -110,39 +121,26 @@ impl Catalogue {
         })
     }
 
-    pub(crate) fn notebook_policy(&self, circle: Circle) -> Option<([u8; 16], BTreeMap<String, bool>)> {
+    pub(crate) fn notebook_policy(&self, circle: Circle) -> Option<NotebookPolicy> {
         let state = self.state.lock().unwrap();
         let scope = state.get(circle)?;
-        (scope.selection.enabled && !scope.retired)
-            .then(|| (scope.selection_generation, scope.notebook_choices.clone()))
+        (scope.selection.enabled && !scope.retired).then(|| NotebookPolicy {
+            generation: scope.selection_generation,
+            choices: scope.notebook_choices.clone(),
+            public_choices: scope.notebook_public_choices.clone(),
+        })
     }
 
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
     pub(crate) fn set_notebook_policy(&self, circle: Circle, enabled: bool, choices: BTreeMap<String, bool>) -> Result<()> {
         ensure!(circle.is_group() && circle.kind == Kind::Notebooks && choices.keys().all(|key| valid_uuid(key)), Refused);
         let changed = self.change(|state| {
             let scope = state.get_or_insert(circle);
-            if scope.selection.enabled != enabled || scope.notebook_choices != choices {
-                scope.selection.enabled = enabled;
-                scope.notebook_choices = choices;
-                scope.selection_generation = rand::random();
-                // A policy change must not re-offer a stale private projection,
-                // even when a previous choice had already published this book.
-                for item in state.items.values_mut().filter(|item| {
-                    !item.incoming && matches!(&item.origin, Origin::Group(src) if src.circle == circle)
-                        && unit(&item.manifest.files).is_some()
-                }) {
-                    item.available = false;
-                }
-                state.refresh(Some(circle));
-                return Ok(true);
-            }
-            Ok(false)
+            let selection = Selection { enabled, ..scope.selection.clone() };
+            let notebooks = choices::NotebookChoices { choices, public: scope.notebook_public_choices.clone() };
+            state.set_selection(circle, selection, Some(notebooks), false)
         })?;
-        if changed {
-            self.notebook_projected.lock().unwrap().remove(&circle);
-            self.notebook_revision.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.group_wake.notify_one();
-        }
+        self.selection_committed(circle, changed);
         Ok(())
     }
 

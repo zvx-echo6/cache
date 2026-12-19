@@ -58,8 +58,10 @@ pub(crate) fn identities(c: &mut Connection) -> Result<Value> {
                 (SELECT 1 FROM group_notebook_identity i WHERE i.local_id=n.id)
              AND NOT EXISTS
                 (SELECT 1 FROM group_notebook_identity_stage s WHERE s.local_id=n.id)", &[])?;
+        let namespace = share_inventory::namespace(&tx)?;
         for id in missing {
-            tx.execute("INSERT INTO group_notebook_identity_stage VALUES(?1,?2)", params![id, new_id()])?;
+            let sync_id = share_inventory::portable_uuid(&namespace, &id);
+            tx.execute("INSERT INTO group_notebook_identity_stage VALUES(?1,?2)", params![id, sync_id])?;
         }
         tx.commit()?;
     }

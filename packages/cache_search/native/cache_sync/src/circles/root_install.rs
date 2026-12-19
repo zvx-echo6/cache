@@ -42,6 +42,20 @@ pub(super) struct RootRetry {
     delay: Duration,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct ReleasedRoot {
+    pub(super) source: GroupPublication,
+    pub(super) root: PathBuf,
+    pub(super) keys: BTreeMap<Folder, Seen>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(super) struct MigrationRetry {
+    revision: u64,
+    next: u64,
+    delay: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity {
     device: u64,
@@ -112,6 +126,12 @@ fn unit(manifest: &Manifest) -> Option<(Folder, &str)> {
     })
 }
 
+fn borrows_unit(state: &State, id: &ItemId, folder: Folder, unit: &str) -> bool {
+    state.group_borrowed_files.get(id).is_some_and(|paths| paths.iter().any(|(part, path)| {
+        *part == folder && folder.unit(path) == Some(unit)
+    }))
+}
+
 pub(super) fn recovery_order(manifest: &Manifest, file: &ManifestFile) -> (u8, bool) {
     let rank = unit(manifest).map_or(0, |(folder, unit)| files::activation_order(manifest, folder, unit, file));
     (rank, file.folder != Folder::Regions && file.path.ends_with("/manifest.json"))
@@ -157,14 +177,17 @@ fn root_stage(root: &Path) -> Result<StagedItem> {
 fn suffix(folder: Folder, path: &str, id: &ItemId, attempt: u32) -> Result<String> {
     let relative = Path::new(path);
     let name = relative.file_name().and_then(|name| name.to_str()).context("invalid group unit name")?;
-    let (stem, extension) = if matches!(folder, Folder::Library | Folder::Models) {
+    let routing_build = folder == Folder::Regions && path.starts_with("tiles/");
+    let keep_extension = matches!(folder, Folder::Library | Folder::Models | Folder::Maps | Folder::Regions) && !routing_build;
+    let (stem, extension) = if keep_extension {
         name.rsplit_once('.').map_or((name, ""), |(stem, extension)| (stem, &name[name.len() - extension.len() - 1..]))
     } else {
         (name, "")
     };
     let hash = blake3::hash(id.0.as_bytes()).to_hex();
     let tag = format!("--{}-{attempt}", &hash[..12]);
-    let mut limit = stem.len().min(255usize.saturating_sub(tag.len() + extension.len()));
+    let max_name = if routing_build { 64usize } else { 255 };
+    let mut limit = stem.len().min(max_name.saturating_sub(tag.len() + extension.len()));
     while !stem.is_char_boundary(limit) {
         limit -= 1;
     }
@@ -361,8 +384,72 @@ impl Catalogue {
     }
 
     fn previous_root_item<'a>(&self, state: &'a State, id: &ItemId) -> Option<&'a Item> {
-        state.items.get(id).filter(|item| !item.deleted
+        state.items.get(id).filter(|item| !item.deleted && !state.released_group_items.contains_key(id)
             && (!state.rooted_group_items.contains(id) || matches!(item.origin, Origin::Group(_))))
+    }
+
+    pub(super) fn readmit_released_root(&self, state: &mut State, id: &ItemId, incoming: &Item, stage: &StagedItem) -> bool {
+        let Some(released) = state.released_group_items.get(id) else { return false };
+        let Some(old) = state.items.get(id).filter(|item| !item.deleted && !matches!(item.origin, Origin::Group(_))) else { return false };
+        let Location::Root { folder, unit: destination } = &old.location else { return false };
+        let Some((source_folder, source_unit)) = unit(&incoming.manifest) else { return false };
+        if *folder != source_folder || stage.root.as_ref() != Some(&released.root)
+            || incoming.origin != Origin::Group(released.source.clone())
+        {
+            return false;
+        }
+        let mut item = incoming.clone();
+        item.location.clone_from(&old.location);
+        item.directory = None;
+        item.seen.clear();
+        if rebase_manifest(&mut item.manifest, &mut item.seen, source_unit, destination).is_err() {
+            return false;
+        }
+        let aliases = state.root_component_paths.get(id);
+        let mut borrowed = BTreeSet::new();
+        for (file, offered) in item.manifest.files.iter_mut().zip(&incoming.manifest.files) {
+            if let Some(path) = aliases.and_then(|aliases| aliases.get(&file.folder)).and_then(|paths|
+                paths.iter().find_map(|(path, source)| (source == &offered.path).then_some(path)))
+            {
+                file.path.clone_from(path);
+            }
+            let checked = (|| -> Result<_> {
+                let root = self.approved_root(state, file.folder).context("released group root disappeared")?;
+                let path = inventory_file(&root, file.folder, &file.path)?;
+                recovery::check_file_parents(&root, &path)?;
+                let key = rooted_file_key(&regular_file(&path)?);
+                let same_file = released.keys.get(&file.folder).and_then(|keys| keys.get(&file.path)) == Some(&key);
+                let known_hash = same_file && old.manifest.files.iter().any(|part| {
+                    part.folder == file.folder && part.path == file.path && part.entry.hash == file.entry.hash
+                });
+                ensure!(key.0 == file.entry.size && (known_hash || hash_file(&path)? == file.entry.hash)
+                    && rooted_file_key(&regular_file(&path)?) == key, "released file changed");
+                Ok((key, same_file))
+            })();
+            let Ok((key, same_file)) = checked else { return false };
+            if !same_file || old.linked.contains(&file.path)
+                || state.group_borrowed_files.get(id).is_some_and(|paths| paths.contains(&(file.folder, file.path.clone())))
+            {
+                borrowed.insert((file.folder, file.path.clone()));
+            }
+            item.seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+        }
+        item.manifest.project_dependencies_at(aliases);
+        item.manifest.files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
+        if packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state), aliases) {
+            return false;
+        }
+        state.items.insert(id.clone(), item);
+        state.released_group_items.remove(id);
+        state.rooted_group_items.insert(id.clone());
+        state.root_issues.remove(id);
+        if borrowed.is_empty() {
+            state.group_borrowed_files.remove(id);
+        } else {
+            state.group_borrowed_files.insert(id.clone(), borrowed);
+        }
+        state.refresh(None);
+        true
     }
 
     pub(crate) fn take_root_notes(&self) -> Vec<String> {
@@ -397,7 +484,8 @@ impl Catalogue {
             .context("group inventory root changed while staging")?;
         let root_identity = identity(&root)?.context("group inventory root disappeared")?;
         let previous_has_components = self.previous_root_item(state, id).is_some_and(|old| {
-            matches!(&old.location, Location::Root { folder, unit } if !whole_unit(*folder, unit, &old.manifest))
+            matches!(&old.location, Location::Root { folder, unit } if !whole_unit(*folder, unit, &old.manifest)
+                || borrows_unit(state, id, *folder, unit))
         });
         if previous_has_components || !whole_unit(folder, &source_unit, &item.manifest) {
             let install = self.prepare_file_install(state, id, stage, item, folder, &source_unit, root, root_identity)?;
@@ -484,6 +572,9 @@ impl Catalogue {
         let check = (|| {
             ensure!(displaced == previous, "the group destination was replaced during activation");
             let state = self.state.lock().unwrap();
+            if let Location::Root { folder, ref unit } = install.item.location {
+                ensure!(!borrows_unit(&state, id, folder, unit), "the displaced group unit contains a borrowed file");
+            }
             exact_old_unit(&source, state.items.get(id).context("missing previous group item")?)
         })();
         if let Err(error) = check {
@@ -522,6 +613,8 @@ impl Catalogue {
                 install.files.as_ref().map(|plan| &plan.aliases));
             let old = state.items.insert(id.clone(), item);
             state.rooted_group_items.insert(id.clone());
+            state.released_group_items.remove(id);
+            state.migration_retries.remove(id);
             if !available { state.root_issues.insert(id.clone(), RootIssue::RootFileUnavailable); }
             else { state.root_issues.remove(id); }
             if let Some(plan) = install.files.as_ref().filter(|plan| !plan.aliases.is_empty()) {
@@ -679,16 +772,35 @@ impl Catalogue {
 
     pub(crate) fn migrate_root_installs(&self, space: &space::Ledger) {
         if !self.bridge_enabled { return; }
+        let now = now_ms();
         let items = {
             let state = self.state.lock().unwrap();
             state.items.iter().filter(|(id, item)| {
                 item.available && !item.deleted && item.location == Location::Private && matches!(item.origin, Origin::Group(_))
                     && !state.installing.contains_key(id) && !state.held.values().any(|row| row.locks_item(id))
-            }).map(|(id, item)| (id.clone(), item.clone())).collect::<Vec<_>>()
+            }).filter_map(|(id, item)| {
+                let retry = state.migration_retries.get(id).copied().filter(|retry| retry.revision == item.manifest.version);
+                retry.is_none_or(|retry| retry.next <= now).then(|| (id.clone(), item.clone(), retry))
+            }).collect::<Vec<_>>()
         };
-        for (id, item) in items {
-            if self.root_retry_ready(&id) {
-                self.root_attempt(&id, "Could not migrate group installation", self.migrate_root_install(&id, item, space));
+        for (id, item, retry) in items {
+            if !self.root_retry_ready(&id) { continue; }
+            let revision = item.manifest.version;
+            if let Err(error) = self.migrate_root_install(&id, item, space) {
+                let delay = retry.map_or(30_000, |retry| retry.delay.saturating_mul(2).min(86_400_000));
+                let saved = self.change(|state| {
+                    if state.items.get(&id).is_some_and(|item| item.location == Location::Private && item.manifest.version == revision) {
+                        state.migration_retries.insert(id.clone(), MigrationRetry { revision, next: now_ms().saturating_add(delay), delay });
+                    }
+                    Ok(())
+                });
+                let mut notes = self.root_notes.lock().unwrap();
+                notes.push(format!("Could not migrate group installation for {}: {error:#}", id.0));
+                if let Err(error) = saved {
+                    notes.push(format!("Could not save the group migration retry for {}: {error:#}", id.0));
+                    drop(notes);
+                    self.root_attempt(&id, "Group migration retry is temporarily in memory", Err(error));
+                }
             }
         }
     }
@@ -698,8 +810,14 @@ impl Catalogue {
         let Some(_reserves): Option<Vec<_>> = self.group_stage_sizes(&item.manifest, &root).into_iter()
             .map(|(path, bytes)| space.reserve(&path, bytes, crate::Inner::free_bytes(&path))).collect()
         else { return Ok(()) };
-        let mut stage = root_stage(&root)?;
         let source = self.item_directory(id, &item);
+        // A missing or malformed late component should fail before copying
+        // earlier components into staging.
+        for file in &item.manifest.files {
+            let from = managed_path(&source, file.folder, &file.path)?;
+            ensure!(regular_file(&from)?.len() == file.entry.size, "managed group component changed before migration");
+        }
+        let mut stage = root_stage(&root)?;
         for file in &item.manifest.files {
             let from = managed_path(&source, file.folder, &file.path)?;
             let to = inventory_file(&stage.path.join(file.folder.name()), file.folder, &file.path)?;

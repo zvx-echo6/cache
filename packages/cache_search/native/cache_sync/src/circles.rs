@@ -17,7 +17,7 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicU64, Arc, Mutex, RwLock},
+    sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, RwLock},
 };
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
@@ -25,6 +25,7 @@ pub(crate) const HELD_ITEMS: &str = ".group-recently-deleted";
 pub(crate) const ROOT_STAGING: &str = ".circle-install";
 
 pub(crate) mod bridge;
+pub(crate) mod choices;
 mod recovery;
 mod root_install;
 pub(crate) mod notebooks;
@@ -255,8 +256,14 @@ impl Manifest {
     }
 
     fn project_dependencies(&mut self) {
+        self.project_dependencies_at(None);
+    }
+
+    fn project_dependencies_at(&mut self, paths: Option<&ComponentPaths>) {
         self.dependencies.retain(|dependency| matches!(dependency, Dependency::Item(_)));
-        self.dependencies.extend(self.files.iter().filter(|file| packages::dependency(file.folder, &file.path))
+        self.dependencies.extend(self.files.iter().filter(|file| {
+            packages::dependency(file.folder, component_source_path(paths, file.folder, &file.path))
+        })
             .map(|file| Dependency::File { folder: file.folder, path: file.path.clone() }));
     }
 
@@ -405,6 +412,8 @@ struct CircleState {
     retired: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     notebook_choices: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    notebook_public_choices: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     notebook_aliases: BTreeMap<String, BTreeSet<String>>,
 }
@@ -424,6 +433,7 @@ impl CircleState {
             waiting_space: BTreeSet::new(),
             retired: false,
             notebook_choices: BTreeMap::new(),
+            notebook_public_choices: BTreeSet::new(),
             notebook_aliases: BTreeMap::new(),
         }
     }
@@ -437,14 +447,7 @@ impl CircleState {
             },
             Audience::Group(_) => {
                 self.selection.enabled
-                    && explicit.unwrap_or_else(|| match &item.origin {
-                        Origin::Local => item.automatic,
-                        Origin::Linked => item.kind == Kind::Maps && item.automatic
-                            && item.projection.as_ref().is_some_and(|projection| !projection.files.is_empty()),
-                        // A restored local original retains its group choices.
-                        // The origin mark also keeps the restored bytes off Linked.
-                        Origin::Group(source) => source.circle == self.circle || item.automatic && !item.incoming,
-                    })
+                    && explicit.unwrap_or_else(|| item.selected_by_default(self.circle))
             }
         }
     }
@@ -567,6 +570,10 @@ struct State {
     installing: BTreeMap<ItemId, root_install::Install>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rooted_group_items: BTreeSet<ItemId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    released_group_items: BTreeMap<ItemId, root_install::ReleasedRoot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    migration_retries: BTreeMap<ItemId, root_install::MigrationRetry>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_borrowed_files: BTreeMap<ItemId, BTreeSet<(Folder, String)>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -837,6 +844,8 @@ pub struct Catalogue {
     notebook_projected: Mutex<BTreeSet<Circle>>,
     snapshot_cache: Mutex<packages::SnapshotCache>,
     package_index_inputs: Mutex<Option<packages::IndexInputs>>,
+    share_preview_key: [u8; 32],
+    group_notebook_db: OnceLock<PathBuf>,
 }
 
 type GroupHints = BTreeMap<(Circle, cache_store::keys::PublicKey), (u64, crate::group_serving::ViewRevision)>;
@@ -865,6 +874,8 @@ impl Catalogue {
         };
         // Older catalogues have no wire history. Seed from their current admitted
         // records. The baseline can be reconstructed until the next catalogue save.
+        state.rooted_group_items.retain(|id| state.items.get(id).is_some_and(|item| matches!(item.origin, Origin::Group(_))));
+        state.root_issues.retain(|id, _| !state.items.contains_key(id) || state.rooted_group_items.contains(id));
         for circle in &mut state.circles {
             circle.refresh_serving(&state.items);
         }
@@ -887,6 +898,8 @@ impl Catalogue {
                 notebook_projected: Mutex::default(),
                 snapshot_cache: Mutex::default(),
                 package_index_inputs: Mutex::default(),
+                share_preview_key: rand::random(),
+                group_notebook_db: OnceLock::new(),
         };
         let note = if available {
             catalogue.finish_interrupted_holds().err().map(|error| format!("Local recovery could not be completed: {error:#}")).or(note)
@@ -952,51 +965,9 @@ impl Catalogue {
     }
 
     pub fn set_selection(&self, circle: Circle, selection: Selection) -> Result<()> {
-        ensure!(
-            circle.is_group(),
-            "legacy linked selections use the linked share settings"
-        );
-        ensure!(
-            circle.kind == Kind::ApiKeys || selection.key_names.is_empty(),
-            "key names need an API keys circle"
-        );
-        ensure!(
-            circle.kind == Kind::Settings
-                || (selection.settings_mode == SettingsMode::Off && selection.settings.is_empty()),
-            "settings choices need a Settings circle"
-        );
-        self.change(|state| {
-            ensure!(
-                selection
-                    .items
-                    .keys()
-                    .all(|id| state.items.get(id).is_some_and(|i| i.kind == circle.kind)),
-                "selection contains an unknown item or a different kind"
-            );
-            let scope = state.get_or_insert(circle);
-            if scope.selection == selection {
-                return Ok(());
-            }
-            let settings_direction_changed = circle.kind == Kind::Settings
-                && (scope.selection.enabled, scope.selection.settings_mode)
-                    != (selection.enabled, selection.settings_mode);
-            scope.restrict_received(&selection);
-            scope.selection = selection;
-            scope.selection_generation = rand::random();
-            state.release_root_origins(|state, id, source| {
-                source.circle == circle && state.get(circle).is_some_and(|scope| {
-                    !scope.selection.enabled || scope.selection.items.get(id) == Some(&false)
-                })
-            });
-            if let (true, Audience::Group(group)) = (settings_direction_changed, circle.audience) {
-                // API key direction is controlled by this group's Settings.
-                state
-                    .get_or_insert(Circle::group(group, Kind::ApiKeys))
-                    .selection_generation = rand::random();
-            }
-            state.refresh(Some(circle));
-            Ok(())
-        })
+        let changed = self.change(|state| state.set_selection(circle, selection, None, false))?;
+        self.selection_committed(circle, changed);
+        Ok(())
     }
 
     /// Evaluate policy and its generation together before any item data is used.
@@ -1940,6 +1911,17 @@ impl Catalogue {
 }
 
 impl Item {
+    fn selected_by_default(&self, circle: Circle) -> bool {
+        match &self.origin {
+            Origin::Local => self.automatic,
+            Origin::Linked => self.kind == Kind::Maps && self.automatic
+                && self.projection.as_ref().is_some_and(|projection| !projection.files.is_empty()),
+            // A restored local original retains its group choices. The
+            // origin mark also keeps the restored bytes off Linked.
+            Origin::Group(source) => source.circle == circle || self.automatic && !self.incoming,
+        }
+    }
+
     fn rescan_private(&mut self, me: &str, base: &Path) -> Result<()> {
         self.rescan_files(me, |file| managed_path(base, file.folder, &file.path), |_| false)
     }

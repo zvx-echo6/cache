@@ -294,14 +294,18 @@ class GroupNotebookExchange {
   final GroupNotebookNetwork network;
   final String group;
   final choices = <String, bool>{};
+  final publicChoices = <String>{};
   int generation = 1;
   bool enabled = true;
 
-  void select(Map<String, bool> values, {bool enabled = true}) {
+  void select(Map<String, bool> values, {bool enabled = true, Set<String> public = const {}}) {
     this.enabled = enabled;
     choices
       ..clear()
       ..addAll(values);
+    publicChoices
+      ..clear()
+      ..addAll(public);
     generation++;
   }
 
@@ -312,7 +316,13 @@ class GroupNotebookExchange {
 
   Future<NotebookJson> exchange(String op, NotebookJson args) async {
     final on = enabled && network.members.contains(author);
-    final scope = {'group': group, 'generation': '$generation', 'roster': 'verified roster', 'choices': choices};
+    final scope = {
+      'group': group,
+      'generation': '$generation',
+      'roster': 'verified roster',
+      'choices': choices,
+      'public_choices': publicChoices.toList(),
+    };
     final own = network.offers.putIfAbsent(author, () => {});
     final fromOthers = [
       for (final other in network.offers.entries)

@@ -5,7 +5,7 @@ use crate::group_serving::{serves_kind, RecordOperation};
 use serde_json::{json, Value};
 use std::{collections::VecDeque, io::Read};
 
-const KINDS: [Kind; 7] = [
+pub(super) const KINDS: [Kind; 7] = [
     Kind::Library, Kind::Maps, Kind::Models, Kind::Videos, Kind::Notebooks, Kind::Settings, Kind::ApiKeys,
 ];
 const MAX_BATCHES: usize = 128;
@@ -234,7 +234,7 @@ impl Change {
     }
 }
 
-fn kind_name(kind: Kind) -> &'static str {
+pub(super) fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Library => "library",
         Kind::Maps => "maps",
@@ -393,6 +393,11 @@ impl Catalogue {
         }).collect()
     }
 
+    pub(super) fn choice_title(&self, state: &State, id: &ItemId, item: &Item, rejected: &BTreeSet<String>) -> String {
+        let files = self.file_locations(state, id, item, rejected);
+        item_title(item.kind, item.group_files(), &files).unwrap_or_else(|| kind_name(item.kind).to_owned())
+    }
+
     fn item_unit(&self, state: &State, id: &ItemId, item: &Item) -> Option<UnitLocation> {
         let (folder, unit) = match &item.location {
             Location::Root { folder, unit } => (*folder, unit.as_str()),
@@ -469,10 +474,11 @@ impl Catalogue {
             let Audience::Group(group) = scope.circle.audience else { continue };
             let previous = old.get(scope.circle);
             let policy_changed = previous.map_or_else(
-                || scope.selection != Selection::default() || !scope.notebook_choices.is_empty(),
+                || scope.selection != Selection::default() || !scope.notebook_choices.is_empty() || !scope.notebook_public_choices.is_empty(),
                 |previous| previous.selection != scope.selection || previous.retired != scope.retired
                     || scope.selection.enabled && previous.selection_generation != scope.selection_generation
-                    || previous.notebook_choices != scope.notebook_choices || previous.notebook_aliases != scope.notebook_aliases,
+                    || previous.notebook_choices != scope.notebook_choices || previous.notebook_aliases != scope.notebook_aliases
+                    || previous.notebook_public_choices != scope.notebook_public_choices,
             );
             if policy_changed {
                 changes.push(Change::scope(scope.circle, group, ChangeType::Selection));
