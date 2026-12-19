@@ -327,6 +327,7 @@ class Notebook {
     this.lastEntry,
     this.savedPlaces = false,
     this.groupOrigin,
+    this.linkedOrigin = false,
   });
 
   final String id;
@@ -355,6 +356,9 @@ class Notebook {
 
   /// The Places notebook that holds the saved places (each entry is a saved place, with weather and alerts).
   final bool savedPlaces;
+
+  /// This device first received the notebook through Linked sharing.
+  final bool linkedOrigin;
 
   /// The group that introduced this local notebook. Linked export requires
   /// an independent selection for a notebook introduced by a group.
@@ -388,6 +392,7 @@ class Notebook {
         lastEntry: j['last_entry'] is Map ? NbEntry.fromJson(j['last_entry'] as Map) : null,
         savedPlaces: j['saved_places'] == true,
         groupOrigin: j['group_origin'] as String?,
+        linkedOrigin: j['linked_origin'] == true,
       );
 }
 

@@ -1118,6 +1118,7 @@ class SharingHost {
       'id': id,
       'saved_places': scope.book.savedPlaces,
       'origin': scope.book.groupOrigin,
+      'linked_origin': scope.book.linkedOrigin,
       'entry_origin': scope.entryOrigin,
       'restricted': scope.restricted,
       'draft': scope.draft,
@@ -1210,7 +1211,8 @@ class SharingHost {
           : (portableId ??= await notebookShareIdentity?.call(book.id));
       if (id == null || id.isEmpty) return true;
       final draft = choices.draft;
-      if (draft.allowsPublicNotebook(group.id, id, book.groupOrigin) && (!restricted || draft.includePrivate.contains(id))) return true;
+      if (draft.allowsPublicNotebook(group.id, id, book.groupOrigin, linkedOrigin: book.linkedOrigin) &&
+          (!restricted || draft.includePrivate.contains(id))) return true;
     }
     return false;
   }

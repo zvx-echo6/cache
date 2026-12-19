@@ -4,6 +4,50 @@ extension GroupShareKindWire on GroupSyncKind {
   String get shareWireName => this == GroupSyncKind.apiKeys ? 'api_keys' : name;
 }
 
+enum GroupSettingsMode {
+  match('Match', 'Match', sends: true, receives: true),
+  sendMine('SendMine', 'Send mine', sends: true),
+  takeTheirs('TakeTheirs', 'Take theirs', receives: true),
+  off('Off', 'Off');
+
+  const GroupSettingsMode(
+    this.wire,
+    this.label, {
+    this.sends = false,
+    this.receives = false,
+  });
+
+  final String wire, label;
+  final bool sends, receives;
+
+  static GroupSettingsMode fromWire(Object? value) => values.firstWhere(
+    (mode) => mode.wire == value,
+    orElse: () => throw const FormatException('Invalid group Settings mode'),
+  );
+
+  bool isWithin(GroupSettingsMode other) =>
+      (!sends || other.sends) && (!receives || other.receives);
+}
+
+/// Only names and directions cross from the preference preview into the UI.
+class GroupSettingsPreview {
+  GroupSettingsPreview.fromJson(Map<String, dynamic> json)
+    : mode = GroupSettingsMode.fromWire(json['preview_mode']),
+      availableFields = _names(json['available_fields']),
+      availableKeys = _names(json['available_key_names']),
+      outgoingFields = _names(json['fields']),
+      outgoingKeys = _names(json['key_names']);
+
+  static Set<String> _names(Object? value) =>
+      Set.unmodifiable((value as List).cast<String>());
+
+  final GroupSettingsMode mode;
+  final Set<String> availableFields,
+      availableKeys,
+      outgoingFields,
+      outgoingKeys;
+}
+
 /// A complete proposed choice for one kind. Seed edits from the current kind's
 /// draft so that choices outside the edited row are preserved.
 class GroupShareDraft {
@@ -23,6 +67,10 @@ class GroupShareDraft {
   final Map<String, bool> items;
   final Set<String> includePrivate, settings, keyNames;
   final String settingsMode;
+
+  GroupSettingsMode get effectiveMode => enabled
+      ? GroupSettingsMode.fromWire(settingsMode)
+      : GroupSettingsMode.off;
 
   GroupShareDraft copyWith({
     bool? enabled,
@@ -47,8 +95,16 @@ class GroupShareDraft {
     return copyWith(items: {...items, item.id: on}, includePrivate: private);
   }
 
-  bool allowsPublicNotebook(String group, String id, String? origin) =>
-      items[id] != false && (origin == null || origin == group || items[id] == true || includePrivate.contains(id));
+  bool allowsPublicNotebook(
+    String group,
+    String id,
+    String? origin, {
+    bool linkedOrigin = false,
+  }) =>
+      items[id] != false &&
+      ((!linkedOrigin && (origin == null || origin == group)) ||
+          items[id] == true ||
+          includePrivate.contains(id));
 
   Map<String, Object?> toJson() => {
     'enabled': enabled,

@@ -57,7 +57,7 @@ impl Fixture {
         let publication = Publication { publisher: self.peer.to_string(), item_id: "stable-source".into() };
         let rows = files.iter().map(|(path, bytes)| {
             let mut record = Record::upsert(publication.clone(), version, ScopedFile {
-                component: Component::try_from(self.folder).unwrap(), relative_path: (*path).into(),
+                component: Component::from(self.folder), relative_path: (*path).into(),
                 hash: Hash::new(bytes), size: bytes.len() as u64,
             }, Vec::new());
             record.publication_version = PublicationVersion { generation: 1, version };
@@ -575,7 +575,8 @@ fn map_writers_share_the_layer_and_a_same_writer_update_keeps_its_path() {
 
 #[test]
 fn foreign_map_and_region_deletion_records_are_never_replaced() {
-    let cases: [(Folder, &[(&str, &[u8])]); 2] = [
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+    let cases: [(Folder, Files<'_>); 2] = [
         (Folder::Maps, &[
             ("store-share/member.deletes.json", br#"{"deletes":[{"layer":"topographic","area":"x","at":9}]}"#),
             ("store-share/topographic/member.sqlite", b"map writer"),
@@ -660,7 +661,8 @@ fn a_changed_borrowed_video_caption_gets_a_new_unit() {
 
 #[test]
 fn borrowed_map_metadata_and_routing_tiles_use_safe_conflict_paths() {
-    let cases: [(Folder, &str, &[u8], &[u8], &str); 2] = [
+    type UpdateCase<'a> = (Folder, &'a str, &'a [u8], &'a [u8], &'a str);
+    let cases: [UpdateCase<'_>; 2] = [
         (Folder::Maps, "store-share/topographic/catalogue.json", br#"[{"id":"topographic","name":"Old"}]"#,
             br#"[{"id":"topographic","name":"New"}]"#, "store-share/topographic/member.sqlite"),
         (Folder::Regions, "tiles/build/2/000/818/660.gph", b"previous tile", b"updated tile", "tiles/build/2/000/818/661.gph"),

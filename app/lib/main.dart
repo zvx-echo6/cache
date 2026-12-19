@@ -676,6 +676,7 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
   late final GroupsEnv groupsEnv = GroupsEnv(
     groups: groupsController,
+    settingsSync: settingsSync,
     // A browser is not a phone: this server has no position of its own to give a group, and no background location service.
     location: plat.isWeb ? null : location,
     background: plat.isWeb ? null : groupsBackground,

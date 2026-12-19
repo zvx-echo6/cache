@@ -71,6 +71,21 @@ void main() {
     expect(deniedMerge['error']?['code'], 'proof_required');
     expect(read('notebook', {'id': book['id']})['private'], true);
 
+    final linkedDefinition = {...definition, 'name': 'Linked import'};
+    final linked = read('notebook_save', {
+      'template': 'notes', 'def': linkedDefinition, 'private': true, 'linked_import': true,
+    });
+    expect(linked['linked_origin'], true);
+    final linkedEdit = {'id': linked['id'], 'def': linkedDefinition};
+    // This exposure is only to Linked until the book is explicitly ticked in the group.
+    expect((await save('notebook_save', {...linkedEdit, 'private': false}))['ok'], true);
+    final linkedId = await host.notebookShareIdentity!(linked['id'] as String);
+    final pickLinked = {...select, 'draft': {'enabled': true, 'items': {linkedId: true}}};
+    final linkedPreview = await share('group_share_preview', pickLinked);
+    await share('group_share_commit', {...pickLinked, 'preview': linkedPreview['preview']}, checked: true);
+    expect((await save('notebook_save', {...linkedEdit, 'private': true}))['ok'], true);
+    expect((await save('notebook_save', {...linkedEdit, 'private': false}))['error']?['code'], 'proof_required');
+
     await share('groups_set_enabled', {'on': false});
     final uncertain = await save('notebook_save', {...args, 'private': false});
     expect((uncertain['error'] as Map)['code'], 'proof_required');

@@ -896,6 +896,7 @@ class SharingState extends ChangeNotifier {
   Future<List<Group>?> publicNotebookRecipients({
     required bool savedPlaces,
     required String? origin,
+    bool linkedOrigin = false,
     required Future<String> Function() portableId,
   }) async {
     if (!notebookPrivacyMayAffectGroups) return const [];
@@ -915,7 +916,7 @@ class SharingState extends ChangeNotifier {
       final memberships = Group.listFrom(reply);
       if (memberships.isEmpty) return const [];
       if (!groupChoicesEnabled) return null;
-      return await _notebookRecipients(memberships, savedPlaces: savedPlaces, origin: origin, portableId: portableId);
+      return await _notebookRecipients(memberships, savedPlaces: savedPlaces, origin: origin, linkedOrigin: linkedOrigin, portableId: portableId);
     } catch (_) {
       return null;
     }
@@ -925,6 +926,7 @@ class SharingState extends ChangeNotifier {
     List<Group> memberships, {
     required bool savedPlaces,
     required String? origin,
+    required bool linkedOrigin,
     required Future<String> Function() portableId,
   }) async {
     final choices = await Future.wait(memberships.map((group) => groupShareChoices(group.id)));
@@ -941,7 +943,9 @@ class SharingState extends ChangeNotifier {
     final id = savedPlaces ? null : await portableId();
     return [
       for (final (group, choices) in enabled)
-        if (choices.draft.allowsPublicNotebook(group.id, id ?? groupDerivedUuid('cache-saved-places-v1', [group.id]), origin)) group,
+        if (choices.draft.allowsPublicNotebook(
+          group.id, id ?? groupDerivedUuid('cache-saved-places-v1', [group.id]), origin, linkedOrigin: linkedOrigin,
+        )) group,
     ];
   }
 

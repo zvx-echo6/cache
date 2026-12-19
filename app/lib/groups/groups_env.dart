@@ -9,6 +9,7 @@ import '../platform/owner_check.dart';
 import '../settings/location_access.dart';
 import '../sharing/link_scan.dart';
 import '../sharing/nearby.dart';
+import '../sharing/settings_sync.dart' show SettingsSync;
 import 'groups_background_location.dart';
 import 'groups_controller.dart';
 import 'group_place_events.dart' show GroupPlaceEvent;
@@ -17,6 +18,7 @@ import 'group_place_events.dart' show GroupPlaceEvent;
 class GroupsEnv {
   GroupsEnv({
     required this.groups,
+    this.settingsSync,
     this.location,
     this.access,
     this.scanner,
@@ -34,6 +36,7 @@ class GroupsEnv {
   });
 
   final GroupsController groups;
+  final SettingsSync? settingsSync;
 
   /// The phone's position (the app's one location plumbing); null: sharing is turned on without asking for the permission (tests).
   final LocationService? location;

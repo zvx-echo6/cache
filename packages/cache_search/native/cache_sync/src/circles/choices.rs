@@ -103,6 +103,8 @@ pub(crate) struct NotebookImportScope {
     id: String,
     saved_places: bool,
     origin: Option<String>,
+    #[serde(default)]
+    linked_origin: bool,
     entry_origin: Option<String>,
     restricted: bool,
     draft: bool,
@@ -124,7 +126,9 @@ impl NotebookImportScope {
             && (scope.notebook_choice(id) == Some(true)
                 || !self.restricted
                     && (scope.explicitly_shares_public_notebook(id)
-                        || eligible(self.origin.as_deref()) && eligible(self.entry_origin.as_deref())))
+                        || !self.linked_origin
+                            && eligible(self.origin.as_deref())
+                            && eligible(self.entry_origin.as_deref())))
     }
 }
 

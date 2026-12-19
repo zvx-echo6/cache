@@ -7,6 +7,7 @@ import '../sharing/groups_models.dart';
 import '../sharing/share_items.dart';
 import '../sharing/sharing_state.dart';
 import '../video/format.dart';
+import 'group_preference_rows.dart';
 import 'groups_env.dart';
 
 /// The same scoped controls wherever a group is shown. Each draft belongs to
@@ -35,10 +36,13 @@ const _fileKinds = [
   GroupSyncKind.notebooks,
 ];
 
+const _preferenceKinds = [GroupSyncKind.settings, GroupSyncKind.apiKeys];
+
 class _GroupSyncRowsState extends State<GroupSyncRows> {
   GroupShareChoices? _choices;
   GroupSyncKind? _open;
   GroupSharePreview? _preview;
+  GroupSettingsPreview? _preferences;
   bool _pending = false, _busy = false;
   String? _notice;
 
@@ -85,6 +89,7 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
   void _expand(GroupSyncKind? kind) {
     _open = kind;
     _preview = null;
+    _preferences = null;
     _pending = false;
   }
 
@@ -98,7 +103,9 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
         await _showPreview(
           kind,
           basis,
-          basis.draft.copyWith(enabled: true),
+          _preferenceKinds.contains(kind)
+              ? basis.draft
+              : basis.draft.copyWith(enabled: true),
           pending: false,
         );
       });
@@ -115,11 +122,25 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       await _narrow(kind, basis, basis.draft.copyWith(enabled: false));
     } else {
       _expand(kind);
+      final draft = basis.draft;
+      final mayEnable = switch (kind) {
+        GroupSyncKind.settings =>
+          draft.settingsMode != GroupSettingsMode.off.wire,
+        GroupSyncKind.apiKeys =>
+          draft.keyNames.isNotEmpty &&
+              _choices
+                      ?.kinds[GroupSyncKind.settings]
+                      ?.draft
+                      .effectiveMode
+                      .sends ==
+                  true,
+        _ => true,
+      };
       await _showPreview(
         kind,
         basis,
-        basis.draft.copyWith(enabled: true),
-        pending: true,
+        draft.copyWith(enabled: mayEnable),
+        pending: mayEnable,
       );
     }
   });
@@ -136,10 +157,116 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       draft,
       basis: basis,
     );
+    final preferences = await _readPreferences(preview);
     if (!mounted) return;
+    _preferences = preferences;
     _preview = preview;
     _pending =
         pending && (preview.widening || preview.generation != basis.generation);
+  }
+
+  Future<GroupSettingsPreview?> _readPreferences(
+    GroupSharePreview preview,
+  ) async {
+    if (!_preferenceKinds.contains(preview.kind)) return null;
+    final draft = preview.draft;
+    final reply = await _env.settingsSync!.groupSettingsPreview({
+      'group': _id,
+      if (preview.kind == GroupSyncKind.settings) ...{
+        'mode': draft.effectiveMode.wire,
+        'fields': draft.enabled ? draft.settings.toList() : <String>[],
+      } else
+        'key_names': draft.enabled ? draft.keyNames.toList() : <String>[],
+    });
+    if (reply['enabled'] != true) {
+      throw const CacheSearchException(
+        'unavailable',
+        'Group Settings preview is unavailable',
+      );
+    }
+    return GroupSettingsPreview.fromJson(reply);
+  }
+
+  Future<void> _changeMode(GroupSharePreview shown, GroupSettingsMode mode) {
+    final basis = shown.basis;
+    if (mode == GroupSettingsMode.off) {
+      return _toggleKind(shown.kind, basis, false);
+    }
+    final current = basis.draft.effectiveMode;
+    return _editPreference(
+      shown,
+      (draft) => draft.copyWith(
+        enabled: true,
+        settingsMode: mode.wire,
+        settings: draft.settingsMode == GroupSettingsMode.off.wire
+            ? _preferences!.availableFields
+            : draft.settings,
+      ),
+      narrow: mode != current && mode.isWithin(current),
+    );
+  }
+
+  Future<void> _changePreferenceTick(
+    GroupSharePreview shown,
+    String name,
+    bool on,
+  ) {
+    final keys = shown.kind == GroupSyncKind.apiKeys;
+    Set<String> names(GroupShareDraft draft) =>
+        keys ? draft.keyNames : draft.settings;
+    return _editPreference(
+      shown,
+      (draft) {
+        final changed = {if (!keys || draft.enabled) ...names(draft)};
+        if (on) {
+          changed.add(name);
+        } else {
+          changed.remove(name);
+        }
+        return keys
+            ? draft.copyWith(enabled: true, keyNames: changed)
+            : draft.copyWith(settings: changed);
+      },
+      narrow:
+          !on &&
+          shown.basis.draft.enabled &&
+          names(shown.basis.draft).contains(name),
+    );
+  }
+
+  Future<void> _editPreference(
+    GroupSharePreview shown,
+    GroupShareDraft Function(GroupShareDraft) edit, {
+    required bool narrow,
+  }) => _run(() async {
+    if (narrow) {
+      await _narrowWithDraft(shown, edit);
+      return;
+    }
+    await _showPreview(
+      shown.kind,
+      shown.basis,
+      edit(shown.draft),
+      pending: true,
+    );
+  });
+
+  Future<void> _narrowWithDraft(
+    GroupSharePreview shown,
+    GroupShareDraft Function(GroupShareDraft) edit,
+  ) async {
+    final kind = shown.kind;
+    final narrowed = edit(shown.basis.draft);
+    final pending = _pending ? edit(shown.draft) : null;
+    final saved = await _narrow(kind, shown.basis, narrowed);
+    if (saved == null) return;
+    _open = kind;
+    await _showPreview(
+      kind,
+      saved,
+      pending?.rebase(narrowed, saved.draft) ?? saved.draft,
+      pending: pending != null,
+    );
   }
 
   Future<void> _changeItem(
@@ -151,18 +278,7 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
     final basis = shown.basis;
     final wasSelected = basis.items.any((saved) => saved.id == item.id);
     if (!on && wasSelected) {
-      final narrowed = basis.draft.withItem(item, false);
-      final pending = _pending ? shown.draft.withItem(item, false) : null;
-      final saved = await _narrow(kind, basis, narrowed);
-      if (saved != null) {
-        _open = kind;
-        await _showPreview(
-          kind,
-          saved,
-          pending?.rebase(narrowed, saved.draft) ?? saved.draft,
-          pending: pending != null,
-        );
-      }
+      await _narrowWithDraft(shown, (draft) => draft.withItem(item, false));
       return;
     }
 
@@ -192,7 +308,8 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       basis: basis,
     );
     if (!mounted) return null;
-    _showResult(result);
+    await _showResult(result);
+    if (!mounted) return null;
     return result.outcome == GroupShareOutcome.applied
         ? _choices?.kinds[kind]
         : null;
@@ -211,7 +328,8 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       },
     );
     if (!mounted) return;
-    _showResult(result);
+    await _showResult(result);
+    if (!mounted) return;
     if (result.outcome == GroupShareOutcome.applied) {
       final basis = _choices?.kinds[preview.kind];
       if (basis != null && basis.draft.enabled) {
@@ -221,12 +339,17 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
     }
   });
 
-  void _showResult(GroupShareResult result) {
+  Future<void> _showResult(GroupShareResult result) async {
     _choices = result.choices ?? _choices;
     final replacement = result.preview;
+    _expand(replacement?.kind);
+    final preferences = replacement == null
+        ? null
+        : await _readPreferences(replacement);
+    if (!mounted) return;
     _preview = replacement;
+    _preferences = preferences;
     _pending = replacement != null;
-    if (replacement != null) _open = replacement.kind;
     _notice = switch (result.outcome) {
       GroupShareOutcome.applied => null,
       GroupShareOutcome.stale =>
@@ -240,7 +363,6 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       GroupShareOutcome.unavailable => 'Sharing choices are unavailable.',
       GroupShareOutcome.busy => 'Another sharing change is in progress.',
     };
-    if (replacement == null) _open = null;
   }
 
   Widget _kindRow(GroupSyncKind kind) {
@@ -257,6 +379,8 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
         Part(
           pending
               ? 'Preview'
+              : kind == GroupSyncKind.settings && basis != null
+              ? basis.draft.effectiveMode.label
               : on
               ? 'On'
               : 'Off',
@@ -361,15 +485,34 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
   @override
   Widget build(BuildContext context) {
     final preview = _preview;
+    final preferences = _preferences;
+    final settings = _env.settingsSync;
     final reason = _sharing.groupWideningBlockedReason;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         GroupLabel(widget.label ?? 'Shared with ${_group.name}'),
-        for (final kind in _fileKinds) ...[
+        for (final kind in [
+          ..._fileKinds,
+          if (settings != null) ..._preferenceKinds,
+        ]) ...[
           _kindRow(kind),
           if (_open == kind) ...[
-            if (preview != null) _details(kind, preview),
+            if (preview != null)
+              if (preferences != null && settings != null)
+                GroupPreferenceRows(
+                  groupName: _group.name,
+                  preview: preview,
+                  preferences: preferences,
+                  settings: settings,
+                  pending: _pending,
+                  busy: _busy,
+                  onMode: (mode) => _changeMode(preview, mode),
+                  onTick: (name, on) =>
+                      _changePreferenceTick(preview, name, on),
+                )
+              else
+                _details(kind, preview),
             if (_notice != null) NoteText(_notice!),
             if (_pending && reason != null && reason != _notice)
               NoteText(reason),
@@ -378,7 +521,13 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
                 alignment: AlignmentDirectional.centerEnd,
                 child: FilledButton(
                   key: const ValueKey('group-share-add'),
-                  onPressed: _busy ? null : () => _add(preview),
+                  onPressed:
+                      _busy ||
+                          (kind == GroupSyncKind.apiKeys &&
+                              preview.widening &&
+                              preferences?.mode.sends != true)
+                      ? null
+                      : () => _add(preview),
                   child: const Text('Add'),
                 ),
               ),

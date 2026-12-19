@@ -818,59 +818,6 @@ fn decode_reply(query: &Query, kind: Kind, binding: Binding, mut bytes: Vec<u8>)
     Ok((reply?, envelope.windows))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use cache_store::keys::SecretKey;
-
-    #[test]
-    fn response_must_match_both_peer_keys_and_every_request_byte() {
-        let asker = SecretKey::generate().public();
-        let provider = SecretKey::generate().public();
-        let other = SecretKey::generate().public();
-        let view = ViewRevision { epoch: Hash::EMPTY, fp: Hash::EMPTY, revision: 3 };
-        let ask = b"{\"group_id\":\"same\"}";
-        let expected = Binding::new(SUMMARY, ask, asker, provider);
-        let encode = |binding| serde_json::to_vec(&Envelope { view, binding, windows: None, response: Answer::Summary }).unwrap();
-        assert_eq!(decode_reply(&Query::Summary, Kind::Models, expected, encode(expected)).unwrap().0, Reply::Summary(view));
-        for other in [
-            Binding::new(SUMMARY, ask, other, provider),
-            Binding::new(SUMMARY, ask, asker, other),
-            Binding::new(LIST, ask, asker, provider),
-            Binding::new(SUMMARY, b"{\"group_id\":\"other\"}", asker, provider),
-        ] {
-            assert!(decode_reply(&Query::Summary, Kind::Models, expected, encode(other)).is_err());
-        }
-    }
-
-    #[test]
-    fn window_proof_is_verified_without_populating_a_receiving_store() {
-        let temp = tempfile::tempdir().unwrap();
-        let store = Store::open(temp.path(), cache_store::Options::default()).unwrap();
-        let data = vec![9u8; 20_000];
-        let held = store.add_bytes(&data).unwrap();
-        let request = WindowRequest {
-            publication: Publication { publisher: "provider".into(), item_id: "item".into() },
-            revision: 7,
-            file: ScopedFile { component: Component::Models, relative_path: "model".into(), hash: held.hash, size: data.len() as u64 },
-            start_chunk: 2,
-            end_chunk: 4,
-        };
-        let view = ViewRevision { epoch: Hash::EMPTY, fp: Hash::EMPTY, revision: 7 };
-        let provider = SecretKey::generate().public();
-        let asker = SecretKey::generate().public();
-        let binding = Binding::new(WINDOW, b"the exact window request", asker, provider);
-        let piece = store.encode_ranges_to_vec(&held.hash, &request.ranges().unwrap()).unwrap();
-        let header = serde_json::to_vec(&Envelope { view, binding, windows: None, response: Answer::Window }).unwrap();
-        let response = [(header.len() as u32).to_be_bytes().as_slice(), &header, &piece].concat();
-        let query = Query::Window { view, file: request };
-        assert_eq!(decode_reply(&query, Kind::Models, binding, response.clone()).unwrap().0, Reply::Window(piece));
-        let mut corrupted = response;
-        *corrupted.last_mut().unwrap() ^= 1;
-        assert!(decode_reply(&query, Kind::Models, binding, corrupted).is_err());
-    }
-}
-
 fn validate_page(options: &PageOptions, view: ViewRevision, page: &Page, kind: Kind, list: bool) -> Result<()> {
     ensure!(options.cursor.matches(view), VIEW_CHANGED);
     let mut cursor = options.cursor.clone();
@@ -937,5 +884,58 @@ impl SyncEngine {
             }
         }
         Err(anyhow!(VIEW_CHANGED))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cache_store::keys::SecretKey;
+
+    #[test]
+    fn response_must_match_both_peer_keys_and_every_request_byte() {
+        let asker = SecretKey::generate().public();
+        let provider = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let view = ViewRevision { epoch: Hash::EMPTY, fp: Hash::EMPTY, revision: 3 };
+        let ask = b"{\"group_id\":\"same\"}";
+        let expected = Binding::new(SUMMARY, ask, asker, provider);
+        let encode = |binding| serde_json::to_vec(&Envelope { view, binding, windows: None, response: Answer::Summary }).unwrap();
+        assert_eq!(decode_reply(&Query::Summary, Kind::Models, expected, encode(expected)).unwrap().0, Reply::Summary(view));
+        for other in [
+            Binding::new(SUMMARY, ask, other, provider),
+            Binding::new(SUMMARY, ask, asker, other),
+            Binding::new(LIST, ask, asker, provider),
+            Binding::new(SUMMARY, b"{\"group_id\":\"other\"}", asker, provider),
+        ] {
+            assert!(decode_reply(&Query::Summary, Kind::Models, expected, encode(other)).is_err());
+        }
+    }
+
+    #[test]
+    fn window_proof_is_verified_without_populating_a_receiving_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path(), cache_store::Options::default()).unwrap();
+        let data = vec![9u8; 20_000];
+        let held = store.add_bytes(&data).unwrap();
+        let request = WindowRequest {
+            publication: Publication { publisher: "provider".into(), item_id: "item".into() },
+            revision: 7,
+            file: ScopedFile { component: Component::Models, relative_path: "model".into(), hash: held.hash, size: data.len() as u64 },
+            start_chunk: 2,
+            end_chunk: 4,
+        };
+        let view = ViewRevision { epoch: Hash::EMPTY, fp: Hash::EMPTY, revision: 7 };
+        let provider = SecretKey::generate().public();
+        let asker = SecretKey::generate().public();
+        let binding = Binding::new(WINDOW, b"the exact window request", asker, provider);
+        let piece = store.encode_ranges_to_vec(&held.hash, &request.ranges().unwrap()).unwrap();
+        let header = serde_json::to_vec(&Envelope { view, binding, windows: None, response: Answer::Window }).unwrap();
+        let response = [(header.len() as u32).to_be_bytes().as_slice(), &header, &piece].concat();
+        let query = Query::Window { view, file: request };
+        assert_eq!(decode_reply(&query, Kind::Models, binding, response.clone()).unwrap().0, Reply::Window(piece));
+        let mut corrupted = response;
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(decode_reply(&query, Kind::Models, binding, corrupted).is_err());
     }
 }

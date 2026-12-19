@@ -12,6 +12,7 @@ import 'package:cache/platform/device_lock.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/nearby.dart';
+import 'package:cache/sharing/settings_sync.dart';
 import 'package:cache/theme.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
@@ -890,9 +891,25 @@ class _SharingGroupsFake extends GroupsFake {
   bool notebooksAvailable = true;
   bool staleNextCommit = false;
   int _preview = 0;
+  final preferencePreviews = <Map<String, Object?>>[];
+  static const fieldNames = ['appearance.theme', 'weather.sources'];
+  static const apiKeyNames = ['live.key.forecast', 'search.kagi.key'];
+  static const unrenderedValue = 'fixture value outside the preview schema';
 
   Map<String, Object?> _draft(String group, String kind) => drafts[(group, kind)] ?? {'enabled': false};
   String _generation(String group, String kind) => '${generations[(group, kind)] ?? 0}';
+
+  String _mode(String group) {
+    final draft = _draft(group, 'settings');
+    return draft['enabled'] == true ? draft['settings_mode'] as String : 'Off';
+  }
+
+  Set<String> _directions(Object? mode) => switch (mode) {
+    'Match' => {'send', 'take'},
+    'SendMine' => {'send'},
+    'TakeTheirs' => {'take'},
+    _ => {},
+  };
 
   List<Map<String, Object>> _rows(String kind, Map draft) => [
     for (final row in inventory[kind] ?? const [])
@@ -930,9 +947,9 @@ class _SharingGroupsFake extends GroupsFake {
           ],
           'item_choices': _draft(group, kind)['items'] ?? <String, bool>{},
           'include_private': _draft(group, kind)['include_private'] ?? <String>[],
-          'settings_mode': 'Off',
-          'settings': <String>[],
-          'key_names': <String>[],
+          'settings_mode': _draft(group, kind)['settings_mode'] ?? 'Off',
+          'settings': _draft(group, kind)['settings'] ?? <String>[],
+          'key_names': _draft(group, kind)['key_names'] ?? <String>[],
         },
     ],
   };
@@ -943,6 +960,24 @@ class _SharingGroupsFake extends GroupsFake {
       case 'group_snapshot':
       case 'group_changes_since':
         return {'enabled': true, 'state': 'unavailable'};
+      case 'group_preference_status':
+        return {'enabled': true};
+      case 'group_preference_inventory':
+        return {'ok': true};
+      case 'group_settings_preview':
+        preferencePreviews.add(Map.of(args));
+        final group = args['group'] as String;
+        final mode = args['mode'] ?? _mode(group);
+        final sends = _directions(mode).contains('send');
+        final fields = args['fields'] as List? ?? _draft(group, 'settings')['settings'] as List? ?? const [];
+        final keys = args['key_names'] as List? ?? _draft(group, 'api_keys')['key_names'] as List? ?? const [];
+        return {
+          'enabled': true, 'mode': _mode(group), 'preview_mode': mode,
+          'available_fields': fieldNames, 'available_key_names': apiKeyNames,
+          'fields': [if (sends) ...fieldNames.where(fields.contains)],
+          'key_names': [if (sends) ...apiKeyNames.where(keys.contains)],
+          'value': unrenderedValue,
+        };
       case 'group_share_state':
         return _state(args['group'] as String);
       case 'group_share_preview':
@@ -954,6 +989,8 @@ class _SharingGroupsFake extends GroupsFake {
         }
         final rows = _rows(kind, draft);
         final outgoing = rows.where((row) => row['would_send'] == true);
+        final prior = _draft(group, kind);
+        bool added(String field) => (draft[field] as List? ?? const []).any((name) => !(prior[field] as List? ?? const []).contains(name));
         final selected = _rows(kind, _draft(group, kind)).where((row) => row['selected'] == true).map((row) => row['id']).toSet();
         return {
           'group': group, 'kind': kind, 'enabled': draft['enabled'], 'roster_version': 1,
@@ -962,7 +999,9 @@ class _SharingGroupsFake extends GroupsFake {
           'new_items_included': draft['enabled'],
           'places_warning': outgoing.any((row) => row['saved_places'] == true),
           'widening': draft['enabled'] == true &&
-              (_draft(group, kind)['enabled'] == false || outgoing.any((row) => !selected.contains(row['id']))),
+              (prior['enabled'] == false || outgoing.any((row) => !selected.contains(row['id'])) ||
+                  !_directions(prior['settings_mode']).containsAll(_directions(draft['settings_mode'])) ||
+                  added('settings') || added('key_names')),
           'preview': 'preview-${++_preview}',
         };
       case 'group_share_commit':
@@ -978,7 +1017,8 @@ class _SharingGroupsFake extends GroupsFake {
         if (method == 'group_share_narrow' && (args['draft'] as Map)['enabled'] == true) {
           expect(args['selection_generation'], _generation(group, kind));
         }
-        drafts[(group, kind)] = (args['draft'] as Map).cast<String, Object?>();
+        final proposed = (args['draft'] as Map).cast<String, Object?>();
+        drafts[(group, kind)] = proposed['enabled'] == true ? proposed : {..._draft(group, kind), 'enabled': false};
         generations.update((group, kind), (old) => old + 1, ifAbsent: () => 1);
         return _state(group);
       default:
@@ -1002,9 +1042,104 @@ void _sharingChoices() {
     final rig = await GroupsRig.create(tester, fake: engine, groupExchange: true);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(420, 1900);
-    await rig.start(tester, makeEnv: (groups) => GroupsEnv(groups: groups, confirmLock: confirm));
+    final settings = SettingsSync(
+      sharing: rig.sharing,
+      settings: [
+        for (final (key, label, group) in [
+          ('appearance.theme', 'Theme', SettingsGroupId.appearance),
+          ('weather.sources', 'Weather sources', SettingsGroupId.weather),
+        ])
+          SyncedSetting(key: key, label: label, group: group, listenable: rig.sharing,
+              read: () => fail('The preview may not read setting values'), write: (_) async => false),
+      ],
+      keys: () => [
+        const SyncedKey(name: 'search.kagi.key', label: 'Kagi', read: _keyValueRead),
+      ],
+      storeKey: (_, _) async => false,
+      dir: () async => null,
+    );
+    addTearDown(settings.dispose);
+    await rig.start(tester, makeEnv: (groups) => GroupsEnv(groups: groups, confirmLock: confirm, settingsSync: settings));
     return (rig: rig, engine: engine);
   }
+
+  testWidgets('group preferences preview all Settings directions and narrow immediately', (tester) async {
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+      prompts++;
+      return DeviceLockResult.ok;
+    });
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-switch-settings');
+    for (final label in ['Match', 'Send mine', 'Take theirs', 'Off']) {
+      expect(find.text(label), findsWidgets);
+    }
+    await tapKey(tester, rig, 'group-setting-mode-Match');
+    expect(ticked(tester, 'appearance.theme'), isTrue);
+    expect(ticked(tester, 'weather.sources'), isTrue);
+    expect(find.textContaining('Send 2 settings'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    expect(engine.preferencePreviews.last['mode'], 'Match');
+    await tapKey(tester, rig, add);
+    expect(engine.writes.single.$1, 'group_share_commit');
+    expect(prompts, 1);
+
+    await tapKey(tester, rig, 'group-share-tick-weather.sources');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    await tapKey(tester, rig, 'group-setting-mode-TakeTheirs');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    await tapKey(tester, rig, 'group-setting-mode-SendMine');
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, hasLength(3));
+    expect(prompts, 1);
+    await tapKey(tester, rig, add);
+    expect(engine.writes.last.$1, 'group_share_commit');
+    expect(prompts, 2);
+    await tapKey(tester, rig, 'group-setting-mode-Off');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    expect(prompts, 2);
+    expect(engine.writes.every((write) => write.$2['group'] == 'g1'), isTrue);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('group preferences preview key names and require both sending and an individual tick', (tester) async {
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+      prompts++;
+      return DeviceLockResult.ok;
+    });
+    engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'TakeTheirs'};
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-api_keys');
+    expect(find.text('Kagi'), findsOneWidget);
+    expect(find.text(_SharingGroupsFake.unrenderedValue), findsNothing);
+    expect(tester.widget<Checkbox>(byKey('group-share-tick-search.kagi.key')).onChanged, isNull);
+    expect(byKey(add), findsNothing);
+    expect(engine.writes, isEmpty);
+
+    await tapKey(tester, rig, 'group-share-settings');
+    await tapKey(tester, rig, 'group-setting-mode-Match');
+    await tapKey(tester, rig, add);
+    await tapKey(tester, rig, 'group-share-switch-api_keys');
+    expect(ticked(tester, 'live.key.forecast'), isFalse);
+    expect(ticked(tester, 'search.kagi.key'), isFalse);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    expect(find.text('1 API key to send to Family'), findsOneWidget);
+    expect(engine.preferencePreviews.last['key_names'], ['search.kagi.key']);
+    expect(engine.writes, hasLength(1));
+    expect(prompts, 1);
+    await tapKey(tester, rig, add);
+    expect((engine.writes.last.$2['draft'] as Map)['key_names'], ['search.kagi.key']);
+    expect(prompts, 2);
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    expect((engine.writes.last.$2['draft'] as Map)['key_names'], isEmpty);
+    expect(prompts, 2);
+    expect(engine.calls.where((method) => method == 'set_link' || method == 'set_secrets'), isEmpty);
+    expect(find.text(_SharingGroupsFake.unrenderedValue), findsNothing);
+    await rig.dispose(tester);
+  });
 
   testWidgets('group file choices start Off and enable with one Add after a read-only preview', (tester) async {
     final owner = Completer<DeviceLockResult>();
@@ -1162,6 +1297,13 @@ void _sharingChoices() {
     await tapKey(tester, rig, 'group-share-switch-maps');
     expect(find.textContaining('to send to Family'), findsOneWidget);
     expect(engine.writes, isEmpty);
+    await tapKey(tester, rig, 'group-share-settings');
+    await tapKey(tester, rig, 'group-setting-mode-SendMine');
+    expect(engine.preferencePreviews.last['group'], 'g1');
+    expect(engine.preferencePreviews.last['mode'], 'SendMine');
+    expect(engine.writes, isEmpty);
     await rig.dispose(tester);
   });
 }
+
+Future<String?> _keyValueRead() async => fail('The preview may not read API key values');

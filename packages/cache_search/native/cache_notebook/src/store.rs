@@ -413,6 +413,13 @@ fn notebook_json(c: &Connection, n: &NotebookRow) -> Result<Value> {
     if let Some(origin) = group_sync::origin(c, &n.id)? {
         m.insert("group_origin".into(), json!(origin));
     }
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
+        [format!("{LINKED_NOTEBOOK_ORIGIN}{}", n.id)],
+        |r| r.get::<_, bool>(0),
+    )? {
+        m.insert("linked_origin".into(), json!(true));
+    }
     Ok(Value::Object(m))
 }
 

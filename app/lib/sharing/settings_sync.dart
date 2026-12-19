@@ -149,6 +149,9 @@ class SettingsSync extends ChangeNotifier {
     return [for (final n in _serverNames) SyncedKey(name: n, label: known[n] ?? _plainLabel(n), read: () async => null)];
   }
 
+  String keyLabel(String name) =>
+      keys().where((key) => key.name == name).firstOrNull?.label ?? _plainLabel(name);
+
   /// A key this tab cannot name from its own sources: the web search key's own name, or a source's alias, as a phone says it.
   static String _plainLabel(String name) {
     if (name == kKagiKeyName) return kKagiKeyLabel;

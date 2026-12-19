@@ -68,6 +68,7 @@ class _NotebookEditorState extends State<NotebookEditor> {
     return sharing.publicNotebookRecipients(
       savedPlaces: book.savedPlaces,
       origin: book.groupOrigin,
+      linkedOrigin: book.linkedOrigin,
       portableId: () => sharing.onServer ? sharing.serverNotebookShareIdentity(book.id) : widget.notebook.groupShareIdentity(book.id),
     ).timeout(const Duration(seconds: 2), onTimeout: () => null);
   }

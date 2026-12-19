@@ -121,6 +121,16 @@ class _Rig {
 Future<_Rig> _rig() async => _Rig(await Directory.systemTemp.createTemp('sharing-items'));
 
 void main() {
+  test('a Linked notebook needs its own group tick even after Private is off', () {
+    final defaults = GroupShareDraft(enabled: true);
+    final included = GroupShareDraft(enabled: true, items: {'book': true});
+    final excluded = GroupShareDraft(enabled: true, items: {'book': false});
+    expect(defaults.allowsPublicNotebook('family', 'book', null), isTrue);
+    expect(defaults.allowsPublicNotebook('family', 'book', null, linkedOrigin: true), isFalse);
+    expect(included.allowsPublicNotebook('family', 'book', null, linkedOrigin: true), isTrue);
+    expect(excluded.allowsPublicNotebook('family', 'book', null, linkedOrigin: true), isFalse);
+  });
+
   test('a group private tick uses a private grant and preserves the other item choices', () {
     final item = GroupShareItem.fromJson({
       'id': 'book', 'name': 'Journal', 'size': 32, 'size_estimated': true,
