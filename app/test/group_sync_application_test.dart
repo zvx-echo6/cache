@@ -15,6 +15,7 @@ import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/sources/libraries_state.dart';
 import 'package:cache/sources/sources_state.dart';
 import 'package:cache/video/token_store.dart';
+import 'package:cache/video/video_prefs.dart';
 import 'package:cache/video/video_state.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/services.dart';
@@ -26,6 +27,32 @@ import 'support/sync_fake.dart';
 import 'video_fake.dart';
 
 const _epoch = '049074df18773a241721fff5522af049';
+final _nativeLibrary = Platform.environment['CACHE_CORE_LIB'];
+final _skipNative = (_nativeLibrary == null || _nativeLibrary!.isEmpty) &&
+        Platform.environment['CACHE_REQUIRE_CORE'] != '1'
+    ? 'CACHE_CORE_LIB is not set'
+    : null;
+
+class _NativeSync implements SyncCoreLike {
+  _NativeSync(this.core);
+
+  final SyncCore core;
+  final calls = <String>[];
+  final statuses = <Map<String, dynamic>>[];
+  final lookups = <Map<String, dynamic>>[];
+
+  @override
+  Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    calls.add(method);
+    final result = await core.call(method, args);
+    if (method == 'status') statuses.add(result);
+    if (method == 'group_item_for_path') lookups.add(result);
+    return result;
+  }
+
+  @override
+  Future<void> close() => core.close();
+}
 
 String _wire(GroupSyncKind kind) => kind == GroupSyncKind.apiKeys ? 'api_keys' : kind.name;
 
@@ -168,12 +195,12 @@ void main() {
   setUp(() => dir = Directory.systemTemp.createTempSync('group-app-'));
   tearDown(() => dir.deleteSync(recursive: true));
 
-  Future<void> backgroundConfig({required bool exchange, bool linked = true}) async {
+  Future<void> backgroundConfig({required bool exchange, bool linked = true, bool groupsOff = false}) async {
     File('${dir.path}/sharing.json').writeAsStringSync('{"enabled":true}');
     File('${dir.path}/sync/sync.json')
       ..createSync(recursive: true)
       ..writeAsStringSync(jsonEncode({'peers': [if (linked) {'id': 'peer'}]}));
-    await writeSyncConfig(dir.path, {'group_exchange': exchange});
+    await writeSyncConfig(dir.path, {'group_exchange': exchange, if (groupsOff) 'groups_off': true});
   }
 
   SharingState make(_Catalogue core, {bool native = true, bool? appFlag, void Function(String)? log}) => SharingState(
@@ -322,9 +349,9 @@ void main() {
     });
   }
 
-  for (final exchange in [true, false]) {
-    test('unavailable background never opens an engine with exchange=$exchange and a linked peer', () async {
-      await backgroundConfig(exchange: exchange);
+  for (final (exchange, groupsOff) in [(false, false), (true, true)]) {
+    test('unavailable Linked background skips engine startup with exchange=$exchange and Groups off=$groupsOff', () async {
+      await backgroundConfig(exchange: exchange, groupsOff: groupsOff);
       final core = _Catalogue()..exchange = exchange;
       var opens = 0;
       final result = await syncBackgroundJob(
@@ -337,6 +364,117 @@ void main() {
       expect(core.calls, isEmpty);
     });
   }
+
+  test('group-only background applies a native video hold with a saved Linked peer and no Linked round', () async {
+    expect(_nativeLibrary, isNotEmpty);
+    final videos = Directory('${dir.path}/videos');
+    final video = Directory('${videos.path}/downloads/site/video')..createSync(recursive: true);
+    for (final (name, contents) in [
+      ('video.mp4', 'test video'),
+      ('manifest.json', '{"title":"Offline video","instance":"site","uuid":"video","file":"video.mp4"}'),
+    ]) {
+      File('${video.path}/$name')
+        ..writeAsStringSync(contents)
+        ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 60)));
+    }
+    final config = <String, Object?>{
+      'dir': '${dir.path}/sync', 'group_exchange': true, 'group_inventory_roots': {'videos': videos.path},
+      'network': false, 'reticulum': true, 'interval_secs': 3600,
+    };
+    Future<SyncCore> open(Map<String, Object?> options) => SyncCore.open({
+      ...options,
+      // Keep the native engine isolated from public entry points.
+      'default_entry': false,
+      'rns_interfaces': const <String, Object?>{},
+    }, libraryPath: _nativeLibrary);
+    final peer = await open({...config, 'dir': '${dir.path}/peer-sync', 'group_inventory_roots': {}});
+    final peerId = (await peer.call('status'))['id'];
+    await peer.close();
+
+    final foreground = await open(config);
+    late final Map<String, dynamic> checkpoint;
+    late final String groupId;
+    late final Object? device;
+    try {
+      await foreground.call('register_circle_root', {'folder': 'videos', 'path': videos.path});
+      groupId = (await foreground.call('group_create', {'name': 'Saved videos'}))['group'] as String;
+      device = (await foreground.call('status'))['id'];
+      await foreground.call('sync_now');
+      checkpoint = await foreground.call('group_snapshot');
+      expect(checkpoint['inventory'], hasLength(1));
+    } finally {
+      await foreground.close();
+    }
+    // Selection controls are outside A1. Use the persisted choice created by them.
+    final catalogueFile = File('${dir.path}/sync/.circle-items/catalogue.json');
+    final catalogue = jsonDecode(catalogueFile.readAsStringSync()) as Map;
+    (catalogue['circles'] as List).add({
+      'circle': {
+        'audience': {'Group': [for (var i = 0; i < groupId.length; i += 2) int.parse(groupId.substring(i, i + 2), radix: 16)]},
+        'kind': 'Videos',
+      },
+      'selection': {'enabled': true, 'items': {}, 'settings_mode': 'Off', 'settings': [], 'key_names': []},
+      'counter': 0, 'revisions': {}, 'mirrors': {},
+    });
+    catalogueFile.writeAsStringSync(jsonEncode(catalogue));
+    final engine = await open(config);
+    try {
+      final lookup = await engine.call('group_item_for_path', {'path': video.path});
+      final item = lookup['item'] as Map;
+      expect(item['active_circles'], [{'group': groupId, 'kind': 'videos'}]);
+      await engine.call('group_delete_item', {'id': item['id']});
+      expect((await engine.call('group_recovery_list'))['items'], hasLength(1));
+    } finally {
+      await engine.close();
+    }
+    expect(File('${video.path}/manifest.json').existsSync(), isFalse);
+    final savedLinks = File('${dir.path}/sync/sync.json');
+    final links = jsonDecode(savedLinks.readAsStringSync()) as Map;
+    links['peers'] = [{'id': peerId, 'name': 'Linked fixture', 'linked': 0}];
+    savedLinks.writeAsStringSync(jsonEncode(links));
+    File('${dir.path}/sharing.json').writeAsStringSync('{"enabled":true}');
+    await writeSyncConfig(dir.path, config);
+    groupAppCheckpointFile(dir.path).writeAsStringSync(jsonEncode({
+      'device': device, 'epoch': checkpoint['epoch'], 'cursor': checkpoint['cursor'],
+    }));
+
+    const channel = MethodChannel('plugins.flutter.io/path_provider');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (_) async => dir.path);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final prefsFile = File('${dir.path}/${VideoPrefs.fileName}');
+    final prefs = VideoPrefs(file: prefsFile);
+    final heldKey = VideoPrefs.keyOf(instance: 'site', uuid: 'video');
+    final ordinaryKey = VideoPrefs.keyOf(instance: 'site', uuid: 'ordinary');
+    const position = Duration(seconds: 20);
+    prefs.setPosition(heldKey, position, const Duration(minutes: 5));
+    prefs.setPosition(ordinaryKey, position, const Duration(minutes: 5));
+    await prefs.flush();
+
+    Map<String, Object?>? opened;
+    _NativeSync? background;
+    var now = DateTime.utc(2026, 12, 18);
+    final result = await syncBackgroundJob(
+      support: dir.path, budget: const Duration(seconds: 5), drainLog: () {},
+      clock: () => now, sleep: (duration) async { now = now.add(duration); },
+      battery: () async => null, connection: () async => ConnectionKind.wifi, mobileData: false,
+      opener: (options) async {
+        opened = options;
+        return background = _NativeSync(await open(options));
+      },
+    );
+    expect(opened, isNotNull, reason: 'the job must open the engine for Groups');
+    expect(opened, containsPair('group_exchange', true));
+    expect(opened, containsPair('group_only', true));
+    expect(result, contains('out of time'));
+    expect(background!.calls, containsAll(['group_changes_since', 'group_snapshot']));
+    expect(background!.statuses, everyElement(allOf(containsPair('rounds', 0), containsPair('last_round', isNull))));
+    expect((background!.statuses.last['peers'] as List).single, containsPair('id', peerId));
+    final after = VideoPrefs(file: prefsFile);
+    await after.load();
+    expect(after.positionOf(heldKey), isNull);
+    expect(after.positionOf(ordinaryKey), position);
+  }, skip: _skipNative);
 
   test('a throwing group callback leaves the admitted Linked round successful', () async {
     await backgroundConfig(exchange: true);
@@ -731,14 +869,23 @@ void main() {
 
   for (final groupsOff in [false, true]) {
     test(groupsOff
-        ? 'a null catalogue lookup with Groups off preserves ordinary file deletes'
+        ? 'the native engine lets the app delete ordinary files with Groups off'
         : 'without a Sharing configuration ZIMs, libraries, models and damaged packs delete normally', () async {
-      final core = _Catalogue()..groupsOff = groupsOff;
-      final sharing = make(core);
+      final core = _Catalogue();
+      _NativeSync? native;
+      final roots = {
+        'library': '${dir.path}/zims', 'libraries': '${dir.path}/libraries', 'models': '${dir.path}/models',
+      };
+      final sharing = groupsOff ? SharingState(
+        policy: testPolicy(), kinds: const [], supportDir: () async => dir, groupExchange: true,
+        groupInventoryRoots: () async => roots, log: (_) {},
+        opener: (config) async => native = _NativeSync(await SyncCore.open({
+          ...config, 'reticulum': true, 'default_entry': false, 'rns_interfaces': const <String, Object?>{},
+        }, libraryPath: _nativeLibrary)),
+      ) : make(core);
+      addTearDown(() async => await native?.close());
       addTearDown(sharing.dispose);
-      if (groupsOff) {
-        await sharing.setUp();
-      } else {
+      if (!groupsOff) {
         File('${dir.path}/sync/identity.key').createSync(recursive: true);
       }
       final zims = Directory('${dir.path}/zims')..createSync();
@@ -751,6 +898,7 @@ void main() {
       await sources.init();
       final libraryRoot = Directory('${dir.path}/libraries');
       final library = Directory('${libraryRoot.path}/ordinary')..createSync(recursive: true);
+      final librarySettings = File('${library.path}/cache-library.json')..writeAsStringSync('{"title":"Ordinary library"}');
       final libraries = LibrariesState(sources: sources)
         ..dir = libraryRoot
         ..holdGroupLibrary = (l) => sharing.groupDeletion.hold('libraries', l.folderName, path: l.path);
@@ -769,15 +917,41 @@ void main() {
         groupDeletion: sharing.groupDeletion, freeSpace: (_) => 1, totalSpace: (_) => 1,
       );
       addTearDown(storage.dispose);
+      if (groupsOff) {
+        expect(_nativeLibrary, isNotEmpty);
+        final settled = DateTime.now().subtract(const Duration(seconds: 60));
+        for (final file in [zim, librarySettings, model]) {
+          file.setLastModifiedSync(settled);
+        }
+        await sharing.setUp();
+        expect(sharing.running, isTrue, reason: sharing.error);
+        for (final entry in roots.entries) {
+          await native!.call('register_circle_root', {'folder': entry.key, 'path': entry.value});
+        }
+        await native!.call('sync_now');
+        for (final path in [zim.path, library.path, model.path]) {
+          final result = await native!.call('group_item_for_path', {'path': path});
+          expect(result['item'], isA<Map>(), reason: path);
+        }
+        await sharing.setGroupsEnabled(false);
+        expect((await native!.call('status'))['groups_off'], isTrue);
+        native!.calls.clear();
+        native!.lookups.clear();
+      }
       await sources.remove(sources.zims.single);
       await libraries.remove(LibraryItem(dir: library));
       final modelRemoved = await app.deleteModel(app.models.single);
       await storage.cleanUp();
       expect([zim.existsSync(), library.existsSync(), model.existsSync(), damaged.existsSync()], [false, false, false, false]);
       expect(modelRemoved, isTrue);
-      expect(core.bridgeCalls.where((m) => m == 'group_item_for_path'), hasLength(groupsOff ? 4 : 0));
-      expect(core.calls, isNot(contains('group_delete_item')));
-    });
+      if (groupsOff) {
+        expect(native!.lookups, List.filled(4, {'enabled': true, 'item': null}));
+        expect(native!.calls, isNot(contains('group_delete_item')));
+        expect((await native!.call('group_recovery_list'))['items'], isEmpty);
+      } else {
+        expect(core.bridgeCalls, isEmpty);
+      }
+    }, skip: groupsOff ? _skipNative : null);
   }
 
   test('a committed library hold prunes empty shards and obsolete own-library metadata', () {

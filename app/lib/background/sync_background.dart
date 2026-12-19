@@ -28,7 +28,7 @@ import '../weather/background.dart' show backgroundReady, runBackgroundUpdate;
 import 'background_lock.dart';
 import 'background_tasks.dart';
 
-// Background sync (minimal, 1.1): one bounded round with the linked devices, with the app closed. Design: DESIGN-background-sync.
+// Background sync (minimal, 1.1): a bounded sync window with the app closed. Design: DESIGN-background-sync.
 // - Android: a periodic WorkManager job (about hourly, a network, not on a low battery). iPhone: a BGAppRefreshTask and, while
 //   charging, a BGProcessingTask, whenever iOS chooses to run them.
 // - The run opens the same sync engine the app opens, from the settings the app last gave it (sync-config.json), runs ONE round
@@ -173,7 +173,7 @@ String? syncHeld(BatteryReading? b) {
   return null;
 }
 
-/// How a bounded round ended: [why] is `done`, `alone` (nobody in reach), `time`, `asked`, `held` or `paused`.
+/// How a bounded round ended. [why] can be `done`, `alone`, `group`, `time`, `asked`, `held` or `paused`.
 class RoundResult {
   const RoundResult(this.why, this.words, {this.arrived = 0, this.left = 0});
 
@@ -194,7 +194,8 @@ int _sum(Map<String, dynamic> st, String key) {
 
 /// Waits for the engine's first round (the engine starts one at once; callers set a long interval so there is no second) and
 /// returns when it has finished fetching, when [budget] is used, when [stopAsked] says so, or when [held] gives a reason (looked
-/// at every [heldEvery]). The engine is left running: the caller closes it.
+/// at every [heldEvery]). In [groupOnly] mode, the group step decides whether to keep waiting for group transfers.
+/// The caller closes the engine.
 Future<RoundResult> runBoundedRound({
   required SyncCoreLike core,
   required Duration budget,
@@ -202,6 +203,7 @@ Future<RoundResult> runBoundedRound({
   Future<String?> Function()? held,
   void Function()? alive,
   Future<bool> Function(Map<String, dynamic> status)? groupActive,
+  bool groupOnly = false,
   Duration look = const Duration(seconds: 1),
   Duration heldEvery = const Duration(seconds: 10),
   DateTime Function()? clock,
@@ -241,6 +243,7 @@ Future<RoundResult> runBoundedRound({
       st = await core.call('status');
       alive?.call();
       if (await groupActive?.call(st) == true) continue;
+      if (groupOnly) return finish('group', 'group sync window closed');
       final rounds = (st['rounds'] as num?)?.toInt() ?? 0;
       if (rounds < 1) continue;
       final pending = _sum(st, 'pending_files');
@@ -323,9 +326,8 @@ Future<bool> _mobileDataAllowed() async {
   }
 }
 
-/// Background sync is off for now: it ran over iroh only, which is gone; every Cache connection is Reticulum. It comes back with the
-/// board step "Background sync over Reticulum". Until then a run does nothing (the scheduling stays, so nothing else changes). Tests
-/// of the round itself switch this on.
+/// Linked background sync is off until the board step "Background sync over Reticulum".
+/// Groups can run independently through the same scheduled job.
 bool backgroundSyncAvailable = false;
 bool _loggedBackgroundOff = false;
 
@@ -349,21 +351,22 @@ Future<String> syncBackgroundJob({
 }) async {
   final recorder = diagnosticRecorder(diagnostics);
   final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
-  if (!backgroundSyncAvailable) {
-    // Group-only admission belongs here when the engine supports the
-    // group_only start option, which keeps group transfers active and skips
-    // Linked rounds from startup.
+  final config = readSyncConfig(support, diagnostics: () => recorder);
+  final groupEnabled = config?['group_exchange'] == true && config?['groups_off'] != true;
+  final groupOnly = !backgroundSyncAvailable;
+  if (groupOnly && !groupEnabled) {
     if (!_loggedBackgroundOff) {
       _loggedBackgroundOff = true;
-      logInfo('Background sync: not available until background sync over Reticulum is built; runs do nothing');
+      logInfo('Background sync: Linked sync over Reticulum is not available yet');
     }
     _syncEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
     return 'skipped: background sync is not available yet';
   }
   final l = lock ?? BackgroundLock(Directory(syncBackgroundDir(support)));
-  final config = readSyncConfig(support, diagnostics: () => recorder);
-  final groupEnabled = config?['group_exchange'] == true && config?['groups_off'] != true;
-  final files = readSyncFiles(support, diagnostics: () => recorder);
+  // The group worker uses its own inventory roots. Linked folders can be absent.
+  final files = groupOnly
+      ? (linked: false, readable: true)
+      : readSyncFiles(support, diagnostics: () => recorder);
   final admission = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
   BatteryReading? b;
   try {
@@ -420,6 +423,7 @@ Future<String> syncBackgroundJob({
       openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
       final opening = opener({
         ...config!,
+        if (groupOnly) ...{'group_exchange': true, 'group_only': true},
         // The stored entry points only: no Wi-Fi discovery, as the Wi-Fi multicast lock is held by the app and a round has none, so no
         // multicast runs without it. Bluetooth is not started here either.
         'reticulum': 'entries',
@@ -508,6 +512,7 @@ Future<String> syncBackgroundJob({
       held: () async => syncHeld(await battery()),
       alive: () => l.refresh(kSyncWork),
       groupActive: groupEnabled ? groupActive : null,
+      groupOnly: groupOnly,
     );
     logInfo('Background sync: ${r.words}');
     return r.words;
