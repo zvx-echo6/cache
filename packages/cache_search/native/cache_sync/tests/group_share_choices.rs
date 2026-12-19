@@ -561,7 +561,7 @@ fn assert_refused(engine: &SyncEngine, group: &str, kind: &str, code: &str) {
 }
 
 #[test]
-fn ep_fix_unset_or_missing_notebook_path_is_unavailable() {
+fn ep_fix_unset_or_missing_notebook_path_is_unavailable_when_on() {
     let tmp = tempfile::tempdir().unwrap();
     for (name, db) in [
         ("unset", None),
@@ -569,7 +569,19 @@ fn ep_fix_unset_or_missing_notebook_path_is_unavailable() {
     ] {
         let engine = engine(&tmp.path().join(name), true, json!({})).with_group_notebook_db(db);
         let family = group(&engine, "Family");
-        assert_refused(&engine, &family, "notebooks", "unavailable");
+        let on = json!({"enabled":true});
+        assert_eq!(
+            preview(&engine, &family, "notebooks", &on)["kind"],
+            "unavailable"
+        );
+        assert_eq!(
+            commit(&engine, &family, "notebooks", &on, &Value::Null, true)["kind"],
+            "unavailable"
+        );
+        assert_eq!(
+            narrow(&engine, &family, "notebooks", &on)["kind"],
+            "unavailable"
+        );
         assert_eq!(
             kind(&state(&engine, &family), "notebooks")["inventory_available"],
             false
@@ -579,41 +591,162 @@ fn ep_fix_unset_or_missing_notebook_path_is_unavailable() {
 }
 
 #[test]
-fn ep_fix_read_failure_refuses_both_preview_and_commit_for_on_and_off() {
+fn ep_res_read_failure_refuses_on_and_allows_a_previously_previewed_off() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("notebook.sqlite");
     notebook_call(&notebook_store(&db), "notebooks", json!({}));
     let engine =
         engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db.clone()));
     let family = group(&engine, "Family");
-    let drafts = [json!({"enabled":false}), json!({"enabled":true})];
-    let shown = drafts
-        .iter()
-        .map(|draft| preview(&engine, &family, "notebooks", draft))
-        .collect::<Vec<_>>();
+    enable_notebooks(&engine, &family);
+    let on = json!({"enabled":true});
+    let off = json!({"enabled":false});
+    let shown_on = preview(&engine, &family, "notebooks", &on);
+    let shown_off = preview(&engine, &family, "notebooks", &off);
     fs::write(&db, b"not a notebook database").unwrap();
-    for (draft, previous) in drafts.iter().zip(shown) {
-        assert_eq!(
-            preview(&engine, &family, "notebooks", draft)["kind"],
-            "unavailable"
-        );
-        assert_eq!(
-            commit(
-                &engine,
-                &family,
-                "notebooks",
-                draft,
-                &previous["preview"],
-                true
-            )["kind"],
-            "unavailable"
-        );
-    }
+
     assert_eq!(
-        kind(&state(&engine, &family), "notebooks")["enabled"],
-        false
+        preview(&engine, &family, "notebooks", &on)["kind"],
+        "unavailable"
+    );
+    assert_eq!(
+        commit(
+            &engine,
+            &family,
+            "notebooks",
+            &on,
+            &shown_on["preview"],
+            true
+        )["kind"],
+        "unavailable"
+    );
+    assert_eq!(
+        narrow(&engine, &family, "notebooks", &on)["kind"],
+        "unavailable"
+    );
+    assert_eq!(kind(&state(&engine, &family), "notebooks")["enabled"], true);
+    let result = commit(
+        &engine,
+        &family,
+        "notebooks",
+        &off,
+        &shown_off["preview"],
+        false,
+    );
+    assert!(result.get("error").is_none(), "{result}");
+    assert_notebooks_disabled(&engine, &family);
+    engine.close();
+}
+
+fn enable_notebooks(engine: &SyncEngine, group: &str) {
+    let on = json!({"enabled":true});
+    let shown = preview(engine, group, "notebooks", &on);
+    let result = commit(engine, group, "notebooks", &on, &shown["preview"], true);
+    assert_eq!(kind(&result, "notebooks")["enabled"], true);
+    assert!(call(engine, "group_notebook_status", json!({}))["circles"][0].is_object());
+}
+
+fn assert_notebooks_disabled(engine: &SyncEngine, group: &str) {
+    assert_eq!(kind(&state(engine, group), "notebooks")["enabled"], false);
+    assert_eq!(
+        call(engine, "group_notebook_status", json!({}))["circles"],
+        json!([])
+    );
+}
+
+#[test]
+fn ep_res_narrow_off_with_an_unreadable_notebook_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    notebook_call(&notebook_store(&db), "notebooks", json!({}));
+    let engine =
+        engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db.clone()));
+    let family = group(&engine, "Family");
+    enable_notebooks(&engine, &family);
+    fs::write(&db, b"not a notebook database").unwrap();
+
+    let draft = json!({"enabled":false,"items":{"obsolete-notebook":false}});
+    let result = narrow(&engine, &family, "notebooks", &draft);
+    assert!(result.get("error").is_none(), "{result}");
+    assert_notebooks_disabled(&engine, &family);
+    engine.close();
+}
+
+#[test]
+fn ep_res_preview_and_commit_off_with_an_unreadable_notebook_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    notebook_call(&notebook_store(&db), "notebooks", json!({}));
+    let engine =
+        engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db.clone()));
+    let family = group(&engine, "Family");
+    enable_notebooks(&engine, &family);
+    fs::write(&db, b"not a notebook database").unwrap();
+
+    let draft = json!({"enabled":false,"include_private":["obsolete-notebook"]});
+    let shown = preview(&engine, &family, "notebooks", &draft);
+    assert!(shown.get("error").is_none(), "{shown}");
+    assert_eq!(shown["items"], json!([]));
+    assert_eq!(shown["total_bytes"], 0);
+    assert_eq!(shown["widening"], false);
+    assert_eq!(kind(&state(&engine, &family), "notebooks")["enabled"], true);
+    let changed = json!({"enabled":false});
+    assert_eq!(
+        commit(
+            &engine,
+            &family,
+            "notebooks",
+            &changed,
+            &shown["preview"],
+            false
+        )["kind"],
+        "stale"
+    );
+    let result = commit(
+        &engine,
+        &family,
+        "notebooks",
+        &draft,
+        &shown["preview"],
+        false,
+    );
+    assert!(result.get("error").is_none(), "{result}");
+    assert_notebooks_disabled(&engine, &family);
+    assert_eq!(
+        commit(
+            &engine,
+            &family,
+            "notebooks",
+            &draft,
+            &shown["preview"],
+            false
+        )["kind"],
+        "stale"
     );
     engine.close();
+}
+
+#[test]
+fn ep_res_narrow_off_with_an_unset_or_missing_notebook_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    notebook_call(&notebook_store(&db), "notebooks", json!({}));
+    for (name, path) in [
+        ("unset", None),
+        ("missing", Some(tmp.path().join("absent.sqlite"))),
+    ] {
+        let sync = tmp.path().join(name);
+        let device = engine(&sync, true, json!({})).with_group_notebook_db(Some(db.clone()));
+        let family = group(&device, "Family");
+        enable_notebooks(&device, &family);
+        device.close();
+        let device = engine(&sync, true, json!({})).with_group_notebook_db(path);
+        assert_eq!(kind(&state(&device, &family), "notebooks")["enabled"], true);
+        let result = narrow(&device, &family, "notebooks", &json!({"enabled":false}));
+        assert!(result.get("error").is_none(), "{name}: {result}");
+        assert_notebooks_disabled(&device, &family);
+        device.close();
+    }
 }
 
 #[cfg(target_os = "linux")]

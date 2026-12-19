@@ -7,11 +7,12 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     if !inner.group_exchange {
         return Ok(ChoiceError::ExchangeOff.json());
     }
-    // Notebook inventory can wait for SQLite or media I/O. Take that snapshot
-    // before holding either the roster or catalogue lock.
-    let books = (method == "group_share_state" || args["kind"] == "notebooks")
-        .then(|| inner.circles.read_choice_notebooks())
-        .and_then(Result::ok);
+    // Take the inventory snapshot before holding either lock. Switching off
+    // shares nothing, so it can skip the read entirely.
+    let books = (method == "group_share_state"
+        || (args["kind"] == "notebooks" && args["draft"]["enabled"].as_bool() == Some(true)))
+    .then(|| inner.circles.read_choice_notebooks())
+    .and_then(Result::ok);
     let reply = || {
         // Keep this lock through the catalogue transaction. Roster changes,
         // leave and the device's Groups switch take the same lock.

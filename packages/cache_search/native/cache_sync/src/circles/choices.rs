@@ -122,6 +122,7 @@ struct FileChoice {
 enum Inventory<'a> {
     Files(BTreeMap<ItemId, FileChoice>),
     Notebooks(&'a NotebookInventory),
+    NotebooksOff,
 }
 
 pub(crate) struct NotebookInventory {
@@ -214,6 +215,7 @@ impl Inventory<'_> {
                     })
                     .collect()
             }
+            Self::NotebooksOff => Vec::new(),
         }
     }
 
@@ -235,6 +237,7 @@ impl Inventory<'_> {
                     .collect::<Vec<_>>(),
             ),
             Self::Notebooks(books) => books.fingerprint,
+            Self::NotebooksOff => digest(&"notebooks_off"),
         }
     }
 
@@ -254,6 +257,7 @@ impl Inventory<'_> {
                         && !notebook_selected(before, book, &id, &group)
                 })
             }
+            Self::NotebooksOff => false,
         }
     }
 }
@@ -538,13 +542,6 @@ impl Draft {
                 }) {
                     return Err(ChoiceError::UnknownItem);
                 }
-                if !self.enabled {
-                    let selection = Selection {
-                        enabled: false,
-                        ..scope.selection.clone()
-                    };
-                    return Ok((selection, Some(NotebookChoices::from_scope(scope))));
-                }
                 let mut notebooks = NotebookChoices::default();
                 for (id, on) in &self.items {
                     if *on {
@@ -567,6 +564,13 @@ impl Draft {
                 selection.items.clear();
                 Ok((selection, Some(notebooks)))
             }
+            Inventory::NotebooksOff => Ok((
+                Selection {
+                    enabled: false,
+                    ..scope.selection.clone()
+                },
+                None,
+            )),
         }
     }
 }
@@ -723,21 +727,20 @@ pub(crate) fn call<'a>(
         .into_iter()
         .find(|kind| bridge::kind_name(*kind) == name)
         .ok_or(ChoiceError::InvalidDraft)?;
-    let notebook_inventory = if kind == Kind::Notebooks {
+    let draft: Draft =
+        serde_json::from_value(args["draft"].clone()).map_err(|_| ChoiceError::InvalidDraft)?;
+    let notebook_inventory = if kind == Kind::Notebooks && draft.enabled {
         Some(books.ok_or(ChoiceError::Unavailable)?)
     } else {
         None
     };
-    let draft: Draft =
-        serde_json::from_value(args["draft"].clone()).map_err(|_| ChoiceError::InvalidDraft)?;
     let circle = Circle::group(group.id(), kind);
     let previewing = method == "group_share_preview";
     let committing = method == "group_share_commit";
-    let inventory = |state: &State| {
-        notebook_inventory.map_or_else(
-            || Inventory::Files(catalogue.file_inventory(state, circle)),
-            Inventory::Notebooks,
-        )
+    let inventory = |state: &State| match (kind, notebook_inventory) {
+        (Kind::Notebooks, Some(books)) => Inventory::Notebooks(books),
+        (Kind::Notebooks, None) => Inventory::NotebooksOff,
+        _ => Inventory::Files(catalogue.file_inventory(state, circle)),
     };
     let evaluate = |state: &State, inventory: &Inventory<'_>| {
         if committing {
