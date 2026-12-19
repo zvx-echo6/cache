@@ -213,7 +213,8 @@ abstract class NotebookStore {
   Future<void> reload();
 
   /// Saves a notebook (a new one when [id] is null) and returns it as stored.
-  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef});
+  /// [linkedImport] records the origin when Linked creates the notebook.
+  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef, bool linkedImport = false});
 
   /// Notebook [id] as the store has it now (not the list read last); null when there is none.
   Future<Notebook?> storedNotebook(String id);
@@ -222,7 +223,7 @@ abstract class NotebookStore {
   Future<void> deleteNotebook(String id);
 
   /// The saved places' notebook, made the first time.
-  Future<Notebook> ensureSavedPlaces();
+  Future<Notebook> ensureSavedPlaces({bool linkedImport = false});
 
   /// A notebook's entries, drafts included: all of them.
   Future<List<NbEntry>> entries(String notebookId);

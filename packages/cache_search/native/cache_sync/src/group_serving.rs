@@ -462,14 +462,14 @@ impl WireRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Binding {
+pub(crate) struct Binding {
     request_hash: Hash,
     requester: PublicKey,
     provider: PublicKey,
 }
 
 impl Binding {
-    fn new(path: &str, request: &[u8], requester: PublicKey, provider: PublicKey) -> Self {
+    pub(crate) fn new(path: &str, request: &[u8], requester: PublicKey, provider: PublicKey) -> Self {
         let mut hash = blake3::Hasher::new_derive_key("Cache group sync v1 request");
         hash.update(path.as_bytes());
         hash.update(&[0]);
@@ -639,6 +639,9 @@ impl Inner {
     pub(crate) async fn serve_group_data(self: Arc<Self>, asker: Asker, route: GroupRoute, path: &str, body: &[u8]) -> Result<GroupReply> {
         if !self.group_exchange {
             bail!("unknown path");
+        }
+        if crate::groups::preferences::PATHS.contains(&path) {
+            return self.serve_group_preferences(asker, route, path, body);
         }
         if !PATHS.contains(&path) {
             bail!("unknown path");

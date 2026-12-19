@@ -95,7 +95,7 @@ class CoreNotebookStore with NotebookRecovery implements NotebookStore, Permanen
 
   /// As the phone's store: a notebook that exists keeps the fields it has, hidden ones included, whatever [def] lists.
   @override
-  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef}) => _change(() async {
+  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef, bool linkedImport = false}) => _change(() async {
         final have = id == null ? null : await _stored(id);
         return Notebook.fromJson(await call('notebook_save', {
           'id': ?id,
@@ -104,15 +104,18 @@ class CoreNotebookStore with NotebookRecovery implements NotebookStore, Permanen
           'private': ?private,
           'map': ?map,
           'template_ref': ?templateRef,
+          if (linkedImport) 'linked_import': true,
         }));
       });
 
   @override
-  Future<Notebook> ensureSavedPlaces() async {
+  Future<Notebook> ensureSavedPlaces({bool linkedImport = false}) async {
     for (final n in _notebooks) {
       if (n.savedPlaces) return n;
     }
-    return _change(() async => Notebook.fromJson(await call('saved_places', const {})));
+    return _change(() async => Notebook.fromJson(await call('saved_places', {
+      if (linkedImport) 'linked_import': true,
+    })));
   }
 
   @override

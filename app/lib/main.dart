@@ -140,6 +140,7 @@ import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
 import 'sharing/link_inbox.dart';
+import 'sharing/group_place_references.dart';
 import 'nav/open_maps.dart';
 import 'sharing/share_items.dart';
 import 'sharing/share_rules.dart' show groupPackageIndexArgs;
@@ -339,10 +340,14 @@ class _CacheAppState extends State<CacheApp> {
     captionSearch: CoreCaptionSearch(() => sources.core),
     indexesDir: () async => Directory('${await appSupportPath()}/$kIndexesDirName'),
   );
+  late final GroupTrackedTokenStore? _groupKeyTokens =
+      !plat.isWeb && sharing.groupExchange
+          ? GroupTrackedTokenStore(platformTokenStore())
+          : null;
   late final WebSearchSetup webSearch = WebSearchSetup(
     diagnostics: _diagnostics,
     settings: settings,
-    secrets: platformTokenStore(),
+    secrets: _groupKeyTokens ?? platformTokenStore(),
     setWeb: (provider, key, online) async =>
         (await sources.whenCoreReady())?.setWeb(provider: provider, key: key, online: online),
     // Checking a key is one real search through the core's own web_search tool, the request the assistant will make.
@@ -370,7 +375,7 @@ class _CacheAppState extends State<CacheApp> {
       return (result['keys'] as List).cast<String>();
     },
     deleteSavedPlace: (key) async { await notebooks.deleteSavedPlaceToBatch(key); },
-    secrets: platformTokenStore(),
+    secrets: _groupKeyTokens ?? platformTokenStore(),
     // A browser keeps these on Cache Server: the catalogues in the support folder, and the core's source folder (the server opens its
     // core with `<docs>/live-defs`) in the documents folder.
     catalogueDir: plat.isWeb ? null : () async => Directory('${await appSupportPath()}/live-catalogues'),
@@ -764,6 +769,15 @@ class _CacheAppState extends State<CacheApp> {
     keys: () => appSyncedKeys(weather: weather, webSearch: webSearch, secrets: plat.isWeb ? const NoTokenStore() : const SecureTokenStore()),
     onServerKeysChanged: () => unawaited(hub.apiKeys.rescan()),
     storeKey: (name, value) => keepSyncedKey(name, value, weather: weather, webSearch: webSearch),
+    groupVault: _groupKeyTokens != null
+        ? appGroupKeyVault(weather: weather, webSearch: webSearch, secrets: _groupKeyTokens)
+        : null,
+    groupRetentionDays: () => settings.deletedItemRetention.days,
+    groupPlaceReferences: (group) async => GroupPlaceReferences.read(
+      directory: Directory('${await appSupportPath()}/notebook-sync'),
+      group: group, entries: notebooks.entries, exchange: sharing.groupNotebookCall,
+    ),
+    onGroupKeyRecoveryChanged: _recoveryChanged,
     dir: () async => _support(kSettingsShareDir),
     // Only when the person taps Download: a model a linked device uses is never downloaded on its own.
     downloadModel: (d) => modelDownloads.start(HfFile(
@@ -1265,6 +1279,9 @@ class _CacheAppState extends State<CacheApp> {
       if (item.kind == 'Saved place') unawaited(placeNotebookDeps.placesChanged?.call());
     },
     hosted: plat.isWeb,
+    keyHolds: sharing.groupExchange ? settingsSync.groupKeyRecoveryRows : null,
+    restoreKey: sharing.groupExchange ? settingsSync.restoreGroupKey : null,
+    purgeKeys: sharing.groupExchange ? ({required expired}) => settingsSync.purgeGroupKeys(expired: expired) : null,
     beforeExpiry: plat.isWeb ? null : connections.syncAllAndWait,
     onPurged: () {
       if (!plat.isWeb) connections.changed();

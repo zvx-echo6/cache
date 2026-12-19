@@ -147,7 +147,11 @@ fn notebook_selected(scope: &CircleState, book: &ShareNotebook, uuid: &str, grou
         && (choice == Some(true)
             || !book.private
                 && (scope.explicitly_shares_public_notebook(uuid)
-                    || book.origin.as_deref().is_none_or(|origin| origin == group)))
+                    || !foreign_notebook(book, group)))
+}
+
+fn foreign_notebook(book: &ShareNotebook, group: &str) -> bool {
+    book.linked_origin || book.origin.as_deref().is_some_and(|origin| origin != group)
 }
 
 fn digest(value: &impl Serialize) -> blake3::Hash {
@@ -528,12 +532,7 @@ impl Draft {
                 let known: BTreeMap<_, _> = inventory
                     .books
                     .iter()
-                    .map(|book| {
-                        (
-                            notebook_id(book, &group),
-                            book.origin.as_ref().is_some_and(|origin| *origin != group),
-                        )
-                    })
+                    .map(|book| (notebook_id(book, &group), foreign_notebook(book, &group)))
                     .collect();
                 if !self.items.keys().chain(&self.include_private).all(|id| {
                     known.contains_key(id.as_str())
@@ -546,7 +545,7 @@ impl Draft {
                 for (id, on) in &self.items {
                     if *on {
                         // An ordinary public book already participates by default.
-                        // Keep an explicit tick for books introduced by another group.
+                        // Keep an explicit tick for books introduced by Linked or another group.
                         if known.get(id.as_str()) == Some(&true)
                             || scope.notebook_public_choices.contains(id.as_str())
                         {

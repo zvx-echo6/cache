@@ -78,14 +78,16 @@ pub(crate) fn identities(c: &mut Connection) -> Result<Value> {
     )?;
     let rows = {
         let mut stmt = tx.prepare(
-            "SELECT local_id,sync_id,origin_group,display_name,stored_name FROM group_notebook_identity ORDER BY local_id",
+            "SELECT i.local_id,i.sync_id,i.origin_group,i.display_name,i.stored_name,l.key IS NOT NULL
+             FROM group_notebook_identity i LEFT JOIN meta l ON l.key=?1 || i.local_id ORDER BY i.local_id",
         )?;
-        let rows = stmt.query_map([], |r| Ok(json!({
+        let rows = stmt.query_map([LINKED_NOTEBOOK_ORIGIN], |r| Ok(json!({
             "local_id": r.get::<_, String>(0)?,
             "sync_id": r.get::<_, String>(1)?,
             "origin_group": r.get::<_, Option<String>>(2)?,
             "display_name": r.get::<_, Option<String>>(3)?,
             "stored_name": r.get::<_, Option<String>>(4)?,
+            "linked_origin": r.get::<_, bool>(5)?,
         })))?.collect::<rusqlite::Result<Vec<_>>>()?;
         rows
     };

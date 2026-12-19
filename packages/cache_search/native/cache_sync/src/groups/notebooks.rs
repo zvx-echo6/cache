@@ -249,6 +249,9 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
             let signature = hex(&inner.device.sign(&message(&group, book, restricted, body, &history)?).to_bytes());
             let signed = serde_json::to_vec(&SignedNotebook { body: body.to_owned(), signature, history })?;
             inner.circles.publish_notebook(circle, book, bound, restricted, &signed, &photos)?;
+            if !restricted && serde_json::from_str::<Value>(body).is_ok_and(|data| data["role"] == "saved_places") {
+                inner.group_preferences.mark_places(group, book);
+            }
         }
         "group_notebook_restrict" => {
             let keep: BTreeSet<String> = serde_json::from_value(args["keep"].clone())?;

@@ -27,6 +27,7 @@
 
 mod join_pages;
 mod notebooks;
+pub(crate) mod preferences;
 mod place_events;
 mod positions;
 mod requests;

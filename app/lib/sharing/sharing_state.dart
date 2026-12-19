@@ -670,6 +670,12 @@ class SharingState extends ChangeNotifier {
     return _driver.callQuiet(method, args);
   }
 
+  /// Group preferences with values run on the device that owns the stores.
+  Future<Map<String, dynamic>> groupPreferenceCall(String method, Map<String, dynamic> args) async {
+    if (!groupExchange || !running || onServer) return {'enabled': false};
+    return _driver.callQuiet(method, args);
+  }
+
   String get name => (status['name'] as String?) ?? deviceName;
 
   /// The entry points the person entered (the engine's `entry_points`), as last read. The browser receives the server's
@@ -750,7 +756,12 @@ class SharingState extends ChangeNotifier {
 
   /// The Activity: the engine's log and this app's own lines, newest first.
   List<Map<String, dynamic>> get activity => [
-        for (final e in (status['log'] as List? ?? const [])) (e as Map).cast<String, dynamic>(),
+        for (final e in (status['log'] as List? ?? const []).whereType<Map>())
+          {
+            ...e.cast<String, dynamic>(),
+            if (groupExchange && e['recoveryKey'] is String && (e['recoveryKey'] as String).startsWith('api_key:'))
+              'recently_deleted_key': e['recoveryKey'],
+          },
         ..._extraLog,
       ]..sort((a, b) => ((b['at'] as int?) ?? 0).compareTo((a['at'] as int?) ?? 0));
 

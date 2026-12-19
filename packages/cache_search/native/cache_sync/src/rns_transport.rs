@@ -266,6 +266,7 @@ impl MultiTransport {
         };
         if a.serve.group_exchange() {
             cfg.paths.extend(crate::group_serving::PATHS.iter().map(|path| (*path).to_owned()));
+            cfg.paths.extend(crate::groups::preferences::PATHS.iter().map(|path| (*path).to_owned()));
         }
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
@@ -761,6 +762,9 @@ impl Transport for MultiTransport {
             let wait = if path == crate::group_serving::WINDOW { WINDOW_TIMEOUT } else { Duration::from_secs(30) };
             let (reply, route) = node.request_group_data(&peer, path, &body, wait, policy).await?;
             if let Some(why) = reply.strip_prefix(b"error: ") {
+                if crate::groups::preferences::PATHS.contains(&path) {
+                    return Err(crate::group_sync::Refused.into());
+                }
                 bail!("{}", String::from_utf8_lossy(why));
             }
             Ok((reply, route))
