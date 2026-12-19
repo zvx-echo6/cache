@@ -175,7 +175,7 @@ fn secrets_go_only_to_the_device_they_are_for_and_never_to_disk() {
         }
         false
     });
-    assert_eq!(got, json!({"live.key.owm": key}));
+    assert!(got == json!({"live.key.owm": key}), "the linked device received its intended key");
     assert_eq!(call(&b, "take_secrets", json!({}))["secrets"], json!({}), "handed over once");
     rounds(&[&a, &b, &c]);
     assert_eq!(call(&b, "take_secrets", json!({}))["secrets"], json!({}), "not asked for again while unchanged");
@@ -297,4 +297,147 @@ fn the_first_answer_to_the_link_question_is_the_pairs_and_a_late_one_does_not_un
         let link = peer(e, other)["link"].clone();
         assert_eq!((link["mode"].as_str(), link["from"].as_str()), (Some("send"), Some(ia.as_str())), "{link}");
     }
+}
+
+#[path = "support/group_serving.rs"]
+mod group;
+
+#[test]
+fn linked_settings_and_key_frames_match_the_e8_parent_with_group_choices_present() {
+    use cache_sync::circles::{Circle, Kind, Selection, SettingsMode};
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("engine");
+    let settings = tmp.path().join("settings");
+    let peer = "legacy-e8-peer";
+    fs::create_dir_all(dir.join("index")).unwrap();
+    fs::create_dir_all(&settings).unwrap();
+    let saved = json!({
+        "name": "Settings fixture", "links_migrated": true,
+        "peers": [{"id":peer,"name":"Peer","linked":10,"link":{"v":{"mode":"send","from":"writer"},"t":4}}],
+        "shares": [{"id":"settings","name":"Settings","path":settings}],
+    });
+    fs::write(dir.join("sync.json"), saved.to_string()).unwrap();
+    let settings_bytes = br#"{"v":1,"at":10,"dev":"writer","k":"appearance.theme","val":"dark"}"#;
+    write(&settings.join("log/writer.jsonl"), std::str::from_utf8(settings_bytes).unwrap());
+    let index = json!({
+        "epoch":"e8-legacy","counter":1,
+        "files":{"log/writer.jsonl":{"hash":blake3::hash(settings_bytes).to_hex().to_string(),"size":settings_bytes.len(),
+            "ver":{"at":10,"by":"writer"},"ctr":1}}
+    });
+    fs::write(dir.join("index/settings.json"), index.to_string()).unwrap();
+
+    let config: Config = serde_json::from_value(json!({"dir":dir,"reticulum":false,"group_exchange":true})).unwrap();
+    let host = SyncEngine::open(config).unwrap();
+    let key = concat!("e8-test-fixture-", "linked-key");
+    call(&host, "set_secrets", json!({"peer":peer,"secrets":{"search.kagi.key":key}}));
+    let wire = |what, args: Value| call(&host, "test_linked_wire", json!({"peer":peer,"what":what,"ask":args}))
+        .as_str().unwrap().to_owned();
+    let frames = || {
+        let list = wire("list", Value::Null);
+        let summary = wire("summary", Value::Null);
+        let offer: Value = serde_json::from_str(&summary).unwrap();
+        let share = &offer["shares"][0];
+        let delta = wire("diff", json!({"share":"settings","epoch":share["index"]["epoch"],"fp":share["fp"],"c":0}));
+        let keys = wire("secrets", Value::Null);
+        assert!(keys.as_bytes() == format!("{{\"search.kagi.key\":\"{key}\"}}").as_bytes(), "legacy secrets reply is byte-for-byte");
+        [list, summary, delta, blake3::hash(keys.as_bytes()).to_hex().to_string()]
+    };
+    let before = frames();
+    let group = [97; 16];
+    host.circles().set_selection(Circle::group(group, Kind::Settings), Selection {
+        enabled: true, settings_mode: SettingsMode::TakeTheirs,
+        settings: ["alerts.quiet_hours".into()].into(), ..Default::default()
+    }).unwrap();
+    host.circles().set_selection(Circle::group(group, Kind::ApiKeys), Selection {
+        enabled: true, key_names: ["live.key.group-only".into()].into(), ..Default::default()
+    }).unwrap();
+    let after = frames();
+    assert!(before == after, "changing group mode, fields and ticks preserves Linked bytes");
+    let expected = [
+        include_str!("fixtures/e8-legacy/settings-list.json"),
+        include_str!("fixtures/e8-legacy/settings-summary.json"),
+        include_str!("fixtures/e8-legacy/settings-delta.json"),
+        include_str!("fixtures/e8-legacy/keys.blake3"),
+    ];
+    for (result, golden) in after.iter().zip(expected) {
+        assert!(result == golden, "the Linked response differs from the parent capture");
+    }
+    host.close();
+}
+
+#[test]
+fn group_only_reticulum_carries_settings_and_ticked_keys_without_a_link() {
+    use cache_sync::circles::{Circle, Kind, Selection, SettingsMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a_dir = tmp.path().join("a");
+    let b_dir = tmp.path().join("b");
+    let a = group::configured_engine(&a_dir, "Writer", json!({
+        "group_only":true, "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+    }));
+    let b = group::configured_engine(&b_dir, "Taker", json!({
+        "group_only":true, "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+    }));
+    let group = group::group(&a, "Preference group");
+    let group_hex = data_encoding::HEXLOWER.encode(&group);
+    group::join(&a, &b, group, false);
+    group::negotiate(&a, &b, group);
+    for (engine, mode, fields) in [
+        (&a, SettingsMode::SendMine, ["appearance.theme", "alerts.quiet_hours"]),
+        (&b, SettingsMode::TakeTheirs, ["appearance.theme", "home.shortcuts"]),
+    ] {
+        engine.circles().set_selection(Circle::group(group, Kind::Settings), Selection {
+            enabled: true, settings_mode: mode, settings: fields.map(str::to_owned).into(), ..Default::default()
+        }).unwrap();
+    }
+    a.circles().set_selection(Circle::group(group, Kind::ApiKeys), Selection {
+        enabled: true, key_names: ["search.kagi.key".into()].into(), ..Default::default()
+    }).unwrap();
+    let secret = concat!("e8-test-fixture-", "group-key");
+    let policy = call(&a, "group_preference_status", json!({}))["circles"][0].clone();
+    call(&a, "group_preference_inventory", json!({
+        "fields":["appearance.theme","alerts.quiet_hours"],"key_names":["search.kagi.key","live.key.saved-later"]
+    }));
+    let preview = call(&a, "group_settings_preview", json!({"group":group_hex}));
+    assert_eq!(preview["fields"], json!(["alerts.quiet_hours", "appearance.theme"]));
+    assert_eq!(preview["key_names"], json!(["search.kagi.key"]));
+    assert_eq!(preview["mode"], "SendMine");
+    call(&a, "group_preference_publish", json!({
+        "group":group_hex, "roster":policy["roster"],
+        "settings_generation":policy["settings_generation"], "keys_generation":policy["keys_generation"],
+        "events":{"appearance.theme":{"revision":10,"value":"dark"}, "alerts.quiet_hours":{"revision":11,"value":[12,17]}},
+        "keys":{"search.kagi.key":{"revision":12,"value":secret}}
+    }));
+    until("the group-only Settings projection", 45, &[&a,&b], || {
+        let rows = call(&b, "group_preference_inbox", json!({}));
+        rows["deliveries"].as_array().unwrap().len() == 1
+            && rows["deliveries"][0]["name"] == "appearance.theme" && rows["deliveries"][0]["delivery"]["value"] == "dark"
+    });
+    let mut receipt = Value::Null;
+    until("the group-only API key handoff", 45, &[&a,&b], || {
+        let rows = call(&b, "group_preference_inbox", json!({"keys":true}));
+        if rows["deliveries"][0]["delivery"]["value"] != secret { return false; }
+        receipt = rows["deliveries"][0]["id"].clone();
+        true
+    });
+    // Exercise E4's engine recovery ledger without handing the discarded
+    // value to the engine. The Dart test exercises the secure vault slot.
+    call(&b, "group_preference_hold", json!({"id":receipt,"days":30}));
+    call(&b, "group_preference_hold_commit", json!({"id":receipt}));
+    let recovery = call(&b, "group_recovery_list", json!({}));
+    assert_eq!(recovery["items"][0]["title"], "search.kagi.key");
+    let logs = status(&b)["log"].to_string();
+    assert!(logs.contains("search.kagi.key"), "recovery activity names the key");
+    assert!(!logs.contains(secret) && !recovery.to_string().contains(secret) && !preview.to_string().contains(secret),
+        "key values never occur in public JSON");
+    assert!(status(&a)["peers"].as_array().unwrap().is_empty());
+    assert!(status(&b)["peers"].as_array().unwrap().is_empty());
+    call(&b, "group_preference_ack", json!({"id":receipt}));
+    assert!(call(&b, "group_preference_inbox", json!({"keys":true}))["deliveries"].as_array().unwrap().is_empty());
+    a.close();
+    b.close();
+    assert!(nowhere(tmp.path(), secret), "the engine never persists a key value");
 }

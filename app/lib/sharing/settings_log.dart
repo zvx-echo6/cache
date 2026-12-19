@@ -164,6 +164,38 @@ List<String>? mergeIdList(SettingsLogState st, String key, SettingsEvent ev, Lis
   return next.toList()..sort();
 }
 
+/// Group lists carry explicit additions and removals. Each ID keeps the
+/// latest stamp, with the writer ID breaking simultaneous changes.
+List<String> mergeGroupIdList(SettingsLogState state, SettingsEvent event, List<String> current, Map<String, String> writers) {
+  final removed = state.removed.putIfAbsent(event.key, () => {});
+  final added = state.added.putIfAbsent(event.key, () => {});
+  final next = current.toSet();
+  void consider(String id, int at, {required bool present}) {
+    final prior = removed[id] ?? added[id] ?? 0;
+    if (at < prior || (at == prior && event.dev.compareTo(writers[id] ?? '') <= 0)) return;
+    writers[id] = event.dev;
+    if (present) {
+      removed.remove(id);
+      added[id] = at;
+      next.add(id);
+    } else {
+      added.remove(id);
+      removed[id] = at;
+      next.remove(id);
+    }
+  }
+
+  for (final e in (event.removed ?? const <String, int>{}).entries) {
+    consider(e.key, e.value, present: false);
+  }
+  for (final e in (event.added ?? const <String, int>{}).entries) {
+    consider(e.key, e.value, present: true);
+  }
+  _prune(removed, event.at);
+  writers.removeWhere((id, _) => !removed.containsKey(id) && !added.containsKey(id));
+  return next.toList()..sort();
+}
+
 // ------------------------------------------------------------------ links
 
 /// How settings go between this device ([myId]) and [peer], from the link's record (`{mode, from, off_groups, off_keys, ...}`;

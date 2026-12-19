@@ -104,6 +104,15 @@ struct HoldPeriod {
     expires_at: u64,
 }
 
+/// E4 recovery metadata for a key. The vault slot with this ID is owned by
+/// the app or helper keystore, so the catalogue never reads its contents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct HeldKey {
+    name: String,
+    hold: HoldPeriod,
+    ready: bool,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct LocalTies {
     pinned_module: Option<String>,
@@ -915,11 +924,45 @@ impl Catalogue {
         let state = self.state.lock().unwrap();
         let mut rows: Vec<_> = state.held.values().filter(|row| {
             !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
-        }).collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.change.at));
+        }).map(|row| (row.change.at, row.row())).collect();
+        rows.extend(state.held_keys.iter().filter_map(|(id, row)| {
+            let recovery_key = format!("api_key:{id}");
+            (row.ready && (include_expired || row.hold.expires_at > now)
+                && key.is_none_or(|key| key == recovery_key || key == id)).then(|| (row.hold.at, json!({
+                    "id": id, "key": recovery_key, "kind": "API key", "title": row.name, "private": false,
+                    "parent": null, "entryCount": null, "deletedAt": row.hold.at, "heldAt": row.hold.at,
+                    "expiresAt": row.hold.expires_at, "bytes": 0,
+                })))
+        }));
+        rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row, None)).fold(0u64, u64::saturating_add);
-        json!({"items":rows.iter().map(|row| row.row()).collect::<Vec<_>>(), "held_bytes":held_bytes,
+        json!({"items":rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(), "held_bytes":held_bytes,
             "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)})
+    }
+
+    pub(crate) fn prepare_key_hold(&self, id: &str, name: &str, at: u64, days: u64) -> Result<()> {
+        ensure!([7, 30, 90].contains(&days), "invalid recovery retention");
+        self.change(|state| {
+            state.held_keys.entry(id.to_owned()).or_insert_with(|| HeldKey {
+                name: name.to_owned(), hold: HoldPeriod { at, expires_at: at + days * DAY_MS }, ready: false,
+            });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn commit_key_hold(&self, id: &str) -> Result<Option<String>> {
+        self.change(|state| {
+            let row = state.held_keys.get_mut(id).context("key recovery hold is missing")?;
+            if row.ready {
+                return Ok(None);
+            }
+            row.ready = true;
+            Ok(Some(row.name.clone()))
+        })
+    }
+
+    pub(crate) fn remove_key_hold(&self, id: &str) -> Result<bool> {
+        self.change(|state| Ok(state.held_keys.remove(id).is_some()))
     }
 
     fn reclaimable_bytes(&self, row: &HeldItem, volume: Option<&Path>) -> u64 {

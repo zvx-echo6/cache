@@ -406,7 +406,7 @@ class WebSearchSetup extends ChangeNotifier {
         await setWeb(provider, key, online);
       } catch (e) {
         _webFailure(span, e);
-        logError('Web search setup', error: e);
+        logError('Web search setup', error: e.runtimeType);
       }
       _webEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
     } catch (e) {

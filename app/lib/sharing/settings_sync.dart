@@ -6,6 +6,8 @@ import 'package:flutter/foundation.dart';
 
 import '../chat/ask_focus.dart';
 import '../platform/app_log.dart';
+import 'group_place_references.dart';
+import 'group_settings_sync.dart';
 import 'settings_log.dart';
 import 'sharing_state.dart';
 
@@ -118,6 +120,10 @@ class SettingsSync extends ChangeNotifier {
     this.downloadModel,
     this.placesHere,
     this.onServerKeysChanged,
+    this.groupVault,
+    this.groupPlaceReferences,
+    this.groupRetentionDays,
+    this.onGroupKeyRecoveryChanged,
     DateTime Function()? now,
     this.every = const Duration(seconds: 10),
   }) : _now = now ?? DateTime.now,
@@ -166,6 +172,68 @@ class SettingsSync extends ChangeNotifier {
 
   /// The saved places on this device, by key.
   final Future<Set<String>> Function()? placesHere;
+  final GroupKeyVault? groupVault;
+  final GroupPlaceReferencesFor? groupPlaceReferences;
+  final int Function()? groupRetentionDays;
+  final VoidCallback? onGroupKeyRecoveryChanged;
+
+  late final GroupSettingsSync? _group = !sharing.groupExchange || sharing.onServer ? null : GroupSettingsSync(
+    call: sharing.groupPreferenceCall,
+    fields: _byKey.keys.toSet(),
+    read: (name) async => _read(_byKey[name]!),
+    write: _applyGroupSetting,
+    statePath: () async {
+      final folder = await _folder();
+      return folder == null ? null : '${folder.parent.path}/.group-preferences/state.json';
+    },
+    retentionDays: () => groupRetentionDays?.call() ?? 30,
+    vault: groupVault,
+    placeReferences: groupPlaceReferences,
+    changed: () {
+      _tell();
+      onGroupKeyRecoveryChanged?.call();
+    },
+    log: (line) => logInfo(line),
+    now: _now,
+  );
+
+  Future<bool> _applyGroupSetting(String name, Object? value) async {
+    final setting = _byKey[name];
+    if (setting == null || !_applying.add(name)) return false;
+    try {
+      return await setting.write(value);
+    } finally {
+      _last[name] = _read(setting) ?? canonical(value);
+      _applying.remove(name);
+    }
+  }
+
+  /// A3 uses the same names-only preview on a phone and on the Linux host.
+  Future<Map<String, dynamic>> groupSettingsPreview(Map<String, dynamic> draft) async {
+    if (!sharing.groupExchange || !sharing.running) return {'enabled': false};
+    if (sharing.onServer) return sharing.callQuiet('group_settings_preview', draft);
+    return _group!.preview(draft);
+  }
+
+  Future<List<Map<String, dynamic>>> groupKeyRecoveryRows() async {
+    if (!sharing.groupExchange || !sharing.running) return const [];
+    if (!sharing.onServer) return _group!.recoveryRows();
+    final result = await sharing.callQuiet('group_key_recovery_list');
+    return (result['items'] as List? ?? const []).cast<Map<String, dynamic>>();
+  }
+
+  Future<bool> restoreGroupKey(String id) async {
+    if (!sharing.groupExchange || !sharing.running) return false;
+    if (!sharing.onServer) return _group!.restoreKey(id);
+    return (await sharing.callQuiet('group_key_recovery_restore', {'id': id}))['ok'] == true;
+  }
+
+  Future<int> purgeGroupKeys({required bool expired}) async {
+    if (!sharing.groupExchange || !sharing.running) return 0;
+    if (!sharing.onServer) return _group!.purgeKeys(expired: expired);
+    final result = await sharing.callQuiet('group_key_recovery_purge', {'expired': expired});
+    return result['count'] as int? ?? 0;
+  }
 
   late final Map<String, SyncedSetting> _byKey;
 
@@ -398,6 +466,7 @@ class SettingsSync extends ChangeNotifier {
       _last[s.key] = v;
       any = true;
       if (_applying.contains(s.key)) continue;
+      _group?.settingEdited(s.key, before, v);
       final at = _now().millisecondsSinceEpoch;
       _localAt[s.key] = at;
       _waiting.remove(s.key);
@@ -508,6 +577,10 @@ class SettingsSync extends ChangeNotifier {
     }
     await takeKeys();
     await pull();
+    if (_group case final group?) {
+      await group.tick();
+      await pushKeys();
+    }
   }
 
   String _linkSignature() => [for (final p in sharing.peers) '${p['id']}=${canonical(p['link'])}'].join(';');
@@ -619,6 +692,7 @@ class SettingsSync extends ChangeNotifier {
     if (ok) {
       _waiting.remove(s.key);
       _localAt[s.key] = ev.at;
+      _group?.linkedSettingApplied(s.key, now, ev.at, ev.dev);
     } else {
       _waiting[s.key] = ev;
     }
@@ -687,6 +761,7 @@ class SettingsSync extends ChangeNotifier {
       if (out != null && out.isNotEmpty) _keysHeld[peer] = out;
     }
     _keysFor.remove(peer);
+    if (on) await _group?.allowLinkedKeys(peer, keys().where((key) => keyOn(peer, key.name)).map((key) => key.name));
     await _saveState();
     await pushKeys();
     _tell();
@@ -722,6 +797,7 @@ class SettingsSync extends ChangeNotifier {
     } else {
       on ? all.remove(name) : all.add(name);
     }
+    if (on) await _group?.allowLinkedKeys(peer, [name]);
     await _saveState();
     await pushKeys();
     _tell();
@@ -801,7 +877,7 @@ class SettingsSync extends ChangeNotifier {
           if (!keyOn(id, k.name)) continue;
           try {
             final v = await k.read();
-            if (v != null && v.isNotEmpty) out[k.name] = v;
+            if (v != null && v.isNotEmpty && await _group?.mayOfferLinkedKey(id, k.name, v) != false) out[k.name] = v;
           } catch (_) {}
         }
       }
@@ -810,8 +886,8 @@ class SettingsSync extends ChangeNotifier {
       try {
         await sharing.setSecrets(id, out);
         _pushed[id] = out;
-      } catch (e) {
-        logError('Settings sync: could not give the keys for a device', error: e);
+      } catch (_) {
+        logError('Settings sync: could not give the keys for a device');
       }
     }
   }
@@ -830,9 +906,12 @@ class SettingsSync extends ChangeNotifier {
       if (!_takesFrom(e.key)) continue;
       for (final k in e.value.entries) {
         try {
-          if (await storeKey(k.key, k.value)) any = true;
-        } catch (err) {
-          logError('Settings sync: could not keep a key', error: err);
+          if (await storeKey(k.key, k.value)) {
+            any = true;
+            await _group?.linkedKeyApplied(k.key);
+          }
+        } catch (_) {
+          logError('Settings sync: could not keep a key', detail: k.key);
         }
       }
     }

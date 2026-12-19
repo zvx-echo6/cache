@@ -95,6 +95,8 @@ pub enum Resource<'a> {
     NewItem,
     Setting(&'a str),
     Key(&'a str),
+    /// Incoming value offered under the author's explicit tick.
+    KeyDelivery,
 }
 
 #[derive(Debug, Clone, Copy)]

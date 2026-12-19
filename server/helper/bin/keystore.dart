@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../../../app/lib/settings/key_names.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/temporary_file.dart';
@@ -24,19 +25,23 @@ import 'line_protocol.dart';
 /// Inside the helper, other code (the sharing host's `set_secrets` and `take_secrets`) calls [get], [set], [delete] and [names]
 /// directly; those are not limited by the browser read rule.
 class KeyStore implements OpHandler, CoreHook {
-  KeyStore(this.file, {this.log}) {
+  KeyStore(this.file, {this.log, this.trackGroupKeys = false, DateTime Function()? now}) : _now = now ?? DateTime.now {
     _load();
   }
 
   /// The keystore file.
   final File file;
   final void Function(String message)? log;
+  final bool trackGroupKeys;
+  final DateTime Function() _now;
 
   static const String refPrefix = 'keystore://';
   static const int _maxValue = 64 * 1024;
   static final RegExp _name = RegExp(r'^[A-Za-z0-9._:-]{1,120}$');
 
   final Map<String, String> _values = {};
+  final Map<String, String> _groupPrivate = {};
+  final Map<String, int> _modified = {};
   Map<String, dynamic>? _web;
 
   /// The reference that stands for the key [name] in a core op's arguments.
@@ -55,12 +60,22 @@ class KeyStore implements OpHandler, CoreHook {
       }
       final w = j['web'];
       if (w is Map) _web = w.cast<String, dynamic>();
+      if (j['group_private'] is Map) {
+        for (final e in (j['group_private'] as Map).entries) {
+          if (e.key is String && e.value is String) _groupPrivate[e.key as String] = e.value as String;
+        }
+      }
+      if (j['key_modified'] is Map) {
+        for (final e in (j['key_modified'] as Map).entries) {
+          if (e.key is String && e.value is int) _modified[e.key as String] = e.value as int;
+        }
+      }
     } catch (e) {
-      log?.call('keystore: cannot read ${file.path}: $e');
+      log?.call('keystore: cannot read ${file.path} (${e.runtimeType})');
     }
   }
 
-  void _save([Map<String, String>? values]) {
+  void _save({Map<String, String>? values, Map<String, String>? groupPrivate, Map<String, int>? modified}) {
     final dir = file.parent;
     TemporaryFile? writer;
     File? tmp;
@@ -73,13 +88,19 @@ class KeyStore implements OpHandler, CoreHook {
       try {
         Process.runSync('chmod', ['600', tmp.path]);
       } catch (_) {} // no chmod (Windows): the user's own folder is what protects it there
-      tmp.writeAsStringSync(jsonEncode({'v': 1, 'keys': values ?? _values, if (_web != null) 'web': _web}), flush: true);
+      final private = groupPrivate ?? _groupPrivate;
+      final revisions = modified ?? _modified;
+      tmp.writeAsStringSync(jsonEncode({
+        'v': 1, 'keys': values ?? _values, if (_web != null) 'web': _web,
+        if (private.isNotEmpty) 'group_private': private,
+        if (revisions.isNotEmpty) 'key_modified': revisions,
+      }), flush: true);
       tmp.renameSync(file.path);
     } catch (e) {
       try {
         if (tmp != null && tmp.existsSync()) tmp.deleteSync();
       } catch (_) {}
-      throw CacheSearchException('io_error', 'The keystore could not be saved: $e');
+      throw const CacheSearchException('io_error', 'The keystore could not be saved');
     } finally { writer?.close(); }
   }
 
@@ -91,20 +112,52 @@ class KeyStore implements OpHandler, CoreHook {
   /// The value of [name], or null.
   String? get(String name) => _values[name];
 
+  int? modifiedAt(String name) => _modified[name];
+
+  /// Group expiry and restore use these slots. Ordinary keys.*, references
+  /// and names never resolve to the private recovery entries.
+  String? readGroupPrivate(String slot) => _groupPrivate[slot];
+
+  void writeGroupPrivate(String slot, String? value) {
+    if (_groupPrivate[slot] == value) return;
+    final next = {..._groupPrivate};
+    if (value == null) {
+      next.remove(slot);
+    } else {
+      next[slot] = value;
+    }
+    _save(groupPrivate: next);
+    _groupPrivate
+      ..clear()
+      ..addAll(next);
+  }
+
+  void _saveChangedKey(String name, Map<String, String> values) {
+    if (!trackGroupKeys || (name != 'search.kagi.key' && !name.startsWith('live.key.'))) {
+      _save(values: values);
+      return;
+    }
+    final now = _now().millisecondsSinceEpoch;
+    final before = _modified[name] ?? 0;
+    final at = now > before ? now : before + 1;
+    _save(values: values, modified: {..._modified, name: at});
+    _modified[name] = at;
+  }
+
   /// Saves [value] under [name].
   void set(String name, String value) {
     _check(name);
     if (value.isEmpty || value.length > _maxValue) throw const CacheSearchException('bad_args', 'A key value is 1 to 65536 characters');
     if (_values[name] == value) return;
     // Memory changes only once the file is written: a failed save leaves both as they were.
-    _save({..._values, name: value});
+    _saveChangedKey(name, {..._values, name: value});
     _values[name] = value;
   }
 
   /// Removes [name]; false when it was not there.
   bool delete(String name) {
     if (!_values.containsKey(name)) return false;
-    _save({..._values}..remove(name));
+    _saveChangedKey(name, {..._values}..remove(name));
     _values.remove(name);
     return true;
   }
@@ -196,7 +249,30 @@ class KeyStore implements OpHandler, CoreHook {
       dispatcher.handle('setWeb', (resolve(w) as Map).cast<String, dynamic>());
       log?.call('keystore: web search settings restored');
     } catch (e) {
-      log?.call('keystore: could not restore web search settings: $e');
+      log?.call('keystore: could not restore web search settings (${e.runtimeType})');
+    }
+  }
+
+  /// Make a received or restored group key available to the headless core
+  /// immediately, using the source definitions already registered there.
+  void applyGroupKey(String name, CoreDispatcher dispatcher) {
+    final value = get(encodeKeyName(name));
+    try {
+      if (name == 'search.kagi.key') {
+        final web = _web;
+        if (web == null || web['key'] != refOf(name)) return;
+        dispatcher.handle('setWeb', {...web, 'provider': value == null ? null : web['provider'], 'key': value});
+        return;
+      }
+      final result = dispatcher.handle('liveSources', const {}) as Map;
+      for (final source in (result['sources'] as List? ?? const []).whereType<Map>()) {
+        final key = source['api_key'];
+        if (key is Map && 'live.key.${key['alias']}' == name) {
+          dispatcher.handle('liveSetKey', {'source': source['id'], 'key': value});
+        }
+      }
+    } catch (_) {
+      log?.call('Could not apply API key $name');
     }
   }
 }

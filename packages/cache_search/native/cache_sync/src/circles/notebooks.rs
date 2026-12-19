@@ -91,6 +91,14 @@ pub(crate) struct NotebookReceipt {
 }
 
 impl Catalogue {
+    pub(crate) fn shares_group_places(&self, circle: Circle, uuid: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        let Some(scope) = state.get(circle) else { return false; };
+        self.notebook_projected.lock().unwrap().contains(&circle)
+            && scope.allows_notebook(uuid) && state.items.get(&publication_id(circle, uuid, false))
+            .is_some_and(|item| item.available && !item.deleted)
+    }
+
     pub(crate) fn set_notebook_aliases(
         &self, circle: Circle, bound: [u8; 16], aliases: BTreeMap<String, BTreeSet<String>>,
     ) -> Result<()> {

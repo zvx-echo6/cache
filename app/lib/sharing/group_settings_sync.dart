@@ -1,0 +1,1044 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'package:crypto/crypto.dart';
+
+import 'group_place_references.dart';
+import 'settings_log.dart';
+
+typedef GroupPreferenceCall =
+    Future<Map<String, dynamic>> Function(
+      String method,
+      Map<String, dynamic> args,
+    );
+
+/// The active store belongs to the key's provider. Recovery slots and change
+/// fingerprints live in private storage and have no browser or share route.
+class GroupKeyVault {
+  const GroupKeyVault({
+    required this.names,
+    required this.read,
+    required this.write,
+    required this.readPrivate,
+    required this.writePrivate,
+    required this.deletePrivate,
+    this.modifiedAt,
+  });
+
+  final Iterable<String> Function() names;
+  final Future<String?> Function(String name) read;
+  final Future<bool> Function(
+    String name,
+    String? value,
+    String? expected, {
+    Future<bool> Function()? current,
+  })
+  write;
+  final Future<String?> Function(String slot) readPrivate;
+  final Future<void> Function(String slot, String value) writePrivate;
+  final Future<void> Function(String slot) deletePrivate;
+  final FutureOr<int?> Function(String name)? modifiedAt;
+}
+
+typedef _Row = Map<String, dynamic>;
+
+Iterable<_Row> _rows(Object? value) => value is List
+    ? value.whereType<Map>().map((row) => row.cast<String, dynamic>())
+    : const [];
+Set<String> _names(Object? value) =>
+    value is List ? value.whereType<String>().toSet() : {};
+Map<String, int> _times(Object? map) => {
+  if (map is Map)
+    for (final e in map.entries)
+      if (e.key is String && e.value is int) e.key as String: e.value as int,
+};
+List<String> _ids(Object? value) =>
+    value is List ? value.whereType<String>().toList() : [];
+
+class _Version implements Comparable<_Version> {
+  const _Version(this.at, this.writer);
+  final int at;
+  final String writer;
+
+  static _Version from(Object? json) {
+    final row = json is Map ? json : const {};
+    return _Version(row['at'] as int? ?? 0, row['writer'] as String? ?? '');
+  }
+
+  _Row toJson() => {'at': at, 'writer': writer};
+
+  @override
+  int compareTo(_Version other) {
+    final time = at.compareTo(other.at);
+    return time == 0 ? writer.compareTo(other.writer) : time;
+  }
+}
+
+class _KeyVersion {
+  const _KeyVersion(
+    this.version,
+    this.fingerprint,
+    this.authored, {
+    this.fromGroup = false,
+  });
+  final _Version version;
+  final String? fingerprint;
+  final bool authored;
+  final bool fromGroup;
+
+  factory _KeyVersion.from(_Row row) => _KeyVersion(
+    _Version.from(row),
+    row['fingerprint'] as String?,
+    row['authored'] == true,
+    fromGroup: row['from_group'] == true,
+  );
+  _Row toJson() => {
+    ...version.toJson(),
+    'fingerprint': fingerprint,
+    'authored': authored,
+    if (fromGroup) 'from_group': true,
+  };
+}
+
+class _Projection {
+  _Projection(this.membership);
+  final String membership;
+  String mode = 'Off';
+  final Map<String, _Row> events = {};
+  final Map<String, _Row> placeEvents = {};
+  final Set<String> keyTicks = {};
+  final Map<String, _Version> keySeeds = {};
+
+  factory _Projection.from(_Row row) {
+    final projection = _Projection(row['membership'] as String);
+    projection.mode = row['mode'] as String? ?? 'Off';
+    projection.keyTicks.addAll(_names(row['key_ticks']));
+    final events = row['events'] as Map? ?? const {};
+    for (final e in events.entries) {
+      projection.events[e.key as String] = (e.value as Map)
+          .cast<String, dynamic>();
+    }
+    for (final e in (row['place_events'] as Map? ?? const {}).entries) {
+      projection.placeEvents[e.key as String] = (e.value as Map)
+          .cast<String, dynamic>();
+    }
+    final seeds = row['key_seeds'] as Map? ?? const {};
+    for (final e in seeds.entries) {
+      projection.keySeeds[e.key as String] = _Version.from(e.value);
+    }
+    return projection;
+  }
+
+  _Row toJson() => {
+    'membership': membership,
+    'mode': mode,
+    'events': events,
+    'place_events': placeEvents,
+    'key_ticks': keyTicks.toList()..sort(),
+    // A seed records consent for that exact key version. It is not a secret.
+    'key_seeds': keySeeds.map((k, v) => MapEntry(k, v.toJson())),
+  };
+}
+
+/// A projection of the ordinary local settings store for each current group.
+/// The same code runs in Flutter and in the Linux helper. The linked log and
+/// per-peer key choices have their own storage and are never passed in here.
+class GroupSettingsSync {
+  GroupSettingsSync({
+    required this.call,
+    required this.fields,
+    required this.read,
+    required this.write,
+    required this.statePath,
+    required this.retentionDays,
+    this.vault,
+    this.placeReferences,
+    this.changed,
+    this.log,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
+
+  final GroupPreferenceCall call;
+  final Set<String> fields;
+  final Future<String?> Function(String field) read; // Canonical JSON.
+  final Future<bool> Function(String field, Object? value) write;
+  final Future<String?> Function() statePath;
+  final int Function() retentionDays;
+  final GroupKeyVault? vault;
+  final GroupPlaceReferencesFor? placeReferences;
+  final void Function()? changed;
+  final void Function(String)? log;
+  final DateTime Function() _now;
+
+  static const _files = IoSettingsLogFiles();
+  static const _vaultState = 'state';
+  static const _watchPlaces = 'weather.watch_places';
+  static const _shortcuts = 'home.shortcuts';
+  final _settings = SettingsLogState();
+  final _settingAuthors = <String, String>{};
+  final _incomingSettings = <String, _Version>{};
+  final _listWriters = <String, Map<String, String>>{};
+  final _localEdits = <String, _Row>{};
+  final _projections = <String, _Projection>{};
+  final _places = <String, Future<GroupPlaceReferences>>{};
+  final _keyVersions = <String, _KeyVersion>{};
+  final _pending = <String, _Row>{};
+  final _discardingHolds = <String>{};
+  final _linkedGrants = <String, Map<String, _Version>>{};
+  Future<void> _tail = Future.value();
+  bool _ticking = false;
+  bool _loaded = false;
+  bool _vaultLoaded = false;
+  Future<void>? _vaultLoading;
+  bool _keyBaseline = false;
+  String? _path;
+  String _writer = '';
+  String? _savedSettings;
+  String? _savedPrivate;
+  List<_Row> _policies = const [];
+
+  Future<T> _serial<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  int _revision(int previous) =>
+      max(_now().millisecondsSinceEpoch, previous + 1);
+
+  static bool _sends(String mode) => mode == 'Match' || mode == 'SendMine';
+  static bool _takes(String mode) => mode == 'Match' || mode == 'TakeTheirs';
+
+  Future<void> _loadSettings() async {
+    if (_loaded) return;
+    final path = await statePath();
+    if (path == null) return;
+    _path = path;
+    final text = await _files.read(path);
+    _savedSettings = text;
+    if (text != null) {
+      final state = jsonDecode(text) as Map;
+      _settings.load(state['settings']);
+      _settingAuthors.addAll(
+        (state['authors'] as Map? ?? const {}).cast<String, String>(),
+      );
+      for (final e in (state['incoming'] as Map? ?? const {}).entries) {
+        _incomingSettings[e.key as String] = _Version.from(e.value);
+      }
+      for (final e in (state['list_writers'] as Map? ?? const {}).entries) {
+        _listWriters[e.key as String] = (e.value as Map).cast<String, String>();
+      }
+      final projections = state['projections'] as Map? ?? const {};
+      for (final e in projections.entries) {
+        _projections[e.key as String] = _Projection.from(
+          (e.value as Map).cast<String, dynamic>(),
+        );
+      }
+    }
+    _loaded = true;
+  }
+
+  Future<void> _loadVault() async {
+    final secure = vault;
+    if (_vaultLoaded || secure == null) return;
+    final load = _vaultLoading ??= _readVault(secure);
+    try {
+      await load;
+    } finally {
+      if (identical(_vaultLoading, load)) _vaultLoading = null;
+    }
+  }
+
+  Future<void> _readVault(GroupKeyVault secure) async {
+    final text = await secure.readPrivate(_vaultState);
+    _savedPrivate = text;
+    if (text != null) {
+      final state = jsonDecode(text) as Map;
+      _keyBaseline = state['baseline'] == true;
+      _discardingHolds.addAll(_names(state['discarding_holds']));
+      for (final e in (state['versions'] as Map? ?? const {}).entries) {
+        _keyVersions[e.key as String] = _KeyVersion.from(
+          (e.value as Map).cast<String, dynamic>(),
+        );
+      }
+      for (final e in (state['pending'] as Map? ?? const {}).entries) {
+        _pending[e.key as String] = (e.value as Map).cast<String, dynamic>();
+      }
+      for (final e in (state['linked_grants'] as Map? ?? const {}).entries) {
+        _linkedGrants[e.key as String] = {
+          for (final grant in (e.value as Map).entries)
+            grant.key as String: _Version.from(grant.value),
+        };
+      }
+    }
+    _vaultLoaded = true;
+  }
+
+  Future<void> _saveSettings() async {
+    final path = _path;
+    if (path == null) return;
+    final state = jsonEncode({
+      'settings': _settings.toJson(),
+      'authors': _settingAuthors,
+      'incoming': _incomingSettings,
+      'list_writers': _listWriters,
+      'projections': _projections,
+    });
+    if (state != _savedSettings) {
+      await _files.writeAtomic(path, state);
+      _savedSettings = state;
+    }
+  }
+
+  Future<void> _savePrivate() async {
+    final state = jsonEncode({
+      'versions': _keyVersions,
+      'pending': _pending,
+      'discarding_holds': _discardingHolds.toList()..sort(),
+      'baseline': _keyBaseline,
+      'linked_grants': _linkedGrants,
+    });
+    if (state != _savedPrivate) {
+      await vault!.writePrivate(_vaultState, state);
+      _savedPrivate = state;
+    }
+  }
+
+  /// Called by the Linked adapter after it writes a field. This updates the
+  /// local baseline without creating a group publication.
+  void linkedSettingApplied(String name, String? value, int at, String writer) {
+    if (!_loaded || value == null) return;
+    _settings.last[name] = value;
+    _settings.localAt[name] = max(at, _settings.localAt[name] ?? 0);
+    _settingAuthors[name] = writer;
+    _localEdits.remove(name);
+  }
+
+  /// Detect a save even between two group timer passes. The platform adapters
+  /// still apply their usual Linked listeners and write the same local files.
+  void settingEdited(String name, String? before, String value) {
+    if (!_loaded || _settings.last[name] == value) return;
+    _recordSetting(name, _settings.last[name] ?? before, value);
+  }
+
+  void _recordSetting(String name, String? before, String value) {
+    _settings.last[name] = value;
+    if (before == null || before == value) return;
+    final at = _revision(_settings.localAt[name] ?? 0);
+    _settings.localAt[name] = at;
+    _settingAuthors[name] = _writer;
+    final next = <String, dynamic>{'revision': at, 'value': jsonDecode(value)};
+    if (kIdListSettings.contains(name)) {
+      final oldIds = _ids(jsonDecode(before)).toSet();
+      final newIds = _ids(jsonDecode(value)).toSet();
+      trackIdChange(_settings, name, oldIds, newIds, at);
+      final writers = _listWriters.putIfAbsent(name, () => {});
+      for (final id in {
+        ...oldIds.difference(newIds),
+        ...newIds.difference(oldIds),
+      }) {
+        writers[id] = _writer;
+      }
+      final pending = _localEdits[name];
+      final history = SettingsLogState();
+      history.removed[name] = _times(pending?['removed']);
+      history.added[name] = _times(pending?['added']);
+      trackIdChange(history, name, oldIds, newIds, at);
+      final stamps = idStamps(history, name, newIds);
+      if (stamps.removed != null) next['removed'] = stamps.removed;
+      if (stamps.added != null) next['added'] = stamps.added;
+    }
+    _localEdits[name] = next;
+  }
+
+  /// The source is Linked. It may update the key in place, but never acts as
+  /// a new group opt-in or gets sent through an already ticked group choice.
+  Future<void> linkedKeyApplied(String name) => _serial(() async {
+    if (vault == null) return;
+    try {
+      await _loadVault();
+      final fingerprint = _fingerprint(await vault!.read(name));
+      if (fingerprint == null ||
+          _keyVersions[name]?.fingerprint == fingerprint) {
+        return;
+      }
+      final previous = _keyVersions[name]?.version.at ?? 0;
+      _keyVersions[name] = _KeyVersion(
+        _Version(_revision(previous), ''),
+        fingerprint,
+        false,
+      );
+      await _savePrivate();
+    } catch (_) {
+      log?.call('Could not record API key $name');
+    }
+  });
+
+  /// Existing Linked ticks keep their choices. A group replacement needs an
+  /// explicit Linked inclusion before that exact version may use the link.
+  Future<bool> mayOfferLinkedKey(String peer, String name, String value) async {
+    if (vault == null) return true;
+    try {
+      await _loadVault();
+      final key = _keyVersions[name];
+      if (_pending.values.any(
+        (entry) =>
+            entry['name'] == name &&
+            entry['next']['fingerprint'] == _fingerprint(value),
+      )) {
+        return false;
+      }
+      if (key == null ||
+          !key.fromGroup ||
+          key.fingerprint != _fingerprint(value)) {
+        return true;
+      }
+      return _linkedGrants[peer]?[name]?.compareTo(key.version) == 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> allowLinkedKeys(String peer, Iterable<String> names) =>
+      _serial(() async {
+        if (vault == null) return;
+        try {
+          await _loadVault();
+          for (final name in names) {
+            final key = _keyVersions[name];
+            if (key?.fromGroup == true) {
+              _linkedGrants.putIfAbsent(peer, () => {})[name] = key!.version;
+            }
+          }
+          await _savePrivate();
+        } catch (_) {
+          log?.call('Could not record the linked key choice');
+        }
+      });
+
+  Future<void> tick() async {
+    if (_ticking) return;
+    _ticking = true;
+    try {
+      await _serial(_tick);
+    } catch (_) {
+      // RPCs or the secure store can fail during a settings pass. None of
+      // their exception strings are safe to retain.
+      log?.call('Group preferences will retry');
+    } finally {
+      _ticking = false;
+    }
+  }
+
+  Future<void> _tick() async {
+    final status = await call('group_preference_status', {});
+    if (status['enabled'] != true) {
+      return;
+    }
+    _writer = status['writer'] as String;
+    _policies = _rows(status['circles']).toList();
+    _places.clear();
+    await _loadSettings();
+    await _loadVault();
+    await _finishPending();
+    final keyValues = await _observeKeys();
+
+    final inventory = <String, dynamic>{
+      'fields': fields.toList()..sort(),
+      'key_names':
+          keyValues.keys.where((name) => keyValues[name] != null).toList()
+            ..sort(),
+    };
+    // Re-register after a core reopen even if its persistent device ID stayed.
+    await call('group_preference_inventory', inventory);
+
+    for (final field in fields) {
+      final value = await read(field);
+      if (value != null) _recordSetting(field, _settings.last[field], value);
+    }
+    await _publish(keyValues);
+    await _saveSettings();
+    await _savePrivateIfPresent();
+    await _takeSettings();
+    if (vault != null) {
+      await _takeKeys();
+      await _purgeKeys(expired: true);
+    }
+  }
+
+  Future<void> _savePrivateIfPresent() async {
+    if (vault != null) await _savePrivate();
+  }
+
+  Future<void> _publish(Map<String, String?> keyValues) async {
+    final edits = Map<String, _Row>.of(_localEdits);
+    final active = _policies.map((row) => row['group'] as String).toSet();
+    _projections.removeWhere((group, _) => !active.contains(group));
+    for (final policy in _policies) {
+      final group = policy['group'] as String;
+      final membership = policy['membership'] as String;
+      final mode = policy['mode'] as String;
+      final projection = _projections[group];
+      final next = projection?.membership == membership
+          ? projection!
+          : _Projection(membership);
+      _projections[group] = next;
+      if (!_sends(mode)) {
+        next.mode = mode;
+        next.events.clear();
+        next.placeEvents.clear();
+        next.keyTicks.clear();
+        next.keySeeds.clear();
+        continue;
+      }
+      final selected = _names(policy['fields']).intersection(fields);
+      final ticks = _names(policy['key_names']);
+      next.events.removeWhere((name, _) => !selected.contains(name));
+      next.placeEvents.removeWhere((name, _) => !selected.contains(name));
+      if (next.mode != mode) next.placeEvents.clear();
+      next.keySeeds.removeWhere((name, _) => !ticks.contains(name));
+      for (final name in selected) {
+        final value = _settings.last[name];
+        if (value == null) continue;
+        final previous = next.events[name];
+        final edit = edits[name];
+        if (previous == null || next.mode != mode) {
+          // Like a Linked seed: the current value, without older excluded
+          // history. An already shared list retains its own removal stamps.
+          final at = _revision(_settings.localAt[name] ?? 0);
+          final ids = _ids(jsonDecode(value));
+          next.events[name] = {
+            'revision': at,
+            'value': jsonDecode(value),
+            if (kIdListSettings.contains(name) && ids.isNotEmpty)
+              'added': {for (final id in ids) id: at},
+            if (previous?['removed'] != null) 'removed': previous!['removed'],
+          };
+          _settings.localAt[name] = at;
+          _settingAuthors[name] = _writer;
+        } else if (edit != null) {
+          next.events[name] = _projectEdit(name, previous, edit);
+        }
+      }
+      final outgoing = <String, _Row>{};
+      for (final name in ticks) {
+        final key = _keyVersions[name];
+        if (key == null) continue;
+        final value = keyValues[name];
+        if (!next.keyTicks.contains(name) && value != null) {
+          next.keySeeds[name] = key.version;
+        }
+        final seed = next.keySeeds[name];
+        if (!key.authored &&
+            (seed == null || seed.compareTo(key.version) != 0)) {
+          continue;
+        }
+        // Deleting a ticked, previously shared key is a tombstone. A key that
+        // has never been sent has no deletion to publish.
+        if (value == null && (key.fingerprint != null || seed == null)) {
+          continue;
+        }
+        outgoing[name] = {'revision': key.version.at, 'value': value};
+      }
+      next.mode = mode;
+      next.keyTicks
+        ..clear()
+        ..addAll(ticks);
+      try {
+        final hasPlaceFields =
+            selected.contains(_watchPlaces) || selected.contains(_shortcuts);
+        final places = policy['places'] == true && hasPlaceFields
+            ? await _placeReferences(group)
+            : const GroupPlaceReferences({});
+        await call('group_preference_publish', {
+          'group': group,
+          'roster': policy['roster'],
+          'settings_generation': policy['settings_generation'],
+          'keys_generation': policy['keys_generation'],
+          'places_generation': places.generation,
+          'events': _wireEvents(next, places),
+          'keys': outgoing,
+        });
+      } catch (_) {
+        // A roster or a choice changed while reading the local stores.
+        // The engine keeps the old generation fenced until the next pass.
+      }
+    }
+    _localEdits.removeWhere((name, edit) => identical(edits[name], edit));
+  }
+
+  static bool _placeShortcut(Object? row) =>
+      row is Map && row['kind'] == 'place';
+
+  Future<GroupPlaceReferences> _placeReferences(String group) =>
+      _places.putIfAbsent(group, () async {
+        try {
+          return await placeReferences?.call(group) ??
+              const GroupPlaceReferences({});
+        } catch (_) {
+          return const GroupPlaceReferences({});
+        }
+      });
+
+  Map<String, _Row> _wireEvents(
+    _Projection projection,
+    GroupPlaceReferences places,
+  ) {
+    final events = Map<String, _Row>.of(projection.events);
+    final watch = events.remove(_watchPlaces);
+    final shortcuts = events.remove(_shortcuts);
+    if (watch != null && places.generation != null) {
+      final keys = places.keys;
+      Map<String, int> portableStamps(String kind) => {
+        for (final stamp in _times(watch[kind]).entries)
+          ?keys[stamp.key]: stamp.value,
+      };
+      final removed = portableStamps('removed');
+      final added = portableStamps('added');
+      events[_watchPlaces] = _placeEvent(projection, _watchPlaces, watch, {
+        'value': [for (final id in _ids(watch['value'])) ?keys[id]],
+        if (removed.isNotEmpty) 'removed': removed,
+        if (added.isNotEmpty) 'added': added,
+      });
+    }
+    if (shortcuts != null && shortcuts['value'] is List) {
+      events[_shortcuts] = _placeEvent(projection, _shortcuts, shortcuts, {
+        'value': [
+          for (final row in shortcuts['value'] as List)
+            if (!_placeShortcut(row) || places.includesShortcut(row)) row,
+        ],
+        if (places.generation != null) 'places': true,
+      });
+    }
+    return events;
+  }
+
+  _Row _placeEvent(
+    _Projection projection,
+    String name,
+    _Row source,
+    _Row wire,
+  ) {
+    final before = projection.placeEvents[name];
+    if (before != null &&
+        canonical(Map<String, dynamic>.of(before)..remove('revision')) ==
+            canonical(wire)) {
+      return before;
+    }
+    final event = {
+      ...wire,
+      'revision': max(
+        source['revision'] as int,
+        (before?['revision'] as int? ?? 0) + 1,
+      ),
+    };
+    return projection.placeEvents[name] = event;
+  }
+
+  _Row _projectEdit(String name, _Row previous, _Row edit) {
+    final at = edit['revision'] as int;
+    if (at <= (previous['revision'] as int)) return previous;
+    final value = edit['value'];
+    if (!kIdListSettings.contains(name)) {
+      return {'revision': at, 'value': value};
+    }
+    final history = SettingsLogState();
+    history.removed[name] = _times(previous['removed']);
+    history.added[name] = _times(previous['added']);
+    mergeGroupIdList(
+      history,
+      SettingsEvent(
+        at: at,
+        dev: _writer,
+        key: name,
+        value: value,
+        removed: _times(edit['removed']),
+        added: _times(edit['added']),
+      ),
+      _ids(previous['value']),
+      {},
+    );
+    final stamps = idStamps(history, name, _ids(value));
+    return {
+      'revision': at,
+      'value': value,
+      if (stamps.removed != null) 'removed': stamps.removed,
+      if (stamps.added != null) 'added': stamps.added,
+    };
+  }
+
+  List<_Row> _orderedDeliveries(Object? deliveries) {
+    final rows = _rows(deliveries).toList();
+    rows.sort((a, b) => _incomingVersion(b).compareTo(_incomingVersion(a)));
+    return rows;
+  }
+
+  _Version _incomingVersion(_Row row) =>
+      _Version(row['delivery']['revision'] as int, row['writer'] as String);
+  Future<bool> _allows(String id) async =>
+      (await call('group_preference_check', {'id': id}))['allowed'] == true;
+  Future<void> _ack(String id) async =>
+      call('group_preference_ack', {'id': id});
+
+  Future<void> _takeSettings() async {
+    final incoming = await call('group_preference_inbox', {'keys': false});
+    final newest = <String>{};
+    for (final row in _orderedDeliveries(incoming['deliveries'])) {
+      final name = row['name'] as String;
+      final id = row['id'] as String;
+      if (!fields.contains(name) ||
+          !_locallyTakes(row, name) ||
+          !await _allows(id)) {
+        continue;
+      }
+      final version = _incomingVersion(row);
+      final fromLocal = _Version(
+        _settings.localAt[name] ?? 0,
+        _settingAuthors[name] ?? '',
+      );
+      final fromGroup = _incomingSettings[name] ?? const _Version(0, '');
+      final takesOnly = _policies.any(
+        (p) => p['group'] == row['group'] && p['mode'] == 'TakeTheirs',
+      );
+      final local = takesOnly || fromGroup.compareTo(fromLocal) > 0
+          ? fromGroup
+          : fromLocal;
+      final isList = kIdListSettings.contains(name);
+      if (!isList && !newest.add(name)) continue;
+      final from = '${row['group']}/${row['writer']}';
+      if (_settings.isUnseen(from, name, version.at)) {
+        final body = (row['delivery'] as Map).cast<String, dynamic>();
+        final previous = await read(name);
+        if (previous == null) continue;
+        // A host edit that occurred during the read is newer local work.
+        if (_settings.last[name] != previous) {
+          _recordSetting(name, _settings.last[name], previous);
+          continue;
+        }
+        final newer = version.compareTo(local) > 0;
+        var value = body['value'];
+        var placePending = false;
+        final beforeRemovals = {...?_settings.removed[name]};
+        final beforeAdds = {...?_settings.added[name]};
+        final beforeWriters = {...?_listWriters[name]};
+        if (isList) {
+          final places = await _placeReferences(row['group'] as String);
+          final byPortable = places.keys.map(
+            (local, portable) => MapEntry(portable, local),
+          );
+          final added = _times(body['added']);
+          final removed = _times(body['removed']);
+          placePending = {
+            ...added.keys,
+            ...removed.keys,
+          }.any((id) => !byPortable.containsKey(id));
+          Map<String, int> localIds(Map<String, int> stamps) => {
+            for (final entry in stamps.entries)
+              ?byPortable[entry.key]: entry.value,
+          };
+          value = mergeGroupIdList(
+            _settings,
+            SettingsEvent(
+              at: version.at,
+              dev: version.writer,
+              key: name,
+              value: value,
+              removed: localIds(removed),
+              added: localIds(added),
+            ),
+            _ids(jsonDecode(previous)),
+            _listWriters.putIfAbsent(name, () => {}),
+          );
+        } else if (name == _shortcuts && value is List) {
+          final current = jsonDecode(previous);
+          if (current is List) {
+            final places = body['places'] == true
+                ? await _placeReferences(row['group'] as String)
+                : const GroupPlaceReferences({});
+            value = [
+              ...value.where(
+                (row) => !_placeShortcut(row) || body['places'] == true,
+              ),
+              ...current.where(
+                (row) =>
+                    _placeShortcut(row) &&
+                    !places.includesShortcut(row) &&
+                    !value.any((next) => canonical(next) == canonical(row)),
+              ),
+            ];
+          }
+        }
+        final apply = (isList || newer) && canonical(value) != previous;
+        if (apply) {
+          var applied = false;
+          try {
+            applied = await _allows(id) && await write(name, value);
+          } catch (_) {
+            log?.call('Could not apply group setting $name');
+          }
+          if (!applied) {
+            _settings.removed[name] = beforeRemovals;
+            _settings.added[name] = beforeAdds;
+            _listWriters[name] = beforeWriters;
+            continue;
+          }
+          _settings.last[name] = await read(name) ?? canonical(value);
+          log?.call('Group settings applied: $name');
+          changed?.call();
+        }
+        if (newer) {
+          _settings.localAt[name] = version.at;
+          _settingAuthors[name] = version.writer;
+        }
+        if (version.compareTo(fromGroup) > 0) _incomingSettings[name] = version;
+        if (!placePending) _settings.markSeen(from, name, version.at);
+        await _saveSettings();
+        if (placePending) continue;
+      }
+      await _ack(id);
+    }
+  }
+
+  bool _locallyTakes(_Row row, [String? field]) => _policies.any(
+    (policy) =>
+        policy['group'] == row['group'] &&
+        _takes(policy['mode'] as String) &&
+        (field == null || _names(policy['fields']).contains(field)),
+  );
+
+  static String? _fingerprint(String? value) =>
+      value == null ? null : sha256.convert(utf8.encode(value)).toString();
+
+  Future<Map<String, String?>> _observeKeys() async {
+    final secure = vault;
+    if (secure == null) return {};
+    final values = <String, String?>{};
+    final names = {...secure.names(), ..._keyVersions.keys};
+    for (final name in names) {
+      final value = await secure.read(name);
+      if (value?.startsWith('keystore://') == true) continue;
+      final fingerprint = _fingerprint(value);
+      final old = _keyVersions[name];
+      values[name] = value;
+      if (old?.fingerprint == fingerprint) continue;
+      // Existing keys on upgrade have no reliable modification date. For
+      // keys observed subsequently, keep their original change revision even
+      // when they are ticked for another group later.
+      final modified = await secure.modifiedAt?.call(name);
+      final at = old == null
+          ? modified ?? (_keyBaseline ? _revision(0) : 1)
+          : max(modified ?? _revision(old.version.at), old.version.at + 1);
+      _keyVersions[name] = _KeyVersion(
+        _Version(at, _writer),
+        fingerprint,
+        true,
+      );
+    }
+    _keyBaseline = true;
+    return values;
+  }
+
+  Future<void> _takeKeys() async {
+    final incoming = await call('group_preference_inbox', {'keys': true});
+    final attempted = <String>{};
+    for (final row in _orderedDeliveries(incoming['deliveries'])) {
+      final id = row['id'] as String;
+      final name = row['name'] as String;
+      if (!_locallyTakes(row) || !await _allows(id) || !attempted.add(name)) {
+        continue;
+      }
+      try {
+        if (await _applyKey(row)) await _ack(id);
+      } catch (_) {
+        log?.call('Could not keep API key $name');
+      }
+    }
+  }
+
+  Future<bool> _applyKey(_Row row) async {
+    final secure = vault!;
+    final name = row['name'] as String;
+    final id = row['id'] as String;
+    final value = row['delivery']['value'] as String?;
+    final version = _incomingVersion(row);
+    final before = await secure.read(name);
+    final old = _keyVersions[name];
+    if (_fingerprint(before) != old?.fingerprint) return false;
+    if (old != null && old.version.compareTo(version) >= 0) return true;
+    if (before == value) {
+      if (!await _allows(id)) return false;
+      _keyVersions[name] = _KeyVersion(
+        version,
+        _fingerprint(value),
+        false,
+        fromGroup: old?.fromGroup ?? false,
+      );
+      await _savePrivate();
+      return true;
+    }
+    final hold = before != null;
+    final next = _KeyVersion(
+      version,
+      _fingerprint(value),
+      false,
+      fromGroup: true,
+    );
+    final pending = <String, dynamic>{
+      'name': name,
+      'hold': hold,
+      'before': old?.fingerprint,
+      'next': next.toJson(),
+    };
+    _pending[id] = pending;
+    await _savePrivate();
+    if (hold) await secure.writePrivate('held.$id', before);
+    var admitted = await _allows(id);
+    if (hold && admitted) {
+      final result = await call('group_preference_hold', {
+        'id': id,
+        'days': retentionDays(),
+      });
+      admitted = result['allowed'] == true;
+    }
+    if (admitted && await _allows(id)) {
+      pending['attempted'] = true;
+      await _savePrivate();
+      pending['written'] = await secure.write(
+        name,
+        value,
+        before,
+        current: () => _allows(id),
+      );
+      await _savePrivate();
+    }
+    final finished = await _finishKey(id, pending);
+    if (finished) changed?.call();
+    return finished;
+  }
+
+  Future<void> _finishPending() async {
+    for (final id in _discardingHolds.toList()) {
+      await _discardHold(id);
+    }
+    for (final entry in _pending.entries.toList()) {
+      if (await _finishKey(entry.key, entry.value)) changed?.call();
+    }
+  }
+
+  Future<void> _discardHold(String id) async {
+    _discardingHolds.add(id);
+    await _savePrivate();
+    await vault!.deletePrivate('held.$id');
+    await call('group_preference_hold_remove', {'id': id});
+    _discardingHolds.remove(id);
+    await _savePrivate();
+  }
+
+  Future<bool> _finishKey(String id, _Row pending) async {
+    final name = pending['name'] as String;
+    final next = _KeyVersion.from(
+      (pending['next'] as Map).cast<String, dynamic>(),
+    );
+    final fingerprint = _fingerprint(await vault!.read(name));
+    final written = pending['written'] as bool?;
+    final attempted = pending['attempted'] == true;
+    final applied =
+        attempted && written != false && fingerprint == next.fingerprint;
+    if (pending['hold'] == true) {
+      if (written == true ||
+          (attempted && written == null && fingerprint != pending['before'])) {
+        await call('group_preference_hold_commit', {'id': id});
+      } else {
+        pending['written'] = false;
+        await _discardHold(id);
+      }
+    }
+    if (applied) {
+      _keyVersions[name] = next;
+      log?.call('Group API key applied: $name');
+    }
+    _pending.remove(id);
+    await _savePrivate();
+    return applied;
+  }
+
+  /// A3's safe preview. The engine intersects the draft with current local
+  /// inventory and the requested circle. It returns names only.
+  Future<Map<String, dynamic>> preview(Map<String, dynamic> draft) =>
+      _serial(() async {
+        final status = await call('group_preference_status', {});
+        if (status['enabled'] != true) return {'enabled': false};
+        await call('group_preference_inventory', {
+          'fields': fields.toList(),
+          'key_names': vault?.names().toList() ?? const <String>[],
+        });
+        return call('group_settings_preview', draft);
+      });
+
+  Future<List<Map<String, dynamic>>> recoveryRows() => _serial(_recoveryRows);
+
+  Future<List<_Row>> _recoveryRows() async {
+    final reply = await call('group_recovery_list', {'includeExpired': true});
+    return _rows(
+      reply['items'],
+    ).where((row) => row['kind'] == 'API key').toList();
+  }
+
+  Future<bool> restoreKey(String id) => _serial(() async {
+    try {
+      final secure = vault;
+      if (secure == null) return false;
+      await _loadVault();
+      final row = (await _recoveryRows())
+          .where((row) => row['id'] == id)
+          .firstOrNull;
+      if (row == null ||
+          (row['expiresAt'] as int) <= _now().millisecondsSinceEpoch) {
+        return false;
+      }
+      final name = row['title'] as String;
+      final value = await secure.readPrivate('held.$id');
+      if (value == null ||
+          !await secure.write(name, value, await secure.read(name))) {
+        return false;
+      }
+      _keyVersions[name] = _KeyVersion(
+        _Version(_revision(_keyVersions[name]?.version.at ?? 0), _writer),
+        _fingerprint(value),
+        true,
+      );
+      await _savePrivate();
+      try {
+        await _discardHold(id);
+      } catch (_) {
+        log?.call('Could not finish recovery cleanup for API key $name');
+      }
+      changed?.call();
+      return true;
+    } catch (_) {
+      log?.call('Could not restore the API key');
+      return false;
+    }
+  });
+
+  Future<int> purgeKeys({required bool expired}) =>
+      _serial(() => _purgeKeys(expired: expired));
+
+  Future<int> _purgeKeys({required bool expired}) async {
+    final secure = vault;
+    if (secure == null) return 0;
+    await _loadVault();
+    var count = 0;
+    for (final row in await _recoveryRows()) {
+      if (expired &&
+          (row['expiresAt'] as int) > _now().millisecondsSinceEpoch) {
+        continue;
+      }
+      final id = row['id'] as String;
+      await _discardHold(id);
+      count++;
+    }
+    return count;
+  }
+}

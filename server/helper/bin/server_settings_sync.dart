@@ -3,7 +3,10 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../../../app/lib/settings/key_names.dart';
+import '../../../app/lib/settings/retention.dart';
+import '../../../app/lib/sharing/group_place_references.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
+import '../../../app/lib/sharing/group_settings_sync.dart';
 import '../../../app/lib/sharing/settings_files.dart';
 import '../../../app/lib/sharing/settings_log.dart';
 import 'keystore.dart';
@@ -41,6 +44,9 @@ class ServerSettingsSync {
     this.setSecrets,
     this.takeSecrets,
     this.onWebKeyKept,
+    this.groupCall,
+    this.onGroupKeyChanged,
+    this.groupPlaceReferences,
   })  : _now = now ?? DateTime.now,
         _files = SettingsFiles(IoSettingsFileAccess(support), now: now),
         _dir = '${support.path}/$kSettingsShareDirName';
@@ -68,6 +74,9 @@ class ServerSettingsSync {
   /// again (keys.replay), so the new key is used at once. A weather key (`live.key.*`) has no such call: the core holds it from a
   /// tab's `liveSetKey`, so it is used after a tab next pushes it (the accepted weather gap).
   final void Function()? onWebKeyKept;
+  final GroupPreferenceCall? groupCall;
+  final void Function(String name)? onGroupKeyChanged;
+  final GroupPlaceReferencesFor? groupPlaceReferences;
   final SettingsFiles _files;
   final String _dir;
 
@@ -80,6 +89,75 @@ class ServerSettingsSync {
   bool _wasRunning = false;
   String _links = '';
   final Map<String, Map<String, String>> _pushed = {};
+
+  late final GroupSettingsSync? _group = groupCall == null ? null : GroupSettingsSync(
+    call: groupCall!,
+    fields: kSettingsFileMap.keys.toSet(),
+    read: _read,
+    write: (name, value) async {
+      await _files.write(name, value);
+      _kept.last[name] = await _read(name) ?? canonical(value);
+      _applied++;
+      await _save();
+      return true;
+    },
+    statePath: () async => '${support.path}/.group-preferences/state.json',
+    retentionDays: _retentionDays,
+    vault: keys == null ? null : _groupVault(keys!),
+    placeReferences: groupPlaceReferences,
+    log: log,
+    now: _now,
+  );
+
+  int _retentionDays() {
+    try {
+      final value = jsonDecode(File('${support.path}/settings.json').readAsStringSync()) as Map;
+      return DeletedItemRetention.read(value[DeletedItemRetention.preferenceKey]).days;
+    } catch (_) {
+      return DeletedItemRetention.defaultValue.days;
+    }
+  }
+
+  GroupKeyVault _groupVault(KeyStore store) => GroupKeyVault(
+    names: () => keyNames().map((row) => row['name'] as String),
+    read: (name) async => store.get(keystoreNameOf(name)),
+    write: (name, value, expected, {current}) async {
+      if (!isSyncedKeyName(name)) return false;
+      final stored = keystoreNameOf(name);
+      if ((current != null && !await current()) || store.get(stored) != expected) return false;
+      if (value == null) {
+        store.delete(stored);
+      } else {
+        store.set(stored, value);
+      }
+      onGroupKeyChanged?.call(name);
+      return true;
+    },
+    readPrivate: (slot) async => store.readGroupPrivate(slot),
+    writePrivate: (slot, value) async => store.writeGroupPrivate(slot, value),
+    deletePrivate: (slot) async => store.writeGroupPrivate(slot, null),
+    modifiedAt: (name) => store.modifiedAt(keystoreNameOf(name)),
+  );
+
+  Future<Map<String, dynamic>> groupBrowserCall(String method, Map<String, dynamic> args) async {
+    final group = _group;
+    if (group == null || !running()) return {'enabled': false};
+    switch (method) {
+      case 'group_settings_preview':
+        return group.preview(args);
+      case 'group_key_recovery_list':
+        return {'items': await group.recoveryRows()};
+      case 'group_key_recovery_restore':
+        final id = args['id'];
+        return {'ok': id is String && await group.restoreKey(id)};
+      case 'group_key_recovery_purge':
+        final expired = args['expired'];
+        if (expired is! bool) throw const CacheSearchException('bad_args', 'Choose expired or all held API keys');
+        return {'count': await group.purgeKeys(expired: expired)};
+      default:
+        throw const CacheSearchException('bad_op', 'Unknown group settings operation');
+    }
+  }
 
   /// How many setting changes from linked devices were applied here.
   int get applied => _applied;
@@ -218,6 +296,7 @@ class ServerSettingsSync {
           // as on a phone, leaving every key out does not turn the switch off: only the switch does
           on ? out.remove(name) : out.add(name);
         }
+        if (on) await _group?.allowLinkedKeys(peer, [name]);
         await _save();
         await _pushKeys();
       });
@@ -241,6 +320,7 @@ class ServerSettingsSync {
         if (out != null && out.isNotEmpty) _kept.keysHeld[peer] = out;
       }
       _kept.keysFor.remove(peer);
+      if (on) await _group?.allowLinkedKeys(peer, _heldNames().where((name) => keyOn(peer, name)));
       await _save();
       await _pushKeys();
     });
@@ -299,7 +379,8 @@ class ServerSettingsSync {
         for (final name in names) {
           if (!isSyncedKeyName(name) || !keyOn(id, name)) continue;
           final v = store.get(keystoreNameOf(name));
-          if (v != null && v.isNotEmpty && !v.startsWith(KeyStore.refPrefix)) out[name] = v;
+          if (v != null && v.isNotEmpty && !v.startsWith(KeyStore.refPrefix)
+              && await _group?.mayOfferLinkedKey(id, name, v) != false) out[name] = v;
         }
       }
       final before = _pushed[id];
@@ -338,6 +419,7 @@ class ServerSettingsSync {
         }
         try {
           keys!.set(keystoreNameOf(name), k.value);
+          await _group?.linkedKeyApplied(name);
           if (name == 'search.kagi.key') webKept = true;
         } catch (_) {
           log?.call('settings sync: could not keep the key ${_shown(name)}');
@@ -392,6 +474,10 @@ class ServerSettingsSync {
         await _pushKeys();
         await _takeKeys();
         await _pull();
+        if (_group case final group?) {
+          await group.tick();
+          await _pushKeys();
+        }
       });
 
   Future<void> _pull() async {
@@ -440,7 +526,10 @@ class ServerSettingsSync {
           log?.call('settings sync: could not apply $key: $err');
         }
         final now = await _read(key);
-        if (now != null) _kept.last[key] = now;
+        if (now != null) {
+          _kept.last[key] = now;
+          _group?.linkedSettingApplied(key, now, at, ev.dev);
+        }
       }
     }
     if (changed) await _save();
@@ -503,6 +592,7 @@ class ServerSettingsSync {
         if (v == null) continue;
         final before = _kept.last[key];
         if (before == v) continue;
+        _group?.settingEdited(key, before, v);
         _kept.last[key] = v;
         any = true;
         final at = _now().millisecondsSinceEpoch;
