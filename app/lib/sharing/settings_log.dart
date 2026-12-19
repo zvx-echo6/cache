@@ -284,8 +284,24 @@ class SettingsLogState {
   /// Group imports fence older Linked changes even when the previous value
   /// matches. Ordinary Linked conflict rules still use [localAt].
   final Map<String, int> groupAt = {};
+  final Map<String, String> groupWriter = {};
 
-  void markGroupApplied(String key, int at) {
+  bool isGroupTie(String key, int at) => groupAt[key] == at;
+
+  /// Null means the regular Linked rules apply. Ties use the group identity
+  /// that would publish this device's copy to the group.
+  int? compareLinkedToGroup(String key, int at, String? ownWriter) {
+    final groupTime = groupAt[key];
+    if (groupTime == null || at > groupTime) return null;
+    final writer = groupWriter[key];
+    if (at < groupTime || at < (localAt[key] ?? 0) || writer == null || ownWriter == null) return -1;
+    return ownWriter.compareTo(writer);
+  }
+
+  void markGroupApplied(String key, int at, String writer) {
+    if (at > (groupAt[key] ?? 0) || (at == groupAt[key] && writer.compareTo(groupWriter[key] ?? '') > 0)) {
+      groupWriter[key] = writer;
+    }
     if (at > (groupAt[key] ?? 0)) groupAt[key] = at;
     if (at > (localAt[key] ?? 0)) localAt[key] = at;
     final pending = waiting[key];
@@ -334,6 +350,7 @@ class SettingsLogState {
   Map<String, Object?> toJson() => {
     'localAt': localAt,
     if (groupAt.isNotEmpty) 'groupAt': groupAt,
+    if (groupWriter.isNotEmpty) 'groupWriter': groupWriter,
     'last': last,
     'seen': seen,
     'keys': {for (final e in keysFor.entries) e.key: e.value.toList()..sort()},
@@ -353,6 +370,9 @@ class SettingsLogState {
     }
     for (final e in ((j['groupAt'] as Map?) ?? const {}).entries) {
       if (e.value is int) groupAt['${e.key}'] = e.value as int;
+    }
+    for (final e in ((j['groupWriter'] as Map?) ?? const {}).entries) {
+      if (e.value is String) groupWriter['${e.key}'] = e.value as String;
     }
     for (final e in ((j['last'] as Map?) ?? const {}).entries) {
       if (e.value is String) last['${e.key}'] = e.value as String;

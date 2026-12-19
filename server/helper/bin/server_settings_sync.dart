@@ -94,10 +94,12 @@ class ServerSettingsSync {
     call: groupCall!,
     fields: kSettingsFileMap.keys.toSet(),
     read: _read,
-    write: (name, value, at) async {
+    // The helper only drives the group coordinator from the locked tick.
+    write: (name, value, at, writer) async {
       await _files.write(name, value);
-      _kept.markGroupApplied(name, at);
+      _kept.markGroupApplied(name, at, writer);
       _kept.last[name] = await _read(name) ?? canonical(value);
+      await _logFor().saveState();
       _applied++;
       return true;
     },
@@ -110,8 +112,12 @@ class ServerSettingsSync {
     now: _now,
   );
 
-  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at) async {
-    _kept.markGroupApplied(name, at);
+  // The same locked tick owns both the write and its Linked log append,
+  // including when the coordinator resumes an interrupted group write.
+  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at, String writer) async {
+    _kept.markGroupApplied(name, at, writer);
+    _kept.last[name] = value;
+    await _logFor().saveState();
     final me = myId();
     if (value != before && me != null && _sendsAny(name)) {
       try {
@@ -121,7 +127,6 @@ class ServerSettingsSync {
         log?.call('settings sync: could not write a change ($name): $e');
       }
     }
-    await _save();
   }
 
   int _retentionDays() {
@@ -436,9 +441,12 @@ class ServerSettingsSync {
           continue;
         }
         try {
-          keys!.set(keystoreNameOf(name), k.value);
-          await _group?.linkedKeyApplied(name);
-          if (name == 'search.kagi.key') webKept = true;
+          Future<bool> keep() async {
+            keys!.set(keystoreNameOf(name), k.value);
+            return true;
+          }
+          final kept = await (_group?.takeLinkedKey(name, k.value, keep) ?? keep());
+          if (kept && name == 'search.kagi.key') webKept = true;
         } catch (_) {
           log?.call('settings sync: could not keep the key ${_shown(name)}');
         }
@@ -516,13 +524,15 @@ class ServerSettingsSync {
         if (!slog.state.isUnseen(id, key, line)) continue;
         slog.state.markSeen(id, key, line);
         changed = true;
-        if (ev.at < (_kept.groupAt[key] ?? 0)) continue;
+        final writer = _kept.isGroupTie(key, ev.at) ? await _group?.ownGroupWriter(key) : null;
+        final groupOrder = _kept.compareLinkedToGroup(key, ev.at, writer);
+        if (groupOrder != null && groupOrder <= 0) continue;
         final current = await _read(key);
         if (current == null) continue;
         if (current == canonical(ev.value)) continue;
         var value = ev.value;
         var at = ev.at;
-        final takes = applies(link, ev, current: current, localAt: _kept.localAt[key] ?? 0);
+        final takes = groupOrder != null || applies(link, ev, current: current, localAt: _kept.localAt[key] ?? 0);
         if (kIdListSettings.contains(key)) {
           // a list of ids is merged per id (settings_log.dart mergeIdList): what was removed stays removed
           final cur = jsonDecode(current);
@@ -540,8 +550,9 @@ class ServerSettingsSync {
           _kept.last[key] = canonical(value);
           await _files.write(key, value);
           _kept.localAt[key] = at;
+          if (writer != null) _kept.markGroupApplied(key, at, writer);
           _applied++;
-          await _group?.linkedSettingApplied(key, current, await _read(key), at, ev.dev);
+          await _group?.linkedSettingApplied(key, current, await _read(key), at);
         } catch (err) {
           log?.call('settings sync: could not apply $key: $err');
         }

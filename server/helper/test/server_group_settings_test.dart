@@ -32,6 +32,7 @@ void main() {
   final appliedKeys = <String>[];
   final linkOffers = <Map<String, String>>[];
   final linkedInbox = <String, Map<String, String>>{};
+  String? Function()? readId;
   final peers = <Map<String, dynamic>>[
     {
       'id': 'linked',
@@ -46,7 +47,7 @@ void main() {
   ServerSettingsSync newServer() => ServerSettingsSync(
     support: support,
     running: () => true,
-    myId: () => 'linux',
+    myId: () => readId == null ? 'linux' : readId!(),
     peers: () => peers,
     askSince: () => null,
     now: () => DateTime.fromMillisecondsSinceEpoch(bridge.now),
@@ -77,12 +78,200 @@ void main() {
     appliedKeys.clear();
     linkOffers.clear();
     linkedInbox.clear();
+    readId = null;
     server = newServer();
   });
   tearDown(() {
     server.stop();
     root.deleteSync(recursive: true);
   });
+
+  test(
+    'E8 residual F1 helper edits keep their date while Groups is off',
+    () async {
+      bridge.groupsOn = false;
+      bridge.now = 10 * 3600000;
+      store.set(keyName, afterKey);
+      await server.start();
+      await server.tick();
+      bridge.groupsOn = true;
+      bridge.keyNames = {keyName};
+      bridge.offer(keyName, beforeKey, 9 * 3600000, key: true);
+      await server.tick();
+      expect(store.get(keyName) == afterKey, isTrue);
+      expect(bridge.projected['keys'][keyName]['revision'], 10 * 3600000);
+      expect(bridge.recovery, isEmpty);
+    },
+  );
+
+  test('E8 residual F2 a late Linked relay keeps its group time', () async {
+    bridge.keyNames = {keyName};
+    await server.start();
+    bridge.offer(keyName, beforeKey, 200, key: true, from: 'C');
+    await server.tick();
+    bridge.now = 300;
+    bridge.offer(keyName, afterKey, 300, key: true, from: 'D');
+    await server.tick();
+    expect(store.get(keyName) == afterKey, isTrue);
+    final priorHolds = bridge.recovery.length;
+    bridge.now = 400;
+    linkedInbox['linked'] = {keyName: beforeKey};
+    await server.tick();
+    expect(store.get(keyName) == afterKey, isTrue);
+    expect(bridge.recovery, hasLength(priorHolds + 1));
+    expect(bridge.offeredKeys, isEmpty);
+  });
+
+  test(
+    'E8 residual F2 a matching queued group row supplies the exact time',
+    () async {
+      store.set(keyName, beforeKey);
+      bridge.keyNames = {keyName};
+      await server.start();
+      await server.tick();
+      bridge.now = 400;
+      bridge.offer(keyName, afterKey, 200, key: true, from: 'C');
+      linkedInbox['linked'] = {keyName: afterKey};
+      await server.tick();
+      expect(store.get(keyName) == afterKey, isTrue);
+      expect(bridge.projected['keys'][keyName]['revision'], 200);
+    },
+  );
+
+  test(
+    'E8 residual F3 a tied Linked edit cannot displace the group winner',
+    () async {
+      const key = 'appearance.theme';
+      writeSettings('dark');
+      await server.start();
+      bridge.offer(key, 'light', 400, from: 'z-group-writer');
+      await server.tick();
+      final log = file('settings-sync/log/linked.jsonl')
+        ..createSync(recursive: true);
+      const tied = SettingsEvent(
+        at: 400,
+        dev: 'linked',
+        key: key,
+        value: 'parchment',
+        hasPrev: true,
+        prev: 'light',
+      );
+      log.writeAsStringSync('${tied.toLine()}\n');
+      await server.tick();
+      expect(
+        jsonDecode(file('settings.json').readAsStringSync())['theme'],
+        'light',
+      );
+    },
+  );
+
+  test('E8 residual F3 Linked-first ties use the local group writer', () async {
+    const key = 'appearance.theme';
+    peers.single['id'] = 'zz-linked';
+    addTearDown(() => peers.single['id'] = 'linked');
+    writeSettings('dark');
+    await server.start();
+    await server.tick();
+    final log = file('settings-sync/log/zz-linked.jsonl')
+      ..createSync(recursive: true);
+    const first = SettingsEvent(
+      at: 400,
+      dev: 'zz-linked',
+      key: key,
+      value: 'parchment',
+    );
+    log.writeAsStringSync('${first.toLine()}\n');
+    await server.tick();
+    expect(
+      jsonDecode(file('settings.json').readAsStringSync())['theme'],
+      'parchment',
+    );
+    bridge.offer(key, 'light', 400, from: 'm-group-writer');
+    await server.tick();
+    expect(
+      jsonDecode(file('settings.json').readAsStringSync())['theme'],
+      'light',
+    );
+  });
+
+  test('E8 residual F5 an old writer can add a hold after migration', () async {
+    const earlier = 'held.earlier';
+    const newer = 'held.newer';
+    keyFile.writeAsStringSync(
+      jsonEncode({
+        'v': 1,
+        'keys': {},
+        'group_private': {earlier: beforeKey},
+      }),
+    );
+    store = KeyStore(keyFile, trackGroupKeys: true);
+    expect(store.readGroupPrivate(earlier) == beforeKey, isTrue);
+    keyFile.writeAsStringSync(
+      jsonEncode({
+        'v': 1,
+        'keys': {},
+        'group_private': {newer: afterKey},
+      }),
+    );
+    store = KeyStore(keyFile, trackGroupKeys: true);
+    expect(store.readGroupPrivate(earlier) == beforeKey, isTrue);
+    bridge.holds['newer'] = {
+      'ready': true,
+      'kind': 'API key',
+      'title': keyName,
+      'id': 'newer',
+      'expiresAt': 800,
+    };
+    server = newServer();
+    await server.start();
+    expect(
+      (await server.groupBrowserCall('group_key_recovery_restore', {
+        'id': 'newer',
+      }))['ok'],
+      isTrue,
+    );
+    expect(store.get(keyName) == afterKey, isTrue);
+  });
+
+  test(
+    'E8 residual F7 and F8 group imports survive interruption before relay',
+    () async {
+      const key = 'appearance.theme';
+      writeSettings('dark');
+      await server.start();
+      await server.tick();
+      bridge.offer(key, 'light', 400, from: 'z-group-writer');
+      var interrupted = false;
+      readId = () {
+        if (!interrupted &&
+            jsonDecode(file('settings.json').readAsStringSync())['theme'] ==
+                'light') {
+          interrupted = true;
+          throw StateError(
+            'fixture interrupted the first Linked operation after the write',
+          );
+        }
+        return 'linux';
+      };
+      await server.tick();
+      expect(interrupted, isTrue);
+      server.stop();
+      readId = null;
+      server = newServer();
+      bridge.now = 500;
+      await server.start();
+      await Future.wait([server.tick(), server.fileChanged('settings.json')]);
+      expect(
+        bridge.events[key]['value'],
+        'dark',
+        reason: 'the group import was not a browser edit',
+      );
+      final relay = file(
+        'settings-sync/log/linux.jsonl',
+      ).readAsLinesSync().single;
+      expect(SettingsEvent.fromLine(relay)?.at, 400);
+    },
+  );
 
   test(
     'E8 fix a Linked setting publishes to the group at its edit time',

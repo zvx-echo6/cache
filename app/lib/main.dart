@@ -339,7 +339,7 @@ class _CacheAppState extends State<CacheApp> {
   );
   late final GroupTrackedTokenStore? _groupKeyTokens =
       !plat.isWeb && sharing.groupExchange
-          ? GroupTrackedTokenStore(platformTokenStore(), trackEdits: () => (sharing.groupsOff ?? layout.groupsOffAtStart) != true)
+          ? GroupTrackedTokenStore(platformTokenStore())
           : null;
   late final WebSearchSetup webSearch = WebSearchSetup(
     diagnostics: _diagnostics,

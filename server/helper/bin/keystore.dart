@@ -33,7 +33,6 @@ class KeyStore implements OpHandler, CoreHook {
   final File file;
   final void Function(String message)? log;
   final bool trackGroupKeys;
-  bool Function()? groupKeysOn;
   final DateTime Function() _now;
 
   static const String refPrefix = 'keystore://';
@@ -42,6 +41,7 @@ class KeyStore implements OpHandler, CoreHook {
 
   final Map<String, String> _values = {};
   final Map<String, String> _groupPrivate = {};
+  final Set<String> _importedHolds = {};
   final Map<String, String> _legacyGroupPrivate = {};
   // Older versions only rewrite the active keystore. Holds and the journal
   // outlive those writes in their own owner-only file.
@@ -79,13 +79,27 @@ class KeyStore implements OpHandler, CoreHook {
       log?.call('keystore: cannot read ${file.path} (${e.runtimeType})');
     }
     try {
-      if (_groupFile.existsSync()) {
+      final migrated = _groupFile.existsSync();
+      if (migrated) {
         final stored = jsonDecode(_groupFile.readAsStringSync()) as Map;
         _groupPrivate.addAll((stored['slots'] as Map).cast<String, String>());
-      } else if (legacyPrivate.isNotEmpty) {
-        _saveGroupPrivate(legacyPrivate);
-        _groupPrivate.addAll(legacyPrivate);
+        _importedHolds.addAll((stored['imported_holds'] as List? ?? const []).whereType<String>());
       }
+      var changed = false;
+      for (final entry in legacyPrivate.entries) {
+        if (entry.key.startsWith('held.')) {
+          if (!_importedHolds.add(entry.key)) continue;
+          changed = true;
+        } else if (migrated) {
+          // The current journal owns the live key versions and pending writes.
+          continue;
+        }
+        if (!_groupPrivate.containsKey(entry.key)) {
+          _groupPrivate[entry.key] = entry.value;
+          changed = true;
+        }
+      }
+      if (changed) _saveGroupPrivate(_groupPrivate);
     } catch (e) {
       _groupFileReadable = false;
       _legacyGroupPrivate.addAll(legacyPrivate);
@@ -104,7 +118,10 @@ class KeyStore implements OpHandler, CoreHook {
   }
 
   void _saveGroupPrivate(Map<String, String> slots) {
-    _saveFile(_groupFile, {'v': 1, 'slots': slots}, ownerOnly: true);
+    _saveFile(_groupFile, {
+      'v': 1, 'slots': slots,
+      if (_importedHolds.isNotEmpty) 'imported_holds': _importedHolds.toList()..sort(),
+    }, ownerOnly: true);
   }
 
   void _saveFile(File target, Map<String, Object?> contents, {bool ownerOnly = false}) {
@@ -179,7 +196,7 @@ class KeyStore implements OpHandler, CoreHook {
   }
 
   void _saveChangedKey(String name, Map<String, String> values) {
-    if (!trackGroupKeys || groupKeysOn?.call() == false || (name != 'search.kagi.key' && !name.startsWith('live.key.'))) {
+    if (!trackGroupKeys || (name != 'search.kagi.key' && !name.startsWith('live.key.'))) {
       _save(values: values);
       return;
     }

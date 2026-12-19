@@ -60,7 +60,18 @@ struct State {
     places: BTreeMap<GroupId, String>,
     projections: BTreeMap<GroupId, Arc<Projection>>,
     inbox: BTreeMap<Slot, Receipt>,
-    accepted: BTreeMap<Slot, u64>,
+    accepted: BTreeMap<Slot, Accepted>,
+}
+
+struct Accepted {
+    revision: u64,
+    selection: [u8; 16],
+}
+
+impl State {
+    fn accepted_in(&self, slot: &Slot, bound: ScopeGeneration) -> Option<u64> {
+        self.accepted.get(slot).filter(|seen| seen.selection == bound.selection()).map(|seen| seen.revision)
+    }
 }
 
 #[derive(Default)]
@@ -427,7 +438,7 @@ impl Inner {
 
     fn wants_preference(&self, slot: &Slot, revision: u64, bound: ScopeGeneration) -> bool {
         let state = self.group_preferences.state.lock().unwrap();
-        state.accepted.get(slot).is_none_or(|&known| revision > known)
+        state.accepted_in(slot, bound).is_none_or(|known| revision > known)
             && state.inbox.get(slot).is_none_or(|receipt| revision > receipt.body.revision() || receipt.binding != bound)
     }
 
@@ -437,7 +448,7 @@ impl Inner {
             return;
         }
         let mut state = self.group_preferences.state.lock().unwrap();
-        if state.accepted.get(&slot).is_none_or(|&known| receipt.body.revision() > known)
+        if state.accepted_in(&slot, binding).is_none_or(|known| receipt.body.revision() > known)
             && state.inbox.get(&slot).is_none_or(|known|
                 (receipt.body.revision(), receipt.binding != known.binding) > (known.body.revision(), false))
         {
@@ -450,7 +461,7 @@ impl Inner {
             let state = self.group_preferences.state.lock().unwrap();
             fields.iter().filter_map(|name| {
                 let slot = Slot { circle: bound.request().circle, writer: peer, name: name.clone() };
-                state.accepted.get(&slot).map(|&revision| (name.clone(), revision))
+                state.accepted_in(&slot, bound).map(|revision| (name.clone(), revision))
             }).collect::<BTreeMap<_, _>>()
         };
         let mut after = None;
@@ -602,7 +613,9 @@ impl Inner {
         if state.inbox.get(slot).is_some_and(|current| current.id == receipt.id) {
             state.inbox.remove(slot);
             if accepted {
-                state.accepted.insert(slot.clone(), receipt.body.revision());
+                state.accepted.insert(slot.clone(), Accepted {
+                    revision: receipt.body.revision(), selection: receipt.binding.selection(),
+                });
             }
         }
     }
@@ -694,7 +707,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
                     inner.circles.prepare_key_hold(&hex(&id), &slot.name, crate::now_ms(), days)?;
                 }
                 if method == "group_preference_ack" {
-                    inner.remove_preference(&slot, &receipt, current);
+                    inner.remove_preference(&slot, &receipt, current || matches!(receipt.body, Delivery::Setting(_)));
                 }
             }
             Ok(json!({"allowed": current}))

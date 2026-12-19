@@ -148,7 +148,6 @@ Future<void> main() async {
   ServerSettingsSync? settingsSync;
   if (sharing != null) {
     final host = sharing;
-    keys.groupKeysOn = () => host.status['groups_off'] != true;
     final groupPlaces = CoreNotebookStore(
       call: (op, args) => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
       mediaDir: Directory('${dirs.support.path}/notebook'),

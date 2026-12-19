@@ -165,12 +165,19 @@ class GroupSettingsSync {
   final GroupPreferenceCall call;
   final Set<String> fields;
   final Future<String?> Function(String field) read; // Canonical JSON.
-  final Future<bool> Function(String field, Object? value, int at) write;
+  final Future<bool> Function(
+    String field,
+    Object? value,
+    int at,
+    String writer,
+  )
+  write;
   final Future<void> Function(
     String field,
     String before,
     String value,
     int at,
+    String writer,
   )?
   groupSettingApplied;
   final Future<String?> Function() statePath;
@@ -188,11 +195,13 @@ class GroupSettingsSync {
   final _settings = SettingsLogState();
   final _settingAuthors = <String, String>{};
   final _incomingSettings = <String, _Version>{};
+  final _pendingSettings = <String, _Row>{};
   final _listWriters = <String, Map<String, String>>{};
   final _localEdits = <String, _Row>{};
   final _projections = <String, _Projection>{};
   final _places = <String, Future<GroupPlaceReferences>>{};
   final _keyVersions = <String, _KeyVersion>{};
+  final _groupKeyHistory = <String, Map<String, _Version>>{};
   final _pending = <String, _Row>{};
   final _discardingHolds = <String>{};
   final _holdTimes = <String, int>{};
@@ -237,6 +246,10 @@ class GroupSettingsSync {
       for (final e in (state['incoming'] as Map? ?? const {}).entries) {
         _incomingSettings[e.key as String] = _Version.from(e.value);
       }
+      for (final e in (state['pending_settings'] as Map? ?? const {}).entries) {
+        _pendingSettings[e.key as String] = (e.value as Map)
+            .cast<String, dynamic>();
+      }
       for (final e in (state['list_writers'] as Map? ?? const {}).entries) {
         _listWriters[e.key as String] = (e.value as Map).cast<String, String>();
       }
@@ -277,6 +290,22 @@ class GroupSettingsSync {
           (e.value as Map).cast<String, dynamic>(),
         );
       }
+      for (final e
+          in (state['group_key_history'] as Map? ?? const {}).entries) {
+        _groupKeyHistory[e.key as String] = {
+          for (final seen in (e.value as Map).entries)
+            seen.key as String: _Version.from(seen.value),
+        };
+      }
+      for (final entry in _keyVersions.entries) {
+        final key = entry.value;
+        final fingerprint = key.fingerprint;
+        if (key.fromGroup && fingerprint != null) {
+          _groupKeyHistory
+              .putIfAbsent(entry.key, () => {})
+              .putIfAbsent(fingerprint, () => key.version);
+        }
+      }
       for (final e in (state['pending'] as Map? ?? const {}).entries) {
         _pending[e.key as String] = (e.value as Map).cast<String, dynamic>();
       }
@@ -297,6 +326,7 @@ class GroupSettingsSync {
       'settings': _settings.toJson(),
       'authors': _settingAuthors,
       'incoming': _incomingSettings,
+      if (_pendingSettings.isNotEmpty) 'pending_settings': _pendingSettings,
       'list_writers': _listWriters,
       if (_localEdits.isNotEmpty) 'local_edits': _localEdits,
       'projections': _projections,
@@ -310,6 +340,7 @@ class GroupSettingsSync {
   Future<void> _savePrivate() async {
     final state = jsonEncode({
       'versions': _keyVersions,
+      if (_groupKeyHistory.isNotEmpty) 'group_key_history': _groupKeyHistory,
       'pending': _pending,
       'discarding_holds': _discardingHolds.toList()..sort(),
       if (_holdTimes.isNotEmpty) 'hold_times': _holdTimes,
@@ -325,6 +356,23 @@ class GroupSettingsSync {
   static bool _active(_Row status) =>
       status['enabled'] == true && status['groups_on'] != false;
 
+  static bool _willPublish(_Row status, String field) =>
+      _active(status) &&
+      _rows(status['circles']).any(
+        (policy) =>
+            _sends(policy['mode'] as String) &&
+            _names(policy['fields']).contains(field),
+      );
+
+  Future<String?> ownGroupWriter(String field) async {
+    try {
+      final status = await call('group_preference_status', {});
+      return _willPublish(status, field) ? status['writer'] as String : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// A Linked import is an edit of the local group projection. Keep the
   /// original change time and publish through this device's own group scope.
   Future<void> linkedSettingApplied(
@@ -332,7 +380,6 @@ class GroupSettingsSync {
     String? before,
     String? value,
     int at,
-    String writer,
   ) => _serial(() async {
     if (value == null) return;
     try {
@@ -340,7 +387,7 @@ class GroupSettingsSync {
       if (!_active(status)) return;
       _writer = status['writer'] as String;
       await _loadSettings();
-      final version = _Version(at, writer);
+      final version = _Version(at, _willPublish(status, name) ? _writer : '');
       if (version.compareTo(_incomingSettings[name] ?? const _Version(0, '')) >
           0) {
         _incomingSettings[name] = version;
@@ -414,29 +461,97 @@ class GroupSettingsSync {
     _localEdits[name] = next;
   }
 
-  /// Linked receipt updates existing group ticks. It creates no new ticks.
-  Future<void> linkedKeyApplied(String name) => _serial(() async {
-    if (vault == null) return;
-    try {
-      final status = await call('group_preference_status', {});
-      if (!_active(status)) return;
-      await _loadVault();
-      final fingerprint = _fingerprint(await vault!.read(name));
-      if (fingerprint == null ||
-          _keyVersions[name]?.fingerprint == fingerprint) {
-        return;
+  /// A Linked relay of a group key keeps the newest matching group revision.
+  /// Decide before writing the provider so an older relay cannot interrupt it.
+  Future<bool> takeLinkedKey(
+    String name,
+    String value,
+    Future<bool> Function() keep,
+  ) => _serial(() async {
+    final secure = vault;
+    if (secure == null) return keep();
+    final status = await call('group_preference_status', {});
+    if (!_active(status)) return keep();
+    await _loadVault();
+    await _finishPending();
+    final fingerprint = _fingerprint(value)!;
+    final old = _keyVersions[name];
+    final active = await secure.read(name);
+    if (active == value && old?.fingerprint == fingerprint) return false;
+    // The engine may already have verified the matching row between ticks.
+    // Read its revision now without acknowledging or applying the row here.
+    _policies = _rows(status['circles']).toList();
+    final inbox = await call('group_preference_inbox', {'keys': true});
+    var observed = false;
+    for (final row in _rows(inbox['deliveries'])) {
+      if (row['name'] == name &&
+          _locallyTakes(row) &&
+          await _allows(row['id'] as String)) {
+        observed = _rememberGroupKey(row) || observed;
       }
-      final previous = _keyVersions[name]?.version.at ?? 0;
-      _keyVersions[name] = _KeyVersion(
-        _Version(_revision(previous), status['writer'] as String),
-        fingerprint,
-        true,
-      );
-      await _savePrivate();
-    } catch (_) {
-      log?.call('Could not record API key $name');
     }
+    if (observed) await _savePrivate();
+    final matched = _groupKeyHistory[name]?[fingerprint];
+    final version =
+        matched ??
+        _Version(_now().millisecondsSinceEpoch, status['writer'] as String);
+    if (matched != null) {
+      final current = old != null && old.fingerprint == _fingerprint(active)
+          ? old.version
+          : _Version(
+              await secure.modifiedAt?.call(name) ?? 0,
+              status['writer'] as String,
+            );
+      if (current.compareTo(version) > 0) {
+        await _holdLinkedRelay(name, value);
+        return false;
+      }
+    }
+    if (!await keep()) return false;
+    _keyVersions[name] = _KeyVersion(version, fingerprint, true);
+    await _savePrivate();
+    return true;
   });
+
+  Future<void> _holdLinkedRelay(String name, String value) async {
+    final id = _newHoldId();
+    _pending[id] = {'name': name, 'relay': true};
+    _holdTimes[id] = _now().millisecondsSinceEpoch;
+    await _savePrivate();
+    await vault!.writePrivate('held.$id', value);
+    await _finishLinkedRelay(id, name);
+  }
+
+  Future<void> _finishLinkedRelay(String id, String name) async {
+    if (await vault!.readPrivate('held.$id') == null) {
+      await _discardLostHold(id, name, slotMissing: true);
+      _pending.remove(id);
+      await _savePrivate();
+      return;
+    }
+    final prepared = await call('group_preference_hold_local', {
+      'id': id,
+      'name': name,
+      'days': retentionDays(),
+    });
+    if (prepared['allowed'] != true) return;
+    final result = await call('group_preference_hold_commit', {'id': id});
+    if (result['present'] == true) {
+      changed?.call();
+    } else {
+      await _discardLostHold(id, name, slotMissing: false);
+    }
+    _pending.remove(id);
+    await _savePrivate();
+  }
+
+  static String _newHoldId() {
+    final random = Random.secure();
+    return List.generate(
+      16,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
 
   /// Existing Linked ticks keep their choices. A group replacement needs an
   /// explicit Linked inclusion before that exact version may use the link.
@@ -448,7 +563,7 @@ class GroupSettingsSync {
       if (_pending.values.any(
         (entry) =>
             entry['name'] == name &&
-            entry['next']['fingerprint'] == _fingerprint(value),
+            (entry['next'] as Map?)?['fingerprint'] == _fingerprint(value),
       )) {
         return false;
       }
@@ -467,6 +582,7 @@ class GroupSettingsSync {
       _serial(() async {
         if (vault == null) return;
         try {
+          if (!_active(await call('group_preference_status', {}))) return;
           await _loadVault();
           var granted = false;
           for (final name in names) {
@@ -506,6 +622,7 @@ class GroupSettingsSync {
     _policies = _rows(status['circles']).toList();
     _places.clear();
     await _loadSettings();
+    await _resumeSettingWrites();
     Map<String, String?>? keyValues;
     if (vault != null) {
       try {
@@ -519,23 +636,25 @@ class GroupSettingsSync {
       }
     }
 
-    final inventory = <String, dynamic>{
-      'fields': fields.toList()..sort(),
-      'key_names':
-          (keyValues?.entries ?? const <MapEntry<String, String?>>[])
-              .where((entry) => entry.value != null)
-              .map((entry) => entry.key)
-              .toList()
-            ..sort(),
-    };
-    // Re-register after a core reopen even if its persistent device ID stayed.
-    await call('group_preference_inventory', inventory);
+    if (vault == null || keyValues != null) {
+      final inventory = <String, dynamic>{
+        'fields': fields.toList()..sort(),
+        'key_names':
+            (keyValues?.entries ?? const <MapEntry<String, String?>>[])
+                .where((entry) => entry.value != null)
+                .map((entry) => entry.key)
+                .toList()
+              ..sort(),
+      };
+      // Re-register after a core reopen even if its persistent device ID stayed.
+      await call('group_preference_inventory', inventory);
+    }
 
     for (final field in fields) {
       final value = await read(field);
       if (value != null) _recordSetting(field, _settings.last[field], value);
     }
-    await _publish(keyValues);
+    if (vault == null || keyValues != null) await _publish(keyValues ?? {});
     await _saveSettings();
     await _takeSettings();
     if (keyValues != null) {
@@ -544,7 +663,7 @@ class GroupSettingsSync {
     }
   }
 
-  Future<void> _publish(Map<String, String?>? keyValues) async {
+  Future<void> _publish(Map<String, String?> keyValues) async {
     final edits = Map<String, _Row>.of(_localEdits);
     final active = _policies.map((row) => row['group'] as String).toSet();
     _projections.removeWhere((group, _) => !active.contains(group));
@@ -596,7 +715,6 @@ class GroupSettingsSync {
       }
       final outgoing = <String, _Row>{};
       for (final name in ticks) {
-        if (keyValues == null) break;
         final key = _keyVersions[name];
         if (key == null) continue;
         final value = keyValues[name];
@@ -616,11 +734,9 @@ class GroupSettingsSync {
         outgoing[name] = {'revision': key.version.at, 'value': value};
       }
       next.mode = mode;
-      if (keyValues != null) {
-        next.keyTicks
-          ..clear()
-          ..addAll(ticks);
-      }
+      next.keyTicks
+        ..clear()
+        ..addAll(ticks);
       try {
         final hasPlaceFields =
             selected.contains(_watchPlaces) || selected.contains(_shortcuts);
@@ -757,17 +873,49 @@ class GroupSettingsSync {
   Future<void> _ack(String id) async =>
       call('group_preference_ack', {'id': id});
 
+  Future<void> _resumeSettingWrites() async {
+    for (final entry in _pendingSettings.entries.toList()) {
+      final name = entry.key;
+      final pending = entry.value;
+      final current = await read(name);
+      if (current == null) continue;
+      if (current == pending['value']) {
+        final version = _Version.from(pending);
+        _settings.last[name] = current;
+        if (pending['newer'] == true) {
+          _settings.localAt[name] = version.at;
+          _settingAuthors[name] = version.writer;
+        }
+        if (version.compareTo(
+              _incomingSettings[name] ?? const _Version(0, ''),
+            ) >
+            0) {
+          _incomingSettings[name] = version;
+        }
+        await groupSettingApplied?.call(
+          name,
+          pending['before'] as String,
+          current,
+          version.at,
+          version.writer,
+        );
+      }
+      _pendingSettings.remove(name);
+      await _saveSettings();
+    }
+  }
+
   Future<void> _takeSettings() async {
     final incoming = await call('group_preference_inbox', {'keys': false});
     final newest = <String>{};
     for (final row in _orderedDeliveries(incoming['deliveries'])) {
       final name = row['name'] as String;
       final id = row['id'] as String;
-      if (!fields.contains(name) ||
-          !_locallyTakes(row, name) ||
-          !await _allows(id)) {
+      if (!fields.contains(name) || !_locallyTakes(row, name)) {
+        await _ack(id);
         continue;
       }
+      if (!await _allows(id)) continue;
       final version = _incomingVersion(row);
       final fromLocal = _Version(
         _settings.localAt[name] ?? 0,
@@ -852,7 +1000,19 @@ class GroupSettingsSync {
         if (apply) {
           var applied = false;
           try {
-            applied = await _allows(id) && await write(name, value, version.at);
+            if (await _allows(id)) {
+              // A write that landed before a stop keeps its group revision.
+              _pendingSettings[name] = {
+                ...version.toJson(),
+                'before': previous,
+                'value': canonical(value),
+                'newer': newer,
+              };
+              await _saveSettings();
+              if (await _allows(id)) {
+                applied = await write(name, value, version.at, version.writer);
+              }
+            }
           } catch (_) {
             log?.call('Could not apply group setting $name');
           }
@@ -872,6 +1032,7 @@ class GroupSettingsSync {
             previous,
             _settings.last[name] ?? previous,
             version.at,
+            version.writer,
           );
         }
         if (newer) {
@@ -880,6 +1041,7 @@ class GroupSettingsSync {
         }
         if (version.compareTo(fromGroup) > 0) _incomingSettings[name] = version;
         if (!placePending) _settings.markSeen(from, name, version.at);
+        _pendingSettings.remove(name);
         await _saveSettings();
         if (placePending) continue;
       }
@@ -914,9 +1076,9 @@ class GroupSettingsSync {
       // keys observed subsequently, keep their original change revision even
       // when they are ticked for another group later.
       final modified = await secure.modifiedAt?.call(name);
-      final at = old == null
-          ? modified ?? (_keyBaseline ? _revision(0) : 1)
-          : max(modified ?? _revision(old.version.at), old.version.at + 1);
+      final at =
+          modified ??
+          (old == null && !_keyBaseline ? 1 : _revision(old?.version.at ?? 0));
       _keyVersions[name] = _KeyVersion(
         _Version(at, _writer),
         fingerprint,
@@ -930,21 +1092,38 @@ class GroupSettingsSync {
   Future<void> _takeKeys() async {
     final incoming = await call('group_preference_inbox', {'keys': true});
     final attempted = <String>{};
+    var observed = false;
     for (final row in _orderedDeliveries(incoming['deliveries'])) {
       final id = row['id'] as String;
       final name = row['name'] as String;
       if (_pending.containsKey(id) ||
           !_locallyTakes(row) ||
-          !await _allows(id) ||
-          !attempted.add(name)) {
+          !await _allows(id)) {
         continue;
       }
       try {
-        if (await _applyKey(row)) await _ack(id);
+        observed = _rememberGroupKey(row) || observed;
+        if (attempted.add(name) && await _applyKey(row)) {
+          await _savePrivate();
+          await _ack(id);
+        }
       } catch (_) {
         log?.call('Could not keep API key $name');
       }
     }
+    if (observed) await _savePrivate();
+  }
+
+  bool _rememberGroupKey(_Row row) {
+    final fingerprint = _fingerprint(row['delivery']['value'] as String?);
+    if (fingerprint == null) return false;
+    final seen = _groupKeyHistory.putIfAbsent(row['name'] as String, () => {});
+    final version = _incomingVersion(row);
+    if (version.compareTo(seen[fingerprint] ?? const _Version(0, '')) <= 0) {
+      return false;
+    }
+    seen[fingerprint] = version;
+    return true;
   }
 
   Future<bool> _applyKey(_Row row) async {
@@ -1046,7 +1225,11 @@ class GroupSettingsSync {
     }
     for (final entry in _pending.entries.toList()) {
       try {
-        if (await _finishKey(entry.key, entry.value)) changed?.call();
+        if (entry.value['relay'] == true) {
+          await _finishLinkedRelay(entry.key, entry.value['name'] as String);
+        } else if (await _finishKey(entry.key, entry.value)) {
+          changed?.call();
+        }
       } catch (_) {
         log?.call('API key recovery will retry: ${entry.value['name']}');
       }
@@ -1165,13 +1348,8 @@ class GroupSettingsSync {
         _fingerprint(value),
         true,
       );
-      final random = Random.secure();
-      final transaction = List.generate(
-        16,
-        (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-      ).join();
       return await _replaceKey(
-        transaction,
+        _newHoldId(),
         name,
         value,
         await secure.read(name),

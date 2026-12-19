@@ -114,22 +114,48 @@ pub(super) struct HeldKey {
 }
 
 const KEY_HOLDS: &str = "key-recovery.json";
+const KEY_HOLD_IMPORTS: &str = "key-recovery-imports.json";
 
-pub(super) fn load_key_holds(private: &Path, legacy: &BTreeMap<String, HeldKey>) -> Result<BTreeMap<String, HeldKey>> {
-    let path = private.join(KEY_HOLDS);
-    match fs::symlink_metadata(&path) {
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct KeyHolds {
+    entries: BTreeMap<String, HeldKey>,
+    // The old catalogue can be recovered from its backup after an import.
+    // Keep consumed IDs from recreating a hold already restored or purged.
+    imported: BTreeSet<String>,
+}
+
+fn read_key_recovery<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(meta.is_file(), "API key recovery is not a regular file");
             Ok(serde_json::from_slice(&fs::read(path)?)?)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            if !legacy.is_empty() {
-                super::replace_catalogue(&path, &serde_json::to_vec(legacy)?)?;
-            }
-            Ok(legacy.clone())
-        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error.into()),
     }
+}
+
+pub(super) fn load_key_holds(private: &Path, legacy: &BTreeMap<String, HeldKey>) -> Result<KeyHolds> {
+    let path = private.join(KEY_HOLDS);
+    let imports = private.join(KEY_HOLD_IMPORTS);
+    let mut holds = KeyHolds {
+        entries: read_key_recovery(&path)?,
+        imported: read_key_recovery(&imports)?,
+    };
+    let mut changed = false;
+    for (id, entry) in legacy {
+        if holds.imported.insert(id.clone()) {
+            holds.entries.entry(id.clone()).or_insert_with(|| entry.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        // Save the hold first. Retrying after a stop between these saves
+        // preserves the same row and records its import before use.
+        super::replace_catalogue(&path, &serde_json::to_vec(&holds.entries)?)?;
+        super::replace_catalogue(&imports, &serde_json::to_vec(&holds.imported)?)?;
+    }
+    Ok(holds)
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -945,7 +971,7 @@ impl Catalogue {
             !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
         }).map(|row| (row.change.at, row.row())).collect();
         let key_holds = self.held_keys.lock().unwrap();
-        rows.extend(key_holds.iter().flatten().filter_map(|(id, row)| {
+        rows.extend(key_holds.iter().flat_map(|holds| &holds.entries).filter_map(|(id, row)| {
             let recovery_key = format!("api_key:{id}");
             (row.ready && (include_expired || row.hold.expires_at > now)
                 && key.is_none_or(|key| key == recovery_key || key == id)).then(|| (row.hold.at, json!({
@@ -983,17 +1009,17 @@ impl Catalogue {
 
     pub(crate) fn key_hold_ids(&self) -> Result<Vec<String>> {
         let keys = self.held_keys.lock().unwrap();
-        Ok(keys.as_ref().context("API key recovery unavailable")?.keys().cloned().collect())
+        Ok(keys.as_ref().context("API key recovery unavailable")?.entries.keys().cloned().collect())
     }
 
     fn change_key_holds<T>(&self, change: impl FnOnce(&mut BTreeMap<String, HeldKey>) -> T) -> Result<T> {
         let mut keys = self.held_keys.lock().unwrap();
         let current = keys.as_mut().context("API key recovery unavailable")?;
         let mut next = current.clone();
-        let result = change(&mut next);
+        let result = change(&mut next.entries);
         if *current != next {
             super::create_catalogue_dir(&self.private)?;
-            super::replace_catalogue(&self.private.join(KEY_HOLDS), &serde_json::to_vec(&next)?)?;
+            super::replace_catalogue(&self.private.join(KEY_HOLDS), &serde_json::to_vec(&next.entries)?)?;
             *current = next;
         }
         Ok(result)
@@ -1624,6 +1650,24 @@ mod tests {
     use crate::group_sync::RosterHead;
     use cache_store::keys::SecretKey;
     use cache_store::Hash;
+
+    #[test]
+    fn e8_residual_imports_a_legacy_hold_after_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path();
+        let first = HeldKey { name: "live.key.first".into(), hold: HoldPeriod { at: 1, expires_at: 9 }, ready: true };
+        let later = HeldKey { name: "live.key.later".into(), hold: HoldPeriod { at: 2, expires_at: 9 }, ready: true };
+        load_key_holds(private, &BTreeMap::from([("first".into(), first)])).unwrap();
+        let legacy = BTreeMap::from([("later".into(), later)]);
+        let all = load_key_holds(private, &legacy).unwrap();
+        assert!(all.entries.contains_key("first"));
+        assert!(all.entries.contains_key("later"));
+        assert!(load_key_holds(private, &BTreeMap::new()).unwrap().entries.contains_key("later"));
+        let mut removed = all;
+        removed.entries.remove("later");
+        super::super::replace_catalogue(&private.join(KEY_HOLDS), &serde_json::to_vec(&removed.entries).unwrap()).unwrap();
+        assert!(!load_key_holds(private, &legacy).unwrap().entries.contains_key("later"));
+    }
 
     #[test]
     fn e8_fix_older_catalogue_writer_keeps_key_recovery() {

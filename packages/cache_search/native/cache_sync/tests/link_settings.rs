@@ -437,6 +437,22 @@ fn group_only_reticulum_carries_settings_and_ticked_keys_without_a_link() {
     assert!(status(&b)["peers"].as_array().unwrap().is_empty());
     call(&b, "group_preference_ack", json!({"id":receipt}));
     assert!(call(&b, "group_preference_inbox", json!({"keys":true}))["deliveries"].as_array().unwrap().is_empty());
+
+    let selection = |mode| Selection {
+        enabled: true, settings_mode: mode, settings: ["appearance.theme".into()].into(), ..Default::default()
+    };
+    let settings_inbox = || call(&b, "group_preference_inbox", json!({}))["deliveries"].clone();
+    let settings_id = settings_inbox()[0]["id"].clone();
+    assert!(settings_id.is_string());
+    call(&b, "group_preference_ack", json!({"id":settings_id}));
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(settings_inbox(), json!([]), "an acknowledged row stays consumed in the same selection");
+    b.circles().set_selection(Circle::group(group, Kind::Settings), selection(SettingsMode::SendMine)).unwrap();
+    assert_eq!(settings_inbox(), json!([]));
+    b.circles().set_selection(Circle::group(group, Kind::Settings), selection(SettingsMode::Match)).unwrap();
+    until("the current setting after the receiver starts taking again", 30, &[&a,&b], || {
+        settings_inbox()[0]["delivery"]["revision"] == 10
+    });
     a.close();
     b.close();
     assert!(nowhere(tmp.path(), secret), "the engine never persists a key value");

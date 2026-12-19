@@ -60,6 +60,8 @@ class _Device {
   final output = <String>[];
   int applied = 0;
   bool failAfterWrite = false;
+  bool failVaultRead = false;
+  int? Function(String)? modifiedAt;
 
   void restart() {
     sync = GroupSettingsSync(
@@ -67,7 +69,7 @@ class _Device {
       fields: {theme, watched, shortcuts},
       read: (name) async =>
           settings.containsKey(name) ? canonical(settings[name]) : null,
-      write: (name, value, _) async {
+      write: (name, value, _, _) async {
         settings[name] = value;
         applied++;
         return true;
@@ -80,7 +82,10 @@ class _Device {
           GroupPlaceReferences(placeKeys, generation: 'fixture-places'),
       vault: GroupKeyVault(
         names: () => keys.keys,
-        read: (name) async => keys[name],
+        read: (name) async {
+          if (failVaultRead) throw StateError('fixture vault unavailable');
+          return keys[name];
+        },
         write: (name, value, expected, {current}) async {
           if ((current != null && !await current()) || keys[name] != expected) {
             return false;
@@ -99,6 +104,7 @@ class _Device {
         writePrivate: (id, value) async => private[id] = value,
         deletePrivate: (id) async => private.remove(id),
         heldSlots: () async => private.keys,
+        modifiedAt: (name) => modifiedAt?.call(name),
       ),
     );
   }
@@ -128,6 +134,85 @@ void main() {
   late Directory root;
   setUp(() => root = Directory.systemTemp.createTempSync('e8-app-'));
   tearDown(() => root.deleteSync(recursive: true));
+
+  test(
+    'E8 residual F1 app edits keep their date while Groups is off',
+    () async {
+      final d = _Device('dated-app', root);
+      final storage = GroupTrackedTokenStore(MemoryTokenStore());
+      d.bridge.groupsOn = false;
+      final before = DateTime.now().millisecondsSinceEpoch;
+      await storage.write(keyName, newValue);
+      final stamp = await storage.modifiedAt(keyName);
+      d.modifiedAt = (_) => stamp;
+      d.keys[keyName] = (await storage.read(keyName))!;
+      await d.sync.tick();
+      d.bridge.groupsOn = true;
+      d.bridge.now = before + 100;
+      d.bridge.keyNames = {keyName};
+      d.bridge.offer(keyName, oldValue, before - 3600000, key: true);
+      await d.sync.tick();
+      expect(d.keys[keyName] == newValue, isTrue);
+      expect(
+        d.bridge.projected['keys'][keyName]['revision'],
+        greaterThanOrEqualTo(before),
+      );
+      expect(d.bridge.recovery, isEmpty);
+    },
+  );
+
+  test(
+    'E8 residual F4 an unreadable vault leaves the projection intact',
+    () async {
+      final d = _Device('projection', root);
+      d.bridge.keyNames = {keyName};
+      d.keys[keyName] = oldValue;
+      await d.sync.tick();
+      final publications = d.bridge.calls
+          .where((method) => method == 'group_preference_publish')
+          .length;
+      d.failVaultRead = true;
+      await d.sync.tick();
+      expect(
+        d.bridge.calls.where((method) => method == 'group_preference_publish'),
+        hasLength(publications),
+      );
+      expect(d.bridge.offeredKeys, [keyName]);
+      d.failVaultRead = false;
+      await d.sync.tick();
+      expect(d.bridge.offeredKeys, [keyName]);
+    },
+  );
+
+  test(
+    'E8 residual F6 skipped settings are acknowledged before taking resumes',
+    () async {
+      final d = _Device('receive-policy', root, mode: 'SendMine');
+      d.bridge.offer(theme, 'light', 400, from: 'z-writer');
+      await d.sync.tick();
+      expect(d.bridge.inbox, isEmpty);
+      await d.sync.tick();
+      expect(d.bridge.inbox, isEmpty);
+      expect(d.settings[theme], 'dark');
+      d.bridge.mode = 'Match';
+      d.bridge.offer(theme, 'light', 400, from: 'z-writer');
+      await d.sync.tick();
+      expect(d.settings[theme], 'light');
+    },
+  );
+
+  test(
+    'E8 residual F9 a Linked tick while Groups is off writes no journal',
+    () async {
+      final d = _Device('paused-link-choice', root);
+      d.bridge.offer(keyName, oldValue, 300, key: true);
+      await d.sync.tick();
+      final journal = d.private['state'];
+      d.bridge.groupsOn = false;
+      await d.sync.allowLinkedKeys('linked', [keyName]);
+      expect(d.private['state'] == journal, isTrue);
+    },
+  );
 
   test('E8 fix acknowledges every stale scalar in the same round', () async {
     final d = _Device('acks', root);
@@ -204,7 +289,7 @@ void main() {
     d.settings[theme] = 'light';
     d.sync.settingEdited(theme, canonical('other'), canonical('light'));
     d.keys[keyName] = newValue;
-    await d.sync.linkedKeyApplied(keyName);
+    await d.sync.takeLinkedKey(keyName, newValue, () async => true);
     await d.sync.tick();
     expect(File(d.path).readAsStringSync() == disk, isTrue);
     expect(d.private['state'] == journal, isTrue);
@@ -566,6 +651,8 @@ void main() {
       expect(d.settings[theme], 'dark');
       expect(d.keys[keyName] == oldValue, isTrue);
       d.bridge.mode = 'TakeTheirs';
+      // The new receive selection fetches the current row from its publisher.
+      d.bridge.offer(theme, 'light', 400);
       await d.sync.tick();
       expect(d.settings[theme], 'light');
       expect(d.keys[keyName] == oldValue, isTrue);

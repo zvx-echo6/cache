@@ -198,12 +198,12 @@ class SettingsSync extends ChangeNotifier {
     now: _now,
   );
 
-  Future<bool> _applyGroupSetting(String name, Object? value, int at) async {
+  Future<bool> _applyGroupSetting(String name, Object? value, int at, String writer) async {
     final setting = _byKey[name];
     if (setting == null || !_applying.add(name)) return false;
     try {
       final ok = await setting.write(value);
-      if (ok) _kept.markGroupApplied(name, at);
+      if (ok) _kept.markGroupApplied(name, at, writer);
       return ok;
     } finally {
       _last[name] = _read(setting) ?? canonical(value);
@@ -211,8 +211,8 @@ class SettingsSync extends ChangeNotifier {
     }
   }
 
-  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at) async {
-    _kept.markGroupApplied(name, at);
+  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at, String writer) async {
+    _kept.markGroupApplied(name, at, writer);
     if (value != before) {
       final decoded = jsonDecode(value);
       final prev = jsonDecode(before);
@@ -658,7 +658,9 @@ class SettingsSync extends ChangeNotifier {
         if (!log.state.isUnseen(id, e.key, line)) continue;
         log.state.markSeen(id, e.key, line);
         changed = true;
-        if (ev.at < (_kept.groupAt[e.key] ?? 0)) continue;
+        final writer = _kept.isGroupTie(e.key, ev.at) ? await _group?.ownGroupWriter(e.key) : null;
+        final groupOrder = _kept.compareLinkedToGroup(e.key, ev.at, writer);
+        if (groupOrder != null && groupOrder <= 0) continue;
         final current = _read(s);
         if (current == null) continue;
         var evNow = ev;
@@ -668,7 +670,7 @@ class SettingsSync extends ChangeNotifier {
             _waiting.remove(e.key);
             continue;
           }
-          final takes = applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0);
+          final takes = groupOrder != null || applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0);
           final next = mergeIdList(_kept, e.key, ev, _ids(jsonDecode(current)), takes: takes);
           if (next == null) {
             _waiting.remove(e.key);
@@ -680,7 +682,7 @@ class SettingsSync extends ChangeNotifier {
             _waiting.remove(e.key);
             continue;
           }
-          if (!applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0)) continue;
+          if (groupOrder == null && !applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0)) continue;
         }
         // which setting a linked device changed here, and which device (its id's start; never the value: some hold place names)
         logInfo('Settings sync: applying ${e.key} from device ${id.length > 8 ? id.substring(0, 8) : id}');
@@ -694,8 +696,10 @@ class SettingsSync extends ChangeNotifier {
   }
 
   Future<void> _apply(SyncedSetting s, SettingsEvent ev) async {
+    final writer = _kept.isGroupTie(s.key, ev.at) ? await _group?.ownGroupWriter(s.key) : null;
+    final groupOrder = _kept.compareLinkedToGroup(s.key, ev.at, writer);
     final before = _read(s);
-    if (ev.at < (_kept.groupAt[s.key] ?? 0)) {
+    if (groupOrder != null && groupOrder <= 0) {
       _waiting.remove(s.key);
       return;
     }
@@ -716,7 +720,8 @@ class SettingsSync extends ChangeNotifier {
     if (ok) {
       _waiting.remove(s.key);
       _localAt[s.key] = ev.at;
-      await _group?.linkedSettingApplied(s.key, before, now, ev.at, ev.dev);
+      if (writer != null) _kept.markGroupApplied(s.key, ev.at, writer);
+      await _group?.linkedSettingApplied(s.key, before, now, ev.at);
     } else {
       _waiting[s.key] = ev;
     }
@@ -930,10 +935,8 @@ class SettingsSync extends ChangeNotifier {
       if (!_takesFrom(e.key)) continue;
       for (final k in e.value.entries) {
         try {
-          if (await storeKey(k.key, k.value)) {
-            any = true;
-            await _group?.linkedKeyApplied(k.key);
-          }
+          Future<bool> keep() => storeKey(k.key, k.value);
+          if (await (_group?.takeLinkedKey(k.key, k.value, keep) ?? keep())) any = true;
         } catch (_) {
           logError('Settings sync: could not keep a key', detail: k.key);
         }

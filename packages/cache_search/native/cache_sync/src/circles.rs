@@ -849,7 +849,7 @@ pub struct Catalogue {
     bridge_enabled: bool,
     bridge_primary: Mutex<Option<bridge::FileStamp>>,
     state: Mutex<State>,
-    held_keys: Mutex<Option<BTreeMap<String, recovery::HeldKey>>>,
+    held_keys: Mutex<Option<recovery::KeyHolds>>,
     linked_group_units: RwLock<BTreeMap<Folder, Arc<BTreeSet<String>>>>,
     root_install_allowlist: RwLock<BTreeMap<Folder, PathBuf>>,
     root_retries: Mutex<BTreeMap<ItemId, root_install::RootRetry>>,

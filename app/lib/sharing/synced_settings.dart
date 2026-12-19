@@ -331,9 +331,8 @@ Future<bool> keepSyncedKey(String name, String value, {required WeatherState wea
 /// Serialize app saves with incoming replacements and keep a revision even
 /// for keys saved while the sharing engine is stopped.
 class GroupTrackedTokenStore implements TokenStore {
-  GroupTrackedTokenStore(this._store, {this.trackEdits});
+  GroupTrackedTokenStore(this._store);
   final TokenStore _store;
-  final bool Function()? trackEdits;
   Future<void> _tail = Future.value();
 
   static String _stamp(String name) => 'cache.group-keys.edited.$name';
@@ -359,7 +358,7 @@ class GroupTrackedTokenStore implements TokenStore {
   Future<int?> modifiedAt(String key) async => int.tryParse(await _store.read(_stamp(key)) ?? '');
 
   Future<void> _set(String key, String? value) async {
-    if ((key == WebSearchSetup.keyName || key.startsWith('live.key.')) && (trackEdits?.call() ?? true)) {
+    if (key == WebSearchSetup.keyName || key.startsWith('live.key.')) {
       final before = await modifiedAt(key) ?? 0;
       final now = DateTime.now().millisecondsSinceEpoch;
       await _store.write(_stamp(key), (now > before ? now : before + 1).toString());
