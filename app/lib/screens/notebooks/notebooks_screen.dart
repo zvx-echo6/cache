@@ -4,6 +4,9 @@ import '../../desktop/desktop.dart';
 import '../../desktop/hover_row.dart';
 import '../../desktop/notebook_chips.dart';
 import '../../layout/adaptive.dart';
+import '../../groups/group_sync_status_lines.dart';
+import '../../notebook/sync/sync_engine.dart' show NotebookSync;
+import '../../sharing/groups_models.dart';
 
 import '../../notebook/notebook_model.dart';
 import '../../notebook/notebook_state.dart';
@@ -154,6 +157,26 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
     return parts.join(' · ');
   }
 
+  Widget _notebookStatus(Notebook n, DateTime now) {
+    final sharing = widget.deps.sharing;
+    if (sharing == null) return Text(_line(n, now), maxLines: 2, overflow: TextOverflow.ellipsis);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(_line(n, now), maxLines: 1, overflow: TextOverflow.ellipsis),
+        GroupSyncStatusLine(
+          sharing: sharing,
+          kind: GroupSyncKind.notebooks,
+          resolvePath: () async {
+            final root = sharing.kinds.where((kind) => kind.id == 'notebooks').firstOrNull?.shared()['notebooks']?.path;
+            return root == null ? null : '$root/${NotebookSync.folderNameOf(n)}';
+          },
+        ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) => TwoPane(
     id: 'notebooks',
@@ -266,7 +289,7 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
                     builder: (context, active) => SettingsRow(
                       leading: Icon(templateIcon(_templates?.byId(n.template)?.icon ?? ''), color: k.accent),
                       title: n.name,
-                      status: [Part(_line(n, now))],
+                      statusWidget: _notebookStatus(n, now),
                       statusLines: 2,
                       selected: isPaneSelected(context, 'notebook-${n.id}'),
                       onTap: () => _open(n),
@@ -300,7 +323,7 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
                     minTileHeight: 64,
                     leading: Icon(templateIcon(_templates?.byId(n.template)?.icon ?? ''), color: k.accent),
                     title: Text(n.name, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: k.text)),
-                    subtitle: Text(_line(n, now), maxLines: 1, overflow: TextOverflow.ellipsis),
+                    subtitle: _notebookStatus(n, now),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [

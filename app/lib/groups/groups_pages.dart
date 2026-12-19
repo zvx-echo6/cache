@@ -867,11 +867,23 @@ class _GroupPageState extends State<GroupPage> {
         _ => Tone.normal,
       };
     }
+    final update = m.thisDevice ? null : _g.syncUpdateFor(widget.groupId, m.dev);
     return SettingsRow(
       key: ValueKey('member-${m.dev}'),
       icon: Icons.smartphone,
       title: m.thisDevice ? '$label (you)' : label,
-      status: [Part(line, tone)],
+      // Location remains the first line. Compatibility is independent of the location route and only appears
+      // when the engine positively reports that this member needs an update.
+      statusWidget: update == null
+          ? statusText(context, [Part(line, tone)])
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                statusText(context, [Part(line, tone)]),
+                statusText(context, [Part(update, Tone.warn)]),
+              ],
+            ),
       statusLines: 2,
       chevron: !m.thisDevice,
       trailing: m.thisDevice ? Text('Change', key: const ValueKey('own-name-change'), style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w500)) : null,

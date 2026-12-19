@@ -455,7 +455,7 @@ class _CacheAppState extends State<CacheApp> {
       icon: Icons.memory,
       shared: () => {'models': app.modelsDir},
       count: () => app.models.length + (app.searchModel == null ? 0 : 1),
-      list: () => ModelsScreen(app: app),
+      list: () => ModelsScreen(app: app, sharing: sharing),
       items: () => modelItems(app),
       remoteItem: modelRemoteItem,
     ),
@@ -471,7 +471,7 @@ class _CacheAppState extends State<CacheApp> {
       // What each device makes for itself in those folders (fetched indexes, the viewed-tile cache, SQLite's -shm) never syncs.
       notShared: const {'maps': kMapLayersNotShared, 'regions': kRegionsNotShared},
       count: () => regions.local.length,
-      list: () => RegionsScreen(regions: regions, initialTab: 1),
+      list: () => RegionsScreen(regions: regions, initialTab: 1, sharing: sharing),
       shareLabel: 'Maps',
       items: () => mapItems(maps.engine, regions),
       itemDepth: const {'maps': 2},
@@ -484,7 +484,7 @@ class _CacheAppState extends State<CacheApp> {
       shared: () => {'videos': video.dir},
       // Weather is fetched by each device.
       local: () => [_support('live-catalogues'), weather.liveFolder],
-      list: () => videos.LibraryScreen(video: video),
+      list: () => videos.LibraryScreen(video: video, sharing: sharing),
       shareLabel: 'Videos',
       items: () => videoItems(video),
       itemDepth: const {'videos': 3},

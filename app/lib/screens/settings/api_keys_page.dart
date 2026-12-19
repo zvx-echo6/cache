@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 
+import '../../groups/group_sync_status_lines.dart';
+import '../../sharing/groups_models.dart';
 import '../../settings/api_keys.dart';
 import '../../theme.dart';
 import '../../weather/words.dart';
@@ -107,7 +109,15 @@ class _ApiKeysScreenState extends State<ApiKeysScreen> {
     final header = SettingsRow(
       key: ValueKey('api-key-${p.id}'),
       title: p.title,
-      status: [Part(p.usesWords)],
+      statusWidget: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          statusText(context, [Part(p.usesWords)]),
+          if (widget.deps.hub.sharing case final sharing?)
+            GroupSyncStatusLine(sharing: sharing, kind: GroupSyncKind.apiKeys, itemTitle: p.title),
+        ],
+      ),
       selected: widget.openId == p.id && open,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,

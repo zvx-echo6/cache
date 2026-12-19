@@ -16,6 +16,7 @@ import 'package:cache/sharing/group_share_choices.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/nearby.dart';
 import 'package:cache/sharing/settings_sync.dart';
+import 'package:cache/sharing/groups_models.dart' show GroupMemberCompatibility;
 import 'package:cache/theme.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
@@ -131,6 +132,58 @@ void main() {
     expect(find.textContaining('Admin'), findsNothing, reason: 'no admins from the person\'s point of view');
     expect(find.text('Notebooks, places, library and more are coming.'), findsOneWidget);
     expect(find.text('Leave group'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('an older member status stays on the existing member row on narrow and desktop layouts', (tester) async {
+    final g = await GroupsRig.create(tester, groupExchange: true);
+    g.fake
+      ..add('g1', 'Weekend', state: 'sharing', precision: 'exact', who: family())
+      ..memberCompatibility['iph'] = 'update_required'
+      ..positions['g1'] = [position('iph', 'iPhone', at: DateTime.now())];
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    expect(g.sharing.groupSync?.groups['g1']?.on, isTrue);
+    expect(g.sharing.groupMemberCompatibility('g1', 'iph'), GroupMemberCompatibility.updateRequired);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    expect(find.text('Update Cache to sync with Weekend'), findsOneWidget);
+    expect(find.textContaining('Sharing location · now'), findsOneWidget, reason: 'location remains visible on the same row');
+    expect(find.byKey(const ValueKey('member-iph')), findsOneWidget);
+    expect(find.byKey(const ValueKey('invite-people')), findsOneWidget, reason: 'the status adds no navigation or action');
+
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: GroupPage(env: g.env, groupId: 'g1')));
+    await g.settle(tester);
+    expect(find.text('Update Cache to sync with Weekend'), findsOneWidget);
+    expect(find.byKey(const ValueKey('member-iph')), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a compatibility timeout clears an earlier old-member label without changing the member row', (tester) async {
+    final g = await GroupsRig.create(tester, groupExchange: true);
+    g.fake
+      ..add('g1', 'Weekend', who: family())
+      ..memberCompatibility['iph'] = 'unknown';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    expect(find.textContaining('Update Cache to sync with'), findsNothing, reason: 'unknown compatibility is not an older-build result');
+    g.fake.memberCompatibility['iph'] = 'update_required';
+    g.fake.bump();
+    g.fake.syncCursor++;
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    await tester.pump();
+    expect(find.text('Update Cache to sync with Weekend'), findsOneWidget);
+    g.fake.refuse['group_sync_status'] = 'timeout';
+    g.fake.bump();
+    g.fake.syncCursor++;
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    await tester.pump();
+    expect(find.textContaining('Update Cache to sync with'), findsNothing);
+    expect(find.byKey(const ValueKey('member-iph')), findsOneWidget);
     await g.dispose(tester);
   });
 

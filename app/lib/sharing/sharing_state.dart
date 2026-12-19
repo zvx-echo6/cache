@@ -261,7 +261,7 @@ class SharingState extends ChangeNotifier {
             },
         };
       } catch (_) {
-        if (_groupCompatibility[g.id] case final previous?) compat[g.id] = previous;
+        // A failed status lookup carries no compatibility answer; do not keep a stale older-build warning on screen.
       }
     }
     return compat;

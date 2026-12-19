@@ -3,6 +3,10 @@ import 'package:flutter/material.dart';
 import '../../layout/adaptive.dart';
 
 import '../../maps/ui/format.dart';
+import 'region_download.dart';
+import '../../groups/group_sync_status_lines.dart';
+import '../../sharing/groups_models.dart';
+import '../../sharing/sharing_state.dart';
 import '../../maps/ui/area_page.dart';
 import '../../maps/layers/layer_def.dart' show AreaPhase;
 import '../../screens/settings/widgets.dart';
@@ -17,10 +21,11 @@ import 'region_page.dart';
 /// Regions and downloads, like OsmAnd's Maps & Resources: Downloads (the catalogue as a tree, with search), Local (what is on
 /// this phone, largest first, with update and delete) and Updates (by part, with Update all).
 class RegionsScreen extends StatefulWidget {
-  const RegionsScreen({super.key, required this.regions, this.initialTab = 0});
+  const RegionsScreen({super.key, required this.regions, this.initialTab = 0, this.sharing});
 
   final RegionsState regions;
   final int initialTab;
+  final SharingState? sharing;
 
   @override
   State<RegionsScreen> createState() => _RegionsScreenState();
@@ -56,7 +61,7 @@ class _RegionsScreenState extends State<RegionsScreen> {
           child: TabBarView(
             children: [
               DownloadsTab(regions: widget.regions),
-              LocalTab(regions: widget.regions),
+              LocalTab(regions: widget.regions, sharing: widget.sharing),
               UpdatesTab(regions: widget.regions),
             ],
           ),
@@ -371,9 +376,10 @@ class _RegionNodePageState extends State<RegionNodePage> {
 // ---- Local -----------------------------------------------------------------------------------------------
 
 class LocalTab extends StatefulWidget {
-  const LocalTab({super.key, required this.regions});
+  const LocalTab({super.key, required this.regions, this.sharing});
 
   final RegionsState regions;
+  final SharingState? sharing;
 
   @override
   State<LocalTab> createState() => _LocalTabState();
@@ -417,7 +423,29 @@ class _LocalTabState extends State<LocalTab> {
                 const SettingsRow(title: 'Checking downloaded maps', status: [Part('Loading…')], chevron: false),
               if (regions.initialized && local.isEmpty && areas.isEmpty)
                 const SettingsRow(title: 'Nothing downloaded yet', status: [Part('Pick a region under Downloads')]),
-              for (final l in local) RegionRow(regions: regions, region: l),
+              for (final (index, l) in local.indexed)
+                RegionRow(
+                  regions: regions,
+                  region: l,
+                  statusExtra: widget.sharing == null
+                      ? null
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final layer in l.areas.map((a) => a.layerId).toSet())
+                              GroupSyncStatusLine(
+                                sharing: widget.sharing!, kind: GroupSyncKind.maps, folder: 'maps', name: layer,
+                                higherPriorityStatus: regionDl(regions, l).active,
+                              ),
+                            if (index == 0 && (l.hasRouting || l.hasPlaces || l.hasOffroad))
+                              GroupSyncStatusLine(
+                                sharing: widget.sharing!, kind: GroupSyncKind.maps, folder: 'regions', name: 'regions',
+                                higherPriorityStatus: regionDl(regions, l).active,
+                              ),
+                          ],
+                        ),
+                ),
               for (final a in areas)
                 SettingsRow(
                   key: ValueKey('area-${a.id}'),
