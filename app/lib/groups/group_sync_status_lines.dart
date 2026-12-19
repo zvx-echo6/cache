@@ -33,13 +33,15 @@ class GroupSyncStatusLine extends StatefulWidget {
 
 class _GroupSyncStatusLineState extends State<GroupSyncStatusLine> {
   String? _itemId;
-  bool _lookedUp = false;
+  List<String>? _lookupWaitingSet;
+  bool _lookupAttempted = false;
+  int _lookupGeneration = 0;
 
   @override
   void initState() {
     super.initState();
     widget.sharing.addListener(_changed);
-    _lookup();
+    _syncLookup();
   }
 
   @override
@@ -52,25 +54,61 @@ class _GroupSyncStatusLineState extends State<GroupSyncStatusLine> {
     if (oldWidget.path != widget.path || oldWidget.folder != widget.folder || oldWidget.name != widget.name || oldWidget.itemTitle != widget.itemTitle || oldWidget.resolvePath != widget.resolvePath ||
         oldWidget.kind != widget.kind || oldWidget.sharing != widget.sharing) {
       _itemId = null;
-      _lookedUp = false;
-      _lookup();
+      _lookupWaitingSet = null;
+      _lookupAttempted = false;
+      _syncLookup();
     } else if (oldWidget.higherPriorityStatus && !widget.higherPriorityStatus) {
-      _lookup();
+      _syncLookup();
     }
   }
 
   void _changed() {
     if (!mounted) return;
     setState(() {});
-    if (_itemId == null) {
-      _lookedUp = false;
-      _lookup();
-    }
+    _syncLookup();
   }
 
-  Future<void> _lookup() async {
-    if (_lookedUp || widget.higherPriorityStatus || widget.itemTitle != null) return;
-    _lookedUp = true;
+  List<String> _waitingSet() {
+    final snapshot = widget.sharing.groupSync;
+    if (snapshot == null || !snapshot.available) return const [];
+    final ids = <String>[];
+    for (final group in snapshot.groups.values) {
+      if (!group.on) continue;
+      final state = group.kinds[widget.kind];
+      if (state == null || !state.on) continue;
+      for (final item in state.selections) {
+        if (item.status == GroupSyncStatus.waitingForSpace) {
+          ids.add('${group.id}\u0000${item.id}');
+        }
+      }
+    }
+    ids.sort();
+    return ids;
+  }
+
+  void _syncLookup() {
+    final waitingSet = _waitingSet();
+    final previous = _lookupWaitingSet;
+    if (previous == null || !_sameWaitingSet(previous, waitingSet)) {
+      _lookupWaitingSet = waitingSet;
+      _itemId = null;
+      _lookupAttempted = false;
+      _lookupGeneration++;
+    }
+    if (waitingSet.isEmpty || widget.higherPriorityStatus || widget.itemTitle != null || _lookupAttempted) return;
+    _lookupAttempted = true;
+    _lookup(_lookupGeneration);
+  }
+
+  bool _sameWaitingSet(List<String> left, List<String> right) {
+    if (left.length != right.length) return false;
+    for (var i = 0; i < left.length; i++) {
+      if (left[i] != right[i]) return false;
+    }
+    return true;
+  }
+
+  Future<void> _lookup(int generation) async {
     try {
       final path = widget.path ?? await widget.resolvePath?.call();
       final reply = await widget.sharing.callQuiet('group_item_for_path', {
@@ -80,20 +118,17 @@ class _GroupSyncStatusLineState extends State<GroupSyncStatusLine> {
       });
       final item = reply['enabled'] == true ? reply['item'] as Map? : null;
       final id = item?['id'];
-      if (!mounted) return;
+      if (!mounted || generation != _lookupGeneration) return;
       if (id is String && id.isNotEmpty) {
         setState(() => _itemId = id);
-      } else {
-        _lookedUp = false;
       }
     } catch (_) {
       // A missing or unreadable catalogue match is unknown; leave the ordinary row alone.
-      _lookedUp = false;
     }
   }
 
   String? _message() {
-    if (widget.higherPriorityStatus || _itemId == null) return null;
+    if (widget.higherPriorityStatus || (widget.itemTitle == null && _itemId == null)) return null;
     final snapshot = widget.sharing.groupSync;
     if (snapshot == null || !snapshot.available) return null;
     for (final group in snapshot.groups.values) {

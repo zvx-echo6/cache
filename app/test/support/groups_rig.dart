@@ -23,6 +23,7 @@ class GroupsFake extends FakeSync {
   bool? groupsOff;
   final Map<String, String> memberCompatibility = {};
   final Map<String, Map<String, String>> groupItemsByPath = {};
+  final List<Map<String, Object?>> groupItemLookupArgs = [];
 
   /// The pause over every group (`group_pause_all`), in Unix seconds; null: none.
   int? pausedAll;
@@ -117,6 +118,7 @@ class GroupsFake extends FakeSync {
 
   @override
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    if (method == 'group_item_for_path') groupItemLookupArgs.add(Map.of(args));
     await before?.call(method, args);
     final why = refuse.remove(method);
     if (why != null) throw CacheSearchException('refused', why);

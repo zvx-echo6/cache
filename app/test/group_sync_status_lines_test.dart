@@ -115,4 +115,95 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   });
+
+  testWidgets('rows with no waiting selections make no lookups across SharingState notifications', (tester) async {
+    final rig = await GroupsRig.create(tester, groupExchange: true);
+    rig.fake.add('g1', 'Fixture group');
+    await rig.start(tester);
+    await tester.runAsync(rig.sharing.refreshGroupSync);
+    rig.fake.groupItemLookupArgs.clear();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: Column(children: [
+        for (var i = 0; i < 24; i++)
+          GroupSyncStatusLine(sharing: rig.sharing, kind: GroupSyncKind.models, path: '/ordinary/$i'),
+      ]))),
+    ));
+    await rig.settle(tester);
+    expect(rig.fake.groupItemLookupArgs, isEmpty);
+    for (var i = 0; i < 4; i++) {
+      rig.sharing.notifyListeners();
+      await tester.pump();
+    }
+    expect(rig.fake.groupItemLookupArgs, isEmpty);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('each row looks up once per waiting set, then again only when that set changes', (tester) async {
+    final rig = await GroupsRig.create(tester, groupExchange: true);
+    rig.fake
+      ..add('g1', 'Fixture group')
+      ..groupItemsByPath['/ordinary/0'] = {'id': 'waiting-a', 'kind': 'models', 'status': 'waiting_for_space'};
+    await rig.start(tester);
+    await tester.runAsync(rig.sharing.refreshGroupSync);
+    rig.fake.groupItemLookupArgs.clear();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: Column(children: [
+        for (var i = 0; i < 12; i++)
+          GroupSyncStatusLine(sharing: rig.sharing, kind: GroupSyncKind.models, path: '/ordinary/$i'),
+      ]))),
+    ));
+    await rig.settle(tester);
+    expect(rig.fake.groupItemLookupArgs, hasLength(12));
+    for (var i = 0; i < 4; i++) {
+      rig.sharing.notifyListeners();
+      await tester.pump();
+    }
+    expect(rig.fake.groupItemLookupArgs, hasLength(12), reason: 'a stable waiting set is cached across ordinary notifications');
+
+    rig.fake.groupItemsByPath
+      ..['/ordinary/0']!['id'] = 'waiting-b'
+      ..['/ordinary/1'] = {'id': 'waiting-c', 'kind': 'models', 'status': 'waiting_for_space'};
+    rig.fake.syncCursor++;
+    await tester.runAsync(rig.sharing.refreshGroupSync);
+    await tester.pump();
+    await rig.settle(tester);
+    expect(rig.fake.groupItemLookupArgs, hasLength(24), reason: 'a changed waiting id set permits one new lookup per row');
+    await rig.dispose(tester);
+  });
+
+  testWidgets('a failed lookup is not retried on a plain notification', (tester) async {
+    final rig = await GroupsRig.create(tester, groupExchange: true);
+    rig.fake
+      ..add('g1', 'Fixture group')
+      ..groupItemsByPath['/content/item'] = {'id': 'waiting-a', 'kind': 'models', 'status': 'waiting_for_space'}
+      ..refuse['group_item_for_path'] = 'timeout';
+    await rig.start(tester);
+    await tester.runAsync(rig.sharing.refreshGroupSync);
+    rig.fake.groupItemLookupArgs.clear();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: GroupSyncStatusLine(sharing: rig.sharing, kind: GroupSyncKind.models, path: '/content/item')),
+    ));
+    await rig.settle(tester);
+    expect(rig.fake.groupItemLookupArgs, hasLength(1));
+    rig.sharing.notifyListeners();
+    await tester.pump();
+    expect(rig.fake.groupItemLookupArgs, hasLength(1));
+    await rig.dispose(tester);
+  });
+
+  testWidgets('Groups off makes no group item lookups', (tester) async {
+    final fake = GroupsFake()..groupsOff = true;
+    final rig = await GroupsRig.create(tester, groupExchange: true, fake: fake);
+    await rig.start(tester);
+    rig.fake.groupItemLookupArgs.clear();
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(body: SingleChildScrollView(child: Column(children: [
+        for (var i = 0; i < 24; i++)
+          GroupSyncStatusLine(sharing: rig.sharing, kind: GroupSyncKind.models, path: '/ordinary/$i'),
+      ]))),
+    ));
+    await rig.settle(tester);
+    expect(rig.fake.groupItemLookupArgs, isEmpty);
+    await rig.dispose(tester);
+  });
 }
