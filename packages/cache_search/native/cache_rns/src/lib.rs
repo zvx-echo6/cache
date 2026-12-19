@@ -2168,7 +2168,9 @@ impl RnsNode {
                             }
                             if name.starts_with(GROUP_SYNC_PATH_PREFIX) {
                                 let (Asker::Linked(peer) | Asker::Member(peer)) = asker else { continue };
-                                let (class, pace) = (group_route(&handle, &state, token.link_id, None), name.ends_with("/window") || name.ends_with("/list") || name.ends_with("/changes"));
+                                let (class, pace) = (group_route(&handle, &state, token.link_id, None),
+                                    name.ends_with("/window") || name.ends_with("/list") || name.ends_with("/changes")
+                                    || name.ends_with("/settings") || name.ends_with("/keys"));
                                 #[cfg(feature = "test-hooks")]
                                 let route = GroupRoute { speed: handler.test_serve_speed(class.speed), ..class };
                                 #[cfg(not(feature = "test-hooks"))]

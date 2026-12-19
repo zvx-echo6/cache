@@ -104,6 +104,60 @@ struct HoldPeriod {
     expires_at: u64,
 }
 
+/// E4 recovery metadata for a key. The vault slot with this ID is owned by
+/// the app or helper keystore, so the catalogue never reads its contents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct HeldKey {
+    name: String,
+    hold: HoldPeriod,
+    ready: bool,
+}
+
+const KEY_HOLDS: &str = "key-recovery.json";
+const KEY_HOLD_IMPORTS: &str = "key-recovery-imports.json";
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct KeyHolds {
+    entries: BTreeMap<String, HeldKey>,
+    // The old catalogue can be recovered from its backup after an import.
+    // Keep consumed IDs from recreating a hold already restored or purged.
+    imported: BTreeSet<String>,
+}
+
+fn read_key_recovery<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "API key recovery is not a regular file");
+            Ok(serde_json::from_slice(&fs::read(path)?)?)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn load_key_holds(private: &Path, legacy: &BTreeMap<String, HeldKey>) -> Result<KeyHolds> {
+    let path = private.join(KEY_HOLDS);
+    let imports = private.join(KEY_HOLD_IMPORTS);
+    let mut holds = KeyHolds {
+        entries: read_key_recovery(&path)?,
+        imported: read_key_recovery(&imports)?,
+    };
+    let mut changed = false;
+    for (id, entry) in legacy {
+        if holds.imported.insert(id.clone()) {
+            holds.entries.entry(id.clone()).or_insert_with(|| entry.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        // Save the hold first. Retrying after a stop between these saves
+        // preserves the same row and records its import before use.
+        super::replace_catalogue(&path, &serde_json::to_vec(&holds.entries)?)?;
+        super::replace_catalogue(&imports, &serde_json::to_vec(&holds.imported)?)?;
+    }
+    Ok(holds)
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct LocalTies {
     pinned_module: Option<String>,
@@ -915,11 +969,60 @@ impl Catalogue {
         let state = self.state.lock().unwrap();
         let mut rows: Vec<_> = state.held.values().filter(|row| {
             !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
-        }).collect();
-        rows.sort_by_key(|row| std::cmp::Reverse(row.change.at));
+        }).map(|row| (row.change.at, row.row())).collect();
+        let key_holds = self.held_keys.lock().unwrap();
+        rows.extend(key_holds.iter().flat_map(|holds| &holds.entries).filter_map(|(id, row)| {
+            let recovery_key = format!("api_key:{id}");
+            (row.ready && (include_expired || row.hold.expires_at > now)
+                && key.is_none_or(|key| key == recovery_key || key == id)).then(|| (row.hold.at, json!({
+                    "id": id, "key": recovery_key, "kind": "API key", "title": row.name, "private": false,
+                    "parent": null, "entryCount": null, "deletedAt": row.hold.at, "heldAt": row.hold.at,
+                    "expiresAt": row.hold.expires_at, "bytes": 0,
+                })))
+        }));
+        rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row, None)).fold(0u64, u64::saturating_add);
-        json!({"items":rows.iter().map(|row| row.row()).collect::<Vec<_>>(), "held_bytes":held_bytes,
+        json!({"items":rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(), "held_bytes":held_bytes,
             "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)})
+    }
+
+    pub(crate) fn prepare_key_hold(&self, id: &str, name: &str, at: u64, days: u64) -> Result<()> {
+        ensure!([7, 30, 90].contains(&days), "invalid recovery retention");
+        self.change_key_holds(|keys| {
+            keys.entry(id.to_owned()).or_insert_with(|| HeldKey {
+                name: name.to_owned(), hold: HoldPeriod { at, expires_at: at + days * DAY_MS }, ready: false,
+            });
+        })
+    }
+
+    pub(crate) fn commit_key_hold(&self, id: &str) -> Result<Option<(String, bool)>> {
+        self.change_key_holds(|keys| keys.get_mut(id).map(|row| {
+            let announce = !row.ready;
+            row.ready = true;
+            (row.name.clone(), announce)
+        }))
+    }
+
+    pub(crate) fn remove_key_hold(&self, id: &str) -> Result<bool> {
+        self.change_key_holds(|keys| keys.remove(id).is_some())
+    }
+
+    pub(crate) fn key_hold_ids(&self) -> Result<Vec<String>> {
+        let keys = self.held_keys.lock().unwrap();
+        Ok(keys.as_ref().context("API key recovery unavailable")?.entries.keys().cloned().collect())
+    }
+
+    fn change_key_holds<T>(&self, change: impl FnOnce(&mut BTreeMap<String, HeldKey>) -> T) -> Result<T> {
+        let mut keys = self.held_keys.lock().unwrap();
+        let current = keys.as_mut().context("API key recovery unavailable")?;
+        let mut next = current.clone();
+        let result = change(&mut next.entries);
+        if *current != next {
+            super::create_catalogue_dir(&self.private)?;
+            super::replace_catalogue(&self.private.join(KEY_HOLDS), &serde_json::to_vec(&next.entries)?)?;
+            *current = next;
+        }
+        Ok(result)
     }
 
     fn reclaimable_bytes(&self, row: &HeldItem, volume: Option<&Path>) -> u64 {
@@ -1547,6 +1650,42 @@ mod tests {
     use crate::group_sync::RosterHead;
     use cache_store::keys::SecretKey;
     use cache_store::Hash;
+
+    #[test]
+    fn e8_residual_imports_a_legacy_hold_after_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path();
+        let first = HeldKey { name: "live.key.first".into(), hold: HoldPeriod { at: 1, expires_at: 9 }, ready: true };
+        let later = HeldKey { name: "live.key.later".into(), hold: HoldPeriod { at: 2, expires_at: 9 }, ready: true };
+        load_key_holds(private, &BTreeMap::from([("first".into(), first)])).unwrap();
+        let legacy = BTreeMap::from([("later".into(), later)]);
+        let all = load_key_holds(private, &legacy).unwrap();
+        assert!(all.entries.contains_key("first"));
+        assert!(all.entries.contains_key("later"));
+        assert!(load_key_holds(private, &BTreeMap::new()).unwrap().entries.contains_key("later"));
+        let mut removed = all;
+        removed.entries.remove("later");
+        super::super::replace_catalogue(&private.join(KEY_HOLDS), &serde_json::to_vec(&removed.entries).unwrap()).unwrap();
+        assert!(!load_key_holds(private, &legacy).unwrap().entries.contains_key("later"));
+    }
+
+    #[test]
+    fn e8_fix_older_catalogue_writer_keeps_key_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "00112233445566778899aabbccddeeff";
+        let catalogue = Catalogue::open(temp.path(), "device".into(), true).0;
+        catalogue.prepare_key_hold(id, "search.kagi.key", 123, 30).unwrap();
+        catalogue.commit_key_hold(id).unwrap();
+        let path = catalogue.state_path.clone();
+        drop(catalogue);
+        let mut older: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        older.as_object_mut().unwrap().remove("held_keys");
+        fs::write(path, serde_json::to_vec(&older).unwrap()).unwrap();
+        let catalogue = Catalogue::open(temp.path(), "device".into(), true).0;
+        let rows = catalogue.recovery_list(false, 124, None);
+        assert_eq!(rows["items"][0]["id"], id);
+        assert!(catalogue.commit_key_hold("absent").unwrap().is_none());
+    }
 
     #[test]
     fn deadlines_use_the_current_device_preference_and_default_to_thirty_days() {

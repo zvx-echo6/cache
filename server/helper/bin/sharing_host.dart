@@ -686,6 +686,12 @@ class SharingHost {
     return core.call(method, args);
   }
 
+  Future<Map<String, dynamic>> groupPreferenceCall(String method, Map<String, dynamic> args) async {
+    final core = _core;
+    if (core == null || engineConfig['group_exchange'] != true) return {'enabled': false};
+    return core.call(method, args);
+  }
+
   void _noteShareChanges() {
     final changed = <String>{};
     final groupRev = status['group_notebooks_rev'] as String?;
@@ -1067,8 +1073,14 @@ class SharingHost {
     'group_positions', 'group_place_events', 'group_create', 'group_invite_code', 'group_join_code', 'group_invite_nearby',
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
     'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled',
-    ...groupInventoryReads, 'group_delete_item',
+    ...groupInventoryReads, ...groupPreferenceBrowserMethods, 'group_delete_item',
   };
+
+  static const Set<String> groupPreferenceBrowserMethods = {
+    'group_settings_preview', 'group_key_recovery_list', 'group_key_recovery_restore', 'group_key_recovery_purge',
+  };
+
+  Future<Map<String, dynamic>> Function(String method, Map<String, dynamic> args)? groupPreferenceBrowserCall;
 
   static const Set<String> groupInventoryReads = {
     'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status',
@@ -1126,6 +1138,9 @@ class SharingHost {
     }
     if (!trusted && !fresh && freshMethods.contains(method)) {
       throw const CacheSearchException('fresh_auth_required', 'Enter your password again to do that');
+    }
+    if (groupPreferenceBrowserMethods.contains(method)) {
+      return await groupPreferenceBrowserCall?.call(method, args) ?? {'enabled': false};
     }
     if (groupInventoryReads.contains(method)) {
       return _locked(() {

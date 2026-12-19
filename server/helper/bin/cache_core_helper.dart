@@ -13,6 +13,7 @@ import 'host_load.dart';
 import 'index_driver.dart';
 import 'indexes_sync.dart';
 import 'keystore.dart';
+import '../../../app/lib/sharing/group_place_references.dart';
 import 'pdf_zim_indexer.dart';
 import 'starter_layers.dart';
 import 'line_protocol.dart';
@@ -60,7 +61,9 @@ Future<void> main() async {
   void log(String m) => stderr.writeln('cache_core_helper: $m');
   // The keystore file is outside both fs.* roots: CACHE_KEYSTORE, else beside them in <support>/../keystore.json.
   final keystorePath = Platform.environment['CACHE_KEYSTORE'];
-  final keys = KeyStore(File(keystorePath != null && keystorePath.isNotEmpty ? keystorePath : '${dirs.support.parent.path}/keystore.json'), log: log);
+  final groupExchange = Platform.environment['CACHE_GROUP_EXCHANGE'] == '1';
+  final keys = KeyStore(File(keystorePath != null && keystorePath.isNotEmpty ? keystorePath : '${dirs.support.parent.path}/keystore.json'),
+      log: log, trackGroupKeys: groupExchange);
   final extras = serverCoreExtras(dirs);
   // The starter map layers, put in place before the core opens and reads them (the phone does this at every start).
   final starter = Platform.environment['CACHE_STARTER_LAYERS'];
@@ -125,7 +128,7 @@ Future<void> main() async {
       ? null
       : SharingHost(dataDir: data, supportDir: dirs.support, docsDir: dirs.docs, deviceName: Platform.localHostname, libraryPath: path, log: log,
           engineConfig: {
-            if (Platform.environment['CACHE_GROUP_EXCHANGE'] == '1') 'group_exchange': true,
+            if (groupExchange) 'group_exchange': true,
             if (Platform.environment['CACHE_GROUP_ONLY'] == '1') 'group_only': true,
           },
           // the engine's own lines go to the server's app log (cache.log): the server reads this prefix on the helper's stderr
@@ -145,8 +148,18 @@ Future<void> main() async {
   ServerSettingsSync? settingsSync;
   if (sharing != null) {
     final host = sharing;
+    final groupPlaces = CoreNotebookStore(
+      call: (op, args) => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+      mediaDir: Directory('${dirs.support.path}/notebook'),
+    );
     settingsSync = ServerSettingsSync(support: dirs.support, running: () => host.running, myId: () => host.myId, peers: () => host.peers, askSince: () => host.askSince,
         log: log, keys: keys, setSecrets: host.setSecrets, takeSecrets: host.takeSecrets,
+        groupCall: groupExchange ? host.groupPreferenceCall : null,
+        groupPlaceReferences: groupExchange ? (group) => GroupPlaceReferences.read(
+          directory: Directory('${dirs.support.path}/notebook-sync'),
+          group: group, entries: groupPlaces.entries, exchange: host.groupNotebookCall,
+        ) : null,
+        onGroupKeyChanged: (name) => keys.applyGroupKey(name, dispatcher),
         onWebKeyKept: () => keys.replay(dispatcher));
     host.settingsApplied = () => settingsSync!.applied;
     host.keyNames = settingsSync.keyNames;
@@ -155,6 +168,7 @@ Future<void> main() async {
     host.includeKeys = settingsSync.includeKeyDevices;
     host.setIncludeKeys = settingsSync.setIncludeKeys;
     host.onUnlinked = settingsSync.forgetPeer;
+    host.groupPreferenceBrowserCall = settingsSync.groupBrowserCall;
     unawaited(settingsSync.start());
   }
   // One pass at a time across the notebook sync with linked devices and the notes folders (the phone's one guard).

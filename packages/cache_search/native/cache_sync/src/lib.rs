@@ -1084,6 +1084,7 @@ struct Inner {
     groups: groups::Groups,
     /// Local group-sync choices and item provenance.
     circles: circles::Catalogue,
+    group_preferences: groups::preferences::Preferences,
     group_exchange: bool,
     group_only: bool,
     group_inventory_roots: Mutex<BTreeMap<circles::Folder, InventoryRoot>>,
@@ -4986,6 +4987,7 @@ impl Serve for Inner {
     fn group_reachable(&self) {
         if self.group_exchange {
             self.circles.group_wake.notify_one();
+            self.group_preferences.wake();
         }
     }
     fn contact_allowed(&self,peer:&str)->bool{self.saved.lock().unwrap().peers.iter().any(|p|p.id==peer)}
@@ -5417,6 +5419,8 @@ impl SyncEngine {
             rt.spawn(async move { discovery.sync_discovery_loop().await });
             let transfer = inner.clone();
             rt.spawn(async move { transfer.group_transfer_loop().await });
+            let preferences = inner.clone();
+            rt.spawn(preferences.group_preferences_loop());
         }
         if inner.group_exchange || inner.circles.has_recovery() || inner.hold_linked_deletes() {
             rt.spawn(inner.clone().sweep_sync_recovery());
@@ -5568,6 +5572,7 @@ impl SyncEngine {
             device: secret.clone(),
             groups: groups_state,
             circles,
+            group_preferences: Default::default(),
             group_exchange: cfg.group_exchange,
             group_only: cfg.group_only,
             group_inventory_roots: Mutex::new(group_inventory_roots),
@@ -5872,6 +5877,7 @@ impl SyncEngine {
             .filter(|p| scope.has_peer(&p.id)).map(|p| p.id.clone()).collect();
         if inner.group_only {
             inner.circles.group_wake.notify_one();
+            inner.group_preferences.wake();
             let report = sync_request::RoundReport::new(scope.clone());
             report.blocked(sync_request::Blocked::GroupOnly);
             return self.rt.block_on(report.reply(scope, expected, deadline));
@@ -5986,6 +5992,7 @@ impl SyncEngine {
                 Ok(json!({"enabled": true, "ok": true, "folder": folder, "path": canonical}))
             }
             m if m.starts_with("group_notebook_") => groups::notebook_call(inner, m, args),
+            m if m.starts_with("group_preference_") || m == "group_settings_preview" => groups::preferences::call(inner, m, args),
             "group_item_status" => {
                 if !inner.group_exchange {
                     return Ok(json!({"items": {}}));
@@ -6123,7 +6130,11 @@ impl SyncEngine {
                         let ask = serde_json::to_vec(&args["ask"])?;
                         Ok(Value::String(String::from_utf8(inner.diff_answer(&peer, &ask))?))
                     }
-                    _ => bail!("expected list, summary or diff"),
+                    Some("secrets") => {
+                        let bytes = self.rt.block_on(inner.clone().answer(peer, Ask::Secrets));
+                        Ok(Value::String(String::from_utf8(bytes)?))
+                    }
+                    _ => bail!("expected list, summary, diff or secrets"),
                 }
             }
             #[cfg(feature = "test-hooks")]

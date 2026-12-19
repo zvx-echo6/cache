@@ -340,6 +340,16 @@ pub enum SettingsMode {
     TakeTheirs,
 }
 
+impl SettingsMode {
+    pub(crate) fn sends(self) -> bool {
+        matches!(self, Self::Match | Self::SendMine)
+    }
+
+    pub(crate) fn takes(self) -> bool {
+        matches!(self, Self::Match | Self::TakeTheirs)
+    }
+}
+
 /// Group preferences stored locally. Settings and keys store choice names only.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
@@ -556,6 +566,8 @@ struct State {
     item_deletes: BTreeMap<ItemId, crate::group_serving::ChangeStamp>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, recovery::HeldItem>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "held_keys")]
+    legacy_held_keys: BTreeMap<String, recovery::HeldKey>,
     #[serde(default)]
     early_expired_total: u64,
     #[serde(default)]
@@ -834,6 +846,7 @@ pub struct Catalogue {
     bridge_enabled: bool,
     bridge_primary: Mutex<Option<bridge::FileStamp>>,
     state: Mutex<State>,
+    held_keys: Mutex<Option<recovery::KeyHolds>>,
     linked_group_units: RwLock<BTreeMap<Folder, Arc<BTreeSet<String>>>>,
     root_install_allowlist: RwLock<BTreeMap<Folder, PathBuf>>,
     root_retries: Mutex<BTreeMap<ItemId, root_install::RootRetry>>,
@@ -872,6 +885,21 @@ impl Catalogue {
                 Some(format!("Circle catalogue unavailable: {error:#}")),
             ),
         };
+        let mut note = note;
+        let held_keys = if available {
+            match recovery::load_key_holds(&private, &state.legacy_held_keys) {
+                Ok(keys) => {
+                    state.legacy_held_keys.clear();
+                    Some(keys)
+                }
+                Err(error) => {
+                    note = Some(format!("API key recovery unavailable: {error:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Older catalogues have no wire history. Seed from their current admitted
         // records. The baseline can be reconstructed until the next catalogue save.
         state.rooted_group_items.retain(|id| state.items.get(id).is_some_and(|item| matches!(item.origin, Origin::Group(_))));
@@ -892,6 +920,7 @@ impl Catalogue {
                 root_retries: Mutex::default(),
                 root_notes: Mutex::default(),
                 state: Mutex::new(state),
+                held_keys: Mutex::new(held_keys),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
                 notebook_revision: AtomicU64::new(0),
@@ -964,6 +993,13 @@ impl Catalogue {
             .unwrap_or_default()
     }
 
+    pub(crate) fn active_selection(&self, circle: Circle) -> Option<([u8; 16], Selection)> {
+        let state = self.state.lock().unwrap();
+        let scope = state.get(circle)?;
+        (scope.selection.enabled && !scope.retired)
+            .then(|| (scope.selection_generation, scope.selection.clone()))
+    }
+
     pub fn set_selection(&self, circle: Circle, selection: Selection) -> Result<()> {
         let changed = self.change(|state| state.set_selection(circle, selection, None, false))?;
         self.selection_committed(circle, changed);
@@ -981,6 +1017,14 @@ impl Catalogue {
             return Err(Refused);
         };
         let state = self.state.lock().unwrap();
+        // The ticks are a sender's consent. A taker can receive a key it does
+        // not have yet, just as on a link. Its Settings selection fences import.
+        if let (Kind::ApiKeys, GroupOperation::Receive(Resource::KeyDelivery)) = (circle.kind, operation) {
+            let settings = state.get(Circle::group(group, Kind::Settings)).ok_or(Refused)?;
+            let generation = settings.selection_generation;
+            return (settings.selection.enabled && !settings.retired && settings.selection.settings_mode.takes()
+                && bound.is_none_or(|previous| previous == generation)).then_some(generation).ok_or(Refused);
+        }
         let scope = state.get(circle).ok_or(Refused)?;
         let selection = &scope.selection;
         if scope.retired || bound.is_some_and(|generation| generation != scope.selection_generation) {
@@ -1004,10 +1048,10 @@ impl Catalogue {
         };
         let (resource, send) = match operation {
             GroupOperation::Discover if mode != SettingsMode::Off => return Ok(scope.selection_generation),
-            GroupOperation::Send(resource) if matches!(mode, SettingsMode::Match | SettingsMode::SendMine) => {
+            GroupOperation::Send(resource) if mode.sends() => {
                 (resource, true)
             }
-            GroupOperation::Receive(resource) if matches!(mode, SettingsMode::Match | SettingsMode::TakeTheirs) => {
+            GroupOperation::Receive(resource) if mode.takes() => {
                 (resource, false)
             }
             _ => return Err(Refused),
@@ -1017,6 +1061,7 @@ impl Catalogue {
             Resource::View | Resource::History => true,
             Resource::Setting(name) => circle.kind == Kind::Settings && selection.settings.contains(name),
             Resource::Key(name) => circle.kind == Kind::ApiKeys && selection.key_names.contains(name),
+            Resource::KeyDelivery => false,
             Resource::NewItem => item_kind && !send,
             Resource::Item(id) | Resource::Tombstone(id) => {
                 item_kind

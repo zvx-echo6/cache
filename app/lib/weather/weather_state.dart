@@ -938,7 +938,7 @@ class WeatherState extends ChangeNotifier {
         } catch (e) {
           _weatherFailure(apply, e);
           _weatherFailure(span, e);
-          logError('Live key', error: e);
+          logError('Live key', error: e.runtimeType);
           return;
         }
       }

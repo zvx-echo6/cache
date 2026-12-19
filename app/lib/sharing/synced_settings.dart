@@ -10,6 +10,7 @@ import '../video/token_store.dart';
 import '../platform/app_log.dart';
 import '../roads/road_state.dart' show RoadSources;
 import '../weather/weather_state.dart';
+import 'group_settings_sync.dart';
 import 'settings_sync.dart';
 
 /// Every app setting that can go between linked devices, by group (What's included). Anything not here never goes: the device's
@@ -325,6 +326,94 @@ Future<bool> keepSyncedKey(String name, String value, {required WeatherState wea
     return true;
   }
   return false;
+}
+
+/// Serialize app saves with incoming replacements and keep a revision even
+/// for keys saved while the sharing engine is stopped.
+class GroupTrackedTokenStore implements TokenStore {
+  GroupTrackedTokenStore(this._store);
+  final TokenStore _store;
+  Future<void> _tail = Future.value();
+
+  static String _stamp(String name) => 'cache.group-keys.edited.$name';
+  static const _privatePrefix = 'cache.group-keys.';
+  static String privateSlot(String id) => '$_privatePrefix$id';
+
+  Future<Iterable<String>> heldSlots() async {
+    final store = _store;
+    if (store is! IndexedTokenStore) return const [];
+    final keys = await store.keysWithPrefix(privateSlot('held.'));
+    return keys.map((key) => key.substring(_privatePrefix.length));
+  }
+
+  Future<T> _serial<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
+  @override
+  Future<String?> read(String key) => _store.read(key);
+
+  Future<int?> modifiedAt(String key) async => int.tryParse(await _store.read(_stamp(key)) ?? '');
+
+  Future<void> _set(String key, String? value) async {
+    if (key == WebSearchSetup.keyName || key.startsWith('live.key.')) {
+      final before = await modifiedAt(key) ?? 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      await _store.write(_stamp(key), (now > before ? now : before + 1).toString());
+    }
+    if (value == null) {
+      await _store.delete(key);
+    } else {
+      await _store.write(key, value);
+    }
+  }
+
+  @override
+  Future<void> write(String key, String value) => _serial(() => _set(key, value));
+
+  @override
+  Future<void> delete(String key) => _serial(() => _set(key, null));
+
+  Future<bool> replace(String name, String? value, String? expected, {Future<bool> Function()? current}) => _serial(() async {
+    if (await _store.read(name) != expected || (current != null && !await current())) return false;
+    await _set(name, value);
+    return true;
+  });
+}
+
+GroupKeyVault appGroupKeyVault({
+  required WeatherState weather,
+  required WebSearchSetup webSearch,
+  required GroupTrackedTokenStore secrets,
+}) {
+  String slot(String id) => GroupTrackedTokenStore.privateSlot(id);
+  String liveName(String name) => name.startsWith('live.key.')
+      ? WeatherState.secretName(RoadSources.currentAlias(name.substring('live.key.'.length)))
+      : name;
+  return GroupKeyVault(
+    names: () => appSyncedKeys(weather: weather, webSearch: webSearch, secrets: secrets).map((key) => key.name),
+    read: (name) => secrets.read(liveName(name)),
+    write: (name, value, expected, {current}) async {
+      if (name == WebSearchSetup.keyName) {
+        if (!await secrets.replace(name, value, expected, current: current)) return false;
+        await webSearch.rescanKey();
+        await webSearch.apply();
+        return true;
+      }
+      if (!name.startsWith('live.key.') || name.length <= 'live.key.'.length) return false;
+      if (!await secrets.replace(liveName(name), value, expected, current: current)) return false;
+      await weather.rescanKeys();
+      await weather.pushKeys();
+      return true;
+    },
+    readPrivate: (id) => secrets.read(slot(id)),
+    writePrivate: (id, value) => secrets.write(slot(id), value),
+    deletePrivate: (id) => secrets.delete(slot(id)),
+    heldSlots: secrets.heldSlots,
+    modifiedAt: (name) => secrets.modifiedAt(liveName(name)),
+  );
 }
 
 /// Keeps the names of the saved places, for the watched places' names that go with a change. Read again when the watched

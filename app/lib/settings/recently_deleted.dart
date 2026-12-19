@@ -21,6 +21,7 @@ class RecentlyDeletedItem {
         expiresAt = batch.expiresAt,
         bytes = batch.bytes,
         notebookBatch = batch.id,
+        keyHoldId = null,
         chat = null;
 
   RecentlyDeletedItem.chat(DeletedConversation value)
@@ -34,7 +35,22 @@ class RecentlyDeletedItem {
         expiresAt = value.expiresAt,
         bytes = value.bytes,
         notebookBatch = null,
+        keyHoldId = null,
         chat = value;
+
+  RecentlyDeletedItem.apiKey(Map<String, dynamic> row)
+      : key = row['key'] as String,
+        kind = 'API key',
+        title = row['title'] as String,
+        private = false,
+        parent = null,
+        entryCount = null,
+        deletedAt = DateTime.fromMillisecondsSinceEpoch(row['deletedAt'] as int, isUtc: true),
+        expiresAt = DateTime.fromMillisecondsSinceEpoch(row['expiresAt'] as int, isUtc: true),
+        bytes = 0,
+        notebookBatch = null,
+        keyHoldId = row['id'] as String,
+        chat = null;
 
   final String key, kind, title;
   final bool private;
@@ -43,6 +59,7 @@ class RecentlyDeletedItem {
   final DateTime deletedAt, expiresAt;
   final int bytes;
   final String? notebookBatch;
+  final String? keyHoldId;
   final DeletedConversation? chat;
 }
 
@@ -56,6 +73,9 @@ class RecentlyDeleted extends ChangeNotifier {
     required this.onPurged,
     this.onNotebookRestored,
     this.beforeExpiry,
+    this.keyHolds,
+    this.restoreKey,
+    this.purgeKeys,
     this.hosted = false,
     DateTime Function()? now,
     this.log,
@@ -67,6 +87,9 @@ class RecentlyDeleted extends ChangeNotifier {
   final VoidCallback onPurged;
   final void Function(RecentlyDeletedItem)? onNotebookRestored;
   final Future<void> Function()? beforeExpiry;
+  final Future<List<Map<String, dynamic>>> Function()? keyHolds;
+  final Future<bool> Function(String id)? restoreKey;
+  final Future<int> Function({required bool expired})? purgeKeys;
   final bool hosted;
   final DateTime Function() _clock;
   Duration _hostClockOffset = Duration.zero;
@@ -118,6 +141,13 @@ class RecentlyDeleted extends ChangeNotifier {
       newItems.addAll(items.where((item) => item.notebookBatch != null));
       unavailable = true;
       log?.call(error);
+    }
+    try {
+      final keys = await keyHolds?.call();
+      if (keys != null) newItems.addAll(keys.map(RecentlyDeletedItem.apiKey));
+    } catch (_) {
+      newItems.addAll(items.where((item) => item.keyHoldId != null));
+      unavailable = true;
     }
     items = newItems..sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
     if (hosted && !unavailable && !_disposed) {
@@ -202,6 +232,11 @@ class RecentlyDeleted extends ChangeNotifier {
             : 'The recovery deadline has passed.');
       }
       laterEdit = false;
+    } else if (item.keyHoldId case final id?) {
+      if (await restoreKey?.call(id) != true) {
+        throw const CacheSearchException('unavailable', 'This API key is no longer available to restore.');
+      }
+      laterEdit = false;
     } else {
       laterEdit = (await notebooks.restoreDeletedBatch(item.notebookBatch!)).withLaterEdit;
       if (!_disposed) onNotebookRestored?.call(item);
@@ -243,8 +278,9 @@ class RecentlyDeleted extends ChangeNotifier {
         if (store == null) return 0;
         return expired ? await store.purgeExpiredDeletedConversations() : await store.purgeAllDeletedConversations();
       }(),
+      if (purgeKeys case final purge?) purge(expired: expired),
     ]);
-    final count = counts[0] + counts[1];
+    final count = counts.fold(0, (sum, count) => sum + count);
     if (count > 0 && !_disposed) onPurged();
     return count;
   }

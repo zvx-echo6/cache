@@ -8,7 +8,11 @@ abstract class TokenStore {
   Future<void> delete(String key);
 }
 
-class SecureTokenStore implements TokenStore {
+abstract interface class IndexedTokenStore implements TokenStore {
+  Future<Iterable<String>> keysWithPrefix(String prefix);
+}
+
+class SecureTokenStore implements IndexedTokenStore {
   const SecureTokenStore([this._s = const FlutterSecureStorage()]);
 
   final FlutterSecureStorage _s;
@@ -21,6 +25,10 @@ class SecureTokenStore implements TokenStore {
 
   @override
   Future<void> delete(String key) => _s.delete(key: key);
+
+  @override
+  Future<Iterable<String>> keysWithPrefix(String prefix) async =>
+      (await _s.readAll()).keys.where((key) => key.startsWith(prefix));
 }
 
 /// A store with nothing in it that keeps nothing (a browser's source of keys to send to another device: its keys are on the server).
@@ -38,7 +46,7 @@ class NoTokenStore implements TokenStore {
 }
 
 /// For tests.
-class MemoryTokenStore implements TokenStore {
+class MemoryTokenStore implements IndexedTokenStore {
   final Map<String, String> values = {};
 
   @override
@@ -49,4 +57,8 @@ class MemoryTokenStore implements TokenStore {
 
   @override
   Future<void> delete(String key) async => values.remove(key);
+
+  @override
+  Future<Iterable<String>> keysWithPrefix(String prefix) async =>
+      values.keys.where((key) => key.startsWith(prefix));
 }

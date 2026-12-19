@@ -477,3 +477,182 @@ fn same_version_fork_and_key_only_rotation_retire_the_previous_scope_after_resta
     assert!(discover(&host, who, rotated, None).is_ok());
     host.close();
 }
+
+fn preference_wire(request: Request, group: GroupId, operation: Value) -> Vec<u8> {
+    let mut envelope = json!({
+        "version": request.version, "group_id": hex(&group), "kind": request.circle.kind,
+        "roster_version": request.head.version, "roster_hash": hex(&request.head.hash), "key_epoch": request.head.key_epoch,
+    });
+    envelope.as_object_mut().unwrap().extend(operation.as_object().unwrap().clone());
+    serde_json::to_vec(&envelope).unwrap()
+}
+
+fn serve_preferences(
+    host: &SyncEngine, who: Asker, path: &str, request: Request, group: GroupId, operation: Value,
+) -> Result<cache_rns::GroupReply> {
+    let route = cache_rns::GroupRoute { speed: cache_rns::Speed::Fast, byte_cap: None, bluetooth: false };
+    host.rt.block_on(host.inner.clone().serve_group_data(who, route, path, &preference_wire(request, group, operation)))
+}
+
+fn publish_preferences(host: &SyncEngine, group: GroupId, events: Value, keys: Value) -> Result<Value> {
+    let status = host.call("group_preference_status", &json!({}))?;
+    let policy = status["circles"].as_array().unwrap().iter().find(|row| row["group"] == hex(&group)).unwrap();
+    host.call("group_preference_publish", &json!({
+        "group": hex(&group), "roster": policy["roster"],
+        "settings_generation": policy["settings_generation"], "keys_generation": policy["keys_generation"],
+        "events": events, "keys": keys,
+    }))
+}
+
+#[test]
+fn preference_direction_pairs_and_field_exclusions_use_only_current_group_paths() {
+    const SETTINGS: &str = "/cache/group/sync/v1/settings";
+    let tmp = tempfile::tempdir().unwrap();
+    let host = open(&tmp.path().join("send"), true);
+    let taker = open(&tmp.path().join("take"), true);
+    let group = make_group(&host, &taker.inner.device);
+    let saved = host.inner.groups.saved.lock().unwrap().clone();
+    *taker.inner.groups.saved.lock().unwrap() = saved;
+    negotiate(&host, group, taker.inner.device.public());
+    negotiate(&taker, group, host.inner.device.public());
+    let req = request(&host, group, Kind::Settings);
+    let who = Asker::Member(taker.inner.device.public());
+    let modes = [SettingsMode::Match, SettingsMode::SendMine, SettingsMode::TakeTheirs, SettingsMode::Off];
+    for send in modes {
+        host.circles().set_selection(req.circle, Selection {
+            enabled: true, settings_mode: send, settings: ["appearance.theme".into(), "weather.watch_places".into()].into(),
+            ..Selection::default()
+        }).unwrap();
+        if send.sends() {
+            publish_preferences(&host, group, json!({"appearance.theme": {"revision": 10, "value": "dark"}}), json!({})).unwrap();
+        }
+        for take in modes {
+            taker.circles().set_selection(req.circle, Selection {
+                enabled: true, settings_mode: take, settings: ["appearance.theme".into()].into(), ..Selection::default()
+            }).unwrap();
+            let inbound = taker.authorize_group_sync(Asker::Member(host.inner.device.public()), req,
+                Operation::Receive(Resource::Setting("appearance.theme")), None);
+            let keys = taker.authorize_group_sync(Asker::Member(host.inner.device.public()),
+                request(&taker, group, Kind::ApiKeys), Operation::Receive(Resource::KeyDelivery), None);
+            assert_eq!(inbound.is_ok(), take.takes(), "{take:?}");
+            assert_eq!(keys.is_ok(), take.takes(), "unticked import follows the Settings direction");
+            let outgoing = serve_preferences(&host, who, SETTINGS, req, group, json!({
+                "op":"settings", "fields":["appearance.theme", "weather.watch_places", "home.shortcuts"], "after":null
+            }));
+            assert_eq!(inbound.is_ok() && outgoing.is_ok(), send.sends() && take.takes(), "{send:?} to {take:?}");
+            if let Ok(reply) = outgoing {
+                assert!((reply.still_allowed)());
+                let row: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(row["direction"], json!(send));
+                assert_eq!(row["writer"], json!(host.inner.device.public()));
+                assert_eq!(row["included_fields"], json!(["appearance.theme"]));
+                assert_eq!(row["events"]["appearance.theme"]["revision"], 10);
+            }
+        }
+    }
+    assert!(serve_preferences(&host, Asker::Linked(SecretKey::generate().public()), SETTINGS, req, group,
+        json!({"op":"settings", "fields":["appearance.theme"], "after":null})).is_err());
+    let disabled = open(&tmp.path().join("disabled"), false);
+    assert_eq!(disabled.call("group_preference_status", &json!({})).unwrap(), json!({"enabled": false}));
+    assert!(serve_preferences(&disabled, who, SETTINGS, req, group,
+        json!({"op":"settings","fields":["appearance.theme"],"after":null})).is_err());
+    disabled.close();
+    taker.close();
+    host.close();
+}
+
+#[test]
+fn key_ticks_fence_a_prepared_value_and_a_removed_member() {
+    const KEYS: &str = "/cache/group/sync/v1/keys";
+    let tmp = tempfile::tempdir().unwrap();
+    let host = open(tmp.path(), true);
+    let peer = SecretKey::generate();
+    let group = make_group(&host, &peer);
+    let who = Asker::Member(peer.public());
+    negotiate(&host, group, peer.public());
+    let req = request(&host, group, Kind::ApiKeys);
+    let settings = Circle::group(group, Kind::Settings);
+    host.circles().set_selection(settings, Selection {
+        enabled: true, settings_mode: SettingsMode::SendMine, ..Selection::default()
+    }).unwrap();
+    let tick = |on| host.circles().set_selection(req.circle, Selection {
+        enabled: on, key_names: if on { ["search.kagi.key".into()].into() } else { Default::default() },
+        ..Selection::default()
+    }).unwrap();
+    let dummy = concat!("e8-test-fixture-", "revocation-key");
+    let publish = || {
+        publish_preferences(&host, group, json!({}), json!({"search.kagi.key": {"revision": 12, "value": dummy}})).unwrap();
+    };
+    let offer = |scope| {
+        let reply = serve_preferences(&host, who, KEYS, scope, group, json!({"op":"offer"})).unwrap();
+        let row: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(row["names"], json!({"search.kagi.key":12}));
+        assert!(!row.to_string().contains(dummy), "the offer is names and revisions");
+        row["generation"].clone()
+    };
+    tick(true);
+    publish();
+    let binding = offer(req);
+    let query = |op: &str, generation: &Value| json!({"op":op,"name":"search.kagi.key","revision":12,"generation":generation});
+    let prepared = serve_preferences(&host, who, KEYS, req, group, query("get", &binding)).unwrap();
+    assert!((prepared.still_allowed)());
+    tick(false);
+    assert!(!(prepared.still_allowed)());
+    assert!(serve_preferences(&host, who, KEYS, req, group, query("confirm", &binding)).is_err());
+    tick(true);
+    publish();
+    let next_binding = offer(req);
+    assert!(serve_preferences(&host, who, KEYS, req, group, query("get", &binding)).is_err());
+    let prepared = serve_preferences(&host, who, KEYS, req, group, query("get", &next_binding)).unwrap();
+    remove_now(&host.inner, &json!({"group": hex(&group), "dev": peer.public()}), None).unwrap();
+    assert!(!(prepared.still_allowed)());
+    assert!(serve_preferences(&host, who, KEYS, req, group, query("confirm", &next_binding)).is_err());
+    let recovery = host.call("group_recovery_list", &json!({})).unwrap();
+    let status = host.call("status", &json!({})).unwrap();
+    assert!(!status.to_string().contains(dummy) && !recovery.to_string().contains(dummy), "public data contains no key value");
+    host.close();
+}
+
+#[test]
+fn saved_place_setting_waits_for_the_projected_places_circle_and_rechecks_its_selection() {
+    const SETTINGS: &str = "/cache/group/sync/v1/settings";
+    let tmp = tempfile::tempdir().unwrap();
+    let host = open(tmp.path(), true);
+    let peer = SecretKey::generate();
+    let group = make_group(&host, &peer);
+    let who = Asker::Member(peer.public());
+    negotiate(&host, group, peer.public());
+    let group_arg = hex(&group);
+    let scope = request(&host, group, Kind::Settings);
+    let field = "weather.watch_places";
+    host.circles().set_selection(scope.circle, Selection {
+        enabled: true, settings_mode: SettingsMode::SendMine, settings: [field.to_owned()].into(), ..Default::default()
+    }).unwrap();
+    let payload = || json!({field:{"revision":10,"value":["portable-place"],"added":{"portable-place":10}}});
+    assert!(publish_preferences(&host, group, payload(), json!({})).is_err());
+    let uuid = "91669323-48d9-8e04-8fdd-891f040087cb";
+    host.call("group_notebook_select", &json!({"group":group_arg,"enabled":true,"choices":{}})).unwrap();
+    let notebook = host.call("group_notebook_status", &json!({})).unwrap()["circles"][0].clone();
+    host.call("group_notebook_publish", &json!({
+        "group":group_arg, "generation":notebook["generation"], "roster":notebook["roster"], "uuid":uuid,
+        "body":json!({"role":"saved_places","entries":{}}).to_string(),"media":{}
+    })).unwrap();
+    host.call("group_notebook_restrict", &json!({
+        "group":group_arg, "generation":notebook["generation"], "roster":notebook["roster"], "keep":[uuid], "complete":true,
+    })).unwrap();
+    let policy = host.call("group_preference_status", &json!({})).unwrap()["circles"][0].clone();
+    assert_eq!(policy["places"], true);
+    host.call("group_preference_publish", &json!({
+        "group":group_arg,"roster":policy["roster"],"settings_generation":policy["settings_generation"],
+        "keys_generation":policy["keys_generation"],"places_generation":notebook["generation"],"events":payload(),"keys":{}
+    })).unwrap();
+    let ask = || serve_preferences(&host, who, SETTINGS, scope, group, json!({"op":"settings","fields":[field]})).unwrap();
+    let prepared = ask();
+    assert!((prepared.still_allowed)());
+    let decoded: Value = serde_json::from_slice(&prepared.body).unwrap();
+    assert_eq!(decoded["events"][field]["value"], json!(["portable-place"]));
+    host.call("group_notebook_select", &json!({"group":group_arg,"enabled":true,"choices":{uuid:false}})).unwrap();
+    assert!(!(prepared.still_allowed)());
+    assert_eq!(serde_json::from_slice::<Value>(&ask().body).unwrap()["included_fields"], json!([]));
+    host.close();
+}
