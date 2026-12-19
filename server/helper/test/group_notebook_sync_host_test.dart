@@ -7,7 +7,6 @@ import 'package:test/test.dart';
 import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/test/support/group_notebook_fixture.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
-import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/native_io.dart';
 import '../bin/line_protocol.dart';
 import '../bin/notebook_sync_host.dart';
@@ -100,20 +99,7 @@ void main() {
     final inheritedMove = {...entryArgs, 'id': inherited['id'], 'private': false};
     expect((await save('entry_save', inheritedMove))['error']?['code'], 'proof_required');
     expect(read('entry', {'id': inherited['id']})['notebook_id'], other['id']);
-    final privateEntry = read('entry_save', {...entryArgs, 'notebook_id': other['id'], 'private': true});
-    final recovery = NotebookRecoveryHost(support: support, dispatch: read);
-    await expectLater(
-      () => recovery.syncWrite(host, 'entry_save', inheritedMove),
-      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
-    );
     expect((await save('entry_save', inheritedMove, checked: true))['ok'], true);
-    final imported = {...entryArgs, 'id': privateEntry['id'], 'private': true};
-    await recovery.syncWrite(host, 'entry_save', {...imported, 'notebook_id': other['id']});
-    await expectLater(
-      () => recovery.syncWrite(host, 'entry_save', imported),
-      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
-    );
-    expect(read('entry', {'id': privateEntry['id']})['notebook_id'], other['id']);
 
     await share('group_share_narrow', {...select, 'draft': {'enabled': true, 'items': {id: false}}});
     expect((await save('notebook_save', {...args, 'private': true}))['ok'], true);

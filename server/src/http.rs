@@ -938,16 +938,9 @@ async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
     }
 }
 
-fn strip_browser_assertions(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for field in ["fresh_ok", "owner_checked", "browser_session"] {
-                map.remove(field);
-            }
-            map.values_mut().for_each(strip_browser_assertions);
-        }
-        Value::Array(items) => items.iter_mut().for_each(strip_browser_assertions),
-        _ => {}
+fn strip_browser_assertions(args: &mut serde_json::Map<String, Value>) {
+    for field in ["fresh_ok", "owner_checked", "browser_session"] {
+        args.remove(field);
     }
 }
 
@@ -955,9 +948,9 @@ fn strip_browser_assertions(value: &mut Value) {
 /// was consumed, and the password token itself never leaves the HTTP server.
 fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
     let Ok(mut req) = serde_json::from_slice::<Value>(body) else { return body.to_vec() };
-    strip_browser_assertions(&mut req);
     let op = req["op"].as_str().unwrap_or("");
     let notebook_op = op == "notebook";
+    let wrapped_op = notebook_op || op == "sharing.call";
     let mut needs_scope = false;
     let accepts_proof = match op {
         "sharing.call" => {
@@ -980,11 +973,14 @@ fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
         _ => false,
     };
     if let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) {
+        strip_browser_assertions(args);
         let mut fresh = args.remove("fresh");
-        if let Some(inner) = args.get_mut("args").and_then(Value::as_object_mut) {
+        if let Some(inner) = args.get_mut("args").filter(|_| wrapped_op).and_then(Value::as_object_mut) {
+            strip_browser_assertions(inner);
             fresh = inner.remove("fresh").or(fresh);
             if notebook_op {
                 if let Some(notebook) = inner.get_mut("notebook").and_then(Value::as_object_mut) {
+                    strip_browser_assertions(notebook);
                     fresh = notebook.remove("fresh").or(fresh);
                 }
             }
@@ -2557,13 +2553,18 @@ mod tests {
             json!({"op":"notebook", "args":{"op":"entry_save", "args":{"id":"entry"}}}),
         ];
         for mut request in requests {
+            let wrapped = request["op"] == "notebook" || request["op"] == "sharing.call";
             let args = request["args"].as_object_mut().unwrap();
-            let inner = args.entry("args").or_insert_with(|| json!({})).as_object_mut().unwrap();
-            inner.insert("owner_checked".into(), json!(true));
-            inner.insert("fresh_ok".into(), json!(true));
+            if wrapped {
+                let inner = args.entry("args").or_insert_with(|| json!({})).as_object_mut().unwrap();
+                inner.insert("owner_checked".into(), json!(true));
+                inner.insert("fresh_ok".into(), json!(true));
+            }
+            args.insert("owner_checked".into(), json!(true));
             args.insert("fresh_ok".into(), json!(true));
             let denied = gate(&request, now());
             assert!(denied["args"].get("fresh_ok").is_none());
+            assert!(denied["args"].get("owner_checked").is_none());
             assert!(denied["args"]["args"].get("fresh_ok").is_none());
             assert!(denied["args"]["args"].get("owner_checked").is_none(), "{}", request["op"]);
             let body = if request["op"] == "notebook" {

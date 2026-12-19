@@ -3,6 +3,18 @@
 use super::*;
 use crate::circles::choices::{self, ChoiceError};
 
+/// A headless import can preserve an exclusion even while Groups are paused.
+pub(crate) fn exclude_notebook_import(inner: &Inner, args: &Value) -> Result<Value> {
+    anyhow::ensure!(inner.group_exchange && !inner.stop.load(Ordering::Relaxed), "group exchange unavailable");
+    let before = serde_json::from_value(args["before"].clone())?;
+    let after = serde_json::from_value(args["after"].clone())?;
+    let saved = inner.groups.saved.lock().unwrap();
+    let me = inner.device.public();
+    let groups = saved.groups.iter().filter(|group| group.chain.head().member(&me).is_some()).map(|group| group.id());
+    let excluded = inner.circles.exclude_notebook_import(groups, &before, &after)?;
+    Ok(json!({"excluded": excluded}))
+}
+
 pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     if !inner.group_exchange {
         return Ok(ChoiceError::ExchangeOff.json());

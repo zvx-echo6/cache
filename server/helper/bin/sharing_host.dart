@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../../../app/lib/files.dart' show writeStringAtomicSync;
 import '../../../app/lib/notebook/notebook_model.dart';
 import '../../../app/lib/notebook/sync/group_notebook_state.dart' show groupDerivedUuid;
 import '../../../app/lib/sharing/group_share_choices.dart';
@@ -15,6 +16,9 @@ import '../../../app/lib/search/indexes_dir.dart' show kIndexesDirName;
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
 import 'line_protocol.dart';
+
+typedef NotebookExposure = ({Notebook book, bool restricted, bool draft, String? entryOrigin});
+typedef NotebookExposureChange = ({NotebookExposure before, NotebookExposure after});
 
 /// Cache for Linux's sharing host: the one owner of the sync engine on the server (the phone's `SharingState`, without Flutter).
 ///
@@ -732,6 +736,13 @@ class SharingHost {
     final core = _core;
     if (core == null || status['group_notebooks_rev'] == null ||
         (engineConfig['group_exchange'] == true && status['groups_off'] == true)) return {'circles': const []};
+    if (method == 'group_notebook_status') {
+      return _locked(() async {
+        if (!identical(core, _core)) return {'circles': const []};
+        await _applyNotebookExclusions(core);
+        return core.call(method, args);
+      });
+    }
     return core.call(method, args);
   }
 
@@ -1055,23 +1066,121 @@ class SharingHost {
 
   /// Rechecks the stored notebook and the group choices on the server, then writes on the same host queue.
   Future<T> saveNotebookContent<T>(
-    ({Notebook book, bool restricted})? Function() read,
-    T Function() save, {
-    bool checkLinked = false,
-  }) => _locked(() async {
+    NotebookExposureChange? Function() read,
+    T Function() save,
+  ) => _locked(() async {
     bool needsProof;
     try {
-      final content = read();
-      needsProof = content != null && (
-        checkLinked && shareOf('notebooks') != null && content.book.groupOrigin == null &&
-            (!content.restricted || (privateIncluded?.call().contains(content.book.id) ?? false)) ||
-        await _mayShareNotebookContent(content.book, restricted: content.restricted)
-      );
+      final content = read()?.after;
+      needsProof = content != null && await _mayShareNotebookContent(content.book, restricted: content.restricted);
     } catch (_) {
       needsProof = true;
     }
     if (needsProof) throw _proofRequired;
     return save();
+  });
+
+  // Kept outside browser-writable storage. An import can finish while the Group engine
+  // is unavailable, and replay must precede its next notebook publication.
+  File get _notebookExclusionsFile => File('${dataDir.path}/notebook-import-exclusions.json');
+  final _notebookExclusions = <Map<String, dynamic>>[];
+  bool _notebookExclusionsLoaded = false;
+
+  void _loadNotebookExclusions() {
+    if (_notebookExclusionsLoaded) return;
+    final file = _notebookExclusionsFile;
+    if (file.existsSync()) {
+      final rows = (jsonDecode(file.readAsStringSync()) as List).cast<Map<String, dynamic>>();
+      _notebookExclusions.insertAll(0, rows);
+    }
+    _notebookExclusionsLoaded = true;
+  }
+
+  void _saveNotebookExclusions(Iterable<Map<String, dynamic>> pending) {
+    writeStringAtomicSync(_notebookExclusionsFile, jsonEncode(pending.toList()));
+  }
+
+  Future<Map<String, dynamic>> _notebookExposureArgs(NotebookExposure scope) async {
+    String? id;
+    try {
+      id = await notebookShareIdentity?.call(scope.book.id);
+    } catch (_) {
+      // The durable record keeps the local ID so publication can resolve it later.
+    }
+    return {
+      'local_id': scope.book.id,
+      'id': id,
+      'saved_places': scope.book.savedPlaces,
+      'origin': scope.book.groupOrigin,
+      'entry_origin': scope.entryOrigin,
+      'restricted': scope.restricted,
+      'draft': scope.draft,
+    };
+  }
+
+  Future<void> _applyNotebookExclusions(SyncCoreLike core) async {
+    _loadNotebookExclusions();
+    while (_notebookExclusions.isNotEmpty) {
+      final pending = _notebookExclusions.first;
+      for (final side in ['before', 'after']) {
+        final scope = (pending[side] as Map).cast<String, dynamic>();
+        scope['id'] ??= await notebookShareIdentity?.call(scope['local_id'] as String);
+        if (scope['id'] == null) throw StateError('Notebook import identity is unavailable');
+      }
+      final result = await core.call('group_notebook_exclude_import', pending);
+      final excluded = result['excluded'];
+      if (excluded is! int) throw StateError('Notebook import exclusion is unavailable');
+      _saveNotebookExclusions(_notebookExclusions.skip(1));
+      _notebookExclusions.removeAt(0);
+      if (excluded > 0) log?.call('notebook import: excluded from Group sharing until the owner includes it');
+    }
+  }
+
+  Future<bool> _mayHaveGroups() async {
+    final core = _core;
+    if (core == null) return await storedGroupPresence(syncDir) != false;
+    try {
+      final groups = (await core.call('groups'))['groups'];
+      return groups is! List || groups.isNotEmpty;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<T> saveImportedNotebook<T>(NotebookExposureChange? Function() read, T Function() save) => _locked(() async {
+    final change = read();
+    if (change == null || !await _mayHaveGroups()) return save();
+    final pending = {
+      'before': await _notebookExposureArgs(change.before),
+      'after': await _notebookExposureArgs(change.after),
+    };
+    _notebookExclusions.add(pending);
+    try {
+      _loadNotebookExclusions();
+      _saveNotebookExclusions(_notebookExclusions);
+    } catch (_) {
+      log?.call('notebook import: Group exclusion could not be recorded yet');
+    }
+    T result;
+    try {
+      result = save();
+    } catch (_) {
+      _notebookExclusions.remove(pending);
+      try {
+        if (_notebookExclusionsLoaded) _saveNotebookExclusions(_notebookExclusions);
+      } catch (_) {
+        log?.call('notebook import: Group exclusion record could not be updated yet');
+      }
+      rethrow;
+    }
+    if (_core case final core?) {
+      try {
+        await _applyNotebookExclusions(core);
+      } catch (_) {
+        log?.call('notebook import: Group exclusion will retry before Group sharing');
+      }
+    }
+    return result;
   });
 
   Future<bool> _mayShareNotebookContent(Notebook book, {required bool restricted}) async {
@@ -1384,7 +1493,11 @@ class SharingHost {
       if (shareChoiceMethods.contains(method)) {
         final choices = {...args}..remove('owner_checked');
         if (method == 'group_share_commit' && fresh) choices['owner_checked'] = true;
-        return _locked(() => _engine(method, choices));
+        return _locked(() async {
+          final core = _core;
+          if (groupExchange && core != null) await _applyNotebookExclusions(core);
+          return _engine(method, choices);
+        });
       }
     }
     if (groupInventoryReads.contains(method)) {

@@ -434,15 +434,21 @@ class NotebookRecoveryHost implements OpHandler {
     return out;
   }
 
-  /// A background import can change the destination of an existing private entry.
+  /// The import writes locally. Any new Group exposure becomes an exclusion.
   Future<Map<String, dynamic>> syncWrite(SharingHost? sharing, String op, Map<String, dynamic> args) async {
     if (sharing?.groupExchange != true || !notebookPrivacyWrites.contains(op)) return call(op, args);
-    final result = await saveNotebookFromBrowser(
-      {'op': op, 'args': args},
-      (edit) => call(op, (edit['args'] as Map).cast<String, dynamic>()),
-      read: dispatch, groupExchange: true, sharing: sharing, checkLinked: true,
-    );
-    return (result as Map).cast<String, dynamic>();
+    NotebookExposureChange? exposure() {
+      try {
+        return _notebookExposure(op, args, dispatch);
+      } catch (_) {
+        // These reads use the same local store as the write. A read failure
+        // must not turn into an owner proof request during background sync.
+        log?.call('notebook import: could not read prior privacy');
+        return null;
+      }
+    }
+    if (exposure() == null) return call(op, args);
+    return sharing!.saveImportedNotebook(exposure, () => call(op, args));
   }
 
   @override
@@ -463,7 +469,6 @@ Future<Object?> saveNotebookFromBrowser(
   required Map<String, dynamic> Function(String, Map<String, dynamic>) read,
   required bool groupExchange,
   required SharingHost? sharing,
-  bool checkLinked = false,
 }) async {
   final raw = request['args'];
   if (raw is! Map) return save(request);
@@ -474,14 +479,25 @@ Future<Object?> saveNotebookFromBrowser(
   final clean = withoutProof(raw);
   final op = request['op'];
   Object? write() => save({'op': op, 'args': clean});
-  final definition = clean['notebook'];
-  if (op == 'source_merge' && definition is! Map) return write();
-  final edit = op == 'source_merge' ? withoutProof(definition as Map) : clean;
-  if (op == 'source_merge') clean['notebook'] = edit;
-  final wholeBook = op != 'entry_save';
-  final id = edit['id'];
-  if (!groupExchange || request['fresh_ok'] == true || id is! String || wholeBook && edit['private'] != false) return write();
+  if (op == 'source_merge' && clean['notebook'] is Map) clean['notebook'] = withoutProof(clean['notebook'] as Map);
+  if (!groupExchange || request['fresh_ok'] == true || op is! String) return write();
+  NotebookExposureChange? exposure() => _notebookExposure(op, clean, read);
+  bool touchesPrivacy;
+  try {
+    // Both the ordinary read and write are synchronous. Only an exposure
+    // candidate needs to wait for the sharing queue and recheck its choices.
+    touchesPrivacy = exposure() != null;
+  } catch (_) {
+    touchesPrivacy = true;
+  }
+  if (!touchesPrivacy) return write();
   if (sharing == null) throw const CacheSearchException('proof_required', 'Enter your password again to do that');
+  return sharing.saveNotebookContent(exposure, write);
+}
+
+NotebookExposureChange? _notebookExposure(
+  String op, Map<String, dynamic> args, Map<String, dynamic> Function(String, Map<String, dynamic>) read,
+) {
   Map<String, dynamic>? existing(String op, String id) {
     try {
       return read(op, {'id': id});
@@ -490,21 +506,33 @@ Future<Object?> saveNotebookFromBrowser(
       rethrow;
     }
   }
-  return sharing.saveNotebookContent(() {
-    if (wholeBook) {
-      final row = existing('notebook', id);
-      return row?['private'] == true ? (book: Notebook.fromJson(row!), restricted: false) : null;
-    }
-    final prior = existing('entry', id);
-    final target = clean['notebook_id'];
-    if (prior?['private'] != true || target is! String) return null;
-    final row = existing('notebook', target);
-    if (row == null) return null;
-    final book = Notebook.fromJson(row);
-    final restricted = book.private || clean['private'] == true;
-    if (target == prior!['notebook_id'] && restricted) return null;
-    return (book: book, restricted: restricted);
-  }, write, checkLinked: checkLinked);
+  final edit = op == 'source_merge' ? args['notebook'] : args;
+  if (edit is! Map || edit['id'] is! String) return null;
+  final id = edit['id'] as String;
+  if (op != 'entry_save') {
+    if (edit['private'] != false) return null;
+    final row = existing('notebook', id);
+    if (row?['private'] != true) return null;
+    final book = Notebook.fromJson(row!);
+    return (before: (book: book, restricted: true, draft: false, entryOrigin: null),
+      after: (book: book, restricted: false, draft: false, entryOrigin: null));
+  }
+  final target = args['notebook_id'];
+  if (target is! String || args['draft'] == true) return null;
+  final prior = existing('entry', id);
+  if (prior?['private'] != true) return null;
+  final source = prior!['notebook_id'] as String;
+  if (source == target && args['private'] == true) return null;
+  final row = existing('notebook', target);
+  if (row == null) return null;
+  final book = Notebook.fromJson(row);
+  final restricted = book.private || args['private'] == true;
+  if (source == target && restricted) return null;
+  final home = source == target ? row : existing('notebook', source);
+  if (home == null) return null;
+  final origin = prior['group_origin'] as String?;
+  return (before: (book: Notebook.fromJson(home), restricted: true, draft: prior['draft'] == true, entryOrigin: origin),
+    after: (book: book, restricted: restricted, draft: false, entryOrigin: origin));
 }
 
 /// A look at the core's ops that tells the host when the notebooks were written (a browser's `notebook` op that is not a read), so

@@ -82,10 +82,21 @@ async fn configured_group_exchange_reaches_the_real_helper() {
         let reply = request(json!({"op":op,"args":args}));
         refusals.push((method, reply["error"]["code"].as_str().unwrap_or("success").to_owned()));
     }
+    let book = request(json!({"op":"notebook", "args":{"op":"notebook_save", "args":{
+        "template":"notes", "def":{"name":"Browser field fixture", "fields":[{"label":"fresh_ok","type":"text"}]}
+    }}}));
+    let field = book["result"]["def"]["fields"][0]["fid"].as_str().unwrap();
+    let entry = request(json!({"op":"notebook", "args":{"op":"entry_save", "owner_checked":true, "args":{
+        "notebook_id":book["result"]["id"], "occurred_at":"2026-12-19T09:00:00-07:00",
+        "owner_checked":true, "values":{(field):"preserved"}
+    }}}));
+    let stored = request(json!({"op":"notebook", "args":{"op":"entry", "args":{"id":entry["result"]["id"]}}}));
     // SAFETY: This PID belongs to the serving process we spawned and have not reaped.
     // Let it close the helper before releasing the fixture's files.
     assert_eq!(unsafe { libc::kill(server.id().unwrap() as libc::pid_t, libc::SIGTERM) }, 0);
     assert!(tokio::time::timeout(Duration::from_secs(10), server.wait()).await.unwrap().unwrap().success());
     assert_eq!(refusals, ["link_code", "nearby_link", "nearby_answer", "link_start"].map(|method| (method, "proof_required".to_owned())));
     assert_eq!(state["result"]["group_exchange"], true);
+    assert_eq!(book["result"]["def"]["fields"][0]["label"], "fresh_ok");
+    assert_eq!(stored["result"]["values"][field], "preserved");
 }

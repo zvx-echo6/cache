@@ -163,7 +163,10 @@ fn linked_windows_use_the_stored_offer_snapshot_and_live_link_modes() {
     assert_eq!(inner.blob_access(&peer, hash, Speed::Fast), Access::Offered);
     let status = engine.call("status", &json!({})).unwrap();
     let before = &status["peers"][0];
-    engine.call("set_link", &json!({"peer":peer,"link":{"mode":"off"}})).unwrap();
+    engine.call("set_link", &json!({
+        "peer":peer, "link":{"mode":"off"},
+        "if_link":{"linked":before["linked"],"link_t":before["link_t"],"link":before["link"]},
+    })).unwrap();
     assert!(engine.call("set_link", &json!({
         "peer":peer, "link":{"mode":"match"},
         "if_link":{"linked":before["linked"],"link_t":before["link_t"],"link":before["link"]},

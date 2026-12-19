@@ -5924,6 +5924,7 @@ impl SyncEngine {
             "status" => Ok(self.status()),
             "group_share_state" | "group_share_preview" | "group_share_commit" | "group_share_narrow" =>
                 groups::share_choices::call(inner, method, args),
+            "group_notebook_exclude_import" => groups::share_choices::exclude_notebook_import(inner, args),
             "group_set_package_indexes" => {
                 if !inner.group_exchange { return Ok(json!({"enabled": false, "ok": false})); }
                 let root = s("path").context("an index root path is required")?;

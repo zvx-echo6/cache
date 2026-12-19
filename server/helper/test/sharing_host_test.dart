@@ -726,7 +726,7 @@ void main() {
     final h = host();
     await h.setUp();
     final c = opened.single;
-    for (final m in ['set_secrets', 'take_secrets', 'link', 'share_add', 'share_join', 'share_remove', 'set_off', 'set_only', 'set_never_fetch', 'set_share_with', 'set_policy', 'network_changed', 'set_keep_copies', 'nope']) {
+    for (final m in ['set_secrets', 'take_secrets', 'link', 'share_add', 'share_join', 'share_remove', 'set_off', 'set_only', 'set_never_fetch', 'set_share_with', 'set_policy', 'network_changed', 'set_keep_copies', 'group_notebook_exclude_import', 'nope']) {
       await expectLater(
         h.invoke('sharing.call', {'method': m, 'args': {'peer': 'p', 'secrets': {'k': 'v'}, 'path': '/etc'}}),
         throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')),
@@ -1235,6 +1235,7 @@ void main() {
       ({'mode': 'off'}, {'mode': 'match'}),
       ({'mode': 'send', 'from': peer}, {'mode': 'match'}),
       ({'mode': 'off'}, {'mode': 'send', 'from': ourId}),
+      ({'mode': 'send', 'from': ourId}, {'mode': 'send', 'from': peer}),
       ({'mode': 'match', 'off_keys': ['ask.model']}, {'mode': 'match'}),
     ]) {
       c.peers = [{'id': peer, 'linked': 1, 'link': before}];
@@ -1247,6 +1248,7 @@ void main() {
     }
     c.peers = [{'id': peer, 'linked': 1, 'link': {'mode': 'match'}}];
     await h.invoke('sharing.call', {'method': 'sync_now', 'args': {}});
+    await change({'mode': 'match', 'off_groups': ['appearance']});
     await change({'mode': 'send', 'from': peer});
     await change({'mode': 'off'});
   });

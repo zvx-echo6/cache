@@ -336,7 +336,12 @@ class FolderConnections implements OpHandler {
     unawaited(syncAll());
   }
 
-  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) async {
+  Future<String?> resolve(String id, SyncConflict c, {required bool keepCache}) {
+    Future<String?> apply() => _resolve(id, c, keepCache: keepCache);
+    return lock?.run(apply) ?? apply();
+  }
+
+  Future<String?> _resolve(String id, SyncConflict c, {required bool keepCache}) async {
     final t = target(id);
     if (t == null) return null;
     await store.reload();
