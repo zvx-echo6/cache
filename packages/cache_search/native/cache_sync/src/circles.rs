@@ -255,8 +255,14 @@ impl Manifest {
     }
 
     fn project_dependencies(&mut self) {
+        self.project_dependencies_at(None);
+    }
+
+    fn project_dependencies_at(&mut self, paths: Option<&ComponentPaths>) {
         self.dependencies.retain(|dependency| matches!(dependency, Dependency::Item(_)));
-        self.dependencies.extend(self.files.iter().filter(|file| packages::dependency(file.folder, &file.path))
+        self.dependencies.extend(self.files.iter().filter(|file| {
+            packages::dependency(file.folder, component_source_path(paths, file.folder, &file.path))
+        })
             .map(|file| Dependency::File { folder: file.folder, path: file.path.clone() }));
     }
 
@@ -568,6 +574,10 @@ struct State {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     rooted_group_items: BTreeSet<ItemId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    released_group_items: BTreeMap<ItemId, root_install::ReleasedRoot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    migration_retries: BTreeMap<ItemId, root_install::MigrationRetry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     group_borrowed_files: BTreeMap<ItemId, BTreeSet<(Folder, String)>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     root_component_paths: BTreeMap<ItemId, ComponentPaths>,
@@ -865,6 +875,8 @@ impl Catalogue {
         };
         // Older catalogues have no wire history. Seed from their current admitted
         // records. The baseline can be reconstructed until the next catalogue save.
+        state.rooted_group_items.retain(|id| state.items.get(id).is_some_and(|item| matches!(item.origin, Origin::Group(_))));
+        state.root_issues.retain(|id, _| !state.items.contains_key(id) || state.rooted_group_items.contains(id));
         for circle in &mut state.circles {
             circle.refresh_serving(&state.items);
         }

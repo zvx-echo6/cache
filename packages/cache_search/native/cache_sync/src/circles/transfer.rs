@@ -121,7 +121,8 @@ impl CircleState {
                 && !deleted && row.offered(state, self) && self.selection.items.get(&row.id) != Some(&false);
             let manifest = row.offer.as_ref().and_then(|offer| offer.manifest(self.circle.kind).ok());
             let needs_download = active && manifest.as_ref().is_some_and(|wanted| {
-                row.needs_download(state.items.get(&row.id), &state.bridge_linked, wanted, state.rooted_group_items.contains(&row.id))
+                state.released_group_items.contains_key(&row.id)
+                    || row.needs_download(state.items.get(&row.id), &state.bridge_linked, wanted, state.rooted_group_items.contains(&row.id))
             });
             let operation = if deleted { RecordOperation::Delete } else { row.operation };
             BridgeOffer { id: &row.id, operation, active, manifest, needs_download }
@@ -240,12 +241,26 @@ impl RootRetirement {
 
 impl State {
     pub(super) fn release_root_origins(&mut self, released: impl Fn(&State, &ItemId, &GroupPublication) -> bool) {
-        let ids: Vec<_> = self.rooted_group_items.iter().filter(|id| self.items.get(*id).is_some_and(|item| {
-            matches!(&item.origin, Origin::Group(source) if !item.deleted && released(self, id, source))
-        })).cloned().collect();
-        for id in ids {
+        let items: Vec<_> = self.rooted_group_items.iter().filter_map(|id| {
+            let item = self.items.get(id)?;
+            let Origin::Group(source) = &item.origin else { return None };
+            if item.deleted || !released(self, id, source) { return None; }
+            let Location::Root { folder, .. } = item.location else { return None };
+            let root = self.roots.get(&folder)?.path.clone();
+            Some((id.clone(), root_install::ReleasedRoot { source: source.clone(), root, keys: item.seen.clone() }))
+        }).collect();
+        for (id, released) in items {
             self.items.get_mut(&id).expect("known rooted item").origin = Origin::Local;
+            self.rooted_group_items.remove(&id);
+            self.root_issues.remove(&id);
+            self.released_group_items.insert(id, released);
         }
+    }
+
+    fn released_item_for(&self, circle: Circle, source: &Publication) -> Option<ItemId> {
+        self.released_group_items.iter().find(|(_, item)| item.source.circle == circle
+            && item.source.publisher == source.publisher && item.source.item == source.item_id)
+            .map(|(id, _)| id.clone())
     }
 
     pub(super) fn prune_group_waiting(&mut self) {
@@ -336,6 +351,7 @@ impl State {
         self.circles.iter().filter(|scope| scope.circle.kind == circle.kind)
             .filter_map(|scope| scope.incoming.get(&source.publisher)?.publications.get(&source.key())
                 .or_else(|| scope.incoming.get(&source.publisher)?.publications.get(&source.item_id)))
+            .filter(|row| !self.released_group_items.contains_key(&row.id))
             .filter(|row| !self.rooted_group_items.contains(&row.id) || self.items.get(&row.id).is_some_and(|item| {
                 matches!(&item.origin, Origin::Group(original) if original.publisher == source.publisher)
             }))
@@ -679,7 +695,7 @@ impl Catalogue {
                     (None, None)
                 };
                 let id = old.map(|old| old.id.clone()).or(known).or_else(|| state.id_for_publication(circle, &source))
-                    .or(local_item).unwrap_or_else(|| ItemId(token()));
+                    .or_else(|| state.released_item_for(circle, &source)).or(local_item).unwrap_or_else(|| ItemId(token()));
                 let retired = state.get(circle).is_some_and(|scope| scope.selection.items.get(&id) == Some(&false));
                 if retired {
                     offer = None;
@@ -717,7 +733,7 @@ impl Catalogue {
             }
             let transfer = GroupTransfer { circle, peer, generation, view, id: publication.id.clone(), offer, manifest };
             state.check_transfer(&transfer).ok()?;
-            if state.items.get(&transfer.id).is_some_and(|item| item.available
+            if !state.released_group_items.contains_key(&transfer.id) && state.items.get(&transfer.id).is_some_and(|item| item.available
                 && (item.has_link(linked) && !state.rooted_group_items.contains(&transfer.id)
                     || item.already_has(&transfer.offer, &transfer.manifest)))
             {
@@ -864,8 +880,11 @@ impl Catalogue {
             let result = self.change(|state| {
                 state.check_transfer(transfer)?;
                 state.get_or_insert(transfer.circle).waiting_space.remove(&transfer.id);
+                if self.readmit_released_root(state, &transfer.id, &incoming, &stage) {
+                    return Ok(None);
+                }
                 if let Some(old) = state.items.get(&transfer.id) {
-                    if old.already_has(&transfer.offer, &transfer.manifest) {
+                    if !state.released_group_items.contains_key(&transfer.id) && old.already_has(&transfer.offer, &transfer.manifest) {
                         return Ok(None);
                     }
                     ensure!(!old.has_link(linked) || state.rooted_group_items.contains(&transfer.id), Refused);
@@ -881,11 +900,15 @@ impl Catalogue {
             });
             if result.as_ref().is_err_and(|error| error.is::<root_install::WriterConflict>()) {
                 self.change(|state| {
-                    state.root_issues.insert(transfer.id.clone(), root_install::RootIssue::WriterConflict);
-                    if let Some(item) = state.items.get_mut(&transfer.id) {
-                        item.available = false;
+                    if state.items.get(&transfer.id).is_none_or(|item| {
+                        state.rooted_group_items.contains(&transfer.id) && matches!(item.origin, Origin::Group(_))
+                    }) {
+                        state.root_issues.insert(transfer.id.clone(), root_install::RootIssue::WriterConflict);
+                        if let Some(item) = state.items.get_mut(&transfer.id) {
+                            item.available = false;
+                        }
+                        state.refresh(None);
                     }
-                    state.refresh(None);
                     Ok(())
                 })?;
             }
@@ -933,6 +956,8 @@ impl Catalogue {
             stage.admitted = true;
             state.items.insert(transfer.id.clone(), incoming);
             state.root_issues.remove(&transfer.id);
+            state.released_group_items.remove(&transfer.id);
+            state.migration_retries.remove(&transfer.id);
             state.refresh(None);
             Ok((true, old_dir))
         })?;

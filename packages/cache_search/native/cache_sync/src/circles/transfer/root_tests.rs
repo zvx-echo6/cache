@@ -600,6 +600,121 @@ fn foreign_map_and_region_deletion_records_are_never_replaced() {
 }
 
 #[test]
+fn a_writer_conflict_does_not_disable_the_matched_linked_item() {
+    let fixture = Fixture::new(Folder::Maps);
+    let catalogue = fixture.open(true);
+    let relative = "store-share/topographic/member.sqlite";
+    let path = fixture.root.join(relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let linked_bytes = b"Linked snapshot";
+    fs::write(&path, linked_bytes).unwrap();
+    let mut linked = Index::default();
+    linked.files.insert(relative.into(), Entry {
+        hash: Hash::new(linked_bytes).to_hex(), size: linked_bytes.len() as u64,
+        deleted: false, ver: Ver { at: 1, by: fixture.peer.to_string() }, hist: Vec::new(), ctr: 0,
+    });
+    catalogue.observe_linked(Folder::Maps, &fixture.root, &linked, &ViewInputs::default()).unwrap();
+    let id = catalogue.items(Kind::Maps).into_keys().next().unwrap();
+    let offered = [(relative, b"group snapshot".as_slice())];
+    let first = fixture.transfer(&catalogue, 1, &offered);
+    // A previously matched group mirror can retain the Linked inventory ID.
+    catalogue.change(|state| {
+        let peer = state.get_or_insert(fixture.circle).incoming.get_mut(&fixture.peer.to_string()).unwrap();
+        peer.publications.values_mut().find(|row| row.id == first.id).unwrap().id = id.clone();
+        Ok(())
+    }).unwrap();
+    let update = fixture.transfer(&catalogue, 2, &offered);
+    assert_eq!(update.id, id);
+    assert!(fixture.install(&catalogue, &update, &offered).unwrap_err().is::<root_install::WriterConflict>());
+    let item = &catalogue.items(Kind::Maps)[&id];
+    assert_eq!(item.origin, Origin::Linked);
+    assert!(item.available && item.linked.contains(relative));
+    assert!(!catalogue.state.lock().unwrap().root_issues.contains_key(&id));
+    assert_eq!(fs::read(path).unwrap(), linked_bytes);
+}
+
+#[test]
+fn a_changed_borrowed_video_caption_gets_a_new_unit() {
+    let fixture = Fixture::new(Folder::Videos);
+    let catalogue = fixture.open(true);
+    let caption = "downloads/site/video/captions.vtt";
+    let video = "downloads/site/video/video.mp4";
+    let before = [(caption, b"original caption".as_slice()), (video, b"video"), (VIDEO_MANIFEST_PATH, CAPTIONED_VIDEO_MANIFEST)];
+    let first = fixture.transfer(&catalogue, 1, &before);
+    fixture.install(&catalogue, &first, &before).unwrap();
+    catalogue.change(|state| {
+        state.group_borrowed_files.entry(first.id.clone()).or_default().insert((Folder::Videos, caption.into()));
+        Ok(())
+    }).unwrap();
+    fs::write(fixture.root.join(caption), b"user caption").unwrap();
+    let after = [(caption, b"group caption".as_slice()), (video, b"video"), (VIDEO_MANIFEST_PATH, CAPTIONED_VIDEO_MANIFEST)];
+    let updated = fixture.transfer(&catalogue, 2, &after);
+    fixture.install(&catalogue, &updated, &after).unwrap();
+    let item = &catalogue.items(Kind::Videos)[&first.id];
+    let installed = item.manifest.files.iter().find(|file| file.path.ends_with("/captions.vtt")).unwrap();
+    assert_ne!(installed.path, caption);
+    assert_eq!(fs::read(catalogue.file_path(&first.id, Folder::Videos, &installed.path).unwrap()).unwrap(), b"group caption");
+    assert_eq!(fs::read(fixture.root.join(caption)).unwrap(), b"user caption");
+    assert!(!fixture.root.join(VIDEO_MANIFEST_PATH).exists());
+}
+
+#[test]
+fn borrowed_map_metadata_and_routing_tiles_use_safe_conflict_paths() {
+    let cases: [(Folder, &str, &[u8], &[u8], &str); 2] = [
+        (Folder::Maps, "store-share/topographic/catalogue.json", br#"[{"id":"topographic","name":"Old"}]"#,
+            br#"[{"id":"topographic","name":"New"}]"#, "store-share/topographic/member.sqlite"),
+        (Folder::Regions, "tiles/build/2/000/818/660.gph", b"previous tile", b"updated tile", "tiles/build/2/000/818/661.gph"),
+    ];
+    for (folder, relative, original, update, companion) in cases {
+        let fixture = Fixture::new(folder);
+        let catalogue = fixture.open(true);
+        let path = fixture.root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, original).unwrap();
+        let first = [(relative, original), (companion, b"unchanged companion".as_slice())];
+        let transfer = fixture.transfer(&catalogue, 1, &first);
+        fixture.install(&catalogue, &transfer, &first).unwrap();
+        assert!(catalogue.state.lock().unwrap().group_borrowed_files[&transfer.id].contains(&(folder, relative.into())));
+        let second = [(relative, update), (companion, b"unchanged companion".as_slice())];
+        let revised = fixture.transfer(&catalogue, 2, &second);
+        fixture.install(&catalogue, &revised, &second).unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
+        let state = catalogue.state.lock().unwrap();
+        let item = &state.items[&transfer.id];
+        let actual = item.manifest.files.iter().find(|file| state.component_source_path(&transfer.id, folder, &file.path) == relative).unwrap();
+        assert_ne!(actual.path, relative);
+        assert_eq!(fs::read(fixture.root.join(&actual.path)).unwrap(), update);
+        if folder == Folder::Regions {
+            let parent = Path::new(&actual.path).parent().unwrap();
+            assert!(fixture.root.join(parent).join("661.gph").is_file());
+            assert!(cache_regions::group_package_file(&actual.path).is_some());
+        } else {
+            assert!(item.manifest.is_dependency(actual));
+        }
+    }
+}
+
+#[test]
+fn a_reoffered_identical_rooted_item_reuses_the_released_file() {
+    let fixture = Fixture::new(Folder::Models);
+    let catalogue = fixture.open(true);
+    let files = [("chat.gguf", b"weights".as_slice())];
+    let first = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &first, &files).unwrap();
+    catalogue.reconcile_group_members(&BTreeMap::new(), BTreeSet::new()).unwrap();
+    assert_eq!(catalogue.items(Kind::Models)[&first.id].origin, Origin::Local);
+    drop(catalogue);
+    let catalogue = fixture.open(true);
+    catalogue.reconcile_group_members(&[([9; 16], [(fixture.peer.to_string(), (1, 1))].into())].into(),
+        BTreeSet::new()).unwrap();
+    let update = fixture.transfer(&catalogue, 2, &files);
+    fixture.install(&catalogue, &update, &files).unwrap();
+    assert_eq!(fs::read_dir(&fixture.root).unwrap().flatten().filter(|entry| entry.path().is_file()).count(), 1);
+    assert!(matches!(catalogue.items(Kind::Models)[&first.id].origin, Origin::Group(_)));
+    assert_eq!(catalogue.group_item_for_path(&fixture.root.join("chat.gguf")).unwrap()["item"]["id"], json!(first.id));
+}
+
+#[test]
 fn borrowed_writer_bytes_are_never_replaced_or_published_as_group_edits() {
     let fixture = Fixture::new(Folder::Maps);
     let path = "store-share/topographic/member.sqlite";
@@ -745,6 +860,25 @@ fn a_failed_migration_never_blocks_rescanning_a_healthy_standalone_root() {
 }
 
 #[test]
+fn a_failed_migration_waits_for_its_backoff_after_reopen() {
+    let fixture = Fixture::new(Folder::Models);
+    let catalogue = fixture.open(false);
+    let files = [("broken.gguf", b"managed bytes".as_slice())];
+    let transfer = fixture.transfer(&catalogue, 1, &files);
+    fixture.install(&catalogue, &transfer, &files).unwrap();
+    let broken = fixture.installed_path(&catalogue, &transfer.id);
+    fs::remove_file(&broken).unwrap();
+    fs::create_dir(&broken).unwrap();
+    catalogue.register_root(Folder::Models, &fixture.root).unwrap();
+    catalogue.migrate_root_installs(&fixture.space);
+    assert_eq!(catalogue.take_root_notes().len(), 1);
+    drop(catalogue);
+    let catalogue = fixture.open(true);
+    assert!(catalogue.take_root_notes().is_empty(), "opening cannot retry a migration before its deadline");
+    assert!(!fixture.root.join("broken.gguf").exists());
+}
+
+#[test]
 fn a_failed_pending_activation_backs_off_without_blocking_inventory() {
     let fixture = Fixture::new(Folder::Library);
     let catalogue = fixture.open(true);
@@ -819,7 +953,9 @@ fn a_group_restore_blocks_linked_before_the_catalogue_commit() {
     assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("local.gguf"));
     fs::remove_file(stop).unwrap();
     assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
-    assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("local.gguf"));
+    assert_eq!(catalogue.items(Kind::Models)[id].origin, Origin::Local);
+    assert!(!catalogue.state.lock().unwrap().rooted_group_items.contains(id));
+    assert!(!catalogue.linked_group_units(Folder::Models).is_some_and(|paths| paths.contains("local.gguf")));
 }
 
 #[test]
@@ -853,6 +989,11 @@ fn retirement_clears_root_origin_without_moving_the_file() {
         assert_eq!(catalogue.items(Kind::Models)[&transfer.id].origin, Origin::Local, "{cause}");
         assert_eq!(catalogue.group_item_for_path(&fixture.root.join("chat.gguf")).unwrap()["item"]["active_circles"], json!([]));
         assert_eq!(fs::read(fixture.root.join("chat.gguf")).unwrap(), b"weights");
+        assert!(!catalogue.state.lock().unwrap().rooted_group_items.contains(&transfer.id), "{cause}");
+        fs::remove_file(fixture.root.join("chat.gguf")).unwrap();
+        fs::create_dir(fixture.root.join("chat.gguf")).unwrap();
+        catalogue.rescan_rooted_groups().unwrap();
+        assert!(!catalogue.state.lock().unwrap().root_issues.contains_key(&transfer.id), "{cause}");
     }
 }
 
