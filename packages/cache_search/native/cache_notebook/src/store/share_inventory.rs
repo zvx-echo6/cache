@@ -11,6 +11,7 @@ pub struct ShareNotebook {
     pub private: bool,
     pub places: bool,
     pub origin: Option<String>,
+    pub linked_origin: bool,
     pub definition_bytes: u64,
     revision: i64,
     pub entries: Vec<ShareEntry>,
@@ -77,10 +78,11 @@ pub fn share_inventory(path: &Path) -> Result<Vec<ShareNotebook>> {
     let namespace = namespace(&tx)?;
     let places = saved_places_id(&tx)?;
     let mut identity = tx.prepare(
-        "SELECT coalesce(i.sync_id, s.sync_id), i.display_name, i.stored_name, i.origin_group
+        "SELECT coalesce(i.sync_id, s.sync_id), i.display_name, i.stored_name, i.origin_group, l.key IS NOT NULL
          FROM notebooks n
          LEFT JOIN group_notebook_identity i ON i.local_id=n.id
          LEFT JOIN group_notebook_identity_stage s ON s.local_id=n.id
+         LEFT JOIN meta l ON l.key=?2 || n.id
          WHERE n.id=?1",
     )?;
     let mut entries = tx.prepare(
@@ -96,13 +98,14 @@ pub fn share_inventory(path: &Path) -> Result<Vec<ShareNotebook>> {
     let photo_dir = path.with_file_name("photos");
     let mut result = Vec::new();
     for book in all_notebooks(&tx)? {
-        let (id, display, stored, origin): (
+        let (id, display, stored, origin, linked_origin): (
             Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
-        ) = identity.query_row([&book.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            bool,
+        ) = identity.query_row([book.id.as_str(), LINKED_NOTEBOOK_ORIGIN], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         let definition_bytes = book.def.to_json().to_string().len() as u64;
         let name = display
@@ -149,6 +152,7 @@ pub fn share_inventory(path: &Path) -> Result<Vec<ShareNotebook>> {
             private: book.private,
             places: places.as_ref() == Some(&book.id),
             origin,
+            linked_origin,
             definition_bytes,
             revision: book.rev,
             entries: book_entries,

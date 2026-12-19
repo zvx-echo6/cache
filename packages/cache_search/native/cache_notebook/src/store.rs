@@ -15,6 +15,7 @@ pub(crate) mod share_inventory;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
 const SCHEMA_VERSION: &str = "4";
+const LINKED_NOTEBOOK_ORIGIN: &str = "linked_notebook_origin:";
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_TITLE: usize = 200;
 const MAX_TEXT: usize = 100_000;
@@ -424,10 +425,11 @@ pub fn saved_places_id(c: &Connection) -> Result<Option<String>> {
     })
 }
 
-/// `saved_places`: `{}`. The Places notebook that holds the saved places (each entry is one saved place), made the first time
-/// (named "Places", or "Saved places" when another notebook has that name). Returns the notebook.
+/// `saved_places`: `{"linked_import"?}`. Returns the notebook that holds saved places, creating "Places" (or "Saved places"
+/// if the name is taken) when needed.
 pub fn saved_places(c: &mut Connection, args: &Value) -> Result<Value> {
-    check_keys(args, &[])?;
+    check_keys(args, &["linked_import"])?;
+    let linked_import = opt_bool(args, "linked_import")?.unwrap_or(false);
     let id = match saved_places_id(c)? {
         Some(id) => id,
         None => {
@@ -443,6 +445,7 @@ pub fn saved_places(c: &mut Connection, args: &Value) -> Result<Value> {
                 params![id, def, now],
             )?;
             tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('saved_places_notebook',?1)", [&id])?;
+            set_new_notebook_origin(&tx, &id, linked_import)?;
             tx.commit()?;
             id
         }
@@ -535,9 +538,9 @@ fn field_has_values(c: &Connection, nb: &str, fid: &str) -> Result<bool> {
     Ok(n > 0)
 }
 
-/// `notebook_save`: `{"id"?, "template"?, "def", "private"?, "map"?, "template_ref"?}`. Makes a notebook (no id, or an id not yet
-/// used; `template` is then required) or replaces one's definition and switches (see `NotebookDef::merge`); a switch left out
-/// keeps its value. Names are unique, ignoring case.
+/// `notebook_save`: `{"id"?, "template"?, "def", "private"?, "map"?, "template_ref"?, "linked_import"?}`.
+/// Creates a notebook with `template` or edits its definition and switches. A switch left out keeps its value.
+/// Names are unique, ignoring case.
 pub fn notebook_save(c: &mut Connection, args: &Value) -> Result<Value> {
     let tx = c.transaction()?;
     let out = notebook_save_in(&tx, args)?;
@@ -551,7 +554,8 @@ pub(crate) fn notebook_save_in(tx: &Connection, args: &Value) -> Result<Value> {
 }
 
 fn save_notebook_definition(tx: &Connection, args: &Value, group: bool) -> Result<Value> {
-    check_keys(args, &["id", "template", "def", "private", "map", "template_ref"])?;
+    check_keys(args, &["id", "template", "def", "private", "map", "template_ref", "linked_import"])?;
+    let linked_import = !group && opt_bool(args, "linked_import")?.unwrap_or(false);
     let given = NotebookDef::parse(args.get("def").ok_or_else(|| Error::bad("def is missing"))?)?;
     let template = match args.get("template") {
         None | Some(Value::Null) => None,
@@ -606,6 +610,7 @@ fn save_notebook_definition(tx: &Connection, args: &Value, group: bool) -> Resul
                  VALUES(?1,?2,?3,?4,?5,?6,NULL,?7,?7,1)",
                 params![id, template, private.unwrap_or(false) as i64, map as i64, def_text, template_ref, now],
             )?;
+            set_new_notebook_origin(tx, &id, linked_import)?;
         }
         Some(o) => {
             // A notebook keeps the template it came from unless the app names another.
@@ -628,6 +633,17 @@ fn save_notebook_definition(tx: &Connection, args: &Value, group: bool) -> Resul
     }
     let n = load_notebook(tx, &id)?.expect("saved above");
     notebook_json(tx, &n)
+}
+
+// Writes the local marker on creation only so it follows the notebook through edits and recovery.
+fn set_new_notebook_origin(c: &Connection, id: &str, linked_import: bool) -> Result<()> {
+    let key = format!("{LINKED_NOTEBOOK_ORIGIN}{id}");
+    if linked_import {
+        c.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?1,'1')", [&key])?;
+    } else {
+        c.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+    }
+    Ok(())
 }
 
 

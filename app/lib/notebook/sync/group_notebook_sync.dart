@@ -34,10 +34,11 @@ class _Scope {
 
   bool explicitlyIncludes(Iterable<String> ids) => ids.any((id) => choices[id] == true);
 
-  bool admits(Iterable<String> ids, {required bool private, String? origin}) =>
-      !ids.any((id) => choices[id] == false) &&
-      ((!private && (origin == null || origin == group || ids.any(publicChoices.contains))) ||
-          explicitlyIncludes(ids));
+  bool admits(Iterable<String> ids, {required bool private, String? origin, bool linkedOrigin = false}) {
+    final defaultPublic = !linkedOrigin && (origin == null || origin == group);
+    return !ids.any((id) => choices[id] == false) &&
+        ((!private && (defaultPublic || ids.any(publicChoices.contains))) || explicitlyIncludes(ids));
+  }
 }
 
 class _Package {
@@ -149,15 +150,16 @@ class GroupNotebookSync {
     );
     for (final scope in scopes) {
       final local = state.circles.putIfAbsent(scope.group, GroupNotebookCircleState.new);
-      await _capture(state, scope, local, me, identities(), applied());
-      await _restrict(scope, local);
+      final known = identities();
+      await _capture(state, scope, local, me, known, applied());
+      await _restrict(scope, local, known);
       await state.save();
       final inbox = await exchange('group_notebook_inbox', scope.request);
       for (final row in inbox['packages'] as List) {
         try {
           final incoming = _Package(notebookJson(row), _latestIncoming);
           if (incoming.valid(scope)) {
-            await _receive(state, scope, local, incoming, identities(), me);
+            await _receive(state, scope, local, incoming, known, me);
           }
         } on Object catch (e) {
           // A bad or interrupted package must not prevent the other members'
@@ -277,7 +279,12 @@ class GroupNotebookSync {
         }
       }
       binding.private = book.private;
-      final eligible = scope.admits(binding.aliases, private: book.private, origin: book.groupOrigin);
+      final eligible = scope.admits(
+        binding.aliases,
+        private: book.private,
+        origin: book.groupOrigin,
+        linkedOrigin: identities[book.id]?['linked_origin'] == true,
+      );
       if (!eligible) {
         binding.definition.visible = false;
         for (final entry in binding.entries.values) {
@@ -319,16 +326,28 @@ class GroupNotebookSync {
             .fold(0, max),
         active:
             !binding.places &&
-            scope.admits(binding.aliases, private: binding.private, origin: identities[id]?['origin_group'] as String?),
+            scope.admits(
+              binding.aliases,
+              private: binding.private,
+              origin: identities[id]?['origin_group'] as String?,
+              linkedOrigin: identities[id]?['linked_origin'] == true,
+            ),
       );
     }
   }
 
-  Future<void> _restrict(_Scope scope, GroupNotebookCircleState local) async {
+  Future<void> _restrict(
+    _Scope scope,
+    GroupNotebookCircleState local,
+    Map<String, NotebookJson> identities,
+  ) async {
     final keep = <String>[];
     for (final b in local.books.values) {
       final origin = notebooks.notebook(b.definition.local)?.groupOrigin;
-      if (!b.private && scope.admits(b.aliases, private: false, origin: origin)) keep.add(b.uuid);
+      final linkedOrigin = identities[b.definition.local]?['linked_origin'] == true;
+      if (!b.private && scope.admits(b.aliases, private: false, origin: origin, linkedOrigin: linkedOrigin)) {
+        keep.add(b.uuid);
+      }
       if (scope.admits(b.aliases, private: true, origin: origin)) keep.add('${b.uuid}/private');
     }
     await exchange('group_notebook_restrict', {...scope.request, 'keep': keep});
@@ -346,10 +365,12 @@ class GroupNotebookSync {
     for (final binding in local.books.values) {
       final book = notebooks.notebook(binding.definition.local);
       final identity = identities[binding.definition.local];
+      final linkedOrigin = identity?['linked_origin'] == true;
       if (!scope.admits(
         binding.aliases,
         private: book?.private ?? binding.private,
         origin: identity?['origin_group'] as String?,
+        linkedOrigin: linkedOrigin,
       )) {
         continue;
       }
@@ -411,7 +432,12 @@ class GroupNotebookSync {
         final currentBook = await notebooks.storedNotebook(book.id);
         if (currentBook == null ||
             currentBook.rev != book.rev ||
-            !scope.admits(binding.aliases, private: currentBook.private, origin: currentBook.groupOrigin)) {
+            !scope.admits(
+              binding.aliases,
+              private: currentBook.private,
+              origin: currentBook.groupOrigin,
+              linkedOrigin: linkedOrigin,
+            )) {
           continue;
         }
         final current = {
@@ -593,6 +619,7 @@ class GroupNotebookSync {
       combined,
       private: pkg.private || (book?.private ?? binding.private),
       origin: book?.groupOrigin,
+      linkedOrigin: ids[id]?['linked_origin'] == true,
     )) {
       return;
     }

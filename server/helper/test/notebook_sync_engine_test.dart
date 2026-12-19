@@ -75,7 +75,7 @@ class MemStore implements NotebookStore {
   Future<void> reload() async {}
 
   @override
-  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef}) async {
+  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef, bool linkedImport = false}) async {
     final i = _books.indexWhere((b) => b.id == id);
     final made = Notebook(id: id ?? 'nb${++_n}', template: template ?? (i < 0 ? 'notes' : _books[i].template), def: def, private: private ?? false, map: map ?? true, templateRef: templateRef);
     i < 0 ? _books.add(made) : _books[i] = made;
@@ -92,7 +92,7 @@ class MemStore implements NotebookStore {
   }
 
   @override
-  Future<Notebook> ensureSavedPlaces() => saveNotebook(template: 'places', def: const NotebookDef(name: 'Places', fields: [], sort: NotebookSort.recent));
+  Future<Notebook> ensureSavedPlaces({bool linkedImport = false}) => saveNotebook(template: 'places', def: const NotebookDef(name: 'Places', fields: [], sort: NotebookSort.recent), linkedImport: linkedImport);
 
   @override
   Future<List<NbEntry>> entries(String notebookId) async => [for (final e in _entries.values) if (e.notebookId == notebookId) e];

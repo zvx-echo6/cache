@@ -1304,7 +1304,7 @@ class NotebookSyncCore {
         } else if (book == null && !notebook.nameTaken(definition.name)) {
           if (batch != null) await recovery.purgeDeletedBatch(batch.id);
           book = await notebook.saveNotebook(id: originalId, template: definition.template, def: definition.def,
-            private: definition.private, map: definition.map, templateRef: definition.templateRef);
+            private: definition.private, map: definition.map, templateRef: definition.templateRef, linkedImport: true);
         } else if (book == null && batch == null && ids.isNotEmpty && live.length == ids.length) {
           // A peer's Markdown can recreate a purged notebook before the
           // receipt arrives. Its returning entries already went through sync.
@@ -1362,6 +1362,7 @@ class NotebookSyncCore {
         def: built.def.copyWith(name: d.notebook),
         map: built.map,
         templateRef: built.ref,
+        linkedImport: kind == SyncKind.share,
       );
       byName[made.name] = made;
       return made;
@@ -1383,6 +1384,7 @@ class NotebookSyncCore {
       private: shared?['private'] == true,
       map: newBook?['map'] as bool?,
       templateRef: newBook?['template_ref'] as String?,
+      linkedImport: kind == SyncKind.share,
     );
     if (existing != null) byName.remove(existing.name);
     byName[made.name] = made;
@@ -1471,7 +1473,7 @@ class NotebookSyncCore {
     }
     if (draftIn == null && book.savedPlaces == false && kind == SyncKind.share) {
       final shared = await _sharedBook(d.notebook);
-      if (shared?['saved_places'] == true) book = await notebook.ensureSavedPlaces();
+      if (shared?['saved_places'] == true) book = await notebook.ensureSavedPlaces(linkedImport: true);
     }
     // An imported note keeps in Cache what its file does not hold (a Logseq page or block holds only its title and text).
     final keep = _items[id]?.imp != null && existing != null;

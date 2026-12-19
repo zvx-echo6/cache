@@ -268,10 +268,12 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
 
   /// The saved places' notebook, made by the core the first time.
   @override
-  Future<Notebook> ensureSavedPlaces() async {
+  Future<Notebook> ensureSavedPlaces({bool linkedImport = false}) async {
     final have = savedPlaces;
     if (have != null) return have;
-    return _change(() async => Notebook.fromJson(await backend.call('saved_places')));
+    return _change(() async => Notebook.fromJson(await backend.call('saved_places', {
+      if (linkedImport) 'linked_import': true,
+    })));
   }
 
   /// Reads a map layer file (KML, KMZ, GPX, GeoJSON) into a Places notebook ([notebookId], else a new one named after the
@@ -335,7 +337,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   /// fields it has, hidden ones included, whatever [def] lists. Its name, icon, color, Due again and switches still change. A new
   /// notebook gets [def]'s fields.
   @override
-  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef}) =>
+  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef, bool linkedImport = false}) =>
       _change(() async {
         final have = id == null ? null : await _stored(id);
         return Notebook.fromJson(await backend.call('notebook_save', {
@@ -345,6 +347,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
           'private': ?private,
           'map': ?map,
           'template_ref': ?templateRef,
+          if (linkedImport) 'linked_import': true,
         }));
       });
 
