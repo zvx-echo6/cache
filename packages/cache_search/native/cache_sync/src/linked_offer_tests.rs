@@ -161,7 +161,23 @@ fn linked_windows_use_the_stored_offer_snapshot_and_live_link_modes() {
     engine.call("set_share_with", &json!({"id":"files","with":["match"]})).unwrap();
     engine.call("set_link", &json!({"peer":peer,"link":{"mode":"match"}})).unwrap();
     assert_eq!(inner.blob_access(&peer, hash, Speed::Fast), Access::Offered);
+    let status = engine.call("status", &json!({})).unwrap();
+    let before = &status["peers"][0];
     engine.call("set_link", &json!({"peer":peer,"link":{"mode":"off"}})).unwrap();
+    assert!(engine.call("set_link", &json!({
+        "peer":peer, "link":{"mode":"match"},
+        "if_link":{"linked":before["linked"],"link_t":before["link_t"],"link":before["link"]},
+    })).is_err());
+    engine.call("set_link", &json!({"peer":peer,"link":{"mode":"match"}})).unwrap();
+    let status = engine.call("status", &json!({})).unwrap();
+    let before = &status["peers"][0];
+    let t = before["link_t"].as_u64().unwrap();
+    inner.adopt_link(&peer, Link { v: json!({"mode":"off","by":peer,"at":1}), t });
+    assert_eq!(engine.call("status", &json!({})).unwrap()["peers"][0]["link"]["mode"], "off");
+    assert!(engine.call("set_link", &json!({
+        "peer":peer, "link":{"mode":"match"},
+        "if_link":{"linked":before["linked"],"link_t":before["link_t"],"link":before["link"]},
+    })).is_err(), "a peer can replace the link record without advancing its timestamp");
     assert_eq!(inner.blob_access(&peer, hash, Speed::Fast), Access::Missing);
     engine.call("set_share_with", &json!({"id":"files","with":["off"]})).unwrap();
     assert_eq!(inner.blob_access(&peer, hash, Speed::Medium), Access::Offered);

@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import '../app_fs.dart';
+import '../app_fs_base.dart';
 import '../sharing/groups_models.dart';
 
 /// What the player remembers on this device (never synced; kept beside the app's other files, not in the shared videos folder):

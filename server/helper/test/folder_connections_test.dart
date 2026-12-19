@@ -39,6 +39,7 @@ void main() {
     final c = FolderConnections(
       support: at ?? support,
       store: dev.store,
+      protectNotebookStorage: true,
       clock: () => fixed,
       debounce: debounce,
       every: const Duration(hours: 1),
@@ -61,6 +62,17 @@ void main() {
   }
 
   group('connecting a folder', () {
+    test('external notebook sync cannot target server-managed notebook storage', () async {
+      final c = make();
+      final share = Directory('${support.path}/notebook-share')..createSync();
+      final alias = Link('${tmp.path}/alias')..createSync(share.path);
+      final refused = throwsA(isA<CacheSearchException>().having((error) => error.code, 'code', 'bad_path'));
+      for (final path in [share.path, alias.path, support.path]) {
+        await expectLater(c.handle('nbfolders.connect', {'kind': 'obsidian', 'path': path}), refused);
+      }
+      expect(c.targets, isEmpty);
+    });
+
     test('the browser can check where a live entry was imported before it deletes', () async {
       final c = make();
       File('${vault.path}/Gear.md').writeAsStringSync('A tagged note #cachesync\n');

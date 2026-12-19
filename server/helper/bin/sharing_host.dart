@@ -8,6 +8,8 @@ import '../../../app/lib/notebook/sync/group_notebook_state.dart' show groupDeri
 import '../../../app/lib/sharing/group_share_choices.dart';
 import '../../../app/lib/sharing/share_rules.dart';
 import '../../../app/lib/sharing/groups_models.dart';
+import '../../../app/lib/sharing/settings_files.dart' show kSettingsFileMap, settingsGroupOf;
+import '../../../app/lib/sharing/settings_log.dart' show linkIncludes, linkOfRecord, linkSends, linkTakes;
 import '../../../app/lib/sharing/stored_group_presence.dart';
 import '../../../app/lib/search/indexes_dir.dart' show kIndexesDirName;
 import '../../../packages/cache_search/lib/src/errors.dart';
@@ -1054,12 +1056,17 @@ class SharingHost {
   /// Rechecks the stored notebook and the group choices on the server, then writes on the same host queue.
   Future<T> saveNotebookContent<T>(
     ({Notebook book, bool restricted})? Function() read,
-    T Function() save,
-  ) => _locked(() async {
+    T Function() save, {
+    bool checkLinked = false,
+  }) => _locked(() async {
     bool needsProof;
     try {
       final content = read();
-      needsProof = content != null && await _mayShareNotebookContent(content.book, restricted: content.restricted);
+      needsProof = content != null && (
+        checkLinked && shareOf('notebooks') != null && content.book.groupOrigin == null &&
+            (!content.restricted || (privateIncluded?.call().contains(content.book.id) ?? false)) ||
+        await _mayShareNotebookContent(content.book, restricted: content.restricted)
+      );
     } catch (_) {
       needsProof = true;
     }
@@ -1407,6 +1414,7 @@ class SharingHost {
       if (f == null || names == null) throw const CacheSearchException('sync', 'Keys are not kept on this server');
       final on = args['on'];
       if (on is! bool) throw const CacheSearchException('bad_args', '"on" (true or false) is required');
+      if (!trusted && groupExchange && on && !fresh) throw _proofRequired;
       await f(_str(args, 'peer'), on);
       return _keyAnswer(names());
     }
@@ -1415,6 +1423,7 @@ class SharingHost {
       if (f == null) throw const CacheSearchException('sync', 'Keys are not kept on this server');
       final on = args['on'];
       if (on is! bool) throw const CacheSearchException('bad_args', '"on" (true or false) is required');
+      if (!trusted && groupExchange && on && !fresh) throw _proofRequired;
       return _keyAnswer(await f(_str(args, 'peer'), _str(args, 'name'), on));
     }
     if (method == 'unlink') {
@@ -1429,16 +1438,39 @@ class SharingHost {
       }
       return r;
     }
-    final hear = !trusted && method == 'set_link' ? onLinkSet : null;
-    if (hear == null) return _locked(() => _engine(method, args.cast<String, Object?>()));
+    if (!trusted && method == 'set_link' && (groupExchange || onLinkSet != null)) return _setBrowserLink(args, fresh: fresh);
+    return _locked(() => _engine(method, args.cast<String, Object?>()));
+  }
+
+  Future<Map<String, dynamic>> _setBrowserLink(Map<String, dynamic> args, {required bool fresh}) async {
+    final peer = groupExchange ? _str(args, 'peer') : args['peer'];
+    final hear = onLinkSet;
     Map<String, dynamic>? before;
-    final r = await _locked(() {
-      final p = peers.where((p) => p['id'] == args['peer']).firstOrNull;
+    final r = await _locked(() async {
+      var current = peers;
+      if (groupExchange) {
+        _needCore();
+        current = (await _core!.call('status'))['peers'].cast<Map<String, dynamic>>();
+      }
+      final p = current.where((p) => p['id'] == peer).firstOrNull;
       before = p == null ? null : (jsonDecode(jsonEncode(p)) as Map).cast<String, dynamic>();
-      return _engine(method, args.cast<String, Object?>());
+      if (!groupExchange) return _engine('set_link', args.cast<String, Object?>());
+      final next = args['link'];
+      if (p == null || peer is! String) throw const CacheSearchException('not_found', 'That device is not linked');
+      if (next is! Map || !const {'off', 'send', 'match'}.contains(next['mode']) ||
+          next['mode'] == 'send' && next['from'] != peer && next['from'] != myId ||
+          ['off_groups', 'off_keys'].any((field) => next[field] != null && next[field] is! List)) {
+        throw const CacheSearchException('bad_args', 'A valid settings link is required');
+      }
+      if (!fresh && _linkWidens(peer, p, next.cast<String, Object?>())) throw _proofRequired;
+      return _engine('set_link', {
+        'peer': peer,
+        'link': next,
+        // Linked peers can update their record between our read and the engine's write.
+        if (!fresh) 'if_link': {'linked': p['linked'], 'link_t': p['link_t'], 'link': p['link']},
+      });
     });
-    final peer = args['peer'];
-    if (peer is String) {
+    if (hear != null && peer is String) {
       try {
         await hear(peer, before);
       } catch (e) {
@@ -1446,6 +1478,22 @@ class SharingHost {
       }
     }
     return r;
+  }
+
+  bool _linkWidens(String peer, Map<String, dynamic> current, Map<String, Object?> next) {
+    if (next['mode'] == 'off') return false;
+    final previous = (current['link'] as Map?)?.cast<String, Object?>();
+    final linked = current['linked'];
+    final since = askSince;
+    final oldMode = linkOfRecord(previous, peer: peer, myId: myId, linkedSinceAsking: since != null && linked is int && linked >= since);
+    final newMode = linkOfRecord(next, peer: peer, myId: myId, linkedSinceAsking: true);
+    if (linkSends(newMode) && !linkSends(oldMode) || linkTakes(newMode) && !linkTakes(oldMode)) return true;
+    // Bookshelves only go over Match. An older record without a mode already had that share.
+    if (next['mode'] == 'match' && (previous?['mode'] ?? 'match') != 'match') return true;
+    return kSettingsFileMap.keys.any((key) {
+      final group = settingsGroupOf(key);
+      return linkIncludes(next, group: group, key: key) && !linkIncludes(previous ?? const {}, group: group, key: key);
+    });
   }
 
   /// The one dispatch of the host's `sharing.*` ops (see [SharingOps]); the host's own code may use it as well with [trusted].

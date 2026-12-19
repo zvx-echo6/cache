@@ -6,6 +6,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cache/platform/owner_check.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/screens/settings/widgets.dart' show SwitchRow;
 import 'package:cache/sharing/settings_sync.dart';
@@ -20,10 +21,10 @@ import 'support/sharing_host_fake.dart';
 
 const _secrets = ['OWM-SECRET-1', 'KAGI-SECRET-2', 'ZZZ-SECRET-3'];
 
-FakeSharingHost _host() {
-  final h = FakeSharingHost(table: {
+FakeSharingHost _host({FakeSharingHost? host}) {
+  final h = (host ?? FakeSharingHost(table: {
     'library': {'library': '/srv/zims'},
-  })
+  }))
     ..enabled = true;
   h.sync.peers.add({
     'id': 'p1',
@@ -40,6 +41,32 @@ FakeSharingHost _host() {
     ..['search.kagi.key'] = _secrets[1]
     ..['live.key.zzz'] = _secrets[2];
   return h;
+}
+
+class _OwnerHost extends FakeSharingHost {
+  _OwnerHost() : super(table: {});
+
+  final proofs = <String>[];
+  String? pendingProof;
+
+  @override
+  Future<dynamic> call(String op, Map<String, dynamic> args) async {
+    if (op == 'sharing.call') {
+      final payload = args['args'] as Map;
+      final needsProof = switch (args['method']) {
+        'set_link' => payload['link']['mode'] != 'off',
+        'set_include_keys' || 'set_key_on' => payload['on'] == true,
+        _ => false,
+      };
+      if (needsProof) {
+        final proof = pendingProof;
+        if (proof == null || args['fresh'] != proof) throw const CacheSearchException('proof_required', 'Confirm ownership');
+        pendingProof = null;
+        proofs.add(proof);
+      }
+    }
+    return super.call(op, args);
+  }
 }
 
 class _Rig {
@@ -115,6 +142,27 @@ void main() {
   tearDown(() => dir.deleteSync(recursive: true));
 
   Map<String, Object?> lastLink(FakeSharingHost h) => (h.sync.argsOf['set_link']!.last['link'] as Map).cast<String, Object?>();
+
+  testWidgets('Linked widening retries once with a fresh proof and cancellation makes no change', (tester) async {
+    final host = _OwnerHost();
+    final r = _Rig(_host(host: host), dir);
+    await r.start(tester);
+    var prompts = 0;
+    Future<OwnerProof> ask() async => OwnerProof(fresh: host.pendingProof = 'proof-${++prompts}');
+    const off = {'mode': 'off'};
+    const match = {'mode': 'match'};
+    expect(await r.sharing.setLink('p1', off, askOwner: ask), true);
+    expect(await r.sharing.setLink('p1', match, askOwner: () async => null), false);
+    expect(lastLink(host)['mode'], 'off');
+    expect(await r.sharing.setLink('p1', match, askOwner: ask), true);
+    expect(await r.sharing.setServerIncludeKeys('p1', true, askOwner: ask), isNotNull);
+    expect(await r.sharing.setServerKeyOn('p1', 'live.key.owm', true, askOwner: ask), isNotNull);
+    expect(await r.sharing.setServerKeyOn('p1', 'live.key.owm', false, askOwner: ask), isNotNull);
+    expect(await r.sharing.setServerIncludeKeys('p1', false, askOwner: ask), isNotNull);
+    expect(host.proofs, ['proof-1', 'proof-2', 'proof-3']);
+    expect(prompts, 3);
+    r.dispose();
+  });
 
   testWidgets('the four choices go to the host as the link record, and what is chosen shows', (tester) async {
     _tall(tester);

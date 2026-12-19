@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
-import '../../../app/lib/files.dart' show writeStringAtomic;
+import '../../../app/lib/files.dart' show writeBytesAtomic, writeStringAtomic;
 import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/lib/notebook/sync/folder.dart';
 import '../../../app/lib/notebook/sync/formats.dart';
 import '../../../app/lib/notebook/sync/sync_engine_core.dart';
 import '../../../app/lib/notebook/templates_model.dart';
+import '../../../app/lib/sharing/share_rules.dart' show kNotebookShareDir;
 import '../../../packages/cache_search/lib/src/errors.dart';
 import 'core_notebook_store.dart';
 import 'line_protocol.dart';
@@ -69,6 +71,7 @@ class FolderConnections implements OpHandler {
   FolderConnections({
     required this.support,
     required this.store,
+    this.protectNotebookStorage = false,
     this.templates,
     this.changedNotebooks,
     DateTime Function()? clock,
@@ -82,6 +85,7 @@ class FolderConnections implements OpHandler {
 
   final Directory support;
   final NotebookStore store;
+  final bool protectNotebookStorage;
   final Future<Templates> Function()? templates;
 
   /// Told when a pass wrote to the core's notebooks (entries arrived, changed or were removed from a folder), so the other
@@ -227,7 +231,7 @@ class FolderConnections implements OpHandler {
   }
 
   Future<NotebookSyncCore> _engine(FolderTarget t) async {
-    final folder = IoFolder(t.path);
+    final folder = _externalFolder(t.path);
     ({String format, String dir, bool org})? ls;
     if (t.kind == SyncKind.logseq || t.kind == SyncKind.logseqExport) ls = readLogseqConfig(await folder.readText('logseq/config.edn'));
     final e = NotebookSyncCore(
@@ -255,12 +259,33 @@ class FolderConnections implements OpHandler {
 
   // ---- the person's choices ----
 
+  IoFolder _externalFolder(String path) {
+    if (!protectNotebookStorage) return IoFolder(path);
+    final root = _resolvedFolderPath(path);
+    final owned = [
+      _resolvedFolderPath('${support.path}/notebook'),
+      _resolvedFolderPath('${support.path}/notebook-sync'),
+      _resolvedFolderPath('${support.path}/$kNotebookShareDir'),
+    ];
+    bool contains(String parent, String child) =>
+        parent == child || child.startsWith(parent.endsWith(Platform.pathSeparator) ? parent : '$parent${Platform.pathSeparator}');
+    void check(String path) {
+      final actual = _resolvedFolderPath(path);
+      if (owned.any((dir) => contains(dir, actual) || contains(actual, dir))) {
+        throw const CacheSearchException('bad_path', 'Choose a folder outside Cache notebook storage');
+      }
+    }
+
+    check(root);
+    return _ExternalNotebookFolder(root, check);
+  }
+
   /// Connects the folder at [path] for [kind]. Null when connected, else what is wrong (the phone's words). A pass follows.
   Future<String?> connect(SyncKind kind, String path) async {
     if (!path.startsWith('/')) throw const CacheSearchException('bad_path', 'An absolute folder path is needed');
-    final folder = IoFolder(path);
     try {
-      if (!await folder.reachable()) return "Can't reach the folder.";
+      if (!await Directory(path).exists()) return "Can't reach the folder.";
+      final folder = _externalFolder(path);
       // readable: listing it works
       await Directory(path).list(followLinks: false).isEmpty;
       if (kind == SyncKind.logseq || kind == SyncKind.logseqExport) {
@@ -381,5 +406,45 @@ class FolderConnections implements OpHandler {
         return resolve(id(), SyncConflict(entryId: '${a['entry']}', kind: kind, title: '${a['title'] ?? ''}', path: '${a['path'] ?? ''}'), keepCache: a['keep_cache'] == true);
     }
     throw CacheSearchException('unsupported', 'unknown op $op');
+  }
+}
+
+String _absoluteFolderPath(String path) => File(path).absolute.uri.normalizePath().toFilePath();
+
+/// Resolves existing links, including the parent of a file that the next sync will create.
+String _resolvedFolderPath(String path) {
+  final absolute = _absoluteFolderPath(path);
+  var existing = absolute;
+  while (FileSystemEntity.typeSync(existing, followLinks: false) == FileSystemEntityType.notFound) {
+    final parent = Directory(existing).parent.path;
+    if (parent == existing) throw FileSystemException('Folder is unavailable', path);
+    existing = parent;
+  }
+  return File(existing).resolveSymbolicLinksSync() + absolute.substring(existing.length);
+}
+
+class _ExternalNotebookFolder extends IoFolder {
+  _ExternalNotebookFolder(super.root, this.check);
+
+  final void Function(String path) check;
+
+  @override
+  Future<void> writeText(String path, String text) => _write(path, (file) => writeStringAtomic(file, text));
+
+  @override
+  Future<void> writeBytes(String path, Uint8List bytes) => _write(path, (file) => writeBytesAtomic(file, bytes));
+
+  Future<void> _write(String path, Future<void> Function(File) write) async {
+    final file = File(_absoluteFolderPath('$root/$path'));
+    check(file.path);
+    await file.parent.create(recursive: true);
+    await write(file);
+  }
+
+  @override
+  Future<void> delete(String path) async {
+    final file = File(_absoluteFolderPath('$root/$path'));
+    check(file.path);
+    if (await file.exists()) await file.delete();
   }
 }

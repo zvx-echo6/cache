@@ -23,6 +23,11 @@ Future<OwnerProof?> checkDeviceLinkOwner(
   serverPassword: serverPassword,
 ));
 
+AskOwner linkedSharingOwner(BuildContext context) => () {
+  if (!context.mounted) return Future.value(null);
+  return confirmSharingOwner(context, browser: true, title: 'Change linked sharing', action: 'change what this device syncs');
+};
+
 /// A linked device's page, its Settings section: how settings go between the two (Match both ways, Send mine, Take theirs, Off), then What's included
 /// and API keys while they go. The device it is chosen on is where settings come from. On the device that follows the other's
 /// settings, the middle choice says so ("Follows Desk's settings").
@@ -42,7 +47,7 @@ class DeviceSettingsSection extends StatelessWidget {
 
   Future<void> _pick(BuildContext context, SettingsLink to) async {
     try {
-      await sync.setLink(peer, to);
+      await sync.setLink(peer, to, askOwner: linkedSharingOwner(context));
     } catch (e) {
       if (context.mounted) say(context, '$e');
     }
@@ -135,6 +140,7 @@ String settingsLinkNotice(SettingsLink link, String name) => switch (link) {
 ///
 /// [openDevice] opens [name]'s page in Sharing and sync: the notice's words point there and link to it.
 Future<void> askSettingsLink(BuildContext context, SettingsSync sync, String peer, String name, {VoidCallback? openDevice}) async {
+  final askOwner = linkedSharingOwner(context);
   final to = await showDialog<SettingsLink>(
     context: context,
     builder: (ctx) {
@@ -186,7 +192,7 @@ Future<void> askSettingsLink(BuildContext context, SettingsSync sync, String pee
     },
   );
   try {
-    await sync.answer(peer, to);
+    await sync.answer(peer, to, askOwner: askOwner);
   } catch (e) {
     if (context.mounted) say(context, '$e');
   }
@@ -234,7 +240,7 @@ class WhatsIncludedPage extends StatelessWidget {
                         const SizedBox(width: 10),
                         Switch(
                           value: sync.groupOn(peer, g) && sync.settingsOf(g).any((s) => sync.settingOn(peer, s.key)),
-                          onChanged: (v) => sync.setGroupOn(peer, g, v),
+                          onChanged: (v) => sync.setGroupOn(peer, g, v, askOwner: linkedSharingOwner(context)),
                         ),
                       ],
                     ),
@@ -325,8 +331,8 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                   key: const ValueKey('group-switch'),
                   title: 'Include ${g.label}',
                   status: groupSummary(sync, widget.peer, g),
-                  trailing: Switch(value: on, onChanged: (v) => sync.setGroupOn(widget.peer, g, v)),
-                  onTap: () => sync.setGroupOn(widget.peer, g, !on),
+                  trailing: Switch(value: on, onChanged: (v) => sync.setGroupOn(widget.peer, g, v, askOwner: linkedSharingOwner(context))),
+                  onTap: () => sync.setGroupOn(widget.peer, g, !on, askOwner: linkedSharingOwner(context)),
                 ),
               ],
             ),
@@ -339,7 +345,7 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                     title: s.label,
                     status: _status(s),
                     statusLines: null,
-                    onTap: () => sync.setSettingOn(widget.peer, s.key, !sync.settingOn(widget.peer, s.key)),
+                    onTap: () => sync.setSettingOn(widget.peer, s.key, !sync.settingOn(widget.peer, s.key), askOwner: linkedSharingOwner(context)),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -361,7 +367,7 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                                     },
                             ),
                           ),
-                        Switch(value: sync.settingOn(widget.peer, s.key), onChanged: (v) => sync.setSettingOn(widget.peer, s.key, v)),
+                        Switch(value: sync.settingOn(widget.peer, s.key), onChanged: (v) => sync.setSettingOn(widget.peer, s.key, v, askOwner: linkedSharingOwner(context))),
                       ],
                     ),
                   ),
@@ -403,7 +409,7 @@ class ApiKeysPage extends StatelessWidget {
                   title: 'Include API keys',
                   status: [Part(on ? _sharedLine(keys.length, sync.keysOn(peer)) : 'No keys go to $name')],
                   value: on,
-                  onChanged: (v) => sync.setIncludeKeys(peer, v),
+                  onChanged: (v) => sync.setIncludeKeys(peer, v, askOwner: linkedSharingOwner(context)),
                 ),
               ],
             ),
@@ -417,7 +423,7 @@ class ApiKeysPage extends StatelessWidget {
                       key: ValueKey('key-${key.name}'),
                       title: key.label,
                       value: sync.keyOn(peer, key.name),
-                      onChanged: (v) => sync.setKeyOn(peer, key.name, v),
+                      onChanged: (v) => sync.setKeyOn(peer, key.name, v, askOwner: linkedSharingOwner(context)),
                     ),
                 ],
               ),

@@ -19,6 +19,8 @@ use tokio::sync::{watch, Mutex};
 use tokio::time::timeout;
 
 pub struct HelperConfig {
+    /// The server's group exchange setting, passed explicitly at every helper start.
+    pub group_exchange: bool,
     /// The helper program.
     pub exe: PathBuf,
     /// The core library (`CACHE_CORE_LIB` for the helper).
@@ -59,6 +61,7 @@ pub struct HelperConfig {
 impl HelperConfig {
     pub fn new(exe: PathBuf, core_lib: PathBuf, sources_file: PathBuf) -> HelperConfig {
         HelperConfig {
+            group_exchange: false,
             exe,
             shim: default_shim(&core_lib),
             core_lib,
@@ -423,7 +426,9 @@ impl Helper {
         let args = self.source_args()?;
         let configured_count = args["sources"].as_array().map(|a| a.len() as u64);
         let mut cmd = Command::new(&self.cfg.exe);
-        cmd.env("CACHE_CORE_LIB", &self.cfg.core_lib).env("CACHE_VALHALLA_SHIM", &self.cfg.shim);
+        cmd.env("CACHE_CORE_LIB", &self.cfg.core_lib)
+            .env("CACHE_VALHALLA_SHIM", &self.cfg.shim)
+            .env("CACHE_GROUP_EXCHANGE", if self.cfg.group_exchange { "1" } else { "0" });
         // This program, which the helper re-runs as `pdf-text` to read the PDFs inside ZIMs for indexing (MuPDF is here, not in Dart).
         if let Ok(me) = std::env::current_exe() {
             cmd.env("CACHE_PDF_TEXT_EXE", me);

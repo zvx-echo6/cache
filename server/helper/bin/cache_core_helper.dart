@@ -181,7 +181,7 @@ Future<void> main() async {
   if (sharing != null) {
     final host = sharing;
     final notebookStore = CoreNotebookStore(
-      call: notebookRecovery.call,
+      call: (op, args) => notebookRecovery.syncWrite(host, op, args),
       mediaDir: Directory('${dirs.support.path}/notebook'),
     );
     host.notebookShareIdentity = (id) async {
@@ -209,8 +209,9 @@ Future<void> main() async {
   // the folder are kept the same by the phone's engine (`nbfolders.*`), with no tab open. It needs no sharing.
   folders = FolderConnections(
     support: dirs.support,
+    protectNotebookStorage: groupExchange,
     store: CoreNotebookStore(
-      call: notebookRecovery.call,
+      call: (op, args) => notebookRecovery.syncWrite(sharing, op, args),
       mediaDir: Directory('${dirs.support.path}/notebook'),
     ),
     templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),

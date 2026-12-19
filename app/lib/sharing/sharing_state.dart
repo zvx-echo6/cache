@@ -499,7 +499,8 @@ class SharingState extends ChangeNotifier {
   Map<String, dynamic>? linkOf(String peer) => (peerOf(peer)?['link'] as Map?)?.cast<String, dynamic>();
 
   /// Sets what this device and [peer] keep about their link; [peer] takes it with the next sync.
-  Future<void> setLink(String peer, Map<String, Object?> link) => _call('set_link', {'peer': peer, 'link': link});
+  Future<bool> setLink(String peer, Map<String, Object?> link, {AskOwner? askOwner}) async =>
+      await _changeLinkedSettings('set_link', {'peer': peer, 'link': link}, askOwner) != null;
 
   /// The keys for [peer] ({secure-storage name: key}): held by the sync engine in memory only and sent only to [peer], over its
   /// own encrypted connection, when it asks. Empty: none.
@@ -510,11 +511,26 @@ class SharingState extends ChangeNotifier {
   Future<ServerKeys> serverKeys() async => _serverKeys(await _call('key_names'));
 
   /// Cache Server only: ticks or unticks the key [name] for [peer]; answers like [serverKeys].
-  Future<ServerKeys> setServerKeyOn(String peer, String name, bool on) async =>
-      _serverKeys(await _call('set_key_on', {'peer': peer, 'name': name, 'on': on}));
+  Future<ServerKeys?> setServerKeyOn(String peer, String name, bool on, {AskOwner? askOwner}) async {
+    final reply = await _changeLinkedSettings('set_key_on', {'peer': peer, 'name': name, 'on': on}, askOwner);
+    return reply == null ? null : _serverKeys(reply);
+  }
 
   /// Cache Server only: the "Include API keys" switch for [peer]; answers like [serverKeys].
-  Future<ServerKeys> setServerIncludeKeys(String peer, bool on) async => _serverKeys(await _call('set_include_keys', {'peer': peer, 'on': on}));
+  Future<ServerKeys?> setServerIncludeKeys(String peer, bool on, {AskOwner? askOwner}) async {
+    final reply = await _changeLinkedSettings('set_include_keys', {'peer': peer, 'on': on}, askOwner);
+    return reply == null ? null : _serverKeys(reply);
+  }
+
+  Future<Map<String, dynamic>?> _changeLinkedSettings(String method, Map<String, Object?> args, AskOwner? askOwner) async {
+    try {
+      return await _call(method, args);
+    } on CacheSearchException catch (error) {
+      if (!onServer || askOwner == null || error.code != 'proof_required') rethrow;
+      final proof = await _ownerProof(askOwner);
+      return proof == null ? null : _driver.callFresh(method, args, proof.fresh);
+    }
+  }
 
   ServerKeys _serverKeys(Map<String, dynamic> r) => (
     keys: [

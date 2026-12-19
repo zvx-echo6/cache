@@ -1221,6 +1221,58 @@ void main() {
     expect(heard, hasLength(1), reason: 'only a browser\'s change is seeded: the host\'s own calls are not');
   });
 
+  test('Linked settings need proof for a broader direction or included settings', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    await h.setUp();
+    final c = opened.single;
+    const peer = 'peer-1';
+    final ourId = h.myId!;
+    Future<Object?> change(Map<String, Object?> link, {bool fresh = false}) => h.invoke(
+      'sharing.call', {'method': 'set_link', 'args': {'peer': peer, 'link': link}, if (fresh) 'fresh_ok': true},
+    );
+    final refused = throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required'));
+    for (final (before, after) in [
+      ({'mode': 'off'}, {'mode': 'match'}),
+      ({'mode': 'send', 'from': peer}, {'mode': 'match'}),
+      ({'mode': 'off'}, {'mode': 'send', 'from': ourId}),
+      ({'mode': 'match', 'off_keys': ['ask.model']}, {'mode': 'match'}),
+    ]) {
+      c.peers = [{'id': peer, 'linked': 1, 'link': before}];
+      await h.invoke('sharing.call', {'method': 'sync_now', 'args': {}});
+      final count = c.argsOf('set_link').length;
+      await expectLater(change(after), refused);
+      expect(c.argsOf('set_link'), hasLength(count));
+      await change(after, fresh: true);
+      expect(c.argsOf('set_link'), hasLength(count + 1));
+    }
+    c.peers = [{'id': peer, 'linked': 1, 'link': {'mode': 'match'}}];
+    await h.invoke('sharing.call', {'method': 'sync_now', 'args': {}});
+    await change({'mode': 'send', 'from': peer});
+    await change({'mode': 'off'});
+  });
+
+  for (final method in ['set_key_on', 'set_include_keys']) {
+    test('$method needs proof to turn on and no proof to turn off', () async {
+      final h = host(engineConfig: {'group_exchange': true});
+      await h.setUp();
+      final writes = <bool>[];
+      h.keyNames = () => [];
+      h.setIncludeKeys = (_, on) async => writes.add(on);
+      h.setKeyOn = (_, _, on) async {
+        writes.add(on);
+        return [];
+      };
+      Future<Object?> change(bool on, {bool fresh = false}) => h.invoke(
+        'sharing.call', {'method': method, 'args': {'peer': 'peer-1', 'name': 'live.key.owm', 'on': on}, if (fresh) 'fresh_ok': true},
+      );
+      await expectLater(change(true), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')));
+      expect(writes, isEmpty);
+      await change(true, fresh: true);
+      await change(false);
+      expect(writes, [true, false]);
+    });
+  }
+
   test('the key ops of a host with no keys behind it say so and never fall through to the engine', () async {
     final h = host();
     await h.setUp();

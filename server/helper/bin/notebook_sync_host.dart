@@ -434,6 +434,17 @@ class NotebookRecoveryHost implements OpHandler {
     return out;
   }
 
+  /// A background import can change the destination of an existing private entry.
+  Future<Map<String, dynamic>> syncWrite(SharingHost? sharing, String op, Map<String, dynamic> args) async {
+    if (sharing?.groupExchange != true || !notebookPrivacyWrites.contains(op)) return call(op, args);
+    final result = await saveNotebookFromBrowser(
+      {'op': op, 'args': args},
+      (edit) => call(op, (edit['args'] as Map).cast<String, dynamic>()),
+      read: dispatch, groupExchange: true, sharing: sharing, checkLinked: true,
+    );
+    return (result as Map).cast<String, dynamic>();
+  }
+
   @override
   bool handles(String op) => op == 'deleteSavedPlace' || op == 'placeDelete';
 
@@ -445,13 +456,14 @@ class NotebookRecoveryHost implements OpHandler {
   }
 }
 
-/// Checks whether a browser edit makes existing private content available to a group.
+/// Checks whether an edit makes existing private content available through sharing.
 Future<Object?> saveNotebookFromBrowser(
   Map<String, dynamic> request,
   Object? Function(Map<String, dynamic>) save, {
   required Map<String, dynamic> Function(String, Map<String, dynamic>) read,
   required bool groupExchange,
   required SharingHost? sharing,
+  bool checkLinked = false,
 }) async {
   final raw = request['args'];
   if (raw is! Map) return save(request);
@@ -492,7 +504,7 @@ Future<Object?> saveNotebookFromBrowser(
     final restricted = book.private || clean['private'] == true;
     if (target == prior!['notebook_id'] && restricted) return null;
     return (book: book, restricted: restricted);
-  }, write);
+  }, write, checkLinked: checkLinked);
 }
 
 /// A look at the core's ops that tells the host when the notebooks were written (a browser's `notebook` op that is not a read), so
