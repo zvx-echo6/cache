@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 
 import '../chat/ask_focus.dart';
 import '../platform/app_log.dart';
+import '../platform/owner_check.dart' show AskOwner;
 import 'group_place_references.dart';
 import 'group_settings_sync.dart';
 import 'settings_log.dart';
@@ -364,10 +365,10 @@ class SettingsSync extends ChangeNotifier {
 
   /// The answer to the question asked right after linking: Match, Send mine or Off, chosen here as on the device's page; null
   /// when it was closed, which is Off while neither device has answered and keeps what the other device answered meanwhile.
-  Future<void> answer(String peer, SettingsLink? to) async {
+  Future<void> answer(String peer, SettingsLink? to, {AskOwner? askOwner}) async {
     // The first answer is the pair's: once either device has answered, a later one is only read (a notice), never applied.
     if (!unanswered(peer)) return;
-    await setLink(peer, to ?? SettingsLink.off);
+    await setLink(peer, to ?? SettingsLink.off, askOwner: askOwner);
   }
 
   /// The device that answered the question for the pair ([Link] `by`), null while it is open.
@@ -389,7 +390,7 @@ class SettingsSync extends ChangeNotifier {
   /// Chooses how settings go with [peer] for both devices in one step (Match, Send mine, Take theirs or Off); the other device
   /// takes the same record with the next sync. The record says which way (`from`) relative to the two ids. Switching Match or
   /// Send mine on makes this device where they come from: its included settings go as they are.
-  Future<void> setLink(String peer, SettingsLink to) async {
+  Future<void> setLink(String peer, SettingsLink to, {AskOwner? askOwner}) async {
     final was = linkWith(peer);
     if (was == to && !unanswered(peer)) return;
     final first = unanswered(peer);
@@ -406,7 +407,7 @@ class SettingsSync extends ChangeNotifier {
       l['by'] = sharing.myId;
       l['at'] = _now().millisecondsSinceEpoch;
     }
-    await sharing.setLink(peer, l);
+    if (!await sharing.setLink(peer, l, askOwner: askOwner)) return;
     if (to != SettingsLink.off && to != SettingsLink.receiving) await _seed([for (final s in settings) if (settingOn(peer, s.key)) s.key]);
     _links = _linkSignature();
     await pushKeys();
@@ -426,19 +427,19 @@ class SettingsSync extends ChangeNotifier {
   List<SyncedSetting> settingsOf(SettingsGroupId g) => [for (final s in settings) if (s.group == g) s];
 
   /// Includes or leaves out a whole group (every setting in it).
-  Future<void> setGroupOn(String peer, SettingsGroupId g, bool on) async {
+  Future<void> setGroupOn(String peer, SettingsGroupId g, bool on, {AskOwner? askOwner}) async {
     final l = _linkValue(peer);
     final groups = _list(l, 'off_groups');
     final off = _list(l, 'off_keys');
     final before = {for (final s in settingsOf(g)) if (settingOn(peer, s.key)) s.key};
     on ? groups.remove(g.name) : groups.add(g.name);
     if (on) off.removeAll(settingsOf(g).map((s) => s.key));
-    await _setLists(peer, l, groups, off);
+    if (!await _setLists(peer, l, groups, off, askOwner)) return;
     if (on) await _seedFor(peer, [for (final s in settingsOf(g)) if (!before.contains(s.key)) s.key]);
   }
 
   /// Includes or leaves out one setting. Including one of a group that is left out includes the group with that setting alone.
-  Future<void> setSettingOn(String peer, String key, bool on) async {
+  Future<void> setSettingOn(String peer, String key, bool on, {AskOwner? askOwner}) async {
     final s = _byKey[key];
     if (s == null) return;
     final l = _linkValue(peer);
@@ -449,16 +450,17 @@ class SettingsSync extends ChangeNotifier {
       off.addAll([for (final x in settingsOf(s.group)) if (x.key != key) x.key]);
     }
     on ? off.remove(key) : off.add(key);
-    await _setLists(peer, l, groups, off);
+    if (!await _setLists(peer, l, groups, off, askOwner)) return;
     if (on) await _seedFor(peer, [key]);
   }
 
-  Future<void> _setLists(String peer, Map<String, Object?> l, Set<String> groups, Set<String> off) async {
+  Future<bool> _setLists(String peer, Map<String, Object?> l, Set<String> groups, Set<String> off, AskOwner? askOwner) async {
     l['off_groups'] = groups.toList()..sort();
     l['off_keys'] = off.toList()..sort();
     l['mode'] ??= sharing.linkedSinceAsking(peer) ? 'off' : 'match';
-    await sharing.setLink(peer, l);
+    if (!await sharing.setLink(peer, l, askOwner: askOwner)) return false;
     _tell();
+    return true;
   }
 
   Future<void> _seedFor(String peer, List<String> keys) async {
@@ -771,10 +773,11 @@ class SettingsSync extends ChangeNotifier {
 
   /// The "Include API keys" switch for [peer]: on sends every key (each can be left out below it, and keys saved later go too); off
   /// sends none.
-  Future<void> setIncludeKeys(String peer, bool on) async {
+  Future<void> setIncludeKeys(String peer, bool on, {AskOwner? askOwner}) async {
     if (sharing.onServer) {
       try {
-        _takeServerKeys(await sharing.setServerIncludeKeys(peer, on));
+        final reply = await sharing.setServerIncludeKeys(peer, on, askOwner: askOwner);
+        if (reply != null) _takeServerKeys(reply);
       } catch (e) {
         logError('Settings sync: the server did not take the Include API keys switch', error: e);
         await refreshServerKeys();
@@ -815,8 +818,8 @@ class SettingsSync extends ChangeNotifier {
     await _saveState();
   }
 
-  Future<void> setKeyOn(String peer, String name, bool on) async {
-    if (sharing.onServer) return _setServerKeyOn(peer, name, on);
+  Future<void> setKeyOn(String peer, String name, bool on, {AskOwner? askOwner}) async {
+    if (sharing.onServer) return _setServerKeyOn(peer, name, on, askOwner);
     final all = _keysAll[peer];
     if (all == null) {
       // The switch is off: a single key can only be left out of an included set.
@@ -880,9 +883,10 @@ class SettingsSync extends ChangeNotifier {
     if (!same) _tell();
   }
 
-  Future<void> _setServerKeyOn(String peer, String name, bool on) async {
+  Future<void> _setServerKeyOn(String peer, String name, bool on, AskOwner? askOwner) async {
     try {
-      _takeServerKeys(await sharing.setServerKeyOn(peer, name, on));
+      final reply = await sharing.setServerKeyOn(peer, name, on, askOwner: askOwner);
+      if (reply != null) _takeServerKeys(reply);
     } catch (e) {
       logError('Settings sync: the server did not take a key tick', error: e);
       await refreshServerKeys();

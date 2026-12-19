@@ -22,6 +22,7 @@ abstract class CoreHook {
 }
 
 typedef NotebookSaveGuard = FutureOr<Object?> Function(Map<String, dynamic> args, Object? Function(Map<String, dynamic>) save);
+const notebookPrivacyWrites = {'notebook_save', 'entry_save', 'source_merge'};
 
 /// Cache for Linux's helper protocol: UTF-8 lines on [input] and [output], one JSON object per line.
 ///
@@ -170,7 +171,7 @@ Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function
         hook?.after(op, operation);
         return result;
       }
-      result = op == 'notebook' && const {'notebook_save', 'entry_save', 'source_merge'}.contains(notebookOperation) && notebookSave != null
+      result = op == 'notebook' && notebookPrivacyWrites.contains(notebookOperation) && notebookSave != null
           ? await notebookSave(forCore, dispatch)
           : dispatch(forCore);
     }

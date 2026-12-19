@@ -3,16 +3,22 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import '../../../app/lib/files.dart' show writeStringAtomicSync;
 import '../../../app/lib/notebook/notebook_model.dart';
 import '../../../app/lib/notebook/sync/group_notebook_state.dart' show groupDerivedUuid;
 import '../../../app/lib/sharing/group_share_choices.dart';
 import '../../../app/lib/sharing/share_rules.dart';
 import '../../../app/lib/sharing/groups_models.dart';
+import '../../../app/lib/sharing/settings_files.dart' show kSettingsFileMap, settingsGroupOf;
+import '../../../app/lib/sharing/settings_log.dart' show linkIncludes, linkOfRecord, linkSends, linkTakes;
 import '../../../app/lib/sharing/stored_group_presence.dart';
 import '../../../app/lib/search/indexes_dir.dart' show kIndexesDirName;
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
 import 'line_protocol.dart';
+
+typedef NotebookExposure = ({Notebook book, bool restricted, bool draft, String? entryOrigin});
+typedef NotebookExposureChange = ({NotebookExposure before, NotebookExposure after});
 
 /// Cache for Linux's sharing host: the one owner of the sync engine on the server (the phone's `SharingState`, without Flutter).
 ///
@@ -730,6 +736,13 @@ class SharingHost {
     final core = _core;
     if (core == null || status['group_notebooks_rev'] == null ||
         (engineConfig['group_exchange'] == true && status['groups_off'] == true)) return {'circles': const []};
+    if (method == 'group_notebook_status') {
+      return _locked(() async {
+        if (!identical(core, _core)) return {'circles': const []};
+        await _applyNotebookExclusions(core);
+        return core.call(method, args);
+      });
+    }
     return core.call(method, args);
   }
 
@@ -1059,18 +1072,121 @@ class SharingHost {
 
   /// Rechecks the stored notebook and the group choices on the server, then writes on the same host queue.
   Future<T> saveNotebookContent<T>(
-    ({Notebook book, bool restricted})? Function() read,
+    NotebookExposureChange? Function() read,
     T Function() save,
   ) => _locked(() async {
     bool needsProof;
     try {
-      final content = read();
+      final content = read()?.after;
       needsProof = content != null && await _mayShareNotebookContent(content.book, restricted: content.restricted);
     } catch (_) {
       needsProof = true;
     }
     if (needsProof) throw _proofRequired;
     return save();
+  });
+
+  // Kept outside browser-writable storage. An import can finish while the Group engine
+  // is unavailable, and replay must precede its next notebook publication.
+  File get _notebookExclusionsFile => File('${dataDir.path}/notebook-import-exclusions.json');
+  final _notebookExclusions = <Map<String, dynamic>>[];
+  bool _notebookExclusionsLoaded = false;
+
+  void _loadNotebookExclusions() {
+    if (_notebookExclusionsLoaded) return;
+    final file = _notebookExclusionsFile;
+    if (file.existsSync()) {
+      final rows = (jsonDecode(file.readAsStringSync()) as List).cast<Map<String, dynamic>>();
+      _notebookExclusions.insertAll(0, rows);
+    }
+    _notebookExclusionsLoaded = true;
+  }
+
+  void _saveNotebookExclusions(Iterable<Map<String, dynamic>> pending) {
+    writeStringAtomicSync(_notebookExclusionsFile, jsonEncode(pending.toList()));
+  }
+
+  Future<Map<String, dynamic>> _notebookExposureArgs(NotebookExposure scope) async {
+    String? id;
+    try {
+      id = await notebookShareIdentity?.call(scope.book.id);
+    } catch (_) {
+      // The durable record keeps the local ID so publication can resolve it later.
+    }
+    return {
+      'local_id': scope.book.id,
+      'id': id,
+      'saved_places': scope.book.savedPlaces,
+      'origin': scope.book.groupOrigin,
+      'entry_origin': scope.entryOrigin,
+      'restricted': scope.restricted,
+      'draft': scope.draft,
+    };
+  }
+
+  Future<void> _applyNotebookExclusions(SyncCoreLike core) async {
+    _loadNotebookExclusions();
+    while (_notebookExclusions.isNotEmpty) {
+      final pending = _notebookExclusions.first;
+      for (final side in ['before', 'after']) {
+        final scope = (pending[side] as Map).cast<String, dynamic>();
+        scope['id'] ??= await notebookShareIdentity?.call(scope['local_id'] as String);
+        if (scope['id'] == null) throw StateError('Notebook import identity is unavailable');
+      }
+      final result = await core.call('group_notebook_exclude_import', pending);
+      final excluded = result['excluded'];
+      if (excluded is! int) throw StateError('Notebook import exclusion is unavailable');
+      _saveNotebookExclusions(_notebookExclusions.skip(1));
+      _notebookExclusions.removeAt(0);
+      if (excluded > 0) log?.call('notebook import: excluded from Group sharing until the owner includes it');
+    }
+  }
+
+  Future<bool> _mayHaveGroups() async {
+    final core = _core;
+    if (core == null) return await storedGroupPresence(syncDir) != false;
+    try {
+      final groups = (await core.call('groups'))['groups'];
+      return groups is! List || groups.isNotEmpty;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<T> saveImportedNotebook<T>(NotebookExposureChange? Function() read, T Function() save) => _locked(() async {
+    final change = read();
+    if (change == null || !await _mayHaveGroups()) return save();
+    final pending = {
+      'before': await _notebookExposureArgs(change.before),
+      'after': await _notebookExposureArgs(change.after),
+    };
+    _notebookExclusions.add(pending);
+    try {
+      _loadNotebookExclusions();
+      _saveNotebookExclusions(_notebookExclusions);
+    } catch (_) {
+      log?.call('notebook import: Group exclusion could not be recorded yet');
+    }
+    T result;
+    try {
+      result = save();
+    } catch (_) {
+      _notebookExclusions.remove(pending);
+      try {
+        if (_notebookExclusionsLoaded) _saveNotebookExclusions(_notebookExclusions);
+      } catch (_) {
+        log?.call('notebook import: Group exclusion record could not be updated yet');
+      }
+      rethrow;
+    }
+    if (_core case final core?) {
+      try {
+        await _applyNotebookExclusions(core);
+      } catch (_) {
+        log?.call('notebook import: Group exclusion will retry before Group sharing');
+      }
+    }
+    return result;
   });
 
   Future<bool> _mayShareNotebookContent(Notebook book, {required bool restricted}) async {
@@ -1389,7 +1505,11 @@ class SharingHost {
       if (shareChoiceMethods.contains(method)) {
         final choices = {...args}..remove('owner_checked');
         if (method == 'group_share_commit' && fresh) choices['owner_checked'] = true;
-        return _locked(() => _engine(method, choices));
+        return _locked(() async {
+          final core = _core;
+          if (groupExchange && core != null) await _applyNotebookExclusions(core);
+          return _engine(method, choices);
+        });
       }
     }
     if (groupPreferenceBrowserMethods.contains(method)) {
@@ -1422,6 +1542,7 @@ class SharingHost {
       if (f == null || names == null) throw const CacheSearchException('sync', 'Keys are not kept on this server');
       final on = args['on'];
       if (on is! bool) throw const CacheSearchException('bad_args', '"on" (true or false) is required');
+      if (!trusted && groupExchange && on && !fresh) throw _proofRequired;
       await f(_str(args, 'peer'), on);
       return _keyAnswer(names());
     }
@@ -1430,6 +1551,7 @@ class SharingHost {
       if (f == null) throw const CacheSearchException('sync', 'Keys are not kept on this server');
       final on = args['on'];
       if (on is! bool) throw const CacheSearchException('bad_args', '"on" (true or false) is required');
+      if (!trusted && groupExchange && on && !fresh) throw _proofRequired;
       return _keyAnswer(await f(_str(args, 'peer'), _str(args, 'name'), on));
     }
     if (method == 'unlink') {
@@ -1444,16 +1566,39 @@ class SharingHost {
       }
       return r;
     }
-    final hear = !trusted && method == 'set_link' ? onLinkSet : null;
-    if (hear == null) return _locked(() => _engine(method, args.cast<String, Object?>()));
+    if (!trusted && method == 'set_link' && (groupExchange || onLinkSet != null)) return _setBrowserLink(args, fresh: fresh);
+    return _locked(() => _engine(method, args.cast<String, Object?>()));
+  }
+
+  Future<Map<String, dynamic>> _setBrowserLink(Map<String, dynamic> args, {required bool fresh}) async {
+    final peer = groupExchange ? _str(args, 'peer') : args['peer'];
+    final hear = onLinkSet;
     Map<String, dynamic>? before;
-    final r = await _locked(() {
-      final p = peers.where((p) => p['id'] == args['peer']).firstOrNull;
+    final r = await _locked(() async {
+      var current = peers;
+      if (groupExchange) {
+        _needCore();
+        current = (await _core!.call('status'))['peers'].cast<Map<String, dynamic>>();
+      }
+      final p = current.where((p) => p['id'] == peer).firstOrNull;
       before = p == null ? null : (jsonDecode(jsonEncode(p)) as Map).cast<String, dynamic>();
-      return _engine(method, args.cast<String, Object?>());
+      if (!groupExchange) return _engine('set_link', args.cast<String, Object?>());
+      final next = args['link'];
+      if (p == null || peer is! String) throw const CacheSearchException('not_found', 'That device is not linked');
+      if (next is! Map || !const {'off', 'send', 'match'}.contains(next['mode']) ||
+          next['mode'] == 'send' && next['from'] != peer && next['from'] != myId ||
+          ['off_groups', 'off_keys'].any((field) => next[field] != null && next[field] is! List)) {
+        throw const CacheSearchException('bad_args', 'A valid settings link is required');
+      }
+      if (!fresh && _linkWidens(peer, p, next.cast<String, Object?>())) throw _proofRequired;
+      return _engine('set_link', {
+        'peer': peer,
+        'link': next,
+        // Linked peers can update their record between our read and the engine's write.
+        if (!fresh) 'if_link': {'linked': p['linked'], 'link_t': p['link_t'], 'link': p['link']},
+      });
     });
-    final peer = args['peer'];
-    if (peer is String) {
+    if (hear != null && peer is String) {
       try {
         await hear(peer, before);
       } catch (e) {
@@ -1461,6 +1606,22 @@ class SharingHost {
       }
     }
     return r;
+  }
+
+  bool _linkWidens(String peer, Map<String, dynamic> current, Map<String, Object?> next) {
+    if (next['mode'] == 'off') return false;
+    final previous = (current['link'] as Map?)?.cast<String, Object?>();
+    final linked = current['linked'];
+    final since = askSince;
+    final oldMode = linkOfRecord(previous, peer: peer, myId: myId, linkedSinceAsking: since != null && linked is int && linked >= since);
+    final newMode = linkOfRecord(next, peer: peer, myId: myId, linkedSinceAsking: true);
+    if (linkSends(newMode) && !linkSends(oldMode) || linkTakes(newMode) && !linkTakes(oldMode)) return true;
+    // Bookshelves only go over Match. An older record without a mode already had that share.
+    if (next['mode'] == 'match' && (previous?['mode'] ?? 'match') != 'match') return true;
+    return kSettingsFileMap.keys.any((key) {
+      final group = settingsGroupOf(key);
+      return linkIncludes(next, group: group, key: key) && !linkIncludes(previous ?? const {}, group: group, key: key);
+    });
   }
 
   /// The one dispatch of the host's `sharing.*` ops (see [SharingOps]); the host's own code may use it as well with [trusted].

@@ -98,6 +98,36 @@ impl NotebookChoices {
     }
 }
 
+#[derive(Deserialize)]
+pub(crate) struct NotebookImportScope {
+    id: String,
+    saved_places: bool,
+    origin: Option<String>,
+    entry_origin: Option<String>,
+    restricted: bool,
+    draft: bool,
+}
+
+impl NotebookImportScope {
+    fn id_for_group(&self, group: &str) -> String {
+        if self.saved_places {
+            cache_notebook::group_places_uuid(group)
+        } else {
+            self.id.clone()
+        }
+    }
+
+    fn visible(&self, scope: &CircleState, id: &str, group: &str) -> bool {
+        let eligible = |origin: Option<&str>| origin.is_none_or(|origin| origin == group);
+        !self.draft
+            && scope.allows_notebook(id)
+            && (scope.notebook_choice(id) == Some(true)
+                || !self.restricted
+                    && (scope.explicitly_shares_public_notebook(id)
+                        || eligible(self.origin.as_deref()) && eligible(self.entry_origin.as_deref())))
+    }
+}
+
 #[derive(Serialize)]
 struct Row {
     id: ItemId,
@@ -366,6 +396,43 @@ impl SyncEngine {
 }
 
 impl Catalogue {
+    /// A local import can only add exclusions. Use the same selection transaction as
+    /// group_share_narrow, including invalidation of existing notebook projections.
+    pub(crate) fn exclude_notebook_import(
+        &self,
+        groups: impl Iterator<Item = GroupId>,
+        before: &NotebookImportScope,
+        after: &NotebookImportScope,
+    ) -> Result<usize> {
+        ensure!(notebooks::valid_uuid(&before.id) && notebooks::valid_uuid(&after.id), "invalid notebook import ID");
+        let changed = self.change(|state| {
+            let mut changed = Vec::new();
+            for group in groups {
+                let circle = Circle::group(group, Kind::Notebooks);
+                let Some(scope) = state.get(circle) else { continue };
+                let group = data_encoding::HEXLOWER.encode(&group);
+                let id = after.id_for_group(&group);
+                if !after.visible(scope, &id, &group)
+                    || before.visible(scope, &before.id_for_group(&group), &group)
+                {
+                    continue;
+                }
+                let selection = scope.selection.clone();
+                let mut choices = NotebookChoices::from_scope(scope);
+                choices.public.remove(&id);
+                choices.choices.insert(id, false);
+                if state.set_selection(circle, selection, Some(choices), false)? {
+                    changed.push(circle);
+                }
+            }
+            Ok(changed)
+        })?;
+        for circle in &changed {
+            self.selection_committed(*circle, true);
+        }
+        Ok(changed.len())
+    }
+
     pub(super) fn selection_committed(&self, circle: Circle, notebook_projection_changed: bool) {
         if notebook_projection_changed {
             self.notebook_projected.lock().unwrap().remove(&circle);

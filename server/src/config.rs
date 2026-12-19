@@ -20,14 +20,27 @@ pub fn public_origin(data: &Path, option: Option<&str>) -> Result<Option<String>
     if let Some(o) = option {
         return Ok(Some(o.to_string()));
     }
+    Ok(read_settings(data)?["public_origin"].as_str().map(str::to_string))
+}
+
+/// Group exchange is opt-in. An explicit server setting takes precedence over the older environment opt-in.
+pub fn group_exchange(data: &Path) -> Result<bool, String> {
+    let value = read_settings(data)?;
+    match value.get("group_exchange") {
+        Some(serde_json::Value::Bool(enabled)) => Ok(*enabled),
+        Some(_) => Err(format!("{}: group_exchange must be true or false", data.join("config.json").display())),
+        None => Ok(std::env::var_os("CACHE_GROUP_EXCHANGE").is_some_and(|value| value == "1")),
+    }
+}
+
+fn read_settings(data: &Path) -> Result<serde_json::Value, String> {
     let path = data.join("config.json");
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(serde_json::Value::Null),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(v["public_origin"].as_str().map(str::to_string))
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 #[cfg(test)]

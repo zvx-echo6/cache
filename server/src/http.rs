@@ -938,18 +938,29 @@ async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
     }
 }
 
+fn strip_browser_assertions(args: &mut serde_json::Map<String, Value>) {
+    for field in ["fresh_ok", "owner_checked", "browser_session"] {
+        args.remove(field);
+    }
+}
+
 /// The helper decides whether an operation widens the current policy. Only this authenticated route can attest that a proof
 /// was consumed, and the password token itself never leaves the HTTP server.
 fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
     let Ok(mut req) = serde_json::from_slice::<Value>(body) else { return body.to_vec() };
     let op = req["op"].as_str().unwrap_or("");
     let notebook_op = op == "notebook";
+    let wrapped_op = notebook_op || op == "sharing.call";
     let mut needs_scope = false;
     let accepts_proof = match op {
         "sharing.call" => {
             let method = req["args"]["method"].as_str().unwrap_or("");
             needs_scope = matches!(method, "link_code" | "pairing_open" | "pairing_close" | "nearby_list" | "nearby_state" | "nearby_link" | "nearby_answer" | "group_invite_nearby");
-            matches!(method, "group_remove" | "unlink" | "group_share_commit" | "link_code")
+            match method {
+                "group_remove" | "unlink" | "group_share_commit" | "link_code" | "set_link" => true,
+                "set_key_on" | "set_include_keys" => req["args"]["args"]["on"] == true,
+                _ => false,
+            }
         }
         "sharing.link_start" => true,
         "sharing.set_kind" | "sharing.set_item" | "sharing.set_private" => req["args"]["on"] == true,
@@ -959,34 +970,29 @@ fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
             Some("entry_save") => req["args"]["args"]["id"].is_string(),
             _ => false,
         },
-        _ => return body.to_vec(),
+        _ => false,
     };
-    let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) else { return body.to_vec() };
-    args.remove("fresh_ok");
-    args.remove("owner_checked");
-    args.remove("browser_session");
-    let mut fresh = args.remove("fresh");
-    if let Some(inner) = args.get_mut("args").and_then(Value::as_object_mut) {
-        inner.remove("fresh_ok");
-        inner.remove("owner_checked");
-        inner.remove("browser_session");
-        fresh = inner.remove("fresh").or(fresh);
-        if notebook_op {
-            if let Some(notebook) = inner.get_mut("notebook").and_then(Value::as_object_mut) {
-                notebook.remove("fresh_ok");
-                notebook.remove("owner_checked");
-                notebook.remove("browser_session");
-                fresh = notebook.remove("fresh").or(fresh);
+    if let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) {
+        strip_browser_assertions(args);
+        let mut fresh = args.remove("fresh");
+        if let Some(inner) = args.get_mut("args").filter(|_| wrapped_op).and_then(Value::as_object_mut) {
+            strip_browser_assertions(inner);
+            fresh = inner.remove("fresh").or(fresh);
+            if notebook_op {
+                if let Some(notebook) = inner.get_mut("notebook").and_then(Value::as_object_mut) {
+                    strip_browser_assertions(notebook);
+                    fresh = notebook.remove("fresh").or(fresh);
+                }
             }
         }
+        if accepts_proof && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh_at(f, session, at)) {
+            args.insert("fresh_ok".into(), json!(true));
+        }
+        if needs_scope {
+            args.insert("browser_session".into(), json!(crate::auth::token_hash(session)));
+        }
     }
-    if accepts_proof && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh_at(f, session, at)) {
-        args.insert("fresh_ok".into(), json!(true));
-    }
-    if needs_scope {
-        args.insert("browser_session".into(), json!(crate::auth::token_hash(session)));
-    }
-    serde_json::to_vec(&req).unwrap_or_else(|_| body.to_vec())
+    req.to_string().into_bytes()
 }
 
 async fn keyfile(app: &App, half: Option<&str>, body: &[u8]) -> Reply {
@@ -2535,6 +2541,9 @@ mod tests {
         let requests = [
             json!({"op":"sharing.call", "args":{"method":"group_share_commit", "args":{}}}),
             json!({"op":"sharing.call", "args":{"method":"link_code", "args":{}}}),
+            json!({"op":"sharing.call", "args":{"method":"set_link", "args":{"link":{"mode":"send"}}}}),
+            json!({"op":"sharing.call", "args":{"method":"set_key_on", "args":{"on":true}}}),
+            json!({"op":"sharing.call", "args":{"method":"set_include_keys", "args":{"on":true}}}),
             json!({"op":"sharing.link_start", "args":{"code":"test"}}),
             json!({"op":"sharing.set_kind", "args":{"on":true}}),
             json!({"op":"sharing.set_item", "args":{"on":true}}),
@@ -2544,13 +2553,18 @@ mod tests {
             json!({"op":"notebook", "args":{"op":"entry_save", "args":{"id":"entry"}}}),
         ];
         for mut request in requests {
+            let wrapped = request["op"] == "notebook" || request["op"] == "sharing.call";
             let args = request["args"].as_object_mut().unwrap();
-            let inner = args.entry("args").or_insert_with(|| json!({})).as_object_mut().unwrap();
-            inner.insert("owner_checked".into(), json!(true));
-            inner.insert("fresh_ok".into(), json!(true));
+            if wrapped {
+                let inner = args.entry("args").or_insert_with(|| json!({})).as_object_mut().unwrap();
+                inner.insert("owner_checked".into(), json!(true));
+                inner.insert("fresh_ok".into(), json!(true));
+            }
+            args.insert("owner_checked".into(), json!(true));
             args.insert("fresh_ok".into(), json!(true));
             let denied = gate(&request, now());
             assert!(denied["args"].get("fresh_ok").is_none());
+            assert!(denied["args"].get("owner_checked").is_none());
             assert!(denied["args"]["args"].get("fresh_ok").is_none());
             assert!(denied["args"]["args"].get("owner_checked").is_none(), "{}", request["op"]);
             let body = if request["op"] == "notebook" {

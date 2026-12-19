@@ -5930,6 +5930,7 @@ impl SyncEngine {
             "status" => Ok(self.status()),
             "group_share_state" | "group_share_preview" | "group_share_commit" | "group_share_narrow" =>
                 groups::share_choices::call(inner, method, args),
+            "group_notebook_exclude_import" => groups::share_choices::exclude_notebook_import(inner, args),
             "group_set_package_indexes" => {
                 if !inner.group_exchange { return Ok(json!({"enabled": false, "ok": false})); }
                 let root = s("path").context("an index root path is required")?;
@@ -6269,6 +6270,13 @@ impl SyncEngine {
                 let t = {
                     let mut sv = inner.saved.lock().unwrap();
                     let p = sv.peers.iter_mut().find(|p| p.id == id).ok_or_else(|| anyhow!("that device is not linked"))?;
+                    if args.get("if_link").is_some_and(|expected| {
+                        expected["linked"] != json!(p.linked)
+                            || expected["link_t"] != json!(p.link.as_ref().map(|l| l.t))
+                            || expected["link"] != json!(p.link.as_ref().map(|l| &l.v))
+                    }) {
+                        bail!("the link changed; reload its settings and try again");
+                    }
                     let t = now_ms().max(p.link.as_ref().map(|l| l.t + 1).unwrap_or(0));
                     p.link = Some(Link { v, t });
                     t

@@ -77,6 +77,30 @@ fn open_args(line: &str) -> Value {
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
+async fn notebook_entry_fields_keep_auth_like_names() {
+    let _g = LOCK.lock().await;
+    let rig = rig("notebook-entry-fields", None).await;
+    let _ = rig.core(r#"{"op":"notebook","args":{"op":"entry_save","owner_checked":true,"args":{"notebook_id":"book","owner_checked":true,"values":{"fresh_ok":"entry value","owner_checked":false}}}}"#).await;
+    let forwarded = rig.log().into_iter().find(|line| line.starts_with("notebook ")).unwrap();
+    let args: Value = serde_json::from_str(forwarded.strip_prefix("notebook ").unwrap()).unwrap();
+    rig.app.helper.as_ref().unwrap().shutdown().await;
+    assert_eq!(args, json!({"op":"entry_save","args":{"notebook_id":"book","values":{"fresh_ok":"entry value","owner_checked":false}}}));
+}
+
+#[tokio::test]
+async fn owner_assertions_are_removed_from_unlisted_ops() {
+    let _g = LOCK.lock().await;
+    let rig = rig("all-op-proof", None).await;
+    let (_, echoed) = rig.core(r#"{"op":"echo","args":{"fresh_ok":true,"owner_checked":true,"browser_session":"client","args":{"fresh_ok":true,"owner_checked":true,"browser_session":"client","ordinary":"preserved"}}}"#).await;
+    let _ = rig.core(r#"{"op":"sharing.future_op","args":{"fresh_ok":true,"owner_checked":true,"browser_session":"client","args":{"fresh_ok":true,"owner_checked":true,"browser_session":"client","ordinary":"preserved"}}}"#).await;
+    let forwarded = rig.log().into_iter().find(|line| line.starts_with("sharing.future_op ")).unwrap();
+    let forwarded: Value = serde_json::from_str(forwarded.strip_prefix("sharing.future_op ").unwrap()).unwrap();
+    rig.app.helper.as_ref().unwrap().shutdown().await;
+    assert_eq!(forwarded, json!({"args":{"fresh_ok":true,"owner_checked":true,"browser_session":"client","ordinary":"preserved"}}));
+    assert_eq!(echoed["result"], forwarded);
+}
+
+#[tokio::test]
 async fn needs_sign_in() {
     let _g = LOCK.lock().await;
     let rig = rig("auth", None).await;
