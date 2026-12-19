@@ -259,6 +259,26 @@ void main() {
       });
       expect(kindRow(narrowed, kind)['enabled'], false, reason: '$kind narrow takes effect on the browser path');
     }
+    final settingsDraft = {
+      'group': group,
+      'kind': 'settings',
+      'draft': {'enabled': true, 'settings_mode': 'SendMine', 'settings': ['appearance.theme']},
+    };
+    final settingsPreview = await call('group_share_preview', settingsDraft);
+    expect(settingsPreview['widening'], true, reason: 'browser Settings preview describes an Add');
+    final settingsAdded = await call(
+      'group_share_commit',
+      {...settingsDraft, 'preview': settingsPreview['preview']},
+      true,
+    );
+    expect(kindRow(settingsAdded, 'settings')['settings_mode'], 'SendMine');
+    expect(kindRow(settingsAdded, 'settings')['settings'], ['appearance.theme']);
+    final settingsNarrowed = await call('group_share_narrow', {
+      'group': group,
+      'kind': 'settings',
+      'draft': {'enabled': false},
+    });
+    expect(kindRow(settingsNarrowed, 'settings')['enabled'], false, reason: 'Settings narrow takes effect on the browser path');
     final before = await call('group_snapshot');
     expect(before['state'], 'ok');
     expect(before['groups'], contains(containsPair('group', group)));
