@@ -4,10 +4,16 @@ use super::*;
 use crate::circles::choices::{self, ChoiceError};
 
 pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
+    if !inner.group_exchange {
+        return Ok(ChoiceError::ExchangeOff.json());
+    }
+    // Take the inventory snapshot before holding either lock. Switching off
+    // shares nothing, so it can skip the read entirely.
+    let books = (method == "group_share_state"
+        || (args["kind"] == "notebooks" && args["draft"]["enabled"].as_bool() == Some(true)))
+    .then(|| inner.circles.read_choice_notebooks())
+    .and_then(Result::ok);
     let reply = || {
-        if !inner.group_exchange {
-            return Err(ChoiceError::ExchangeOff);
-        }
         // Keep this lock through the catalogue transaction. Roster changes,
         // leave and the device's Groups switch take the same lock.
         let saved = inner.groups.saved.lock().unwrap();
@@ -22,7 +28,10 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
             .get(&id)
             .filter(|g| g.chain.head().member(&inner.device.public()).is_some())
             .ok_or(ChoiceError::NotMember)?;
-        choices::call(&inner.circles, group, method, args)
+        choices::call(&inner.circles, group, method, args, books.as_ref())
     };
-    Ok(reply().unwrap_or_else(ChoiceError::json))
+    Ok(match reply() {
+        Ok(reply) => reply.json(),
+        Err(error) => error.json(),
+    })
 }
