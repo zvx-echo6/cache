@@ -162,6 +162,24 @@ fn received_group_files_use_the_app_roots_and_linked_origin_policy() {
     });
     assert_eq!(fs::read(&published_model).unwrap(), b"later edit on publisher");
     assert_eq!(common::call(&publisher, "group_recovery_list", json!({}))["items"], json!([]));
+    let live = fs::read_dir(&roots["models"]).unwrap().flatten().map(|entry| entry.path())
+        .find(|path| {
+            fs::read(path).is_ok_and(|bytes| bytes == b"later edit on publisher")
+                && common::call(&receiver, "group_item_for_path", json!({"path":path}))["item"]["active_circles"]
+                    .as_array().is_some_and(|circles| !circles.is_empty())
+        }).unwrap();
+    let group = data_encoding::HEXLOWER.encode(&group);
+    let narrowed = common::call(&receiver, "group_share_narrow", json!({"group":group,"kind":"models","draft":{"enabled":false}}));
+    assert!(narrowed.get("error").is_none(), "{narrowed}");
+    assert_eq!(fs::read(&live).unwrap(), b"later edit on publisher");
+    let catalogue = receiver.circles().items(Kind::Models);
+    let relative = live.file_name().unwrap().to_str().unwrap();
+    assert!(catalogue.values().any(|item| {
+        item.origin == cache_sync::circles::Origin::Local && item.manifest.files.iter().any(|file| file.path == relative)
+    }));
+    settled(&live);
+    let offered = receiver.test_scan_share("models", &roots["models"]).unwrap();
+    assert!(offered["files"][relative].is_object(), "{offered}");
     receiver.close();
     publisher.close();
 }

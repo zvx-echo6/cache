@@ -11,6 +11,7 @@ use std::path::Path;
 mod source;
 pub(crate) mod group_sync;
 pub(crate) mod recovery;
+pub(crate) mod share_inventory;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
 const SCHEMA_VERSION: &str = "4";
@@ -64,6 +65,7 @@ pub fn open(path: &Path) -> Result<Connection> {
              tokenize = 'porter unicode61 remove_diacritics 2');",
     )?;
     group_sync::init(&c)?;
+    c.execute("INSERT OR IGNORE INTO meta VALUES('group_notebook_namespace',?1)", [new_id()])?;
     let have: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
     match have.as_deref() {
         None | Some("2" | "3") => recovery::migrate(&c)?,

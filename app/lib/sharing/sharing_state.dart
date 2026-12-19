@@ -1112,6 +1112,7 @@ class _PhoneDriver implements SharingDriver {
         // The Groups switch, applied by the engine before anything is shared (an Off made while it was not running included).
         'groups_off': ?s.groupsOffAtStart?.call(),
         if (s.groupExchange) 'group_exchange': true,
+        if (s.groupExchange) 'group_notebook_db': '${dir.parent.path}/notebook/notebook.sqlite',
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),

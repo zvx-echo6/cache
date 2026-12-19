@@ -19,6 +19,7 @@ cache_store = { path = "../cache_store" }
 cache_groups = { path = "../cache_groups" }
 cache_snapshot = { path = "../cache_snapshot" }
 cache_layers = { path = "../cache_layers" }
+cache_notebook = { path = "../cache_notebook" }
 cache_regions = { path = "../cache_regions" }
 cache_places = { path = "../cache_places" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs"] }

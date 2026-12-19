@@ -254,6 +254,7 @@ class SharingHost {
         'identity_keep': keepDir.path,
         ...engineConfig,
         if (exchange) 'group_inventory_roots': inventoryRoots,
+        if (exchange) 'group_notebook_db': '${supportDir.path}/notebook/notebook.sqlite',
       }).whenComplete(_drain);
       _core = core;
       // The server is always online: sync uses the network (the phone's rule for Wi-Fi).

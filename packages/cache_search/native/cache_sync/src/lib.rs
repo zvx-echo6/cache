@@ -5922,6 +5922,8 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            "group_share_state" | "group_share_preview" | "group_share_commit" | "group_share_narrow" =>
+                groups::share_choices::call(inner, method, args),
             "group_set_package_indexes" => {
                 if !inner.group_exchange { return Ok(json!({"enabled": false, "ok": false})); }
                 let root = s("path").context("an index root path is required")?;

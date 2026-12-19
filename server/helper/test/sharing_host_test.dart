@@ -876,6 +876,7 @@ void main() {
       'videos': '${docs.path}/videos',
     });
     expect(core.config['group_inventory_roots'], {...roots, 'indexes': '${support.path}/shared-indexes'});
+    expect(core.config['group_notebook_db'], '${support.path}/notebook/notebook.sqlite');
     expect(disk.shares.map((share) => share['id']).toSet().intersection(roots.keys.toSet()), isEmpty);
     final zim = File('${docs.path}/zims/test.zim')..writeAsStringSync('test');
 

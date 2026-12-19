@@ -124,11 +124,11 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
         let me = inner.device.public();
         let circles: Vec<_> = saved.groups.iter().filter(|g| !saved.off && g.chain.head().member(&me).is_some())
             .filter_map(|g| {
-                let (selection, choices) = inner.circles.notebook_policy(Circle::group(g.id(), Kind::Notebooks))?;
+                let policy = inner.circles.notebook_policy(Circle::group(g.id(), Kind::Notebooks))?;
                 let member = g.chain.head().member(&me)?;
                 Some(json!({
-                    "group": hex(&g.id()), "generation": hex(&selection),
-                    "roster": hex(&g.sync_generation()), "choices": choices,
+                    "group": hex(&g.id()), "generation": hex(&policy.generation),
+                    "roster": hex(&g.sync_generation()), "choices": policy.choices, "public_choices": policy.public_choices,
                     "membership": format!("{}:{}", member.added_at, member.seniority),
                 }))
             }).collect();
@@ -192,6 +192,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     let saved = inner.groups.saved.lock().unwrap();
     let me = inner.device.public();
     let g = saved.get(&group).filter(|g| !saved.off && g.chain.head().member(&me).is_some()).ok_or(Refused)?;
+    #[cfg(all(feature = "test-hooks", debug_assertions))]
     if method == "group_notebook_select" {
         let choices: BTreeMap<String, bool> = serde_json::from_value(args["choices"].clone())?;
         let enabled = args["enabled"].as_bool().ok_or(Refused)?;
@@ -202,8 +203,8 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     ensure!(unhex::<16>(string(args, "roster")?)? == g.sync_generation(), Refused);
     match method {
         "group_notebook_sign_entries" | "group_notebook_verify_entries" => {
-            let (selection, _) = inner.circles.notebook_policy(circle).ok_or(Refused)?;
-            ensure!(selection == bound, Refused);
+            let policy = inner.circles.notebook_policy(circle).ok_or(Refused)?;
+            ensure!(policy.generation == bound, Refused);
             let rows = args["entries"].as_object().ok_or(Refused)?;
             ensure!(serde_json::to_vec(rows)?.len() <= MAX_PAYLOAD, Refused);
             if method == "group_notebook_verify_entries" {

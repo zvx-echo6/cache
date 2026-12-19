@@ -30,6 +30,7 @@ mod notebooks;
 mod place_events;
 mod positions;
 mod requests;
+pub(crate) mod share_choices;
 pub mod sync;
 pub(crate) use requests::PATH_GROUP_REQ;
 pub(crate) use notebooks::call as notebook_call;
