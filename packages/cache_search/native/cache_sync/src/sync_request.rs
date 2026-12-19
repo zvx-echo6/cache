@@ -18,6 +18,7 @@ pub(super) enum Contact {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Blocked {
+    GroupOnly,
     StoreConverting,
     NoNetwork,
     Stopping,

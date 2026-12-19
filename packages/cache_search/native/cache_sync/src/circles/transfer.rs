@@ -239,25 +239,12 @@ impl RootRetirement {
 }
 
 impl State {
-    pub(super) fn clear_inactive_root_origins(&mut self, exchange: bool) {
-        let mut changed = false;
-        for id in &self.rooted_group_items {
-            let Some(item) = self.items.get_mut(id).filter(|item| !item.deleted && matches!(item.location, Location::Root { .. })) else { continue };
-            if !matches!(item.origin, Origin::Group(_)) {
-                continue;
-            }
-            let receiving = exchange && self.circles.iter().any(|scope| {
-                scope.circle.is_group() && scope.selection.enabled && !scope.retired
-                    && scope.selection.items.get(id) != Some(&false)
-                    && scope.incoming.values().any(|peer| peer.publications.values().any(|row| row.id == *id && row.active()))
-            });
-            if !receiving {
-                item.origin = Origin::Local;
-                changed = true;
-            }
-        }
-        if changed {
-            self.refresh(None);
+    pub(super) fn release_root_origins(&mut self, released: impl Fn(&State, &ItemId, &GroupPublication) -> bool) {
+        let ids: Vec<_> = self.rooted_group_items.iter().filter(|id| self.items.get(*id).is_some_and(|item| {
+            matches!(&item.origin, Origin::Group(source) if !item.deleted && released(self, id, source))
+        })).cloned().collect();
+        for id in ids {
+            self.items.get_mut(&id).expect("known rooted item").origin = Origin::Local;
         }
     }
 
@@ -349,6 +336,9 @@ impl State {
         self.circles.iter().filter(|scope| scope.circle.kind == circle.kind)
             .filter_map(|scope| scope.incoming.get(&source.publisher)?.publications.get(&source.key())
                 .or_else(|| scope.incoming.get(&source.publisher)?.publications.get(&source.item_id)))
+            .filter(|row| !self.rooted_group_items.contains(&row.id) || self.items.get(&row.id).is_some_and(|item| {
+                matches!(&item.origin, Origin::Group(original) if original.publisher == source.publisher)
+            }))
             .map(|row| row.id.clone()).next()
             .or_else(|| self.items.iter().find(|(_, item)| {
                 item.kind == circle.kind && matches!(&item.origin, Origin::Group(source_item)
@@ -370,10 +360,13 @@ impl State {
         candidates.next().is_none().then(|| id.clone())
     }
 
-    fn rooted_writer_item(&self, manifest: &Manifest) -> Option<ItemId> {
-        let file = manifest.files.iter().find(|file| file.folder == Folder::Maps && file.path.ends_with(".sqlite"))?;
+    fn rooted_writer_item(&self, publisher: &str, manifest: &Manifest) -> Option<ItemId> {
+        let file = manifest.files.iter().find(|file| root_install::is_writer_file(file.folder, &file.path))?;
         self.rooted_group_items.iter().find(|id| self.items.get(*id).is_some_and(|item| {
-            item.manifest.files.iter().any(|old| old.folder == file.folder && old.path == file.path)
+            matches!(&item.origin, Origin::Group(source) if !item.deleted && source.publisher == publisher)
+                && item.manifest.files.iter().any(|old| {
+                    old.folder == file.folder && self.component_source_path(id, old.folder, &old.path) == file.path
+                })
         })).cloned()
     }
 
@@ -528,6 +521,12 @@ impl Catalogue {
                 let Audience::Group(group) = scope.circle.audience else { continue };
                 let roster = members.get(&group);
                 scope.retired = roster.is_none();
+                if scope.retired && self.bridge_enabled {
+                    // A rooted item released to local ownership must not be
+                    // rediscovered from the retired route if the member rejoins.
+                    scope.incoming.retain(|_, mirror| !mirror.publications.values()
+                        .any(|row| state.rooted_group_items.contains(&row.id)));
+                }
                 for (peer, mirror) in &mut scope.incoming {
                     if roster.and_then(|m| m.get(peer)) != Some(&mirror.member) {
                         for publication in mirror.publications.values_mut() {
@@ -536,6 +535,15 @@ impl Catalogue {
                         }
                     }
                 }
+            }
+            if self.bridge_enabled {
+                state.release_root_origins(|_, _, source| {
+                    let Audience::Group(group) = source.circle.audience else { return false };
+                    members.get(&group).is_none_or(|roster| {
+                        source.publisher != self.me && !roster.contains_key(&source.publisher)
+                    })
+                });
+                state.refresh(None);
             }
             self.abandon_revoked_deletes(state, members);
             Ok(())
@@ -666,7 +674,7 @@ impl Catalogue {
                     }
                     let linked_item = (snapshot.linked && circle.kind != Kind::Notebooks)
                         .then(|| state.linked_item_for_offer(circle.kind, &sender, &manifest)).flatten();
-                    (Some(offer), linked_item.or_else(|| state.rooted_writer_item(&manifest)))
+                    (Some(offer), linked_item.or_else(|| state.rooted_writer_item(&source.publisher, &manifest)))
                 } else {
                     (None, None)
                 };
@@ -871,6 +879,16 @@ impl Catalogue {
                 stage.admitted = true;
                 Ok(Some(install))
             });
+            if result.as_ref().is_err_and(|error| error.is::<root_install::WriterConflict>()) {
+                self.change(|state| {
+                    state.root_issues.insert(transfer.id.clone(), root_install::RootIssue::WriterConflict);
+                    if let Some(item) = state.items.get_mut(&transfer.id) {
+                        item.available = false;
+                    }
+                    state.refresh(None);
+                    Ok(())
+                })?;
+            }
             if let Some(install) = result? {
                 return self.activate_root_install(&transfer.id, &install);
             }
@@ -889,11 +907,18 @@ impl Catalogue {
                     Location::Root { folder, .. } => Some(folder),
                     Location::Private => None,
                 };
-                ensure!(root.is_none() || !state.rooted_group_items.contains(&transfer.id),
+                // A hold has already removed this version from its root. A
+                // peer's restore can use private storage if that root isn't
+                // an approved destination, without retiring anything there.
+                ensure!(root.is_none() || item.deleted || !state.rooted_group_items.contains(&transfer.id),
                     "the installed group item's root is unavailable for this update");
                 ensure!(!item.has_link(linked), Refused);
                 ensure!(!item.available || !self.has_local_group_edit(&transfer.id, item), Refused);
-                if root.is_some() {
+                if item.deleted && root.is_some() {
+                    state.rooted_group_items.remove(&transfer.id);
+                    state.group_borrowed_files.remove(&transfer.id);
+                    state.root_component_paths.remove(&transfer.id);
+                } else if root.is_some() {
                     let owned = (source.publisher == self.me).then_some(transfer.circle);
                     if let Some(retirement) = state.root_retirement(&transfer.id, attached, owned) {
                         state.retiring_roots.insert(transfer.id.clone(), retirement);
@@ -907,6 +932,7 @@ impl Catalogue {
             }
             stage.admitted = true;
             state.items.insert(transfer.id.clone(), incoming);
+            state.root_issues.remove(&transfer.id);
             state.refresh(None);
             Ok((true, old_dir))
         })?;

@@ -155,28 +155,28 @@ impl HeldItem {
         self.other_storage.get(&folder).or(self.storage.as_ref())
     }
 
-    pub(super) fn restoring_group_unit(&self) -> Option<(Folder, &str, &Origin)> {
-        let target = self.restoring.as_ref().filter(|target| target.root.is_some())?;
-        let Location::Root { folder, unit } = &self.item.location else { return None };
-        Some((*folder, target.unit.as_deref().unwrap_or(unit), &self.item.origin))
+    pub(super) fn restoring_group_root(&self) -> bool {
+        self.deletion.circle.is_group() && self.restoring.as_ref().is_some_and(|target| target.root.is_some())
+    }
+
+    fn live_path(&self, file: &ManifestFile) -> String {
+        if let (Some(to), Location::Root { folder, unit }) = (
+            self.restoring.as_ref().and_then(|target| target.unit.as_deref()), &self.item.location,
+        ) {
+            if let Some(remainder) = file.path.strip_prefix(unit).filter(|_| *folder == file.folder) {
+                return format!("{to}{remainder}");
+            }
+        }
+        file.path.clone()
     }
 
     pub(super) fn live_manifest_paths(&self, folder: Folder) -> impl Iterator<Item = String> + '_ {
-        self.item.manifest.files.iter().filter(move |file| file.folder == folder).map(|file| {
-            if let (Some(to), Location::Root { unit, .. }) = (
-                self.restoring.as_ref().and_then(|target| target.unit.as_deref()), &self.item.location,
-            ) {
-                if let Some(remainder) = file.path.strip_prefix(unit) {
-                    return format!("{to}{remainder}");
-                }
-            }
-            file.path.clone()
-        })
+        self.item.manifest.files.iter().filter(move |file| file.folder == folder).map(|file| self.live_path(file))
     }
 
     pub(super) fn restoring_paths(&self) -> impl Iterator<Item = (Folder, String)> + '_ {
-        let folders: BTreeSet<_> = self.item.manifest.files.iter().map(|file| file.folder).collect();
-        folders.into_iter().flat_map(move |folder| self.live_manifest_paths(folder).map(move |path| (folder, path)))
+        self.item.manifest.files.iter().filter(|file| !self.borrowed.contains(&(file.folder, file.path.clone())))
+            .map(|file| (file.folder, self.live_path(file)))
     }
 
     fn kind(&self) -> &'static str {
@@ -1114,7 +1114,8 @@ impl Catalogue {
             item.manifest.files.retain(|file| row.was_held(file));
             item.origin = Origin::Local;
             item.automatic = false;
-        } else if circle.is_group() && !row.local_delete {
+        } else if circle.is_group() {
+            item.automatic &= !matches!(row.item.origin, Origin::Linked);
             item.origin = Origin::Group(GroupPublication { circle, publisher: row.publication.publisher.clone(), item: row.publication.item_id.clone() });
         }
         if circle.is_group() {
@@ -1156,7 +1157,11 @@ impl Catalogue {
             let anchor = anchor_for(file.folder);
             let from = self.held_file(&row, &file)?;
             let Some(to) = self.restore_destination(&row, &file, &target) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
-            if !row.was_held(&file) {
+            if row.borrowed.contains(&(file.folder, file.path.clone())) {
+                if target.root.is_none() { continue; }
+                let Ok(key) = verify_file(anchor, &to, &file) else { return Ok(json!({"ok":false,"reason":"conflict"})) };
+                preserved.insert(to, (key, file.folder));
+            } else if !row.was_held(&file) {
                 // An interrupted hold owns only the moved pieces. Keep any local edit to the others.
                 if !path_exists(&to)? { continue; }
                 let key = recovery_file_key(anchor, &to)?;
@@ -1188,7 +1193,12 @@ impl Catalogue {
         }
         for file in &mut item.manifest.files {
             let path = self.restore_destination(&row, file, &target).context("invalid restore destination")?;
-            item.seen.entry(file.folder).or_default().insert(file.path.clone(), file_key(&path)?);
+            let key = if circle.is_group() && target.root.is_some() {
+                rooted_file_key(&regular_file(&path)?)
+            } else {
+                file_key(&path)?
+            };
+            item.seen.entry(file.folder).or_default().insert(file.path.clone(), key);
             file.entry = file.entry.next(&self.me, at, file.entry.hash.clone(), file.entry.size, false);
         }
         if let (Some(to), Location::Root { unit, .. }) = (&target.unit, &mut item.location) {
@@ -1202,8 +1212,13 @@ impl Catalogue {
         }
         self.change(|state| {
             if circle.is_group() {
-                item.index_rejected = packages::manifest_rejected(item.group_manifest(), &packages::package_rejections(state));
+                item.index_rejected = packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state),
+                    state.root_component_paths.get(&restored_id));
                 state.items.insert(restored_id.clone(), item);
+                state.root_issues.remove(&restored_id);
+                if target.root.is_some() {
+                    state.rooted_group_items.insert(restored_id.clone());
+                }
                 if !detached_partial {
                     for scope in &mut state.circles {
                         if row.local_delete {

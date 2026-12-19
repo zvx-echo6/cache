@@ -240,7 +240,7 @@ impl Catalogue {
         let rejected = packages::package_rejections(&state);
         if !rejected.is_empty() && scope.serving.records.iter().any(|(id, rev)| {
             rev.digest.is_some() && state.items.get(id).is_some_and(|item| {
-                packages::manifest_rejected(item.group_manifest(), &rejected)
+                packages::manifest_rejected_at(item.group_manifest(), &rejected, state.root_component_paths.get(id))
             })
         }) {
             // The disk list changed after the view opened. A page from this
@@ -278,7 +278,7 @@ impl Catalogue {
             for (file, component) in files(item) {
                 let file = ScopedFile {
                     component,
-                    relative_path: file.path.clone(),
+                    relative_path: state.component_source_path(id, file.folder, &file.path).to_owned(),
                     hash: file.entry.hash.parse().map_err(|_| Refused)?,
                     size: file.entry.size,
                 };
@@ -319,12 +319,12 @@ impl Catalogue {
         }.ok_or(Refused)?;
         let rev = scope.serving.records.get(id).ok_or(Refused)?;
         if !item.group_available() || !visible_in_scope(scope, id, item) || rev.digest.is_none() || rev.revision != revision
-            || packages::manifest_rejected(item.group_manifest(), &packages::package_rejections(&state))
+            || packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(&state), state.root_component_paths.get(id))
         {
             return Err(Refused);
         }
         let (file, _) = files(item).find(|(file, component)| {
-            *component == want.component && file.path == want.relative_path
+            *component == want.component && state.component_source_path(id, file.folder, &file.path) == want.relative_path
                 && file.entry.size == want.size && file.entry.hash == want.hash.to_hex()
         }).ok_or(Refused)?;
         let path = match item.location {

@@ -940,11 +940,13 @@ void main() {
     final disabled = host(poll: const Duration(hours: 1));
     await disabled.setUp();
     expect(opened.single.argsOf('register_circle_root'), isEmpty);
+    expect(opened.single.config.containsKey('group_only'), isFalse);
     await disabled.stop();
 
-    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    final h = host(engineConfig: {'group_exchange': true, 'group_only': true}, poll: const Duration(hours: 1));
     await h.setUp();
     final core = opened.last;
+    expect(core.config['group_only'], isTrue);
     final roots = {for (final args in core.argsOf('register_circle_root')) args['folder']: args['path']};
     expect(roots, {
       'library': '${docs.path}/zims',

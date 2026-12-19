@@ -251,6 +251,7 @@ impl MultiTransport {
     async fn launch(&self) -> Result<()> {
         let a = self.start_args.lock().unwrap().clone().ok_or_else(|| anyhow!("Reticulum was not set up"))?;
         let ip_at_launch = self.ip_allowed.load(Ordering::Relaxed);
+        let linked_sync = a.serve.linked_sync();
         let mut cfg = RnsConfig {
             device: a.device.clone(),
             interfaces: a.interfaces.iter().filter(|i| ip_at_launch || !i.uses_ip()).cloned()
@@ -260,7 +261,7 @@ impl MultiTransport {
             paths: vec![PATH_INDEX.into(), PATH_SECRETS.into(), PATH_PAIR.into(), PATH_SUMMARY.into(), PATH_DIFF.into(), PATH_NOTICE.into(), PATH_ENTRIES.into(), PATH_GROUP_IDENTITY.into(), PATH_GROUP_ADD.into(), PATH_GROUP_NOTICE.into(), PATH_GROUP_JOIN.into(), PATH_GROUP_KEY.into(), PATH_GROUP_GONE.into(), PATH_GROUP_LEAVE.into(), PATH_GROUP_REQ.into(), PATH_GROUP_PLACE.into(), PATH_GROUP_INVITE.into(), cache_rns::GROUP_ROSTER_PATH.into()],
             open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
-            blobs: Some(a.blobs.clone()),
+            blobs: linked_sync.then(|| a.blobs.clone()),
             pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed), route_dir: None, route_bluetooth: false,
         };
         if a.serve.group_exchange() {
@@ -1262,6 +1263,11 @@ impl Handler for Serving {
         let serve = self.serve.clone();
         let path = path.to_string();
         Box::pin(async move {
+            if matches!(path.as_str(), PATH_INDEX | PATH_SUMMARY | PATH_DIFF | PATH_NOTICE | PATH_SECRETS | PATH_ENTRIES)
+                && !serve.linked_sync()
+            {
+                bail!("Linked sync is disabled for this run");
+            }
             match path.as_str() {
                 PATH_INDEX | PATH_SECRETS => {
                     let Asker::Linked(peer) = asker else { bail!("not a linked device") };

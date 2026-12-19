@@ -209,7 +209,7 @@ pub(super) fn dependency(folder: Folder, path: &str) -> bool {
         Folder::Indexes => true,
         Folder::Library => name.ends_with(".icon.png"),
         Folder::Libraries => snapshot_path(folder, path).is_some() || name.ends_with(".icon.png") || name == "icon.png",
-        Folder::Maps => map_part(path).is_some_and(|(_, name)| !name.ends_with(".sqlite")),
+        Folder::Maps => map_part(path).is_some_and(|(_, name)| !name.ends_with(".sqlite")) || map_root_delete(path).is_some(),
         Folder::Regions => matches!(region_part(path), Some(GroupPackageFile::Places { .. } | GroupPackageFile::Record { .. })),
         Folder::Videos => name.starts_with("captions-") || name.ends_with(".vtt"),
         _ => false,
@@ -241,6 +241,11 @@ pub(super) fn can_recreate_map_package(folder: Folder, root: &Path, files: &[Man
 fn map_part(path: &str) -> Option<(&str, &str)> {
     let (layer, name) = path.strip_prefix("store-share/")?.split_once('/')?;
     (!layer.is_empty() && cache_layers::share::group_layer_file(name)).then_some((layer, name))
+}
+
+fn map_root_delete(path: &str) -> Option<&str> {
+    let name = path.strip_prefix("store-share/")?;
+    (!name.contains('/') && name.ends_with(".deletes.json") && cache_layers::share::group_layer_file(name)).then_some(name)
 }
 
 fn region_part(path: &str) -> Option<GroupPackageFile<'_>> {
@@ -303,7 +308,7 @@ pub(super) fn wire_shape(files: &[ManifestFile]) -> bool {
             });
         }
         match folder {
-            Folder::Maps => map_part(path).is_some(),
+            Folder::Maps => map_part(path).is_some() || map_root_delete(path).is_some(),
             Folder::Regions => match region_part(path) {
                 Some(GroupPackageFile::Routing { build }) => *routing_build.get_or_insert(build) == build,
                 part => part.is_some(),
@@ -502,7 +507,7 @@ impl Catalogue {
             if last_inputs.as_ref().is_none_or(|last| last.rejected != inputs.rejected) {
                 for (id, item) in &mut state.items {
                     if state.rooted_group_items.contains(id) {
-                        item.index_rejected = manifest_rejected(item.group_manifest(), &inputs.rejected);
+                        item.index_rejected = manifest_rejected_at(item.group_manifest(), &inputs.rejected, state.root_component_paths.get(id));
                         continue;
                     }
                     if item.location != Location::Private || item.deleted { continue; }
@@ -774,16 +779,28 @@ pub(super) fn map_writer(root: &Path) -> Option<String> {
 }
 
 pub(super) fn rejected_index(indexes: Option<&Indexes>, file: &ManifestFile) -> bool {
-    let Some(part) = snapshot_path(file.folder, &file.path) else { return false };
+    rejected_index_path(indexes, file.folder, &file.path)
+}
+
+pub(super) fn rejected_index_path(indexes: Option<&Indexes>, folder: Folder, path: &str) -> bool {
+    let Some(part) = snapshot_path(folder, path) else { return false };
     indexes.is_some_and(|indexes| indexes.rejects(part))
 }
 
 pub(super) fn manifest_rejected(manifest: &Manifest, rejected: &BTreeSet<String>) -> bool {
-    manifest.files.iter().any(|file| file_rejected(file, rejected))
+    manifest_rejected_at(manifest, rejected, None)
 }
 
-pub(super) fn file_rejected(file: &ManifestFile, rejected: &BTreeSet<String>) -> bool {
-    snapshot_path(file.folder, &file.path).is_some_and(|part| rejected.contains(&snapshot_key(part)))
+pub(super) fn manifest_rejected_at(
+    manifest: &Manifest, rejected: &BTreeSet<String>, aliases: Option<&ComponentPaths>,
+) -> bool {
+    manifest.files.iter().any(|file| file_rejected_at(file, rejected, aliases))
+}
+
+pub(super) fn file_rejected_at(file: &ManifestFile, rejected: &BTreeSet<String>, aliases: Option<&ComponentPaths>) -> bool {
+    let original = component_source_path(aliases, file.folder, &file.path);
+    [&file.path, original].into_iter().filter_map(|path| snapshot_path(file.folder, path))
+        .any(|part| rejected.contains(&snapshot_key(part)))
 }
 
 fn snapshot_key(part: SnapshotPath<'_>) -> String {
@@ -797,6 +814,9 @@ pub(super) fn verify_package(manifest: &Manifest, base: &Path, indexes: Option<&
         let offered = manifest.files.iter().filter(|file| file.folder == Folder::Videos).map(|file| file.path.as_str());
         ensure!(video.paths.iter().map(String::as_str).eq(offered), Refused);
     }
+    let map_layer = parent_unit(&manifest.files).and_then(|(folder, unit)| {
+        (folder == Folder::Maps).then(|| unit.strip_prefix("store-share/")).flatten()
+    });
     let owned = sources_for(&manifest.files, |folder, path| managed_path(base, folder, path).ok());
     let mut snapshots = BTreeMap::<_, (_, BTreeSet<_>)>::new();
     for file in &manifest.files {
@@ -804,7 +824,7 @@ pub(super) fn verify_package(manifest: &Manifest, base: &Path, indexes: Option<&
             snapshots.entry((file.folder, part.prefix)).or_insert_with(|| (part, BTreeSet::new())).1.insert(file.path.as_str());
         }
         if file.folder == Folder::Maps {
-            let (layer, name) = map_part(&file.path).ok_or(Refused)?;
+            let (layer, name) = map_part(&file.path).or_else(|| Some((map_layer?, map_root_delete(&file.path)?))).ok_or(Refused)?;
             if !name.ends_with(".sqlite") {
                 let value = metadata(&managed_path(base, file.folder, &file.path)?).ok_or(Refused)?;
                 ensure!(cache_layers::share::group_layer_metadata_fits(name, layer, &value), Refused);

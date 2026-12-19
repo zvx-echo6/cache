@@ -125,11 +125,123 @@ fn received_group_files_use_the_app_roots_and_linked_origin_policy() {
     assert_eq!(by(&receiver), Some(group::key(&publisher).to_string()));
     let linked = receiver.test_scan_share("models", &roots["models"]).unwrap();
     assert_eq!(linked["files"]["model.gguf"].is_object(), expect_group, "{linked}");
+    let damaged = roots["library"].join("guide.zim");
+    let damaged_id = common::call(&receiver, "group_item_for_path", json!({"path":damaged}))["item"]["id"].clone();
+    fs::remove_file(&damaged).unwrap();
+    fs::create_dir(&damaged).unwrap();
+    let newer = provider_root.join("models/another.gguf");
+    group::put(&newer, b"an unaffected group model");
+    publisher.rescan_circle_items().unwrap();
+    common::wait("another package arrives while a rooted file is a directory", 90, || roots["models"].join("another.gguf").is_file());
+    let status = common::call(&receiver, "group_snapshot", json!({}));
+    let library = status["groups"][0]["kinds"].as_array().unwrap().iter().find(|kind| kind["kind"] == "library").unwrap();
+    assert!(library["selection"].as_array().unwrap().iter().any(|row| {
+        row["id"] == damaged_id && row["status"] == "unavailable" && row["reason"] == "root_file_unavailable"
+    }), "{library}");
     common::call(&receiver, "groups_set_enabled", json!({"on":false}));
     settled(&model);
     let frozen = receiver.test_scan_share("models", &roots["models"]).unwrap();
     assert!(frozen["files"]["model.gguf"].is_object(), "{frozen}");
-    assert_eq!(fs::read(model).unwrap(), b"later edit on publisher");
+    assert_eq!(fs::read(&model).unwrap(), b"later edit on publisher");
+    assert_eq!(common::call(&receiver, "group_item_for_path", json!({"path":model})), json!({"enabled":true,"item":null}));
+    assert_eq!(common::call(&receiver, "group_item_for_path", json!({"unit":{"folder":"models","name":"model.gguf"}}))["item"], json!(null));
+    assert!(receiver.call("group_delete_item", &json!({"id":item["id"]})).is_err());
+    fs::remove_file(&model).unwrap();
+    receiver.rescan_circle_items().unwrap();
+    assert_eq!(fs::read(&published_model).unwrap(), b"later edit on publisher");
+    assert_eq!(common::call(&receiver, "group_recovery_list", json!({}))["items"], json!([]));
+    common::call(&receiver, "groups_set_enabled", json!({"on":true}));
+    common::wait("the group offers the model again without replaying the local delete", 90, || {
+        // EC retains the former item's path claim and may install at a suffix.
+        fs::read_dir(&roots["models"]).unwrap().flatten().any(|entry| {
+            fs::read(entry.path()).is_ok_and(|bytes| bytes == b"later edit on publisher")
+                && receiver.call("group_item_for_path", &json!({"path":entry.path()})).is_ok_and(|row| {
+                    row["item"]["active_circles"].as_array().is_some_and(|circles| !circles.is_empty())
+                })
+        })
+    });
+    assert_eq!(fs::read(&published_model).unwrap(), b"later edit on publisher");
+    assert_eq!(common::call(&publisher, "group_recovery_list", json!({}))["items"], json!([]));
     receiver.close();
     publisher.close();
+}
+
+#[test]
+fn group_only_runs_group_transfers_without_linked_rounds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let sender_dir = tmp.path().join("sender-sync");
+    let receiver_dir = tmp.path().join("receiver-sync");
+    let sender_models = tmp.path().join("sender-models");
+    let receiver_models = tmp.path().join("receiver-models");
+    let sender_files = tmp.path().join("sender-files");
+    let receiver_files = tmp.path().join("receiver-files");
+    for path in [&sender_models, &receiver_models, &sender_files, &receiver_files] {
+        fs::create_dir(path).unwrap();
+    }
+    let sender = group::configured_engine(&sender_dir, "Sender", json!({
+        "group_inventory_roots":{"models":sender_models},
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+    }));
+    let open_receiver = |group_only| group::configured_engine(&receiver_dir, "Receiver", json!({
+        "group_only":group_only,
+        "group_inventory_roots":{"models":receiver_models},
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+    }));
+    let receiver = open_receiver(false);
+    group::link(&sender, &receiver);
+    let group = group::group(&sender, "Family fixture");
+    group::join(&sender, &receiver, group, true);
+    receiver.close();
+
+    let receiver = open_receiver(true);
+    assert_eq!(common::call(&receiver, "status", json!({}))["peers"][0]["id"], group::key(&sender).to_string());
+    receiver.register_circle_root(Folder::Models, &receiver_models).unwrap();
+    sender.register_circle_root(Folder::Models, &sender_models).unwrap();
+    group::put(&sender_files.join("from-sender.txt"), b"sender's Linked file");
+    group::put(&receiver_files.join("from-receiver.txt"), b"receiver's Linked file");
+    common::call(&sender, "share_add", json!({"id":"files","path":sender_files}));
+    common::call(&receiver, "share_add", json!({"id":"files","path":receiver_files}));
+    common::call(&receiver, "share_add", json!({"id":"models","path":receiver_models}));
+    group::put(&sender_models.join("from-sender.gguf"), b"sender's group model");
+    group::put(&receiver_models.join("from-receiver.gguf"), b"receiver's group model");
+    group::enable(&sender, group::scope(&sender, group, Kind::Models));
+    group::enable(&receiver, group::scope(&receiver, group, Kind::Models));
+    group::negotiate(&sender, &receiver, group);
+    common::wait_dbg("group models arrive in both directions", 90, || {
+        fs::read(receiver_models.join("from-sender.gguf")).is_ok_and(|bytes| bytes == b"sender's group model")
+            && fs::read(sender_models.join("from-receiver.gguf")).is_ok_and(|bytes| bytes == b"receiver's group model")
+    }, || format!("sender: {}\nreceiver: {}\nsender group: {}\nreceiver group: {}",
+        common::brief(&sender), common::brief(&receiver),
+        common::call(&sender, "group_snapshot", json!({})), common::call(&receiver, "group_snapshot", json!({}))));
+    assert_eq!(common::call(&receiver, "group_snapshot", json!({}))["enabled"], true);
+    assert!(common::call(&receiver, "group_item_for_path", json!({"path":receiver_models.join("from-sender.gguf")}))["item"].is_object());
+
+    common::call(&receiver, "network_changed", json!({}));
+    let sync = common::call(&receiver, "sync_now", json!({"peer":group::key(&sender)}));
+    assert_eq!(sync["round"]["blocked"], "group_only", "{sync}");
+    let remote = common::call(&sender, "test_group_raw", json!({
+        "peer":group::key(&receiver),"path":"/cache/summary"
+    }));
+    assert_eq!(remote["ok"], false, "{remote}");
+    assert_eq!(remote["error"], "Linked sync is disabled for this run", "{remote}");
+    let asked = common::call(&receiver, "test_asked", json!({}));
+    for field in ["summary", "diff", "full", "entries", "notice_sent", "notice_got"] {
+        assert_eq!(asked[field], 0, "{asked}");
+    }
+    assert_eq!(common::call(&receiver, "status", json!({}))["rounds"], 0);
+    assert!(!receiver_dir.join("index/files.json").exists());
+    assert!(!receiver_dir.join("index/models.json").exists());
+    assert!(!receiver_files.join("from-sender.txt").exists());
+    assert!(!sender_files.join("from-receiver.txt").exists());
+    receiver.close();
+
+    let receiver = open_receiver(false);
+    common::wait("Linked exchanges the files after reopening with group_only false", 90, || {
+        fs::read(receiver_files.join("from-sender.txt")).is_ok_and(|bytes| bytes == b"sender's Linked file")
+            && fs::read(sender_files.join("from-receiver.txt")).is_ok_and(|bytes| bytes == b"receiver's Linked file")
+    });
+    assert!(receiver_dir.join("index/files.json").is_file());
+    receiver.close();
+    sender.close();
 }

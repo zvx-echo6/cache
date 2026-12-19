@@ -522,7 +522,10 @@ fn an_active_replica_can_delete_the_version_it_received() {
     });
     let later = held(&c)["items"][0]["id"].clone();
     assert_eq!(call(&c, "group_recovery_restore", json!({"id":later}))["ok"], true);
-    common::wait("a non-publisher's restore reaches all members", 90, || [&a, &b, &c].into_iter().all(|engine| copies(engine).len() == 1));
+    common::wait_dbg("a non-publisher's restore reaches all members", 90, || {
+        [&a, &b, &c].into_iter().all(|engine| copies(engine).len() == 1)
+    }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
+    assert!(!file.exists(), "a peer restore keeps the replacement private when the old root isn't approved");
     assert_eq!(call(&a, "group_recovery_purge_all", json!({}))["count"], 1);
     assert_eq!(held(&a)["held_bytes"], 0);
     let third_id = copies(&c).remove(0).0;

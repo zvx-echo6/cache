@@ -128,7 +128,10 @@ Future<void> main() async {
   final SharingHost? sharing = data == null
       ? null
       : SharingHost(dataDir: data, supportDir: dirs.support, docsDir: dirs.docs, deviceName: Platform.localHostname, libraryPath: path, log: log,
-          engineConfig: {if (Platform.environment['CACHE_GROUP_EXCHANGE'] == '1') 'group_exchange': true},
+          engineConfig: {
+            if (Platform.environment['CACHE_GROUP_EXCHANGE'] == '1') 'group_exchange': true,
+            if (Platform.environment['CACHE_GROUP_ONLY'] == '1') 'group_only': true,
+          },
           // the engine's own lines go to the server's app log (cache.log): the server reads this prefix on the helper's stderr
           engineLog: (l) => stderr.writeln('cache-log: $l'));
   final recordingIdentity = hostRecordingIdentity();
