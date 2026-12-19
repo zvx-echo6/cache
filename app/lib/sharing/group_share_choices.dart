@@ -58,6 +58,7 @@ class GroupShareDraft {
     this.settingsMode = 'Off',
     Iterable<String> settings = const [],
     Iterable<String> keyNames = const [],
+    this.removeKey,
   }) : items = Map.unmodifiable(items),
        includePrivate = Set.unmodifiable(includePrivate),
        settings = Set.unmodifiable(settings),
@@ -67,6 +68,9 @@ class GroupShareDraft {
   final Map<String, bool> items;
   final Set<String> includePrivate, settings, keyNames;
   final String settingsMode;
+
+  /// An explicit untick when disabling API keys. Plain Off keeps prior ticks.
+  final String? removeKey;
 
   GroupSettingsMode get effectiveMode => enabled
       ? GroupSettingsMode.fromWire(settingsMode)
@@ -86,6 +90,7 @@ class GroupShareDraft {
     settingsMode: settingsMode ?? this.settingsMode,
     settings: settings ?? this.settings,
     keyNames: keyNames ?? this.keyNames,
+    removeKey: removeKey,
   );
 
   GroupShareDraft withItem(GroupShareItem item, bool on) {
@@ -113,10 +118,12 @@ class GroupShareDraft {
     'settings_mode': settingsMode,
     'settings': settings.toList(),
     'key_names': keyNames.toList(),
+    'remove_key': ?removeKey,
   };
 
   /// Apply only changes from [original] to this draft onto [current].
   GroupShareDraft rebase(GroupShareDraft original, GroupShareDraft current) {
+    if (removeKey != null) return this;
     final rebasedItems = Map.of(current.items);
     for (final id in {...original.items.keys, ...items.keys}) {
       final choice = items[id];
@@ -246,7 +253,14 @@ class GroupSharePreview {
   final List<GroupShareItem> items;
 }
 
-enum GroupShareOutcome { applied, stale, noProof, unavailable, busy }
+enum GroupShareOutcome {
+  applied,
+  stale,
+  noProof,
+  refreshRequired,
+  unavailable,
+  busy,
+}
 
 class GroupShareResult {
   const GroupShareResult(this.outcome, {this.choices, this.preview});

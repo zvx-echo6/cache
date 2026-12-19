@@ -71,13 +71,15 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       await operation();
     } on CacheSearchException catch (error) {
       if (mounted) {
-        _notice =
-            _open == GroupSyncKind.notebooks &&
-                error.code == 'unavailable' &&
-                _sharing.groupChoicesEnabled &&
-                _sharing.running
-            ? 'No notebooks yet.'
-            : 'Sharing choices are unavailable.';
+        if (error.code == 'unknown_item' || error.code == 'not_member') {
+          await _refreshAfterRefusal();
+        } else {
+          _notice =
+              _open == GroupSyncKind.notebooks &&
+                  error.code == 'notebooks_unconfigured'
+              ? 'No notebooks yet.'
+              : 'Sharing choices are unavailable.';
+        }
       }
     } catch (_) {
       if (mounted) _notice = 'Sharing choices are unavailable.';
@@ -93,22 +95,43 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
     _pending = false;
   }
 
-  Future<void> _showKind(GroupSyncKind kind, GroupShareKindChoices basis) =>
-      _run(() async {
-        if (_open == kind) {
-          _expand(null);
-          return;
-        }
-        _expand(kind);
-        await _showPreview(
-          kind,
-          basis,
-          _preferenceKinds.contains(kind)
-              ? basis.draft
-              : basis.draft.copyWith(enabled: true),
-          pending: false,
-        );
-      });
+  Future<void> _refreshAfterRefusal() async {
+    _expand(null);
+    _choices = null;
+    try {
+      _choices = await _sharing.groupShareChoices(_id);
+      _notice = 'Sharing changed. Open the choices again.';
+    } catch (_) {
+      _notice = 'Sharing choices are unavailable.';
+    }
+  }
+
+  Future<GroupShareKindChoices?> _openKind(GroupSyncKind kind) async {
+    _expand(kind);
+    if (_sharing.groupWideningBlockedReason != null) {
+      await _sharing.refreshGroupWideningAvailability();
+      if (!mounted) return null;
+    }
+    _choices = await _sharing.groupShareChoices(_id);
+    return mounted ? _choices?.kinds[kind] : null;
+  }
+
+  Future<void> _showKind(GroupSyncKind kind) => _run(() async {
+    if (_open == kind) {
+      _expand(null);
+      return;
+    }
+    final basis = await _openKind(kind);
+    if (basis == null) return;
+    await _showPreview(
+      kind,
+      basis,
+      _preferenceKinds.contains(kind)
+          ? basis.draft
+          : basis.draft.copyWith(enabled: true),
+      pending: false,
+    );
+  });
 
   Future<void> _toggleKind(
     GroupSyncKind kind,
@@ -119,10 +142,11 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       _expand(null);
     } else if (!on) {
       _expand(null);
-      await _narrow(kind, basis, basis.draft.copyWith(enabled: false));
+      await _narrow(kind, basis, GroupShareDraft(enabled: false));
     } else {
-      _expand(kind);
-      final draft = basis.draft;
+      final current = await _openKind(kind);
+      if (current == null) return;
+      final draft = current.draft;
       final mayEnable = switch (kind) {
         GroupSyncKind.settings =>
           draft.settingsMode != GroupSettingsMode.off.wire,
@@ -138,7 +162,7 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
       };
       await _showPreview(
         kind,
-        basis,
+        current,
         draft.copyWith(enabled: mayEnable),
         pending: mayEnable,
       );
@@ -223,9 +247,10 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
         } else {
           changed.remove(name);
         }
-        return keys
-            ? draft.copyWith(enabled: true, keyNames: changed)
-            : draft.copyWith(settings: changed);
+        if (!keys) return draft.copyWith(settings: changed);
+        return changed.isEmpty
+            ? GroupShareDraft(enabled: false, removeKey: name)
+            : draft.copyWith(enabled: true, keyNames: changed);
       },
       narrow:
           !on &&
@@ -258,7 +283,7 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
     final kind = shown.kind;
     final narrowed = edit(shown.basis.draft);
     final pending = _pending ? edit(shown.draft) : null;
-    final saved = await _narrow(kind, shown.basis, narrowed);
+    final saved = await _narrow(kind, shown.basis, narrowed, pending: pending);
     if (saved == null) return;
     _open = kind;
     await _showPreview(
@@ -299,15 +324,34 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
   Future<GroupShareKindChoices?> _narrow(
     GroupSyncKind kind,
     GroupShareKindChoices basis,
-    GroupShareDraft draft,
-  ) async {
-    final result = await _sharing.narrowGroupShare(
+    GroupShareDraft draft, {
+    GroupShareDraft? pending,
+  }) async {
+    var result = await _sharing.narrowGroupShare(
       _id,
       kind,
       draft,
       basis: basis,
     );
     if (!mounted) return null;
+    final current = result.choices?.kinds[kind];
+    if (result.outcome == GroupShareOutcome.stale &&
+        pending != null &&
+        current != null) {
+      _choices = result.choices;
+      final replacement = await _sharing.previewGroupShare(
+        _id,
+        kind,
+        pending.rebase(basis.draft, current.draft),
+        basis: current,
+      );
+      if (!mounted) return null;
+      result = GroupShareResult(
+        result.outcome,
+        choices: result.choices,
+        preview: replacement,
+      );
+    }
     await _showResult(result);
     if (!mounted) return null;
     return result.outcome == GroupShareOutcome.applied
@@ -340,8 +384,16 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
   });
 
   Future<void> _showResult(GroupShareResult result) async {
+    if (result.outcome == GroupShareOutcome.refreshRequired) {
+      await _refreshAfterRefusal();
+      return;
+    }
     _choices = result.choices ?? _choices;
     final replacement = result.preview;
+    if (result.outcome == GroupShareOutcome.noProof && replacement == null) {
+      _notice = _sharing.groupWideningBlockedReason;
+      return;
+    }
     _expand(replacement?.kind);
     final preferences = replacement == null
         ? null
@@ -357,9 +409,8 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
             ? 'Sharing changed. Open the choices again.'
             : 'Sharing changed. Review the updated choices before adding.',
       GroupShareOutcome.noProof =>
-        replacement == null
-            ? _sharing.groupWideningBlockedReason
-            : 'Confirm the owner check again to add these choices.',
+        'Confirm the owner check again to add these choices.',
+      GroupShareOutcome.refreshRequired ||
       GroupShareOutcome.unavailable => 'Sharing choices are unavailable.',
       GroupShareOutcome.busy => 'Another sharing change is in progress.',
     };
@@ -386,7 +437,7 @@ class _GroupSyncRowsState extends State<GroupSyncRows> {
               : 'Off',
         ),
       ],
-      onTap: canEdit ? () => _showKind(kind, basis) : null,
+      onTap: canEdit ? () => _showKind(kind) : null,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

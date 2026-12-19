@@ -116,7 +116,13 @@ void main() {
     expect(read('entry', {'id': inherited['id']})['notebook_id'], other['id']);
     expect((await save('entry_save', inheritedMove, checked: true))['ok'], true);
 
-    await share('group_share_narrow', {...select, 'draft': {'enabled': true, 'items': {id: false}}});
+    final state = await share('group_share_state', {'group': group});
+    final basis = (state['kinds'] as List).cast<Map>().singleWhere((row) => row['kind'] == 'notebooks');
+    await share('group_share_narrow', {
+      ...select,
+      'selection_generation': basis['selection_generation'],
+      'draft': {'enabled': true, 'items': {id: false}},
+    });
     expect((await save('notebook_save', {...args, 'private': true}))['ok'], true);
     expect((await save('notebook_save', {...args, 'private': false}))['ok'], true);
   }, skip: library == null && !requireCore ? 'CACHE_CORE_LIB is not set' : null);

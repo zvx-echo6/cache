@@ -190,24 +190,29 @@ void main() {
     final keyValue = '${DateTime.now().microsecondsSinceEpoch}-${Object().hashCode}';
     final logs = <String>[];
     final store = KeyStore(File('${data.path}/keystore.json'), log: logs.add)..set(keyName, keyValue);
+    late ServerSettingsSync settings;
     SharingHost makeHost() {
       final host = SharingHost(
         dataDir: data, supportDir: support, docsDir: docs, libraryPath: lib, log: logs.add,
         engineConfig: {..._noNetwork, 'reticulum': true, 'rns_interfaces': <String, Object?>{}, 'group_exchange': true},
       );
-      final settings = ServerSettingsSync(
+      settings = ServerSettingsSync(
         support: support, running: () => host.running, myId: () => host.myId,
         peers: () => host.peers, askSince: () => host.askSince, keys: store, log: logs.add,
+        groupCall: host.groupPreferenceCall,
       );
       host.keyNames = settings.keyNames;
+      host.groupPreferenceBrowserCall = settings.groupBrowserCall;
       return host;
     }
     var host = makeHost();
     addTearDown(() async {
+      settings.stop();
       await host.stop();
       tmp.deleteSync(recursive: true);
     });
     await host.setUp();
+    await settings.start();
     Future<Map> call(String method, [Map<String, Object?> args = const {}, bool checked = false]) async {
       final line = await handleLine(
         jsonEncode({'id': 1, 'op': 'sharing.call', 'args': {'method': method, 'args': args, if (checked) 'fresh_ok': true}}),
@@ -225,6 +230,15 @@ void main() {
     }
     final group = (await call('group_create', {'name': 'Local test group'}))['group'];
     final otherGroup = (await call('group_create', {'name': 'Other test group'}))['group'];
+    final preferences = await call('group_settings_preview', {
+      'group': group, 'mode': 'SendMine', 'fields': ['appearance.theme'],
+      'key_names': [keyName, 'live.key.not-installed'],
+    });
+    expect(preferences['enabled'], true);
+    expect(preferences['preview_mode'], 'SendMine');
+    expect(preferences['fields'], ['appearance.theme']);
+    expect(preferences['key_names'], [keyName]);
+    expect(preferences['available_key_names'], [keyName]);
     expect((await call('key_names'))['keys'], [{'name': keyName, 'on': <String>[]}]);
     final kinds = (await call('group_share_state', {'group': group}))['kinds'] as List;
     expect(kinds.map((row) => (row as Map)['kind']), unorderedEquals(['library', 'maps', 'models', 'videos', 'notebooks', 'settings', 'api_keys']));
@@ -303,6 +317,7 @@ void main() {
       call('group_share_commit', {...more, 'preview': morePreview['preview']}),
       throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
     );
+    settings.stop();
     await host.stop();
     host = makeHost();
     await host.init();
@@ -322,8 +337,12 @@ void main() {
       'id': 4, 'ok': false,
       'error': {'code': 'contains_group_items', 'message': 'contains_group_items', 'items': [item['id']]},
     });
+    final current = (await call('group_share_state', {'group': group}))['kinds'] as List;
+    final modelBasis = current.cast<Map>().singleWhere((row) => row['kind'] == 'models');
     final narrowed = await call('group_share_narrow', {
-      ...choices, 'draft': {'enabled': true, 'items': {item['id']: false, otherId: false}},
+      ...choices,
+      'selection_generation': modelBasis['selection_generation'],
+      'draft': {'enabled': true, 'items': {item['id']: false, otherId: false}},
     });
     final modelChoices = (narrowed['kinds'] as List).cast<Map>().singleWhere((row) => row['kind'] == 'models');
     expect(modelChoices['enabled'], true);

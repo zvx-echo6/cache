@@ -73,11 +73,86 @@ fn commit(
 }
 
 fn narrow(engine: &SyncEngine, group: &str, kind: &str, draft: &Value) -> Value {
-    call(
-        engine,
-        "group_share_narrow",
-        json!({"group":group,"kind":kind,"draft":draft}),
-    )
+    let mut args = json!({"group":group,"kind":kind,"draft":draft});
+    if draft["enabled"] == true {
+        let before = state(engine, group);
+        if let Some(row) = before["kinds"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["kind"] == kind))
+        {
+            args["selection_generation"] = row["selection_generation"].clone();
+        }
+    }
+    call(engine, "group_share_narrow", args)
+}
+
+#[test]
+fn a3_enabled_narrow_requires_the_displayed_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(tmp.path(), true, json!({}));
+    let family = group(&engine, "Family");
+    let draft = json!({"enabled":true,"settings_mode":"Match","settings":["units"]});
+    let shown = preview(&engine, &family, "settings", &draft);
+    let applied = commit(&engine, &family, "settings", &draft, &shown["preview"], true);
+    let before = kind(&applied, "settings");
+    let narrowing = json!({"enabled":true,"settings_mode":"SendMine"});
+    let args = json!({"group":family,"kind":"settings","draft":narrowing});
+    assert_eq!(
+        call(&engine, "group_share_narrow", args.clone())["kind"],
+        "stale"
+    );
+    for generation in [Value::Null, json!("wrong")] {
+        let mut stale = args.clone();
+        stale["selection_generation"] = generation;
+        assert_eq!(call(&engine, "group_share_narrow", stale)["kind"], "stale");
+    }
+    assert_eq!(kind(&state(&engine, &family), "settings"), before);
+    let saved = narrow(&engine, &family, "settings", &narrowing);
+    assert_eq!(kind(&saved, "settings")["settings_mode"], "SendMine");
+    engine.close();
+}
+
+#[test]
+fn a3_off_ignores_expired_file_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(tmp.path(), true, json!({}));
+    let family = group(&engine, "Family");
+    let on = json!({"enabled":true});
+    let shown = preview(&engine, &family, "models", &on);
+    let saved = commit(&engine, &family, "models", &on, &shown["preview"], true);
+    assert_eq!(kind(&saved, "models")["enabled"], true);
+    let off = narrow(
+        &engine,
+        &family,
+        "models",
+        &json!({"enabled":false, "items":{"expired": false}}),
+    );
+    assert!(off.get("error").is_none(), "{off}");
+    assert_eq!(kind(&off, "models")["enabled"], false);
+    engine.close();
+}
+
+#[test]
+fn a3_removing_the_last_key_turns_the_kind_off_and_forgets_that_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(tmp.path(), true, json!({}));
+    let family = group(&engine, "Family");
+    let on = json!({"enabled":true, "key_names":["Weather"]});
+    let shown = preview(&engine, &family, "api_keys", &on);
+    let saved = commit(&engine, &family, "api_keys", &on, &shown["preview"], true);
+    assert_eq!(kind(&saved, "api_keys")["enabled"], true);
+    let off = narrow(&engine, &family, "api_keys", &json!({"enabled":false}));
+    assert_eq!(kind(&off, "api_keys")["key_names"], json!(["Weather"]));
+    let off = narrow(
+        &engine,
+        &family,
+        "api_keys",
+        &json!({"enabled":false,"remove_key":"Weather"}),
+    );
+    assert!(off.get("error").is_none(), "{off}");
+    assert_eq!(kind(&off, "api_keys")["enabled"], false);
+    assert_eq!(kind(&off, "api_keys")["key_names"], json!([]));
+    engine.close();
 }
 
 fn put(path: &Path, bytes: &[u8]) {
@@ -571,7 +646,7 @@ fn assert_refused(engine: &SyncEngine, group: &str, kind: &str, code: &str) {
 }
 
 #[test]
-fn ep_fix_unset_or_missing_notebook_path_is_unavailable_when_on() {
+fn a3_unset_or_missing_notebook_path_is_distinct_from_a_read_failure() {
     let tmp = tempfile::tempdir().unwrap();
     for (name, db) in [
         ("unset", None),
@@ -582,7 +657,7 @@ fn ep_fix_unset_or_missing_notebook_path_is_unavailable_when_on() {
         let on = json!({"enabled":true});
         assert_eq!(
             preview(&engine, &family, "notebooks", &on)["kind"],
-            "unavailable"
+            "notebooks_unconfigured"
         );
         assert_eq!(
             commit(&engine, &family, "notebooks", &on, &Value::Null, true)["kind"],

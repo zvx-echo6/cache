@@ -64,10 +64,7 @@ class _SharedGroupsSectionState extends State<SharedGroupsSection> {
       setState(() {});
       return;
     }
-    setState(() {
-      _rosters = rosters;
-      _common = const {};
-    });
+    setState(() => _rosters = rosters);
     final peer = widget.peer;
     if (peer != null) unawaited(_findCommon(rosters, peer));
   }

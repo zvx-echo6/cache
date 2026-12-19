@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -133,6 +134,25 @@ class _Rig {
 void main() {
   final library = Platform.environment['CACHE_CORE_LIB'];
   final skip = library == null && Platform.environment['CACHE_REQUIRE_CORE'] != '1' ? 'CACHE_CORE_LIB is not set' : null;
+
+  test('A3 fix Notebook Off applies even with an unresolved background exclusion', () async {
+    final rig = _Rig(library!);
+    await rig.sharing.setUp();
+    await rig.book('Existing notebook');
+    final group = await rig.makeGroup();
+    final queue = File('${rig.root.path}/data/notebook-import-exclusions.json');
+    final pending = jsonEncode([
+      {'before': {'local_id': 'missing'}, 'after': {'local_id': 'missing'}},
+    ]);
+    queue.writeAsStringSync(pending);
+    await rig.restartSharing();
+    await expectLater(rig.sharing.call('group_share_preview', rig.select(group, GroupShareDraft(enabled: true))),
+        throwsStateError);
+    final reply = await rig.sharing.call('group_share_narrow', rig.select(group, GroupShareDraft(enabled: false)));
+    final notebooks = GroupShareChoices.fromJson(reply).kinds[GroupSyncKind.notebooks]!;
+    expect(notebooks.draft.enabled, isFalse);
+    expect(queue.readAsStringSync(), pending);
+  }, skip: skip);
 
   for (final groupOn in [true, false]) {
     test('Linked import applies ${groupOn ? 'with a Group exclusion' : 'without a Group exclusion on a Linked-only server'}', () async {

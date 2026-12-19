@@ -1507,9 +1507,11 @@ class SharingHost {
       if (shareChoiceMethods.contains(method)) {
         final choices = {...args}..remove('owner_checked');
         if (method == 'group_share_commit' && fresh) choices['owner_checked'] = true;
+        final draft = choices['draft'];
+        final turningOff = method == 'group_share_narrow' && draft is Map && draft['enabled'] == false;
         return _locked(() async {
           final core = _core;
-          if (groupExchange && core != null) await _applyNotebookExclusions(core);
+          if (!turningOff && groupExchange && core != null) await _applyNotebookExclusions(core);
           return _engine(method, choices);
         });
       }

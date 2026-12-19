@@ -23,8 +23,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     // shares nothing, so it can skip the read entirely.
     let books = (method == "group_share_state"
         || (args["kind"] == "notebooks" && args["draft"]["enabled"].as_bool() == Some(true)))
-    .then(|| inner.circles.read_choice_notebooks())
-    .and_then(Result::ok);
+    .then(|| inner.circles.read_choice_notebooks());
     let reply = || {
         // Keep this lock through the catalogue transaction. Roster changes,
         // leave and the device's Groups switch take the same lock.

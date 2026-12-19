@@ -17,6 +17,7 @@ pub(crate) enum ChoiceError {
     Stale,
     ProofRequired,
     Widening,
+    NotebooksUnconfigured,
     Unavailable,
 }
 
@@ -34,6 +35,7 @@ impl ChoiceError {
             Self::Stale => ("stale", "Preview the current choices again"),
             Self::ProofRequired => ("proof_required", "Confirm the owner check to widen sharing"),
             Self::Widening => ("widening", "Preview and confirm to widen sharing"),
+            Self::NotebooksUnconfigured => ("notebooks_unconfigured", "No notebooks yet"),
             Self::Unavailable => ("unavailable", "Share choices are unavailable"),
         };
         json!({"error": message, "kind": kind})
@@ -64,6 +66,8 @@ struct Draft {
     settings: BTreeSet<String>,
     #[serde(default)]
     key_names: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remove_key: Option<String>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -449,7 +453,13 @@ impl Catalogue {
         let path = self
             .group_notebook_db
             .get()
-            .ok_or(ChoiceError::Unavailable)?;
+            .ok_or(ChoiceError::NotebooksUnconfigured)?;
+        if !std::path::Path::new(path)
+            .try_exists()
+            .map_err(|_| ChoiceError::Unavailable)?
+        {
+            return Err(ChoiceError::NotebooksUnconfigured);
+        }
         let mut books =
             cache_notebook::share_inventory(path).map_err(|_| ChoiceError::Unavailable)?;
         books.sort_by(|a, b| a.id.cmp(&b.id));
@@ -570,11 +580,20 @@ impl Draft {
             && (self.settings_mode != SettingsMode::Off || !self.settings.is_empty()))
             || (kind != Kind::ApiKeys && !self.key_names.is_empty())
             || (kind != Kind::Notebooks && !self.include_private.is_empty())
+            || (self.remove_key.is_some() && (kind != Kind::ApiKeys || self.enabled))
         {
             return Err(ChoiceError::InvalidDraft);
         }
+        if !self.enabled {
+            let mut selection = scope.selection.clone();
+            selection.enabled = false;
+            if let Some(name) = &self.remove_key {
+                selection.key_names.remove(name);
+            }
+            return Ok((selection, None));
+        }
         let mut selection = Selection {
-            enabled: self.enabled,
+            enabled: true,
             items: self.items.clone(),
             settings_mode: self.settings_mode,
             settings: self.settings.clone(),
@@ -586,12 +605,6 @@ impl Draft {
                     items.contains_key(id) || scope.selection.items.get(id) == Some(on)
                 }) {
                     return Err(ChoiceError::UnknownItem);
-                }
-                if !self.enabled {
-                    selection = Selection {
-                        enabled: false,
-                        ..scope.selection.clone()
-                    };
                 }
                 Ok((selection, None))
             }
@@ -634,13 +647,7 @@ impl Draft {
                 selection.items.clear();
                 Ok((selection, Some(notebooks)))
             }
-            Inventory::NotebooksOff => Ok((
-                Selection {
-                    enabled: false,
-                    ..scope.selection.clone()
-                },
-                None,
-            )),
+            Inventory::NotebooksOff => Err(ChoiceError::Unavailable),
         }
     }
 }
@@ -774,7 +781,7 @@ pub(crate) fn call<'a>(
     group: &GroupState,
     method: &str,
     args: &Value,
-    books: Option<&'a NotebookInventory>,
+    books: Option<&'a ChoiceResult<NotebookInventory>>,
 ) -> ChoiceResult<ChoiceReply<'a>> {
     if !catalogue.bridge_available() {
         return Err(ChoiceError::Unavailable);
@@ -789,7 +796,7 @@ pub(crate) fn call<'a>(
         return Ok(reply(ReplyBody::State(catalogue.share_listing(
             &state,
             group.id(),
-            books,
+            books.and_then(|result| result.as_ref().ok()),
         ))));
     }
     let name = args["kind"].as_str().ok_or(ChoiceError::InvalidDraft)?;
@@ -799,13 +806,28 @@ pub(crate) fn call<'a>(
         .ok_or(ChoiceError::InvalidDraft)?;
     let draft: Draft =
         serde_json::from_value(args["draft"].clone()).map_err(|_| ChoiceError::InvalidDraft)?;
+    let expected_generation = if method == "group_share_narrow" && draft.enabled {
+        Some(
+            args["selection_generation"]
+                .as_str()
+                .ok_or(ChoiceError::Stale)?,
+        )
+    } else {
+        None
+    };
+    let previewing = method == "group_share_preview";
     let notebook_inventory = if kind == Kind::Notebooks && draft.enabled {
-        Some(books.ok_or(ChoiceError::Unavailable)?)
+        match books {
+            Some(Ok(inventory)) => Some(inventory),
+            Some(Err(ChoiceError::NotebooksUnconfigured)) if previewing => {
+                return Err(ChoiceError::NotebooksUnconfigured);
+            }
+            _ => return Err(ChoiceError::Unavailable),
+        }
     } else {
         None
     };
     let circle = Circle::group(group.id(), kind);
-    let previewing = method == "group_share_preview";
     let committing = method == "group_share_commit";
     let inventory = |state: &State| match (kind, notebook_inventory) {
         (Kind::Notebooks, Some(books)) => Inventory::Notebooks(books),
@@ -834,13 +856,9 @@ pub(crate) fn call<'a>(
         }
         let empty = CircleState::new(circle);
         let current = state.get(circle).unwrap_or(&empty);
-        if method == "group_share_narrow"
-            && draft.enabled
-            && args.get("selection_generation").is_some_and(|expected| {
-                expected.as_str()
-                    != Some(data_encoding::HEXLOWER.encode(&current.selection_generation).as_str())
-            })
-        {
+        if expected_generation.is_some_and(|expected| {
+            expected != data_encoding::HEXLOWER.encode(&current.selection_generation)
+        }) {
             return Err(ChoiceError::Stale);
         }
         let (selection, notebooks) = draft.policy(current, inventory)?;

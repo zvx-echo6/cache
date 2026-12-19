@@ -1032,6 +1032,7 @@ class SharingState extends ChangeNotifier {
       return switch (error.code) {
         'stale' || 'widening' => _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale),
         'proof_required' || 'fresh_auth_required' => _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.noProof),
+        'not_member' || 'unknown_item' => const GroupShareResult(GroupShareOutcome.refreshRequired),
         _ => const GroupShareResult(GroupShareOutcome.unavailable),
       };
     }
@@ -1047,6 +1048,11 @@ class SharingState extends ChangeNotifier {
       final updated = draft.rebase(basis.draft, current.draft);
       final preview = await previewGroupShare(group, kind, updated, basis: current);
       return GroupShareResult(outcome, choices: choices, preview: preview);
+    } on CacheSearchException catch (error) {
+      if (error.code == 'not_member' || error.code == 'unknown_item') {
+        return const GroupShareResult(GroupShareOutcome.refreshRequired);
+      }
+      return GroupShareResult(outcome, choices: choices);
     } catch (_) {
       return GroupShareResult(outcome, choices: choices);
     }
