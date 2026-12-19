@@ -16,7 +16,6 @@ import 'package:cache/sharing/group_share_choices.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/nearby.dart';
 import 'package:cache/sharing/settings_sync.dart';
-import 'package:cache/sharing/groups_models.dart' show GroupMemberCompatibility;
 import 'package:cache/theme.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
@@ -1140,6 +1139,24 @@ void _sharingChoices() {
     return (rig: rig, engine: engine);
   }
 
+  testWidgets('each file kind previews, adds once, and narrows without changing location', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    for (final kind in _shareKinds.take(5)) {
+      await tapKey(tester, rig, 'group-share-switch-$kind');
+      expect(byKey(add), findsOneWidget, reason: '$kind has a preview and one Add action');
+      expect(engine.writes.lastOrNull?.$1, isNot('group_share_commit'), reason: '$kind preview is read-only');
+      await tapKey(tester, rig, add);
+      expect(engine.writes.last.$1, 'group_share_commit', reason: '$kind Add commits the preview');
+      expect((engine.writes.last.$2['draft'] as Map)['enabled'], true);
+      await tapKey(tester, rig, 'group-share-switch-$kind');
+      expect(engine.writes.last.$1, 'group_share_narrow', reason: '$kind switches off without another preview');
+      expect((engine.writes.last.$2['draft'] as Map)['enabled'], false);
+    }
+    expect(engine.calls.where((call) => call == 'group_set_location'), isEmpty);
+    await rig.dispose(tester);
+  });
+
   testWidgets('group preferences preview all Settings directions and narrow immediately', (tester) async {
     var prompts = 0;
     final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
@@ -1735,6 +1752,22 @@ void _sharingChoices() {
     expect(engine.preferencePreviews.last['group'], 'g1');
     expect(engine.preferencePreviews.last['mode'], 'SendMine');
     expect(engine.writes, isEmpty);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('a failed member lookup keeps a previously known common group visible', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.peers.add({'id': 'iph', 'name': 'iPhone'});
+    await tester.runAsync(rig.sharing.refresh);
+    await show(tester, rig, SharingDevicePage(sharing: rig.sharing, peer: 'iph', groups: rig.env));
+    expect(byKey('share-group-g1'), findsOneWidget);
+
+    engine.groups.single['version'] = 2;
+    engine.refuse['group_members'] = 'temporary timeout';
+    engine.bump();
+    await rig.env.groups.refresh();
+    await rig.settle(tester);
+    expect(byKey('share-group-g1'), findsOneWidget, reason: 'a temporary lookup failure keeps the previous common-group result');
     await rig.dispose(tester);
   });
 }

@@ -230,6 +230,11 @@ void main() {
     }
     final group = (await call('group_create', {'name': 'Local test group'}))['group'];
     final otherGroup = (await call('group_create', {'name': 'Other test group'}))['group'];
+    expect(
+      ((await call('groups'))['groups'] as List).cast<Map>().singleWhere((row) => row['group'] == group)['location']['state'],
+      'off',
+      reason: 'choosing group items must not enable location sharing',
+    );
     final preferences = await call('group_settings_preview', {
       'group': group, 'mode': 'SendMine', 'fields': ['appearance.theme'],
       'key_names': [keyName, 'live.key.not-installed'],
@@ -242,6 +247,18 @@ void main() {
     expect((await call('key_names'))['keys'], [{'name': keyName, 'on': <String>[]}]);
     final kinds = (await call('group_share_state', {'group': group}))['kinds'] as List;
     expect(kinds.map((row) => (row as Map)['kind']), unorderedEquals(['library', 'maps', 'models', 'videos', 'notebooks', 'settings', 'api_keys']));
+    Map kindRow(Map state, String kind) => (state['kinds'] as List).cast<Map>().singleWhere((row) => row['kind'] == kind);
+    for (final kind in ['library', 'maps', 'videos']) {
+      final draft = {'group': group, 'kind': kind, 'draft': {'enabled': true}};
+      final preview = await call('group_share_preview', draft);
+      expect(preview['widening'], true, reason: '$kind preview describes an Add');
+      final added = await call('group_share_commit', {...draft, 'preview': preview['preview']}, true);
+      expect(kindRow(added, kind)['enabled'], true, reason: '$kind Add commits on the browser path');
+      final narrowed = await call('group_share_narrow', {
+        'group': group, 'kind': kind, 'draft': {'enabled': false},
+      });
+      expect(kindRow(narrowed, kind)['enabled'], false, reason: '$kind narrow takes effect on the browser path');
+    }
     final before = await call('group_snapshot');
     expect(before['state'], 'ok');
     expect(before['groups'], contains(containsPair('group', group)));
@@ -299,7 +316,7 @@ void main() {
     final keys = await call('group_share_preview', keyDraft);
     expect(keys['key_names'], [keyName]);
     await call('group_share_commit', {...keyDraft, 'preview': keys['preview']}, true);
-    Map keyRow(Map state) => (state['kinds'] as List).cast<Map>().singleWhere((row) => row['kind'] == 'api_keys');
+    Map keyRow(Map state) => kindRow(state, 'api_keys');
     expect(keyRow(await call('group_share_state', {'group': group}))['key_names'], [keyName]);
     expect(keyRow(await call('group_share_state', {'group': otherGroup}))['key_names'], isEmpty);
     final off = {'group': group, 'kind': 'api_keys', 'draft': {'enabled': false}};
@@ -321,10 +338,18 @@ void main() {
     await host.stop();
     host = makeHost();
     await host.init();
+    expect(
+      ((await call('groups'))['groups'] as List).cast<Map>().singleWhere((row) => row['group'] == group)['location']['state'],
+      'off',
+      reason: 'the server restart keeps location off',
+    );
     expect((await call('group_item_for_path', {'path': path}))['item'], containsPair('active_circles', [
       {'group': group, 'kind': 'models'},
     ]));
     expect((await call('group_item_for_path', {'path': other.path}))['item'], containsPair('active_circles', []));
+    final persistedChoices = await call('group_share_state', {'group': group});
+    expect(kindRow(persistedChoices, 'models')['enabled'], true);
+    expect(kindRow(persistedChoices, 'api_keys')['key_names'], [keyName]);
     final response = await handleLine(
       jsonEncode({
         'id': 4, 'op': 'sharing.call',
