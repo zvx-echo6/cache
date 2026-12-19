@@ -6,8 +6,9 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::Path,
+    sync::mpsc,
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 fn engine(dir: &Path, exchange: bool, roots: Value) -> SyncEngine {
@@ -534,6 +535,424 @@ fn settings_and_keys_choices_follow_the_widening_rules() {
     assert_eq!(
         preview(&engine, &family, "api_keys", &bad)["kind"],
         "invalid_draft"
+    );
+    engine.close();
+}
+
+fn notebook_store(path: &Path) -> Notebook {
+    Notebook::new(NotebookCfg {
+        db_path: path.to_string_lossy().into_owned(),
+        media_dir: path.parent().unwrap().to_string_lossy().into_owned(),
+    })
+}
+
+fn notebook_call(store: &Notebook, operation: &str, args: Value) -> Value {
+    serde_json::from_str(&store.call(operation, Some(&args.to_string())).unwrap()).unwrap()
+}
+
+fn assert_refused(engine: &SyncEngine, group: &str, kind: &str, code: &str) {
+    let draft = json!({"enabled":false});
+    assert_eq!(preview(engine, group, kind, &draft)["kind"], code);
+    assert_eq!(
+        commit(engine, group, kind, &draft, &Value::Null, true)["kind"],
+        code
+    );
+    assert_eq!(narrow(engine, group, kind, &draft)["kind"], code);
+}
+
+#[test]
+fn ep_fix_unset_or_missing_notebook_path_is_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (name, db) in [
+        ("unset", None),
+        ("missing", Some(tmp.path().join("absent.sqlite"))),
+    ] {
+        let engine = engine(&tmp.path().join(name), true, json!({})).with_group_notebook_db(db);
+        let family = group(&engine, "Family");
+        assert_refused(&engine, &family, "notebooks", "unavailable");
+        assert_eq!(
+            kind(&state(&engine, &family), "notebooks")["inventory_available"],
+            false
+        );
+        engine.close();
+    }
+}
+
+#[test]
+fn ep_fix_read_failure_refuses_both_preview_and_commit_for_on_and_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    notebook_call(&notebook_store(&db), "notebooks", json!({}));
+    let engine =
+        engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db.clone()));
+    let family = group(&engine, "Family");
+    let drafts = [json!({"enabled":false}), json!({"enabled":true})];
+    let shown = drafts
+        .iter()
+        .map(|draft| preview(&engine, &family, "notebooks", draft))
+        .collect::<Vec<_>>();
+    fs::write(&db, b"not a notebook database").unwrap();
+    for (draft, previous) in drafts.iter().zip(shown) {
+        assert_eq!(
+            preview(&engine, &family, "notebooks", draft)["kind"],
+            "unavailable"
+        );
+        assert_eq!(
+            commit(
+                &engine,
+                &family,
+                "notebooks",
+                draft,
+                &previous["preview"],
+                true
+            )["kind"],
+            "unavailable"
+        );
+    }
+    assert_eq!(
+        kind(&state(&engine, &family), "notebooks")["enabled"],
+        false
+    );
+    engine.close();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ep_fix_busy_notebook_commit_leaves_another_groups_choices_available() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    notebook_call(&notebook_store(&db), "notebooks", json!({}));
+    let writer = rusqlite::Connection::open(&db).unwrap();
+    writer
+        .execute_batch("PRAGMA journal_mode = DELETE;")
+        .unwrap();
+    let engine =
+        engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db.clone()));
+    let family = group(&engine, "Family");
+    let friends = group(&engine, "Friends");
+    let on = json!({"enabled":true});
+    let shown = preview(&engine, &family, "notebooks", &on);
+    let other = preview(&engine, &friends, "models", &on);
+    writer.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let open_db_handles = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|entry| fs::read_link(entry.path()).is_ok_and(|path| path == db))
+            .count()
+    };
+    let before = open_db_handles();
+    let (send, reply) = mpsc::channel();
+    let (other_reply, notebooks_reply) = thread::scope(|scope| {
+        let notebook_commit =
+            scope.spawn(|| commit(&engine, &family, "notebooks", &on, &shown["preview"], true));
+        let start = Instant::now();
+        while open_db_handles() <= before && start.elapsed() < Duration::from_millis(600) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let reader_started = open_db_handles() > before;
+        let other_commit = scope.spawn(|| {
+            let result = commit(&engine, &friends, "models", &on, &other["preview"], true);
+            send.send(result).unwrap();
+        });
+        let reply = reply.recv_timeout(Duration::from_millis(300));
+        writer.execute_batch("ROLLBACK;").unwrap();
+        let notebook_commit = notebook_commit.join().unwrap();
+        other_commit.join().unwrap();
+        assert!(
+            reader_started,
+            "the notebook connection must be open before probing the other group"
+        );
+        (reply, notebook_commit)
+    });
+    let response = other_reply
+        .expect("the other group must commit while the notebook database is still locked");
+    assert_eq!(kind(&response, "models")["enabled"], true);
+    assert_eq!(kind(&response, "notebooks")["inventory_available"], false);
+    assert_eq!(kind(&notebooks_reply, "notebooks")["enabled"], true);
+    engine.close();
+}
+
+#[test]
+fn ep_fix_a_person_removed_from_a_still_saved_group_cannot_use_choices() {
+    use cache_groups::{apply, roster::Roster, GroupState, Member, Op, PendingOp, Saved};
+    use cache_store::keys::SecretKey;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let local_identity = cache_sync::identity::load_or_create(tmp.path()).unwrap().0;
+    let admin = SecretKey::generate();
+    let id = cache_groups::new_group_id();
+    let mut group = GroupState::new(Roster::create(id, "Family", &admin, [1; 64], 1)).unwrap();
+    let added = Member::new(&local_identity, [2; 64], false, 2, 1);
+    let advance = |group: &mut GroupState, t, op| {
+        let pending = PendingOp {
+            by: admin.public(),
+            t,
+            op,
+        };
+        let next = apply(group.chain.head(), &[pending], &[], &admin, t)
+            .unwrap()
+            .unwrap();
+        group.push_roster(next.roster).unwrap();
+    };
+    advance(&mut group, 2, Op::Add(added));
+    assert!(group
+        .chain
+        .head()
+        .member(&local_identity.public())
+        .is_some());
+    let file = tmp.path().join("groups.json");
+    let mut saved = Saved {
+        groups: vec![group],
+        ..Default::default()
+    };
+    saved.save(&file).unwrap();
+    let group = data_encoding::HEXLOWER.encode(&id);
+    let device = engine(tmp.path(), true, json!({}));
+    let draft = json!({"enabled":true});
+    let previously = preview(&device, &group, "models", &draft);
+    assert!(previously["preview"].is_string());
+    device.close();
+    advance(
+        saved.get_mut(&id).unwrap(),
+        3,
+        Op::Remove(local_identity.public()),
+    );
+    saved.save(&file).unwrap();
+    assert!(saved
+        .get(&id)
+        .unwrap()
+        .chain
+        .head()
+        .member(&local_identity.public())
+        .is_none());
+    let device = engine(tmp.path(), true, json!({}));
+    assert!(Saved::load(&file).unwrap().get(&id).is_some());
+    assert_eq!(state(&device, &group)["kind"], "not_member");
+    assert_refused(&device, &group, "models", "not_member");
+    assert_eq!(
+        commit(
+            &device,
+            &group,
+            "models",
+            &draft,
+            &previously["preview"],
+            true
+        )["kind"],
+        "not_member"
+    );
+    device.close();
+}
+
+fn assert_needs_proof(engine: &SyncEngine, group: &str, kind: &str, draft: &Value) -> Value {
+    let shown = preview(engine, group, kind, draft);
+    assert_eq!(shown["widening"], true);
+    assert_eq!(narrow(engine, group, kind, draft)["kind"], "widening");
+    assert_eq!(
+        commit(engine, group, kind, draft, &shown["preview"], false)["kind"],
+        "proof_required"
+    );
+    shown
+}
+
+#[test]
+fn ep_fix_adding_a_settings_direction_on_an_enabled_kind_requires_proof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(tmp.path(), true, json!({}));
+    let family = group(&engine, "Family");
+    let off = json!({"enabled":true,"settings_mode":"Off","settings":["units"]});
+    let off_preview = preview(&engine, &family, "settings", &off);
+    assert_eq!(
+        kind(
+            &commit(
+                &engine,
+                &family,
+                "settings",
+                &off,
+                &off_preview["preview"],
+                true
+            ),
+            "settings"
+        )["enabled"],
+        true
+    );
+    let take = json!({"enabled":true,"settings_mode":"TakeTheirs","settings":["units"]});
+    let take_preview = assert_needs_proof(&engine, &family, "settings", &take);
+    commit(
+        &engine,
+        &family,
+        "settings",
+        &take,
+        &take_preview["preview"],
+        true,
+    );
+    let both = json!({"enabled":true,"settings_mode":"Match","settings":["units"]});
+    assert_needs_proof(&engine, &family, "settings", &both);
+    engine.close();
+}
+
+#[test]
+fn ep_fix_notebook_restoration_private_entries_and_cross_group_ticks_need_proof() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    let store = notebook_store(&db);
+    let public = notebook_call(
+        &store,
+        "notebook_save",
+        json!({"template":"log","def":{"name":"Public","fields":[]}}),
+    );
+    notebook_call(
+        &store,
+        "entry_save",
+        json!({
+            "notebook_id":public["id"],"occurred_at":"2026-12-18T18:00:00-07:00","private":true,"title":"Private entry",
+        }),
+    );
+    let engine = engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db));
+    let family = group(&engine, "Family");
+    let friends = group(&engine, "Friends");
+    let imported = "d7d014f2-b63e-4d4d-a35e-925c58ae8fa1";
+    notebook_call(
+        &store,
+        "group_sync_save_notebook",
+        json!({
+            "sync_id":imported,"origin_group":friends,"display_name":"From friends","expected_rev":null,
+            "book":{"id":"from-friends","template":"log","def":{"name":"From friends","fields":[]}},
+        }),
+    );
+    let row = |reply: &Value, name: &str| {
+        reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let on = json!({"enabled":true});
+    let initial = preview(&engine, &family, "notebooks", &on);
+    assert_eq!(row(&initial, "From friends")["would_send"], false);
+    let public_row = row(&initial, "Public");
+    let public_id = public_row["id"].as_str().unwrap();
+    commit(
+        &engine,
+        &family,
+        "notebooks",
+        &on,
+        &initial["preview"],
+        true,
+    );
+
+    let restricted = json!({"enabled":true,"include_private":[public_id]});
+    let shown = assert_needs_proof(&engine, &family, "notebooks", &restricted);
+    let included = row(&shown, "Public");
+    assert_eq!(included["private"], false);
+    assert_eq!(included["private_included"], true);
+    assert!(included["size"].as_u64().unwrap() > public_row["size"].as_u64().unwrap());
+    commit(
+        &engine,
+        &family,
+        "notebooks",
+        &restricted,
+        &shown["preview"],
+        true,
+    );
+    let policy = call(&engine, "group_notebook_status", json!({}));
+    assert_eq!(policy["circles"][0]["choices"][public_id], true);
+
+    let fewer = json!({"enabled":true,"items":{(public_id):false}});
+    assert_eq!(
+        kind(&narrow(&engine, &family, "notebooks", &fewer), "notebooks")["item_choices"]
+            [public_id],
+        false
+    );
+    assert_needs_proof(&engine, &family, "notebooks", &on);
+    let cross_group = json!({"enabled":true,"items":{(public_id):false,(imported):true}});
+    let shown = assert_needs_proof(&engine, &family, "notebooks", &cross_group);
+    let shared = row(&shown, "From friends");
+    assert_eq!(shared["would_send"], true);
+    assert_eq!(shared["private_included"], false);
+    let applied = commit(
+        &engine,
+        &family,
+        "notebooks",
+        &cross_group,
+        &shown["preview"],
+        true,
+    );
+    assert_eq!(kind(&applied, "notebooks")["item_choices"][imported], true);
+    let policy = call(&engine, "group_notebook_status", json!({}));
+    assert_eq!(policy["circles"][0]["public_choices"], json!([imported]));
+    assert!(policy["circles"][0]["choices"][imported].is_null());
+    engine.close();
+}
+
+#[test]
+fn ep_fix_an_item_removed_after_preview_makes_commit_stale() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    let store = notebook_store(&db);
+    let book = notebook_call(
+        &store,
+        "notebook_save",
+        json!({"template":"log","def":{"name":"Trip","fields":[]}}),
+    );
+    let engine = engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db));
+    let family = group(&engine, "Family");
+    let inventory = preview(&engine, &family, "notebooks", &json!({"enabled":true}));
+    let id = inventory["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "Trip")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap();
+    let draft = json!({"enabled":true,"items":{(id):false}});
+    let shown = preview(&engine, &family, "notebooks", &draft);
+    notebook_call(
+        &store,
+        "notebook_delete_permanent",
+        json!({"id":book["id"]}),
+    );
+    assert_eq!(
+        preview(&engine, &family, "notebooks", &draft)["kind"],
+        "unknown_item"
+    );
+    assert_eq!(
+        commit(
+            &engine,
+            &family,
+            "notebooks",
+            &draft,
+            &shown["preview"],
+            true
+        )["kind"],
+        "stale"
+    );
+    assert_eq!(
+        kind(&state(&engine, &family), "notebooks")["enabled"],
+        false
+    );
+    engine.close();
+}
+
+#[test]
+fn ep_fix_enabled_notebook_preview_describes_the_public_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("notebook.sqlite");
+    notebook_call(&notebook_store(&db), "notebooks", json!({}));
+    let engine = engine(&tmp.path().join("sync"), true, json!({})).with_group_notebook_db(Some(db));
+    let family = group(&engine, "Family");
+    let on = json!({"enabled":true});
+    let shown = preview(&engine, &family, "notebooks", &on);
+    assert_eq!(shown["new_items_included"], true);
+    assert_eq!(shown["new_items_note"], "public_notebooks");
+    assert!(preview(&engine, &family, "models", &on)["new_items_note"].is_null());
+    assert!(
+        preview(&engine, &family, "notebooks", &json!({"enabled":false}))["new_items_note"]
+            .is_null()
     );
     engine.close();
 }

@@ -63,7 +63,6 @@ pub fn group_places_uuid(group: &str) -> String {
 /// non-photo attachments are outside the group notebook package.
 pub fn share_inventory(path: &Path) -> Result<Vec<ShareNotebook>> {
     match std::fs::metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Ok(metadata) if metadata.is_file() => {}
         _ => {
             return Err(Error {

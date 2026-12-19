@@ -121,7 +121,32 @@ struct FileChoice {
 
 enum Inventory<'a> {
     Files(BTreeMap<ItemId, FileChoice>),
-    Notebooks(&'a [ShareNotebook]),
+    Notebooks(&'a NotebookInventory),
+}
+
+pub(crate) struct NotebookInventory {
+    books: Vec<ShareNotebook>,
+    fingerprint: blake3::Hash,
+}
+
+fn file_selected(scope: &CircleState, id: &ItemId, item: &FileChoice) -> bool {
+    scope.selection.enabled
+        && scope
+            .selection
+            .items
+            .get(id)
+            .copied()
+            .unwrap_or(item.automatic)
+}
+
+fn notebook_selected(scope: &CircleState, book: &ShareNotebook, uuid: &str, group: &str) -> bool {
+    let choice = scope.notebook_choice(uuid);
+    scope.selection.enabled
+        && choice != Some(false)
+        && (choice == Some(true)
+            || !book.private
+                && (scope.explicitly_shares_public_notebook(uuid)
+                    || book.origin.as_deref().is_none_or(|origin| origin == group)))
 }
 
 fn digest(value: &impl Serialize) -> blake3::Hash {
@@ -134,13 +159,7 @@ impl Inventory<'_> {
             Self::Files(items) => items
                 .iter()
                 .map(|(id, item)| {
-                    let selected = scope.selection.enabled
-                        && scope
-                            .selection
-                            .items
-                            .get(id)
-                            .copied()
-                            .unwrap_or(item.automatic);
+                    let selected = file_selected(scope, id, item);
                     Row {
                         id: id.clone(),
                         name: item.name.clone(),
@@ -160,20 +179,15 @@ impl Inventory<'_> {
                 };
                 let group = data_encoding::HEXLOWER.encode(&group);
                 books
+                    .books
                     .iter()
                     .map(|book| {
                         let uuid = notebook_id(book, &group);
-                        let choice = scope.notebook_choice(&uuid);
-                        let private_included = choice == Some(true);
+                        let private_included = scope.notebook_choice(&uuid) == Some(true);
                         let public_included = scope.explicitly_shares_public_notebook(&uuid);
                         let eligible_origin =
                             |origin: Option<&str>| origin.is_none_or(|origin| origin == group);
-                        let selected = scope.selection.enabled
-                            && choice != Some(false)
-                            && (private_included
-                                || !book.private
-                                    && (public_included
-                                        || eligible_origin(book.origin.as_deref())));
+                        let selected = notebook_selected(scope, book, &uuid, &group);
                         let size = book
                             .entries
                             .iter()
@@ -220,7 +234,26 @@ impl Inventory<'_> {
                     })
                     .collect::<Vec<_>>(),
             ),
-            Self::Notebooks(books) => digest(&books),
+            Self::Notebooks(books) => books.fingerprint,
+        }
+    }
+
+    fn adds_selection(&self, before: &CircleState, after: &CircleState) -> bool {
+        match self {
+            Self::Files(items) => items.iter().any(|(id, item)| {
+                file_selected(after, id, item) && !file_selected(before, id, item)
+            }),
+            Self::Notebooks(inventory) => {
+                let Audience::Group(group) = before.circle.audience else {
+                    unreachable!()
+                };
+                let group = data_encoding::HEXLOWER.encode(&group);
+                inventory.books.iter().any(|book| {
+                    let id = notebook_id(book, &group);
+                    notebook_selected(after, book, &id, &group)
+                        && !notebook_selected(before, book, &id, &group)
+                })
+            }
         }
     }
 }
@@ -333,26 +366,24 @@ impl Catalogue {
         }
     }
 
-    fn notebook_inventory(&self) -> ChoiceResult<Vec<ShareNotebook>> {
-        let mut books = self.group_notebook_db.get().map_or_else(
-            || Ok(Vec::new()),
-            |path| cache_notebook::share_inventory(path).map_err(|_| ChoiceError::Unavailable),
-        )?;
+    pub(crate) fn read_choice_notebooks(&self) -> ChoiceResult<NotebookInventory> {
+        let path = self
+            .group_notebook_db
+            .get()
+            .ok_or(ChoiceError::Unavailable)?;
+        let mut books =
+            cache_notebook::share_inventory(path).map_err(|_| ChoiceError::Unavailable)?;
         books.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(books)
+        let fingerprint = digest(&books);
+        Ok(NotebookInventory { books, fingerprint })
     }
 
-    fn inventory<'a>(
-        &self,
-        state: &State,
-        circle: Circle,
-        books: &'a [ShareNotebook],
-    ) -> Inventory<'a> {
-        if circle.kind == Kind::Notebooks {
-            return Inventory::Notebooks(books);
+    fn file_inventory(&self, state: &State, circle: Circle) -> BTreeMap<ItemId, FileChoice> {
+        if !crate::group_serving::serves_kind(circle.kind) {
+            return BTreeMap::new();
         }
         let rejected = packages::package_rejections(state);
-        let files = state
+        state
             .items
             .iter()
             .filter(|(_, item)| item.kind == circle.kind && !item.deleted)
@@ -382,36 +413,37 @@ impl Catalogue {
                     },
                 )
             })
-            .collect();
-        Inventory::Files(files)
+            .collect()
     }
 
-    fn share_state(
+    fn share_listing<'a>(
         &self,
         state: &State,
-        group: &GroupState,
-        books: ChoiceResult<&[ShareNotebook]>,
-    ) -> Value {
-        let kinds: Vec<_> = bridge::KINDS.into_iter().map(|kind| {
-            let circle = Circle::group(group.id(), kind);
-            let empty = CircleState::new(circle);
-            let scope = state.get(circle).unwrap_or(&empty);
-            let (items, include_private) = if kind == Kind::Notebooks {
-                NotebookChoices::from_scope(scope).as_draft()
-            } else {
-                (scope.selection.items.clone(), BTreeSet::new())
-            };
-            let rows: Vec<_> = self.inventory(state, circle, books.unwrap_or_default()).rows(scope)
-                .into_iter().filter(|row| row.selected).collect();
-            json!({
-                "kind": bridge::kind_name(kind), "enabled": scope.selection.enabled,
-                "selection_generation": data_encoding::HEXLOWER.encode(&scope.selection_generation),
-                "items": rows, "item_choices": items, "include_private": include_private,
-                "settings_mode": scope.selection.settings_mode, "settings": scope.selection.settings, "key_names": scope.selection.key_names,
-                "inventory_available": kind != Kind::Notebooks || books.is_ok(),
+        group: GroupId,
+        books: Option<&'a NotebookInventory>,
+    ) -> Vec<KindListing<'a>> {
+        bridge::KINDS
+            .into_iter()
+            .map(|kind| {
+                let circle = Circle::group(group, kind);
+                let mut scope = CircleState::new(circle);
+                if let Some(current) = state.get(circle) {
+                    scope.selection.clone_from(&current.selection);
+                    scope.selection_generation = current.selection_generation;
+                    scope.notebook_choices.clone_from(&current.notebook_choices);
+                    scope
+                        .notebook_public_choices
+                        .clone_from(&current.notebook_public_choices);
+                    scope.notebook_aliases.clone_from(&current.notebook_aliases);
+                }
+                let inventory = if kind == Kind::Notebooks {
+                    books.map(Inventory::Notebooks)
+                } else {
+                    Some(Inventory::Files(self.file_inventory(state, circle)))
+                };
+                KindListing { scope, inventory }
             })
-        }).collect();
-        json!({"group": data_encoding::HEXLOWER.encode(&group.id()), "roster_version": group.chain.head().version, "kinds": kinds})
+            .collect()
     }
 
     fn preview_token(
@@ -484,15 +516,23 @@ impl Draft {
                 }
                 Ok((selection, None))
             }
-            Inventory::Notebooks(books) => {
+            Inventory::Notebooks(inventory) => {
                 let Audience::Group(group) = scope.circle.audience else {
                     unreachable!()
                 };
                 let group = data_encoding::HEXLOWER.encode(&group);
-                let known: BTreeSet<_> =
-                    books.iter().map(|book| notebook_id(book, &group)).collect();
+                let known: BTreeMap<_, _> = inventory
+                    .books
+                    .iter()
+                    .map(|book| {
+                        (
+                            notebook_id(book, &group),
+                            book.origin.as_ref().is_some_and(|origin| *origin != group),
+                        )
+                    })
+                    .collect();
                 if !self.items.keys().chain(&self.include_private).all(|id| {
-                    known.contains(id.as_str())
+                    known.contains_key(id.as_str())
                         || scope.notebook_choices.contains_key(id.as_str())
                         || scope.notebook_public_choices.contains(id.as_str())
                 }) {
@@ -510,10 +550,8 @@ impl Draft {
                     if *on {
                         // An ordinary public book already participates by default.
                         // Keep an explicit tick for books introduced by another group.
-                        if books.iter().any(|book| {
-                            notebook_id(book, &group) == id.0
-                                && book.origin.as_ref().is_some_and(|origin| *origin != group)
-                        }) || scope.notebook_public_choices.contains(id.as_str())
+                        if known.get(id.as_str()) == Some(&true)
+                            || scope.notebook_public_choices.contains(id.as_str())
                         {
                             notebooks.public.insert(id.0.clone());
                         }
@@ -570,37 +608,137 @@ fn widens(before: &CircleState, after: &CircleState, inventory: &Inventory<'_>) 
         || !after
             .notebook_public_choices
             .is_subset(&before.notebook_public_choices)
-        || inventory
-            .rows(before)
-            .iter()
-            .zip(inventory.rows(after))
-            .any(|(a, b)| b.selected && !a.selected)
+        || inventory.adds_selection(before, after)
 }
 
-pub(crate) fn call(
+struct KindListing<'a> {
+    scope: CircleState,
+    inventory: Option<Inventory<'a>>,
+}
+
+impl KindListing<'_> {
+    fn json(self) -> Value {
+        let scope = self.scope;
+        let kind = scope.circle.kind;
+        let (items, include_private) = if kind == Kind::Notebooks {
+            NotebookChoices::from_scope(&scope).as_draft()
+        } else {
+            (scope.selection.items.clone(), BTreeSet::new())
+        };
+        let rows: Vec<_> = self
+            .inventory
+            .as_ref()
+            .into_iter()
+            .flat_map(|inventory| inventory.rows(&scope))
+            .filter(|row| row.selected)
+            .collect();
+        json!({
+            "kind": bridge::kind_name(kind), "enabled": scope.selection.enabled,
+            "selection_generation": data_encoding::HEXLOWER.encode(&scope.selection_generation),
+            "items": rows, "item_choices": items, "include_private": include_private,
+            "settings_mode": scope.selection.settings_mode, "settings": scope.selection.settings, "key_names": scope.selection.key_names,
+            "inventory_available": self.inventory.is_some(),
+        })
+    }
+}
+
+struct PreviewReply<'a> {
+    confirmation: String,
+    widening: bool,
+    generation: [u8; 16],
+    proposed: CircleState,
+    inventory: Inventory<'a>,
+}
+
+enum ReplyBody<'a> {
+    State(Vec<KindListing<'a>>),
+    Preview(Box<PreviewReply<'a>>),
+}
+
+pub(crate) struct ChoiceReply<'a> {
+    group: GroupId,
+    roster_version: u64,
+    body: ReplyBody<'a>,
+}
+
+impl ChoiceReply<'_> {
+    pub(crate) fn json(self) -> Value {
+        let group = data_encoding::HEXLOWER.encode(&self.group);
+        match self.body {
+            ReplyBody::State(kinds) => {
+                let kinds: Vec<_> = kinds.into_iter().map(KindListing::json).collect();
+                json!({"group": group, "roster_version": self.roster_version, "kinds": kinds})
+            }
+            ReplyBody::Preview(preview) => {
+                let mut rows = preview.inventory.rows(&preview.proposed);
+                rows.sort_by(|a, b| a.id.cmp(&b.id));
+                let total_bytes = rows
+                    .iter()
+                    .filter(|row| row.would_send)
+                    .fold(0u64, |sum, row| sum.saturating_add(row.size));
+                let selection = preview.proposed.selection;
+                let kind = preview.proposed.circle.kind;
+                let mut reply = json!({
+                    "group": group, "kind": bridge::kind_name(kind), "enabled": selection.enabled,
+                    "roster_version": self.roster_version, "selection_generation": data_encoding::HEXLOWER.encode(&preview.generation),
+                    "items": rows, "total_bytes": total_bytes, "new_items_included": selection.enabled && crate::group_serving::serves_kind(kind),
+                    "places_warning": rows.iter().any(|row| row.would_send && row.saved_places),
+                    "settings_mode": selection.settings_mode, "settings": selection.settings, "key_names": selection.key_names,
+                    "widening": preview.widening, "preview": preview.confirmation,
+                });
+                if selection.enabled && kind == Kind::Notebooks {
+                    reply["new_items_note"] = json!("public_notebooks");
+                }
+                reply
+            }
+        }
+    }
+}
+
+pub(crate) fn call<'a>(
     catalogue: &Catalogue,
     group: &GroupState,
     method: &str,
     args: &Value,
-) -> ChoiceResult<Value> {
+    books: Option<&'a NotebookInventory>,
+) -> ChoiceResult<ChoiceReply<'a>> {
     if !catalogue.bridge_available() {
         return Err(ChoiceError::Unavailable);
     }
+    let reply = |body| ChoiceReply {
+        group: group.id(),
+        roster_version: group.chain.head().version,
+        body,
+    };
     if method == "group_share_state" {
         let state = catalogue.state.lock().unwrap();
-        let books = catalogue.notebook_inventory();
-        return Ok(catalogue.share_state(&state, group, books.as_deref().map_err(|e| *e)));
+        return Ok(reply(ReplyBody::State(catalogue.share_listing(
+            &state,
+            group.id(),
+            books,
+        ))));
     }
     let name = args["kind"].as_str().ok_or(ChoiceError::InvalidDraft)?;
     let kind = bridge::KINDS
         .into_iter()
         .find(|kind| bridge::kind_name(*kind) == name)
         .ok_or(ChoiceError::InvalidDraft)?;
+    let notebook_inventory = if kind == Kind::Notebooks {
+        Some(books.ok_or(ChoiceError::Unavailable)?)
+    } else {
+        None
+    };
     let draft: Draft =
         serde_json::from_value(args["draft"].clone()).map_err(|_| ChoiceError::InvalidDraft)?;
     let circle = Circle::group(group.id(), kind);
     let previewing = method == "group_share_preview";
     let committing = method == "group_share_commit";
+    let inventory = |state: &State| {
+        notebook_inventory.map_or_else(
+            || Inventory::Files(catalogue.file_inventory(state, circle)),
+            Inventory::Notebooks,
+        )
+    };
     let evaluate = |state: &State, inventory: &Inventory<'_>| {
         if committing {
             let mut token = [0; 48];
@@ -646,50 +784,36 @@ pub(crate) fn call(
     };
     if previewing {
         let state = catalogue.state.lock().unwrap();
-        let books = if kind == Kind::Notebooks {
-            catalogue.notebook_inventory()?
-        } else {
-            Vec::new()
-        };
-        let inventory = catalogue.inventory(&state, circle, &books);
+        let inventory = inventory(&state);
         let (proposed, _, widening) = evaluate(&state, &inventory)?;
-        let mut rows = inventory.rows(&proposed);
-        rows.sort_by(|a, b| a.id.cmp(&b.id));
-        let total = rows
-            .iter()
-            .filter(|row| row.would_send)
-            .fold(0u64, |sum, row| sum.saturating_add(row.size));
         let generation = state
             .get(circle)
             .map_or([0; 16], |scope| scope.selection_generation);
         let nonce: [u8; 16] = rand::random();
         let mut preview = catalogue.preview_token(&state, group, kind, &draft, &inventory);
         preview.update(&nonce);
-        let preview = format!(
+        let confirmation = format!(
             "{}{}",
             data_encoding::HEXLOWER.encode(&nonce),
             preview.finalize().to_hex()
         );
-        return Ok(json!({
-            "group": data_encoding::HEXLOWER.encode(&group.id()), "kind": name, "enabled": draft.enabled,
-            "roster_version": group.chain.head().version, "selection_generation": data_encoding::HEXLOWER.encode(&generation),
-            "items": rows, "total_bytes": total, "new_items_included": draft.enabled && crate::group_serving::serves_kind(kind),
-            "places_warning": rows.iter().any(|row| row.would_send && row.saved_places),
-            "settings_mode": proposed.selection.settings_mode, "settings": proposed.selection.settings, "key_names": proposed.selection.key_names,
-            "widening": widening, "preview": preview,
-        }));
+        return Ok(reply(ReplyBody::Preview(Box::new(PreviewReply {
+            confirmation,
+            widening,
+            generation,
+            proposed,
+            inventory,
+        }))));
     }
-    let (reply, projection_changed) = catalogue
+    let (kinds, projection_changed) = catalogue
         .change(|state| {
-            let books = catalogue.notebook_inventory();
-            let book_rows = books.as_deref().map_err(|e| *e);
-            if kind == Kind::Notebooks && draft.enabled {
-                book_rows?;
-            }
-            let inventory = catalogue.inventory(state, circle, book_rows.unwrap_or_default());
+            let inventory = inventory(state);
             let (proposed, notebooks, _) = evaluate(state, &inventory)?;
             let changed = state.set_selection(circle, proposed.selection, notebooks, committing)?;
-            Ok((catalogue.share_state(state, group, book_rows), changed))
+            Ok((
+                catalogue.share_listing(state, group.id(), notebook_inventory),
+                changed,
+            ))
         })
         .map_err(|error| {
             error
@@ -698,5 +822,5 @@ pub(crate) fn call(
                 .unwrap_or(ChoiceError::Unavailable)
         })?;
     catalogue.selection_committed(circle, projection_changed);
-    Ok(reply)
+    Ok(reply(ReplyBody::State(kinds)))
 }
