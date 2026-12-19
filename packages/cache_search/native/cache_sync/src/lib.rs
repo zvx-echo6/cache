@@ -6215,7 +6215,9 @@ impl SyncEngine {
             "pairing_open" => {
                 let (name, kind) = inner.nearby_self();
                 let net = inner.net.clone();
-                self.rt.block_on(async move { net.pairing_open(name, kind).await })?;
+                let single_link = args["single_link"] == true;
+                let group_invites_only = args["group_invites_only"] == true;
+                self.rt.block_on(async move { net.pairing_open(name, kind, single_link, group_invites_only).await })?;
                 Ok(json!({}))
             }
             #[cfg(feature = "test-hooks")]

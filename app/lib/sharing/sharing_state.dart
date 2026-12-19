@@ -484,7 +484,7 @@ class SharingState extends ChangeNotifier {
   Set<String> get privateIncluded => Set.unmodifiable(_privateIncluded);
 
   /// Cache Server only: switches a private notebook's "Include in sync and sharing" on the server.
-  Future<void> setPrivateIncluded(String notebookId, bool on) => _driver.setPrivateIncluded(notebookId, on);
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh}) => _driver.setPrivateIncluded(notebookId, on, fresh: fresh);
 
   /// Starts sharing if it was set up before.
   Future<void> init() => _driver.init();
@@ -612,7 +612,7 @@ class SharingState extends ChangeNotifier {
   }
 
   /// Switches one item on or off. Switching one on in a kind that is off shares the kind with that item alone.
-  Future<void> setItem(DataKind k, ShareItem it, bool on) => _driver.setItem(k, it, on);
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh}) => _driver.setItem(k, it, on, fresh: fresh);
 
   /// Called with the ids of the shared folders whose files a sync added, changed or removed, once the folder has nothing more to
   /// fetch (a library is never read half-way through). The app reads those folders again (Library's list, for one), so what a
@@ -773,6 +773,9 @@ class SharingState extends ChangeNotifier {
   /// An engine call that does not refresh the status after it: what the Nearby page asks every half second (see nearby.dart).
   Future<Map<String, dynamic>> callQuiet(String method, [Map<String, Object?> args = const {}]) => _driver.callQuiet(method, args);
 
+  Future<Map<String, dynamic>> groupNearby(String method, [Map<String, Object?> args = const {}]) =>
+      callQuiet(method, {...args, if (onServer && groupExchange) 'group_invites_only': true});
+
   /// The installing flag also gates the new pairing policy, so existing Linked
   /// behavior is preserved while exchange is disabled.
   Future<OwnerProof?> checkLinkOwner(AskOwner ask) => groupExchange ? _ownerProof(ask) : Future.value(const OwnerProof());
@@ -911,12 +914,9 @@ class SharingState extends ChangeNotifier {
     final id = savedPlaces ? null : await portableId();
     return [
       for (final (group, choices) in enabled)
-        if (_publicNotebookAllowed(group.id, choices.draft, id ?? groupDerivedUuid('cache-saved-places-v1', [group.id]), origin)) group,
+        if (choices.draft.allowsPublicNotebook(group.id, id ?? groupDerivedUuid('cache-saved-places-v1', [group.id]), origin)) group,
     ];
   }
-
-  bool _publicNotebookAllowed(String group, GroupShareDraft draft, String id, String? origin) =>
-      draft.items[id] != false && (origin == null || origin == group || draft.items[id] == true || draft.includePrivate.contains(id));
 
   /// Pass the choices the edit started from when they were already displayed.
   Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {GroupShareKindChoices? basis}) async {
@@ -1254,7 +1254,7 @@ class SharingState extends ChangeNotifier {
 
   /// Switches one kind on or off: every folder of it. Switching it on shares every item (a private one stays as it is); off
   /// stops sharing it, and the files stay.
-  Future<void> setShared(DataKind k, bool on) => _driver.setShared(k, on);
+  Future<void> setShared(DataKind k, bool on, {String? fresh}) => _driver.setShared(k, on, fresh: fresh);
 
   @override
   void dispose() {
@@ -1293,11 +1293,11 @@ abstract class SharingDriver {
   /// The phone's engine needs none (its screen lock was asked): there it is [call].
   Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh, {bool refresh = true});
   Future<({String peer, String name})> link(String code, {String? fresh});
-  Future<void> setShared(DataKind k, bool on);
-  Future<void> setItem(DataKind k, ShareItem it, bool on);
+  Future<void> setShared(DataKind k, bool on, {String? fresh});
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh});
 
   /// A private notebook's "Include in sync and sharing" (Cache Server's: the phone keeps it with its notebook sync).
-  Future<void> setPrivateIncluded(String notebookId, bool on);
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh});
   Future<void> setOnly(String id, List<String> patterns);
 
   /// Brings what the engine may send from the gated folders (the notebooks' photos) up to date now.
@@ -1922,10 +1922,10 @@ class _PhoneDriver implements SharingDriver {
 
   // The phone keeps this with its notebook sync (NotebookConnections), not here.
   @override
-  Future<void> setPrivateIncluded(String notebookId, bool on) async {}
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh}) async {}
 
   @override
-  Future<void> setItem(DataKind k, ShareItem it, bool on) async {
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh}) async {
     if (on && !s.kindOn(k)) {
       _off[k.id] = {for (final x in s.itemsOf(k)) if (!x.item.private && x.item.key != it.key) x.item.key};
       await _save();
@@ -2057,7 +2057,7 @@ class _PhoneDriver implements SharingDriver {
   }
 
   @override
-  Future<void> setShared(DataKind k, bool on) async {
+  Future<void> setShared(DataKind k, bool on, {String? fresh}) async {
     final folders = k.shared();
     if (!on) {
       for (final id in folders.keys) {
@@ -2318,25 +2318,29 @@ class _WebDriver implements SharingDriver {
   }
 
   @override
-  Future<void> setShared(DataKind k, bool on) async {
-    _apply(await _op('sharing.set_kind', {'kind': k.id, 'on': on}));
+  Future<void> setShared(DataKind k, bool on, {String? fresh}) async {
+    _apply(await _op('sharing.set_kind', {'kind': k.id, 'on': on, 'fresh': ?fresh}));
     if (on) await refreshItems();
   }
 
   @override
-  Future<void> setPrivateIncluded(String notebookId, bool on) async => _apply(await _op('sharing.set_private', {'notebook': notebookId, 'on': on}));
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh}) async =>
+      _apply(await _op('sharing.set_private', {'notebook': notebookId, 'on': on, 'fresh': ?fresh}));
 
   @override
-  Future<void> setItem(DataKind k, ShareItem it, bool on) async {
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh}) async {
     // Switching one on in a kind that is off shares the kind with that item alone, which needs every item of the kind.
     final all = on && !s.kindOn(k) ? [for (final x in s.itemsOf(k)) if (!x.item.private) x.item.key] : null;
     // A private item has its own switch (the server's notebook sync keeps it); the host's off list follows from it. Only a kind
     // that is off needs the kind switched on as well, with every other item as it is.
-    if (it.private) {
+    final privateNotebook = s.groupExchange && it.private && k.id == 'notebooks';
+    if (it.private && !privateNotebook) {
       await k.setPrivate?.call(it, on);
       if (all == null) return;
     }
-    _apply(await _op('sharing.set_item', {'kind': k.id, 'key': it.key, 'on': on, 'all': ?all}));
+    _apply(await _op('sharing.set_item', {
+      'kind': k.id, 'key': it.key, 'on': on, 'all': ?all, 'fresh': ?fresh, if (privateNotebook) 'private_notebook': true,
+    }));
     if (all != null) await refreshItems();
   }
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
 
 /// A device heard nearby (`nearby_list`). [name] is null until the engine has asked for it.
@@ -169,8 +170,13 @@ class NearbyController extends ChangeNotifier {
       }
       if (_raw.phase != NearbyPhase.idle) linking = null;
       notifyListeners();
+    } on CacheSearchException catch (error) {
+      if (!_closed && singleLink && error.code == 'proof_required') {
+        _finishSingleLink();
+        notifyListeners();
+      }
     } catch (_) {
-      // a missed answer: the next one tries again
+      // A missed answer can be retried on the next poll.
     } finally {
       _ticking = false;
     }

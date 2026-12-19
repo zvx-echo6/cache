@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../../app/lib/notebook/notebook_model.dart' show Notebook;
 import '../../../app/lib/files.dart' show writeStringAtomic, writeStringAtomicSync;
 import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/lib/notebook/recovery_preferences.dart';
@@ -444,6 +445,56 @@ class NotebookRecoveryHost implements OpHandler {
   }
 }
 
+/// Checks whether a browser edit makes existing private content available to a group.
+Future<Object?> saveNotebookFromBrowser(
+  Map<String, dynamic> request,
+  Object? Function(Map<String, dynamic>) save, {
+  required Map<String, dynamic> Function(String, Map<String, dynamic>) read,
+  required bool groupExchange,
+  required SharingHost? sharing,
+}) async {
+  final raw = request['args'];
+  if (raw is! Map) return save(request);
+  Map<String, dynamic> withoutProof(Map source) => {...source.cast<String, dynamic>()}
+    ..remove('fresh')
+    ..remove('fresh_ok')
+    ..remove('owner_checked');
+  final clean = withoutProof(raw);
+  final op = request['op'];
+  Object? write() => save({'op': op, 'args': clean});
+  final definition = clean['notebook'];
+  if (op == 'source_merge' && definition is! Map) return write();
+  final edit = op == 'source_merge' ? withoutProof(definition as Map) : clean;
+  if (op == 'source_merge') clean['notebook'] = edit;
+  final wholeBook = op != 'entry_save';
+  final id = edit['id'];
+  if (!groupExchange || request['fresh_ok'] == true || id is! String || wholeBook && edit['private'] != false) return write();
+  if (sharing == null) throw const CacheSearchException('proof_required', 'Enter your password again to do that');
+  Map<String, dynamic>? existing(String op, String id) {
+    try {
+      return read(op, {'id': id});
+    } on CacheSearchException catch (error) {
+      if (error.code == 'not_found') return null;
+      rethrow;
+    }
+  }
+  return sharing.saveNotebookContent(() {
+    if (wholeBook) {
+      final row = existing('notebook', id);
+      return row?['private'] == true ? (book: Notebook.fromJson(row!), restricted: false) : null;
+    }
+    final prior = existing('entry', id);
+    final target = clean['notebook_id'];
+    if (prior?['private'] != true || target is! String) return null;
+    final row = existing('notebook', target);
+    if (row == null) return null;
+    final book = Notebook.fromJson(row);
+    final restricted = book.private || clean['private'] == true;
+    if (target == prior!['notebook_id'] && restricted) return null;
+    return (book: book, restricted: restricted);
+  }, write);
+}
+
 /// A look at the core's ops that tells the host when the notebooks were written (a browser's `notebook` op that is not a read), so
 /// it exports. The sync's own writes go through [CoreNotebookStore] and never reach here.
 class NotebookWriteHook implements CoreHook {
@@ -487,6 +538,13 @@ void attachNotebookSync(SharingHost sharing, NotebookSyncHost nb) {
   sharing.photosAllowed = (id, off) => nb.photosToSend(off);
   sharing.privateIncluded = () => nb.includedIds;
   sharing.setPrivateIncluded = nb.setIncluded;
+  sharing.setPrivateNotebookItem = (key, on) async {
+    await nb.store.reload();
+    final book = nb.store.notebooks.where((book) =>
+        book.private && book.groupOrigin == null && 'notebooks/${NotebookSyncCore.folderNameOf(book)}' == key).firstOrNull;
+    if (book == null) throw const CacheSearchException('not_found', 'The private notebook is unavailable');
+    await nb.setIncluded(book.id, on);
+  };
   sharing.beforeKindOn = (kind) => kind == 'notebooks' ? nb.readPrivate().then((_) {}) : Future<void>.value();
   sharing.kindSet = (kind, on) => kind == 'notebooks' && on ? nb.run() : Future<void>.value();
 }

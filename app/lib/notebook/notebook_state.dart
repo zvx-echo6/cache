@@ -428,6 +428,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     Map<String, dynamic> props = const {},
     HeldSyncEdit? syncEdit,
     ({String format, List<String> lines})? syncExtra,
+    String? fresh,
   }) =>
       _change(() async => NbEntry.fromJson(await backend.call('entry_save', {
             'id': ?id,
@@ -441,6 +442,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
             'files': [for (final f in files) f.toJson()],
             'draft': draft,
             'private': private,
+            'fresh': ?fresh,
             if (props.isNotEmpty) 'props': props,
             if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
             if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},

@@ -24,6 +24,9 @@ class GroupShareDraft {
   final Set<String> includePrivate, settings, keyNames;
   final String settingsMode;
 
+  bool allowsPublicNotebook(String group, String id, String? origin) =>
+      items[id] != false && (origin == null || origin == group || items[id] == true || includePrivate.contains(id));
+
   Map<String, Object?> toJson() => {
     'enabled': enabled,
     'items': items,

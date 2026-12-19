@@ -56,7 +56,7 @@ pub mod speed;
 pub mod nearby;
 pub mod route_store;
 mod link_supervisor;
-pub use nearby::{InviteInfo, InviteReady, NearbyDevice, PairSelf, PairStatus};
+pub use nearby::{InviteInfo, InviteReady, NearbyDevice, PairPageMode, PairSelf, PairStatus};
 pub use speed::{set_device_bluetooth_audio, Speed, Speeds};
 
 /// Cache's Reticulum destination name: `cache.sync.v1`.
@@ -3460,7 +3460,12 @@ impl RnsNode {
 
     /// Nearby linking: the page opened. Takes an unused pairing address and answers for it ([`nearby`]).
     pub async fn pair_open(&self, me: PairSelf) -> Result<()> {
-        self.nearby.open(me).await
+        self.nearby.open(me, PairPageMode::Any).await
+    }
+
+    /// Opens discovery with the restrictions of the authenticated browser page.
+    pub async fn pair_open_scoped(&self, me: PairSelf, mode: PairPageMode) -> Result<()> {
+        self.nearby.open(me, mode).await
     }
 
     /// Nearby linking: the page closed. Stops announcing and answering; nothing in progress is kept.

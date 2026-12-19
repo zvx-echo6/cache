@@ -275,7 +275,7 @@ struct SessionsFile {
     sessions: HashMap<String, u64>,
 }
 
-fn token_hash(token: &str) -> String {
+pub(crate) fn token_hash(token: &str) -> String {
     STANDARD.encode(digest::digest(&digest::SHA256, token.as_bytes()))
 }
 
@@ -627,10 +627,6 @@ impl Auth {
             Some((s, exp)) => s == token_hash(session) && exp > at,
             None => false,
         }
-    }
-
-    pub fn take_fresh(&self, token: &str, session: &str) -> bool {
-        self.take_fresh_at(token, session, now())
     }
 
     // ---- the half session of mode `both`

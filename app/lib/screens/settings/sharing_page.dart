@@ -568,9 +568,12 @@ class _SharingPageState extends State<SharingPage> {
   Future<void> _peer(Map<String, dynamic> p) =>
       Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword)));
 
-  Future<void> _kind(DataKind k) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingKindPage(sharing: s, kind: k, onOpenItem: widget.onOpenItem)));
+  Future<void> _kind(DataKind k) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingKindPage(
+    sharing: s, kind: k, onOpenItem: widget.onOpenItem, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
+  )));
 
-  Future<void> _toggle(DataKind k, bool on) => toggleKind(context, s, k, on, _run);
+  Future<void> _toggle(DataKind k, bool on) =>
+      toggleKind(context, s, k, on, _run, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword);
 
   ({int done, int? size})? _internalProgress() {
     final transfer = s.transfer;
@@ -873,7 +876,9 @@ List<Part> kindSummary(SharingState s, DataKind k) {
 }
 
 /// Turns a whole kind on or off; switching it on says first when what the other devices hold of it is more than fits.
-Future<void> toggleKind(BuildContext context, SharingState s, DataKind k, bool on, Future<void> Function(Future<void> Function()) run) async {
+Future<void> toggleKind(BuildContext context, SharingState s, DataKind k, bool on, Future<void> Function(Future<void> Function()) run, {
+  Future<FreshAuthAnswer> Function(String)? serverPassword,
+}) async {
   if (on) {
     final offered = s.offersOfKind(k).fold<int>(0, (n, o) => n + ((o['bytes'] as num?)?.toInt() ?? 0));
     final free = s.status['free_bytes'] as int?;
@@ -882,15 +887,25 @@ Future<void> toggleKind(BuildContext context, SharingState s, DataKind k, bool o
       say(context, '${k.sharingLabel} from the other device is ${formatBytes(offered)}; ${formatBytes(free)} is free. It will fetch what fits and pause.');
     }
   }
-  await run(() => s.setShared(k, on));
+  await run(() => _changeLinkedSharing(context, s, on, k.sharingLabel, (fresh) => s.setShared(k, on, fresh: fresh), serverPassword));
+}
+
+Future<void> _changeLinkedSharing(BuildContext context, SharingState sharing, bool on, String name,
+    Future<void> Function(String? fresh) change, Future<FreshAuthAnswer> Function(String)? serverPassword) async {
+  if (!on || !sharing.onServer || !sharing.groupExchange) return change(null);
+  final proof = await confirmSharingOwner(
+    context, browser: true, title: 'Share $name', action: 'share $name with linked devices', serverPassword: serverPassword,
+  );
+  if (context.mounted && proof?.fresh != null) await change(proof!.fresh);
 }
 
 /// Settings > Sharing and sync > a kind (Library, Maps, ...): the kind's switch, Sync all, and every item with its own switch
 /// and Sync now. New items follow the kind's switch; a private notebook starts off.
 class SharingKindPage extends StatefulWidget {
-  const SharingKindPage({super.key, required this.sharing, required this.kind, this.onOpenItem});
+  const SharingKindPage({super.key, required this.sharing, required this.kind, this.onOpenItem, this.serverPassword});
 
   final ShareItemOpener? onOpenItem;
+  final Future<FreshAuthAnswer> Function(String)? serverPassword;
 
   final SharingState sharing;
   final DataKind kind;
@@ -966,8 +981,8 @@ class _SharingKindPageState extends State<SharingKindPage> {
                   key: const ValueKey('kind-switch'),
                   title: 'Share ${k.sharingLabel}',
                   status: kindSummary(s, k),
-                  trailing: Switch(value: on, onChanged: _busy || !s.running ? null : (v) => toggleKind(context, s, k, v, _run)),
-                  onTap: _busy || !s.running ? null : () => toggleKind(context, s, k, !on, _run),
+                  trailing: Switch(value: on, onChanged: _busy || !s.running ? null : (v) => toggleKind(context, s, k, v, _run, serverPassword: widget.serverPassword)),
+                  onTap: _busy || !s.running ? null : () => toggleKind(context, s, k, !on, _run, serverPassword: widget.serverPassword),
                 ),
               ],
             ),
@@ -996,7 +1011,8 @@ class _SharingKindPageState extends State<SharingKindPage> {
                           item: i,
                           on: s.itemOn(k, i.item),
                           busy: _busy,
-                          onChanged: (v) => _run(() => s.setItem(k, i.item, v)),
+                          onChanged: (v) => _run(() => _changeLinkedSharing(context, s, v, i.item.name,
+                            (fresh) => s.setItem(k, i.item, v, fresh: fresh), widget.serverPassword)),
                           onSync: () => _sync(() => s.syncItem(i.item), [i.item.share]),
                           onOpen: widget.onOpenItem?.call(context, k, i.item),
                         ),

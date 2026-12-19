@@ -21,6 +21,8 @@ abstract class CoreHook {
   void after(String op, Map<String, dynamic> args);
 }
 
+typedef NotebookSaveGuard = FutureOr<Object?> Function(Map<String, dynamic> args, Object? Function(Map<String, dynamic>) save);
+
 /// Cache for Linux's helper protocol: UTF-8 lines on [input] and [output], one JSON object per line.
 ///
 /// Prints `{"ready":true}` first. A request is `{"id":<int>,"op":<string>,"args":{...}}`; the reply is
@@ -36,6 +38,7 @@ Future<void> serveLines(
   List<OpHandler> handlers = const [],
   FutureOr<void> Function()? onEnd,
   CoreHook? hook,
+  NotebookSaveGuard? notebookSave,
 }) async {
   await output(jsonEncode({'ready': true}));
   final lines = input.transform(utf8.decoder).transform(const LineSplitter());
@@ -45,7 +48,7 @@ Future<void> serveLines(
   final stops = <Future<void>>[];
   await for (final line in lines) {
     if (line.trim().isEmpty) continue;
-    Future<void> one() async => output(await handleLine(line, dispatcher, log: log, handlers: handlers, hook: hook));
+    Future<void> one() async => output(await handleLine(line, dispatcher, log: log, handlers: handlers, hook: hook, notebookSave: notebookSave));
     if (_isStop(line)) {
       stops.add(one());
     } else {
@@ -135,7 +138,7 @@ Map<String, dynamic> applyPerRequest(Map<String, dynamic> args, CoreDispatcher d
 }
 
 /// One request line in, the reply line out.
-Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function(String message)? log, List<OpHandler> handlers = const [], CoreHook? hook}) async {
+Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function(String message)? log, List<OpHandler> handlers = const [], CoreHook? hook, NotebookSaveGuard? notebookSave}) async {
   Object? id;
   try {
     final req = jsonDecode(line);
@@ -162,8 +165,14 @@ Future<String> handleLine(String line, CoreDispatcher dispatcher, {void Function
       result = await own.handle(op, args);
     } else {
       final forCore = perRequestOps.contains(op) ? applyPerRequest(args, dispatcher, hook) : args;
-      result = dispatcher.handle(op, hook == null ? forCore : hook.before(op, forCore));
-      hook?.after(op, forCore);
+      Object? dispatch(Map<String, dynamic> operation) {
+        final result = dispatcher.handle(op, hook == null ? operation : hook.before(op, operation));
+        hook?.after(op, operation);
+        return result;
+      }
+      result = op == 'notebook' && const {'notebook_save', 'entry_save', 'source_merge'}.contains(notebookOperation) && notebookSave != null
+          ? await notebookSave(forCore, dispatch)
+          : dispatch(forCore);
     }
     return jsonEncode({'id': id, 'ok': true, 'result': wireEncode(result)});
   } on CacheSearchException catch (e) {

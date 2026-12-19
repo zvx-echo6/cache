@@ -131,7 +131,7 @@ class JoinNearbyPage extends StatefulWidget {
 }
 
 class _JoinNearbyPageState extends State<JoinNearbyPage> {
-  late final NearbyController _nearby = widget.env.nearby?.call() ?? NearbyController(widget.env.groups.sharing.callQuiet);
+  late final NearbyController _nearby = widget.env.nearby?.call() ?? NearbyController(widget.env.groups.sharing.groupNearby);
 
   @override
   void initState() {
@@ -1167,7 +1167,7 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
     super.initState();
     _s.addListener(_rebuild);
     if (!widget.linked) {
-      final n = _nearby = widget.env.nearby?.call() ?? NearbyController(_s.callQuiet);
+      final n = _nearby = widget.env.nearby?.call() ?? NearbyController(_s.groupNearby);
       n.addListener(_rebuild);
       n.open();
     }

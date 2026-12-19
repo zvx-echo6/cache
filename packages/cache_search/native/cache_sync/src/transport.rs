@@ -397,7 +397,7 @@ pub trait Transport: Send + Sync + 'static {
     /// Stops the network and closes its links.
     fn shutdown(&self) -> BoxFut<'_, ()>;
     /// Nearby linking: the link-code page opened (this device's name and kind, as it tells a device that asks).
-    fn pairing_open(&self, _name: String, _kind: Option<String>) -> BoxFut<'_, Result<()>> {
+    fn pairing_open(&self, _name: String, _kind: Option<String>, _single_link: bool, _group_invites_only: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async { Err(anyhow!("Nearby linking needs Reticulum, which is not running on this device")) })
     }
     /// Nearby linking: the page closed.

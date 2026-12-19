@@ -193,6 +193,16 @@ class _NotebookEditorState extends State<NotebookEditor> {
       if (!mounted) return;
       final privacy = await _checkPrivacyWidening();
       if (!mounted || !privacy.proceed) return;
+      final ps = widget.notebook.privateSharing;
+      final sharing = widget.sharing;
+      String? includeProof;
+      if (_private && _shared && ps != null && sharing?.onServer == true && sharing?.groupExchange == true &&
+          (widget.existing == null || !ps.included(widget.existing!.id))) {
+        final proof = await confirmSharingOwner(context, browser: true, title: 'Share this notebook',
+          action: 'share this private notebook with linked devices', serverPassword: widget.serverPassword);
+        if (!mounted || proof?.fresh == null) return;
+        includeProof = proof!.fresh;
+      }
       // The store preserves the existing fields, including hidden ones.
       final def = _start.copyWith(name: _name.text.trim(), dueEvery: _due, clearDue: _due == null, icon: widget.icons == null ? null : _icon, clearIcon: widget.icons != null && _icon == null, color: widget.icons == null ? null : _color);
       final e = widget.existing;
@@ -224,9 +234,14 @@ class _NotebookEditorState extends State<NotebookEditor> {
           );
         }
       }
-      final ps = widget.notebook.privateSharing;
       final include = saved.private && _shared;
-      if (ps != null && ps.included(saved.id) != include) await ps.setIncluded(saved.id, include);
+      if (ps != null && ps.included(saved.id) != include) {
+        if (includeProof != null) {
+          await sharing!.setPrivateIncluded(saved.id, include, fresh: includeProof);
+        } else {
+          await ps.setIncluded(saved.id, include);
+        }
+      }
       if (mounted) await Navigator.of(context).maybePop(true);
     } catch (e) {
       if (mounted) {

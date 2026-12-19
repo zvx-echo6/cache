@@ -123,9 +123,6 @@ class _OneUseHost extends FakeSharingHost {
   int consumed = 0;
   bool stopped = false;
   bool starting = false;
-  final nearbyRequests = <Map<String, dynamic>>[];
-  bool nearbyStarted = false;
-  bool nearbyFinished = false;
 
   void takeProof(Object? token) {
     if (!fresh.remove(token)) {
@@ -154,31 +151,6 @@ class _OneUseHost extends FakeSharingHost {
     if (op == 'sharing.link_start' ||
         (op == 'sharing.call' && method == 'link_code')) {
       takeProof(args['fresh']);
-    }
-    if (op == 'sharing.call' && method == 'link_code') {
-      return {
-        ...((await super.call(op, args)) as Map),
-        'pairing_session': 'nearby-page',
-      };
-    }
-    if (op == 'sharing.call' &&
-        method is String &&
-        (method.startsWith('nearby_') || method.startsWith('pairing_'))) {
-      final body = Map<String, Object?>.of((args['args'] as Map).cast());
-      if (method == 'nearby_link' || method == 'nearby_answer') {
-        nearbyRequests.add(Map.of(args));
-        expect(args.containsKey('fresh'), isFalse);
-        expect(body['pairing_session'], 'nearby-page');
-        expect(nearbyFinished, isFalse);
-        if (method == 'nearby_link') {
-          expect(nearbyStarted, isFalse);
-          nearbyStarted = true;
-        } else {
-          expect(nearbyStarted, isTrue);
-          nearbyFinished = true;
-        }
-      }
-      return engine.call(method, body..remove('pairing_session'));
     }
     if (op == 'sharing.call' &&
         method is String &&
@@ -873,64 +845,6 @@ void main() {
     expect(tester.takeException(), isNull);
     expect(notebook.notebooks.single.def.color, 'blue');
   });
-
-  testWidgets(
-    'fix round: browser Nearby uses the code page session without replaying password proof',
-    (tester) async {
-      tester.view.physicalSize = const Size(900, 2200);
-      tester.view.devicePixelRatio = 1;
-      addTearDown(tester.view.reset);
-      final host = _OneUseHost()..enabled = true;
-      host.engine.nearbyDevices.add({'id': 'neighbor', 'name': 'Desk'});
-      final sharing = SharingState(
-        policy: testPolicy(),
-        supportDir: () async => Directory.systemTemp,
-        kinds: const [],
-        remote: host,
-      );
-      addTearDown(sharing.dispose);
-      await tester.runAsync(sharing.init);
-      var prompts = 0;
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildTheme(CacheThemeId.dark),
-          home: SharingPage(
-            sharing: sharing,
-            serverPassword: (_) async {
-              prompts++;
-              return const FreshAuthAnswer(FreshAuthOutcome.ok, 'server-proof');
-            },
-          ),
-        ),
-      );
-      final password = find.byKey(const ValueKey('owner-password'));
-      await tester.tap(find.byKey(const ValueKey('show-code')));
-      await _settleLink(tester);
-      await tester.enterText(password, 'test-password');
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('owner-confirm')));
-      await _settleLink(tester);
-      await tester.tap(find.byKey(const ValueKey('nearby-link-neighbor')));
-      await _settleLink(tester);
-      expect(password, findsNothing);
-      host.engine.nearbyState = {
-        'state': 'words',
-        'name': 'Desk',
-        'words': ['maple', 'river', 'seven'],
-      };
-      await _settleLink(tester);
-      await tester.tap(find.byKey(const ValueKey('nearby-confirm')));
-      await _settleLink(tester);
-      expect(password, findsNothing);
-      expect(host.nearbyRequests.map((request) => request['method']), [
-        'nearby_link',
-        'nearby_answer',
-      ]);
-      expect(prompts, 1);
-      expect(host.consumed, 1);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-  );
 
   test('flag off leaves linking alone and blocks group choice calls', () async {
     final engine = _ChoicesEngine();

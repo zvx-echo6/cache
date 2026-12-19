@@ -13,8 +13,7 @@
 //!   POST /auth/logout                       -> 204
 //!   GET  /auth/check                        -> 204 signed in, 401 not
 //!   POST /auth/confirm  {"password"}        -> {"ok":true,"result":{"fresh","ttl"}} (signed in): the password given again, for one
-//!                                              change that needs it within 120 s (a `sharing.call` of `group_remove` or `unlink` with
-//!                                              `args.fresh`); one use, tied to this session; 401 wrong (held back after repeated
+//!                                              protected change within 120 s; one use, tied to this session; 401 wrong (held back after repeated
 //!                                              failures) or not signed in; 403 `password_not_used` when the setting takes no password
 //!   POST /api/core      {"op","args"}       -> the core helper's {"ok":true,"result"} or {"ok":false,"error"} (200 either way);
 //!                                              "open", "close" and "setSources" are answered here, not forwarded: the server owns the
@@ -925,7 +924,7 @@ async fn login(app: &App, body: &[u8]) -> Reply {
     }
 }
 
-/// `POST /auth/confirm {"password"}` (signed in): the password given again just now, for a change that needs it (see [`FRESH_METHODS`]).
+/// `POST /auth/confirm {"password"}` (signed in): the password given again just now, for a protected change.
 async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
     let Some(password) = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["password"].as_str().map(str::to_string)) else {
         return Reply::error(400, "bad_json", "\"password\" (string) is required");
@@ -939,30 +938,53 @@ async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
     }
 }
 
-/// The engine methods a browser may call through `sharing.call` only with fresh authentication: the password given again just now
-/// (`POST /auth/confirm`), as the phones ask for the screen lock. Being signed in is not enough to take a device out of a group or to
-/// unlink one.
-pub(crate) const FRESH_METHODS: &[&str] = &["group_remove", "unlink"];
-
-/// A browser's `/api/core` body as the helper is given it: for `sharing.call` of a [`FRESH_METHODS`] method, the `fresh` token (in
-/// `args` or in the method's own `args`) is used up here and, when it is this session's and still good, replaced by `fresh_ok: true`,
-/// which the helper requires. A `fresh_ok` the browser sent is always taken out; the token never reaches the helper. Any other body is
-/// passed on as it came.
-fn fresh_auth_args(app: &App, session: &str, body: &[u8]) -> Vec<u8> {
+/// The helper decides whether an operation widens the current policy. Only this authenticated route can attest that a proof
+/// was consumed, and the password token itself never leaves the HTTP server.
+fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
     let Ok(mut req) = serde_json::from_slice::<Value>(body) else { return body.to_vec() };
-    if req["op"] != "sharing.call" {
-        return body.to_vec();
-    }
+    let op = req["op"].as_str().unwrap_or("");
+    let notebook_op = op == "notebook";
+    let mut needs_scope = false;
+    let accepts_proof = match op {
+        "sharing.call" => {
+            let method = req["args"]["method"].as_str().unwrap_or("");
+            needs_scope = matches!(method, "link_code" | "pairing_open" | "pairing_close" | "nearby_list" | "nearby_state" | "nearby_link" | "nearby_answer" | "group_invite_nearby");
+            matches!(method, "group_remove" | "unlink" | "group_share_commit" | "link_code")
+        }
+        "sharing.link_start" => true,
+        "sharing.set_kind" | "sharing.set_item" | "sharing.set_private" => req["args"]["on"] == true,
+        "notebook" => match req["args"]["op"].as_str() {
+            Some("notebook_save") => req["args"]["args"]["private"] == false,
+            Some("source_merge") => req["args"]["args"]["notebook"]["private"] == false,
+            Some("entry_save") => req["args"]["args"]["id"].is_string(),
+            _ => false,
+        },
+        _ => return body.to_vec(),
+    };
     let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) else { return body.to_vec() };
     args.remove("fresh_ok");
+    args.remove("owner_checked");
+    args.remove("browser_session");
     let mut fresh = args.remove("fresh");
     if let Some(inner) = args.get_mut("args").and_then(Value::as_object_mut) {
         inner.remove("fresh_ok");
+        inner.remove("owner_checked");
+        inner.remove("browser_session");
         fresh = inner.remove("fresh").or(fresh);
+        if notebook_op {
+            if let Some(notebook) = inner.get_mut("notebook").and_then(Value::as_object_mut) {
+                notebook.remove("fresh_ok");
+                notebook.remove("owner_checked");
+                notebook.remove("browser_session");
+                fresh = notebook.remove("fresh").or(fresh);
+            }
+        }
     }
-    let method = args.get("method").and_then(Value::as_str).unwrap_or("");
-    if FRESH_METHODS.contains(&method) && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh(f, session)) {
+    if accepts_proof && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh_at(f, session, at)) {
         args.insert("fresh_ok".into(), json!(true));
+    }
+    if needs_scope {
+        args.insert("browser_session".into(), json!(crate::auth::token_hash(session)));
     }
     serde_json::to_vec(&req).unwrap_or_else(|_| body.to_vec())
 }
@@ -1161,7 +1183,7 @@ async fn route_for_peer(app: &App, method: &str, target: &str, cookie: Option<&s
                 };
             }
             if let (Some(t), "POST", "/api/core") = (token, method, path) {
-                let body = fresh_auth_args(app, t, body);
+                let body = fresh_auth_args(app, t, body, crate::auth::now());
                 return api(app, method, path, query, &body, local_desktop).await;
             }
             api(app, method, path, query, body, local_desktop).await
@@ -2474,14 +2496,16 @@ mod tests {
         let (status, v) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
         assert_eq!((status, v["result"]["ttl"].as_u64()), (200, Some(crate::auth::FRESH_SECS)), "{v}");
         let fresh = v["result"]["fresh"].as_str().unwrap().to_string();
-        let gated = |body: Value| -> Value { serde_json::from_slice(&fresh_auth_args(&a, &session, body.to_string().as_bytes())).unwrap() };
+        let gated = |body: Value| -> Value {
+            serde_json::from_slice(&fresh_auth_args(&a, &session, body.to_string().as_bytes(), crate::auth::now())).unwrap()
+        };
         // A browser cannot say it was checked itself, and a call without the token gets no say.
         let forged = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "fresh_ok": true, "args": {"group": "g", "dev": "d", "fresh_ok": true}}}));
         assert!(forged["args"].get("fresh_ok").is_none() && forged["args"]["args"].get("fresh_ok").is_none(), "{forged}");
         // A token from another session is refused (and used up).
         let (_, other) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
         let other = other["result"]["fresh"].as_str().unwrap().to_string();
-        let r = serde_json::from_slice::<Value>(&fresh_auth_args(&a, "another-session", json!({"op": "sharing.call", "args": {"method": "unlink", "fresh": other, "args": {"peer": "p"}}}).to_string().as_bytes())).unwrap();
+        let r = serde_json::from_slice::<Value>(&fresh_auth_args(&a, "another-session", json!({"op": "sharing.call", "args": {"method": "unlink", "fresh": other, "args": {"peer": "p"}}}).to_string().as_bytes(), crate::auth::now())).unwrap();
         assert!(r["args"].get("fresh_ok").is_none(), "{r}");
         // The token of this session: accepted once, and it never reaches the helper.
         let ok = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "args": {"group": "g", "dev": "d", "fresh": fresh}}}));
@@ -2496,6 +2520,64 @@ mod tests {
         let (_, late) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
         let late = late["result"]["fresh"].as_str().unwrap().to_string();
         assert!(!a.auth.take_fresh_at(&late, &session, crate::auth::now() + crate::auth::FRESH_SECS + 1));
+    }
+
+    #[tokio::test]
+    async fn browser_owner_proof_routes() {
+        let d = TempDir::new("http-owner-proof");
+        let a = file_app(&d);
+        let cookie = sign_in(&a).await;
+        let session = cookie.strip_prefix("cache_session=").unwrap();
+        let gate = |request: &Value, at: u64| -> Value {
+            serde_json::from_slice(&fresh_auth_args(&a, session, request.to_string().as_bytes(), at)).unwrap()
+        };
+        let now = crate::auth::now;
+        let requests = [
+            json!({"op":"sharing.call", "args":{"method":"group_share_commit", "args":{}}}),
+            json!({"op":"sharing.call", "args":{"method":"link_code", "args":{}}}),
+            json!({"op":"sharing.link_start", "args":{"code":"test"}}),
+            json!({"op":"sharing.set_kind", "args":{"on":true}}),
+            json!({"op":"sharing.set_item", "args":{"on":true}}),
+            json!({"op":"sharing.set_private", "args":{"on":true}}),
+            json!({"op":"notebook", "args":{"op":"notebook_save", "args":{"private":false}}}),
+            json!({"op":"notebook", "args":{"op":"source_merge", "args":{"notebook":{"private":false}}}}),
+            json!({"op":"notebook", "args":{"op":"entry_save", "args":{"id":"entry"}}}),
+        ];
+        for mut request in requests {
+            let args = request["args"].as_object_mut().unwrap();
+            let inner = args.entry("args").or_insert_with(|| json!({})).as_object_mut().unwrap();
+            inner.insert("owner_checked".into(), json!(true));
+            inner.insert("fresh_ok".into(), json!(true));
+            args.insert("fresh_ok".into(), json!(true));
+            let denied = gate(&request, now());
+            assert!(denied["args"].get("fresh_ok").is_none());
+            assert!(denied["args"]["args"].get("fresh_ok").is_none());
+            assert!(denied["args"]["args"].get("owner_checked").is_none(), "{}", request["op"]);
+            let body = if request["op"] == "notebook" {
+                &mut request["args"]["args"]
+            } else {
+                &mut request["args"]
+            };
+            let (_, late) = json_call(&a, "POST", "/auth/confirm", &cookie, r#"{"password":"pw"}"#).await;
+            body["fresh"] = late["result"]["fresh"].clone();
+            assert!(gate(&request, now() + crate::auth::FRESH_SECS + 1)["args"].get("fresh_ok").is_none());
+            let (_, proof) = json_call(&a, "POST", "/auth/confirm", &cookie, r#"{"password":"pw"}"#).await;
+            if request["op"] == "notebook" {
+                request["args"]["args"]["fresh"] = proof["result"]["fresh"].clone();
+            } else {
+                request["args"]["fresh"] = proof["result"]["fresh"].clone();
+            }
+            let allowed = gate(&request, now());
+            assert_eq!(allowed["args"]["fresh_ok"], true, "{}", request["op"]);
+            assert!(allowed["args"].get("fresh").is_none());
+            assert!(allowed["args"]["args"].get("fresh").is_none());
+            assert!(gate(&request, now())["args"].get("fresh_ok").is_none());
+        }
+        let nearby = json!({"op":"sharing.call", "args":{"method":"nearby_answer", "browser_session":"client", "args":{"ok":true,"pairing_session":"page"}}});
+        let gated = gate(&nearby, now());
+        assert_eq!(gated["args"]["browser_session"], crate::auth::token_hash(session));
+        assert_eq!(gated["args"]["args"]["pairing_session"], "page");
+        assert!(gated["args"].get("fresh_ok").is_none());
     }
 
     /// A server that signs in with keys only has no password to give again: it says so.

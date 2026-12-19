@@ -123,13 +123,14 @@ Future<void> main() async {
     open: (c) => FfiRegionsEngine.open(lib, c),
     log: log,
   );
+  final groupExchange = Platform.environment['CACHE_GROUP_EXCHANGE'] == '1';
   final data = dirs.data;
   if (data == null) log('CACHE_DATA is not set: no sharing host');
   final SharingHost? sharing = data == null
       ? null
       : SharingHost(dataDir: data, supportDir: dirs.support, docsDir: dirs.docs, deviceName: Platform.localHostname, libraryPath: path, log: log,
           engineConfig: {
-            if (Platform.environment['CACHE_GROUP_EXCHANGE'] == '1') 'group_exchange': true,
+            if (groupExchange) 'group_exchange': true,
             if (Platform.environment['CACHE_GROUP_ONLY'] == '1') 'group_only': true,
           },
           // the engine's own lines go to the server's app log (cache.log): the server reads this prefix on the helper's stderr
@@ -307,7 +308,8 @@ Future<void> main() async {
       IndexPauseOp(indexer),
       IndexRetryOp(indexer),
       FeaturesOp(dirs),
-      FsOps(support: dirs.support, docs: dirs.docs, onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
+      FsOps(support: dirs.support, docs: dirs.docs, protectNotebookSharing: groupExchange,
+          onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
       regionsOps,
       videoOps,
       history,
@@ -323,6 +325,9 @@ Future<void> main() async {
       nbSync?.changed();
       folders.changed();
     }, then: keys, recovery: notebookRecovery, recoveryPurged: nbSync?.changed),
+    notebookSave: (request, save) => saveNotebookFromBrowser(
+      request, save, groupExchange: groupExchange, sharing: sharing, read: notebookRecovery.dispatch,
+    ),
     onEnd: () async {
       history.stopExpiry();
       expiry.stop();

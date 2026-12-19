@@ -269,6 +269,16 @@ struct Page {
     dest: DestinationHash,
     opened_ms: u64,
     next_announce_ms: u64,
+    mode: PairPageMode,
+    used: bool,
+}
+
+/// A browser's link page is single-use. Its Groups discovery page only carries group invitations.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PairPageMode {
+    Any,
+    SingleLink,
+    GroupInvites,
 }
 
 struct Heard {
@@ -400,12 +410,15 @@ impl Nearby {
 
     /// The person opened "Show my link code": takes an unused pairing address and answers for it. Opening again while a page
     /// is open changes nothing.
-    pub async fn open(self: &Arc<Self>, me: PairSelf) -> Result<()> {
+    pub async fn open(self: &Arc<Self>, me: PairSelf, mode: PairPageMode) -> Result<()> {
         let dest = {
             let mut i = self.inner.lock().unwrap();
             i.me = me;
-            if i.page.is_some() {
-                return Ok(());
+            if let Some(page) = &i.page {
+                if page.mode == mode {
+                    return Ok(());
+                }
+                bail!("another Nearby page is already open");
             }
             if i.next_free >= self.pool.len() {
                 bail!("no pairing address is left on this node");
@@ -423,7 +436,7 @@ impl Nearby {
         let now = self.now();
         {
             let mut i = self.inner.lock().unwrap();
-            i.page = Some(Page { dest, opened_ms: now, next_announce_ms: now });
+            i.page = Some(Page { dest, opened_ms: now, next_announce_ms: now, mode, used: false });
             i.last = Last::Idle;
             i.heard.clear();
         }
@@ -434,13 +447,16 @@ impl Nearby {
 
     /// The page closed: stop announcing, stop answering, drop anything in progress. The pairing address is never used again.
     pub async fn close(self: &Arc<Self>) {
-        self.end_page(Some(Reason::Cancelled)).await;
+        self.end_page(Some(Reason::Cancelled), None).await;
     }
 
     /// Ends the page (and the session, if any, with `why`). `None` keeps the last result as it is.
-    async fn end_page(self: &Arc<Self>, why: Option<Reason>) {
+    async fn end_page(self: &Arc<Self>, why: Option<Reason>, expected: Option<DestinationHash>) {
         let (page, out) = {
             let mut i = self.inner.lock().unwrap();
+            if expected.is_some_and(|dest| i.page.as_ref().is_none_or(|page| page.dest != dest)) {
+                return;
+            }
             let page = i.page.take();
             i.heard.clear();
             let mut out = None;
@@ -591,7 +607,7 @@ impl Nearby {
 
     async fn tick(self: &Arc<Self>) {
         let now = self.now();
-        let mut expire_page = false;
+        let mut expire_page = None;
         let mut announce = None;
         let mut asks = Vec::new();
         let mut out = None;
@@ -599,7 +615,7 @@ impl Nearby {
             let mut i = self.inner.lock().unwrap();
             if let Some(p) = &mut i.page {
                 if now.saturating_sub(p.opened_ms) >= PAGE_MS {
-                    expire_page = true;
+                    expire_page = Some(p.dest);
                 } else if now >= p.next_announce_ms {
                     p.next_announce_ms = now + ANNOUNCE_MS;
                     announce = Some(p.dest);
@@ -628,8 +644,8 @@ impl Nearby {
         if let Some(f) = out {
             f.run(&self.handle);
         }
-        if expire_page {
-            self.end_page(Some(Reason::Cancelled)).await;
+        if let Some(dest) = expire_page {
+            self.end_page(Some(Reason::Cancelled), Some(dest)).await;
             return;
         }
         if let Some(d) = announce {
@@ -671,6 +687,14 @@ impl Nearby {
         let invite = body.as_ref().and_then(|v| v.get("invite")).and_then(|v| serde_json::from_value::<InviteInfo>(v.clone()).ok()).filter(|v| {
             v.id.len() == 32 && v.group.len() == 32 && (v.roster.is_empty() || v.roster.len() == 64) && v.name.len() <= 256 && v.from.len() <= 256
         });
+        let page = i.page.as_mut().unwrap();
+        if (page.mode == PairPageMode::GroupInvites && invite.is_none())
+            || (page.mode == PairPageMode::SingleLink && (page.used || invite.is_some()))
+        {
+            let _ = self.handle.respond_bytes(token, b"busy");
+            return;
+        }
+        page.used = true;
         i.gen += 1;
         let gen = i.gen;
         let own = self.own_identity(&i.me);
@@ -897,7 +921,7 @@ impl Nearby {
                     } else if let Some(l) = s.link {
                         self.handle.close_link(l);
                     }
-                    Some((k, peer.name.clone(), d, peer.rns_sig.clone()))
+                    Some((k, peer.name.clone(), d, peer.rns_sig.clone(), i.page.as_ref().map(|page| page.dest)))
                 }
                 _ => {
                     i.last = Last::Dropped { reason: Reason::Mismatch, name: Some(peer.name.clone()), kind };
@@ -909,11 +933,13 @@ impl Nearby {
                 }
             }
         };
-        if let Some((key, name, dest, sig)) = peer {
+        if let Some((key, name, dest, sig, page)) = peer {
             self.handler.pair_linked(key, name, dest, sig);
             // The pairing address is used up: stop announcing it and answering for it.
-            let this = self.clone();
-            tokio::spawn(async move { this.end_page(None).await });
+            if let Some(page) = page {
+                let this = self.clone();
+                tokio::spawn(async move { this.end_page(None, Some(page)).await });
+            }
         }
     }
 
@@ -962,12 +988,14 @@ impl Nearby {
         let dest = dest_from_hex(id).ok_or_else(|| anyhow!("that is not a nearby device"))?;
         let (gen, name, kind) = {
             let mut i = self.inner.lock().unwrap();
-            if i.page.is_none() {
-                bail!("open the link code page first");
-            }
             if i.session.is_some() {
                 bail!("a link is already in progress");
             }
+            let page = i.page.as_mut().ok_or_else(|| anyhow!("open the link code page first"))?;
+            if page.mode == PairPageMode::GroupInvites || (page.mode == PairPageMode::SingleLink && page.used) {
+                bail!("this page cannot start another link");
+            }
+            page.used = true;
             let named = i.heard.get(&key(&dest)).and_then(|h| h.named.clone());
             i.me = me.clone();
             i.gen += 1;
@@ -999,8 +1027,9 @@ impl Nearby {
         let dest = dest_from_hex(id).ok_or_else(|| anyhow!("that is not a nearby device"))?;
         let gen = {
             let mut i = self.inner.lock().unwrap();
-            if i.page.is_none() {
-                bail!("open the link code page first");
+            let page = i.page.as_ref().ok_or_else(|| anyhow!("open the link code page first"))?;
+            if page.mode == PairPageMode::SingleLink {
+                bail!("open the group invitation page first");
             }
             if i.session.is_some() {
                 bail!("a link is already in progress");

@@ -1020,14 +1020,21 @@ impl Transport for MultiTransport {
         })
     }
 
-    fn pairing_open(&self, name: String, kind: Option<String>) -> BoxFut<'_, Result<()>> {
+    fn pairing_open(&self, name: String, kind: Option<String>, single_link: bool, group_invites_only: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {
             let mut node = self.node().ok_or_else(|| anyhow!("Nearby linking needs Reticulum, which is not running on this device"))?;
             if node.nearby().pool_used_up() {
                 self.restart().await?;
                 node = self.node().ok_or_else(|| anyhow!("Reticulum did not come back"))?;
             }
-            node.pair_open(cache_rns::PairSelf { name, kind }).await
+            let mode = if group_invites_only {
+                cache_rns::PairPageMode::GroupInvites
+            } else if single_link {
+                cache_rns::PairPageMode::SingleLink
+            } else {
+                cache_rns::PairPageMode::Any
+            };
+            node.pair_open_scoped(cache_rns::PairSelf { name, kind }, mode).await
         })
     }
 
