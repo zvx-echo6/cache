@@ -252,12 +252,12 @@ impl Inner {
         self.circles.notebook_policy(Circle::group(group, Kind::Notebooks)).map(|(generation, _)| hex(&generation))
     }
 
-    fn local_preference_policies(&self) -> Vec<Policy> {
+    fn local_preference_policies(&self) -> (bool, Vec<Policy>) {
         let saved = self.groups.saved.lock().unwrap();
         if saved.off {
-            return Vec::new();
+            return (false, Vec::new());
         }
-        saved.groups.iter().filter_map(|member| self.preference_policy(member)).collect()
+        (true, saved.groups.iter().filter_map(|member| self.preference_policy(member)).collect())
     }
 
     fn preference_projection(&self, group: GroupId) -> Option<Arc<Projection>> {
@@ -529,7 +529,7 @@ impl Inner {
     }
 
     async fn group_preferences_round(self: Arc<Self>) {
-        let policies = self.local_preference_policies();
+        let (_, policies) = self.local_preference_policies();
         let groups: BTreeMap<_, _> = policies.into_iter().filter_map(|policy| {
             unhex::<16>(&policy.group).ok().map(|group| (group, policy))
         }).collect();
@@ -615,8 +615,8 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     let preferences = &inner.group_preferences;
     match method {
         "group_preference_status" => {
-            let policies = inner.local_preference_policies();
-            Ok(json!({"enabled": true, "writer": inner.device.public(), "circles": policies}))
+            let (groups_on, policies) = inner.local_preference_policies();
+            Ok(json!({"enabled": true, "groups_on": groups_on, "writer": inner.device.public(), "circles": policies}))
         }
         "group_preference_inventory" => {
             let fields: BTreeSet<String> = decode(args["fields"].clone())?;
@@ -699,15 +699,24 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
             }
             Ok(json!({"allowed": current}))
         }
-        "group_preference_hold_commit" | "group_preference_hold_remove" => {
+        "group_preference_hold_ids" => Ok(json!({"ids": inner.circles.key_hold_ids()?})),
+        "group_preference_hold_local" | "group_preference_hold_commit" | "group_preference_hold_remove" => {
             let id: [u8; 16] = unhex(args["id"].as_str().ok_or(Refused)?).map_err(|_| Refused)?;
             let id = hex(&id);
+            if method == "group_preference_hold_local" {
+                let name = args["name"].as_str().filter(|name| key_name(name)).ok_or(Refused)?;
+                let days = args["days"].as_u64().ok_or(Refused)?;
+                inner.circles.prepare_key_hold(&id, name, crate::now_ms(), days)?;
+                return Ok(json!({"allowed": true}));
+            }
             if method == "group_preference_hold_commit" {
-                if let Some(name) = inner.circles.commit_key_hold(&id)? {
+                let row = inner.circles.commit_key_hold(&id)?;
+                if let Some((name, true)) = &row {
                     inner.run.lock().unwrap().push_note(format!("API key {name} · Restore it from Recently deleted"),
                         Some(format!("api_key:{id}")));
                     crate::say(&format!("API key held: {name}"));
                 }
+                return Ok(json!({"present": row.is_some()}));
             } else {
                 inner.circles.remove_key_hold(&id)?;
             }

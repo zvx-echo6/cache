@@ -338,7 +338,9 @@ class _CacheAppState extends State<CacheApp> {
     indexesDir: () async => Directory('${await appSupportPath()}/$kIndexesDirName'),
   );
   late final GroupTrackedTokenStore? _groupKeyTokens =
-      !plat.isWeb && sharing.groupExchange ? GroupTrackedTokenStore(platformTokenStore()) : null;
+      !plat.isWeb && sharing.groupExchange
+          ? GroupTrackedTokenStore(platformTokenStore(), trackEdits: () => (sharing.groupsOff ?? layout.groupsOffAtStart) != true)
+          : null;
   late final WebSearchSetup webSearch = WebSearchSetup(
     diagnostics: _diagnostics,
     settings: settings,

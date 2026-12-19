@@ -94,13 +94,14 @@ class ServerSettingsSync {
     call: groupCall!,
     fields: kSettingsFileMap.keys.toSet(),
     read: _read,
-    write: (name, value) async {
+    write: (name, value, at) async {
       await _files.write(name, value);
+      _kept.markGroupApplied(name, at);
       _kept.last[name] = await _read(name) ?? canonical(value);
       _applied++;
-      await _save();
       return true;
     },
+    groupSettingApplied: _keepGroupSettingForLinks,
     statePath: () async => '${support.path}/.group-preferences/state.json',
     retentionDays: _retentionDays,
     vault: keys == null ? null : _groupVault(keys!),
@@ -108,6 +109,20 @@ class ServerSettingsSync {
     log: log,
     now: _now,
   );
+
+  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at) async {
+    _kept.markGroupApplied(name, at);
+    final me = myId();
+    if (value != before && me != null && _sendsAny(name)) {
+      try {
+        await _logFor().append(SettingsEvent(at: at, dev: me, key: name,
+            value: jsonDecode(value), hasPrev: true, prev: jsonDecode(before)));
+      } catch (e) {
+        log?.call('settings sync: could not write a change ($name): $e');
+      }
+    }
+    await _save();
+  }
 
   int _retentionDays() {
     try {
@@ -136,6 +151,7 @@ class ServerSettingsSync {
     readPrivate: (slot) async => store.readGroupPrivate(slot),
     writePrivate: (slot, value) async => store.writeGroupPrivate(slot, value),
     deletePrivate: (slot) async => store.writeGroupPrivate(slot, null),
+    heldSlots: () async => store.groupPrivateSlots(),
     modifiedAt: (name) => store.modifiedAt(keystoreNameOf(name)),
   );
 
@@ -380,7 +396,9 @@ class ServerSettingsSync {
           if (!isSyncedKeyName(name) || !keyOn(id, name)) continue;
           final v = store.get(keystoreNameOf(name));
           if (v != null && v.isNotEmpty && !v.startsWith(KeyStore.refPrefix)
-              && await _group?.mayOfferLinkedKey(id, name, v) != false) out[name] = v;
+              && await _group?.mayOfferLinkedKey(id, name, v) != false) {
+            out[name] = v;
+          }
         }
       }
       final before = _pushed[id];
@@ -498,6 +516,7 @@ class ServerSettingsSync {
         if (!slog.state.isUnseen(id, key, line)) continue;
         slog.state.markSeen(id, key, line);
         changed = true;
+        if (ev.at < (_kept.groupAt[key] ?? 0)) continue;
         final current = await _read(key);
         if (current == null) continue;
         if (current == canonical(ev.value)) continue;
@@ -522,13 +541,13 @@ class ServerSettingsSync {
           await _files.write(key, value);
           _kept.localAt[key] = at;
           _applied++;
+          await _group?.linkedSettingApplied(key, current, await _read(key), at, ev.dev);
         } catch (err) {
           log?.call('settings sync: could not apply $key: $err');
         }
         final now = await _read(key);
         if (now != null) {
           _kept.last[key] = now;
-          _group?.linkedSettingApplied(key, now, at, ev.dev);
         }
       }
     }

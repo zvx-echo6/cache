@@ -33,6 +33,7 @@ class KeyStore implements OpHandler, CoreHook {
   final File file;
   final void Function(String message)? log;
   final bool trackGroupKeys;
+  bool Function()? groupKeysOn;
   final DateTime Function() _now;
 
   static const String refPrefix = 'keystore://';
@@ -41,6 +42,11 @@ class KeyStore implements OpHandler, CoreHook {
 
   final Map<String, String> _values = {};
   final Map<String, String> _groupPrivate = {};
+  final Map<String, String> _legacyGroupPrivate = {};
+  // Older versions only rewrite the active keystore. Holds and the journal
+  // outlive those writes in their own owner-only file.
+  late final File _groupFile = File('${file.path}.group-keys');
+  bool _groupFileReadable = true;
   final Map<String, int> _modified = {};
   Map<String, dynamic>? _web;
 
@@ -48,10 +54,9 @@ class KeyStore implements OpHandler, CoreHook {
   static String refOf(String name) => '$refPrefix$name';
 
   void _load() {
+    final legacyPrivate = <String, String>{};
     try {
-      if (!file.existsSync()) return;
-      final j = jsonDecode(file.readAsStringSync());
-      if (j is! Map) return;
+      final j = file.existsSync() ? jsonDecode(file.readAsStringSync()) as Map : const {};
       final keys = j['keys'];
       if (keys is Map) {
         for (final e in keys.entries) {
@@ -62,7 +67,7 @@ class KeyStore implements OpHandler, CoreHook {
       if (w is Map) _web = w.cast<String, dynamic>();
       if (j['group_private'] is Map) {
         for (final e in (j['group_private'] as Map).entries) {
-          if (e.key is String && e.value is String) _groupPrivate[e.key as String] = e.value as String;
+          if (e.key is String && e.value is String) legacyPrivate[e.key as String] = e.value as String;
         }
       }
       if (j['key_modified'] is Map) {
@@ -73,30 +78,58 @@ class KeyStore implements OpHandler, CoreHook {
     } catch (e) {
       log?.call('keystore: cannot read ${file.path} (${e.runtimeType})');
     }
+    try {
+      if (_groupFile.existsSync()) {
+        final stored = jsonDecode(_groupFile.readAsStringSync()) as Map;
+        _groupPrivate.addAll((stored['slots'] as Map).cast<String, String>());
+      } else if (legacyPrivate.isNotEmpty) {
+        _saveGroupPrivate(legacyPrivate);
+        _groupPrivate.addAll(legacyPrivate);
+      }
+    } catch (e) {
+      _groupFileReadable = false;
+      _legacyGroupPrivate.addAll(legacyPrivate);
+      log?.call('keystore: group key recovery unavailable (${e.runtimeType})');
+    }
   }
 
-  void _save({Map<String, String>? values, Map<String, String>? groupPrivate, Map<String, int>? modified}) {
-    final dir = file.parent;
+  void _save({Map<String, String>? values, Map<String, int>? modified}) {
+    final revisions = modified ?? _modified;
+    _saveFile(file, {
+      'v': 1, 'keys': values ?? _values, if (_web != null) 'web': _web,
+      if (revisions.isNotEmpty) 'key_modified': revisions,
+      // Keep a legacy hold on a recoverable migration failure.
+      if (!_groupFileReadable && _legacyGroupPrivate.isNotEmpty) 'group_private': _legacyGroupPrivate,
+    });
+  }
+
+  void _saveGroupPrivate(Map<String, String> slots) {
+    _saveFile(_groupFile, {'v': 1, 'slots': slots}, ownerOnly: true);
+  }
+
+  void _saveFile(File target, Map<String, Object?> contents, {bool ownerOnly = false}) {
+    final dir = target.parent;
     TemporaryFile? writer;
     File? tmp;
     try {
-      writer = TemporaryFile.acquireSync(file);
+      writer = TemporaryFile.acquireSync(target);
       tmp = writer.file;
-      writer.recoverLegacy('.${file.uri.pathSegments.last}.', '.tmp', pidToken: true);
+      writer.recoverLegacy('.${target.uri.pathSegments.last}.', '.tmp', pidToken: true);
       dir.createSync(recursive: true);
       tmp.createSync();
-      try {
-        Process.runSync('chmod', ['600', tmp.path]);
-      } catch (_) {} // no chmod (Windows): the user's own folder is what protects it there
-      final private = groupPrivate ?? _groupPrivate;
-      final revisions = modified ?? _modified;
-      tmp.writeAsStringSync(jsonEncode({
-        'v': 1, 'keys': values ?? _values, if (_web != null) 'web': _web,
-        if (private.isNotEmpty) 'group_private': private,
-        if (revisions.isNotEmpty) 'key_modified': revisions,
-      }), flush: true);
-      tmp.renameSync(file.path);
-    } catch (e) {
+      if (!Platform.isWindows) {
+        try {
+          final permission = Process.runSync('chmod', ['600', tmp.path]);
+          if (ownerOnly && permission.exitCode != 0) {
+            throw const CacheSearchException('io_error', 'Could not protect the group key store');
+          }
+        } catch (_) {
+          if (ownerOnly) rethrow;
+        }
+      }
+      tmp.writeAsStringSync(jsonEncode(contents), flush: true);
+      tmp.renameSync(target.path);
+    } catch (_) {
       try {
         if (tmp != null && tmp.existsSync()) tmp.deleteSync();
       } catch (_) {}
@@ -116,9 +149,22 @@ class KeyStore implements OpHandler, CoreHook {
 
   /// Group expiry and restore use these slots. Ordinary keys.*, references
   /// and names never resolve to the private recovery entries.
-  String? readGroupPrivate(String slot) => _groupPrivate[slot];
+  void _requireGroupFile() {
+    if (!_groupFileReadable) throw const CacheSearchException('io_error', 'Group key recovery is unavailable');
+  }
+
+  String? readGroupPrivate(String slot) {
+    _requireGroupFile();
+    return _groupPrivate[slot];
+  }
+
+  Iterable<String> groupPrivateSlots() {
+    _requireGroupFile();
+    return _groupPrivate.keys;
+  }
 
   void writeGroupPrivate(String slot, String? value) {
+    _requireGroupFile();
     if (_groupPrivate[slot] == value) return;
     final next = {..._groupPrivate};
     if (value == null) {
@@ -126,14 +172,14 @@ class KeyStore implements OpHandler, CoreHook {
     } else {
       next[slot] = value;
     }
-    _save(groupPrivate: next);
+    _saveGroupPrivate(next);
     _groupPrivate
       ..clear()
       ..addAll(next);
   }
 
   void _saveChangedKey(String name, Map<String, String> values) {
-    if (!trackGroupKeys || (name != 'search.kagi.key' && !name.startsWith('live.key.'))) {
+    if (!trackGroupKeys || groupKeysOn?.call() == false || (name != 'search.kagi.key' && !name.startsWith('live.key.'))) {
       _save(values: values);
       return;
     }

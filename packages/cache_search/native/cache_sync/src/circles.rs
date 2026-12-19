@@ -569,8 +569,8 @@ struct State {
     item_deletes: BTreeMap<ItemId, crate::group_serving::ChangeStamp>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, recovery::HeldItem>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    held_keys: BTreeMap<String, recovery::HeldKey>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "held_keys")]
+    legacy_held_keys: BTreeMap<String, recovery::HeldKey>,
     #[serde(default)]
     early_expired_total: u64,
     #[serde(default)]
@@ -849,6 +849,7 @@ pub struct Catalogue {
     bridge_enabled: bool,
     bridge_primary: Mutex<Option<bridge::FileStamp>>,
     state: Mutex<State>,
+    held_keys: Mutex<Option<BTreeMap<String, recovery::HeldKey>>>,
     linked_group_units: RwLock<BTreeMap<Folder, Arc<BTreeSet<String>>>>,
     root_install_allowlist: RwLock<BTreeMap<Folder, PathBuf>>,
     root_retries: Mutex<BTreeMap<ItemId, root_install::RootRetry>>,
@@ -885,6 +886,21 @@ impl Catalogue {
                 Some(format!("Circle catalogue unavailable: {error:#}")),
             ),
         };
+        let mut note = note;
+        let held_keys = if available {
+            match recovery::load_key_holds(&private, &state.legacy_held_keys) {
+                Ok(keys) => {
+                    state.legacy_held_keys.clear();
+                    Some(keys)
+                }
+                Err(error) => {
+                    note = Some(format!("API key recovery unavailable: {error:#}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         // Older catalogues have no wire history. Seed from their current admitted
         // records. The baseline can be reconstructed until the next catalogue save.
         state.rooted_group_items.retain(|id| state.items.get(id).is_some_and(|item| matches!(item.origin, Origin::Group(_))));
@@ -905,6 +921,7 @@ impl Catalogue {
                 root_retries: Mutex::default(),
                 root_notes: Mutex::default(),
                 state: Mutex::new(state),
+                held_keys: Mutex::new(held_keys),
                 group_wake: tokio::sync::Notify::new(),
                 group_hints: Mutex::default(),
                 notebook_revision: AtomicU64::new(0),

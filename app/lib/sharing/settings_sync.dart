@@ -182,6 +182,7 @@ class SettingsSync extends ChangeNotifier {
     fields: _byKey.keys.toSet(),
     read: (name) async => _read(_byKey[name]!),
     write: _applyGroupSetting,
+    groupSettingApplied: _keepGroupSettingForLinks,
     statePath: () async {
       final folder = await _folder();
       return folder == null ? null : '${folder.parent.path}/.group-preferences/state.json';
@@ -197,15 +198,32 @@ class SettingsSync extends ChangeNotifier {
     now: _now,
   );
 
-  Future<bool> _applyGroupSetting(String name, Object? value) async {
+  Future<bool> _applyGroupSetting(String name, Object? value, int at) async {
     final setting = _byKey[name];
     if (setting == null || !_applying.add(name)) return false;
     try {
-      return await setting.write(value);
+      final ok = await setting.write(value);
+      if (ok) _kept.markGroupApplied(name, at);
+      return ok;
     } finally {
       _last[name] = _read(setting) ?? canonical(value);
       _applying.remove(name);
     }
+  }
+
+  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at) async {
+    _kept.markGroupApplied(name, at);
+    if (value != before) {
+      final decoded = jsonDecode(value);
+      final prev = jsonDecode(before);
+      final stamps = _stampsOf(name, decoded, before: prev, at: at);
+      if (_sendsAny(name)) {
+        _write(SettingsEvent(at: at, dev: sharing.myId ?? '', key: name, value: decoded,
+            hasPrev: true, prev: prev, note: _noteOf(_byKey[name]!), removed: stamps?.removed, added: stamps?.added));
+        await flush();
+      }
+    }
+    await _saveState();
   }
 
   /// A3 uses the same names-only preview on a phone and on the Linux host.
@@ -635,11 +653,12 @@ class SettingsSync extends ChangeNotifier {
       final link = linkWith(id);
       for (final e in latest.entries) {
         final s = _byKey[e.key];
-        if (s == null || !settingOn(id, e.key)) continue;
+        if (s == null || !settingOn(id, e.key) || _applying.contains(e.key)) continue;
         final (line, ev) = e.value;
         if (!log.state.isUnseen(id, e.key, line)) continue;
         log.state.markSeen(id, e.key, line);
         changed = true;
+        if (ev.at < (_kept.groupAt[e.key] ?? 0)) continue;
         final current = _read(s);
         if (current == null) continue;
         var evNow = ev;
@@ -675,6 +694,11 @@ class SettingsSync extends ChangeNotifier {
   }
 
   Future<void> _apply(SyncedSetting s, SettingsEvent ev) async {
+    final before = _read(s);
+    if (ev.at < (_kept.groupAt[s.key] ?? 0)) {
+      _waiting.remove(s.key);
+      return;
+    }
     _notes[s.key] = ev.note;
     _applying.add(s.key);
     bool ok;
@@ -692,7 +716,7 @@ class SettingsSync extends ChangeNotifier {
     if (ok) {
       _waiting.remove(s.key);
       _localAt[s.key] = ev.at;
-      _group?.linkedSettingApplied(s.key, now, ev.at, ev.dev);
+      await _group?.linkedSettingApplied(s.key, before, now, ev.at, ev.dev);
     } else {
       _waiting[s.key] = ev;
     }

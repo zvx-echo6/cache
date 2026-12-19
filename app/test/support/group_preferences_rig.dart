@@ -8,6 +8,7 @@ class GroupPreferencesRig {
   final String writer;
   static const group = 'fixture-group';
   bool enabled = true;
+  bool groupsOn = true;
   bool member = true;
   String mode = 'Match';
   Set<String> fields = {'appearance.theme'};
@@ -41,6 +42,7 @@ class GroupPreferencesRig {
         if (!enabled) return {'enabled': false};
         return {
           'enabled': true,
+          'groups_on': groupsOn,
           'writer': writer,
           'circles': [
             if (member)
@@ -96,13 +98,19 @@ class GroupPreferencesRig {
         inbox.removeWhere((row) => row['id'] == args['id']);
         return {'allowed': true};
       case 'group_preference_hold':
+      case 'group_preference_hold_local':
         final id = args['id'] as String;
-        if (!member || revoked.contains(id)) return {'allowed': false};
-        final row = inbox.firstWhere((row) => row['id'] == id);
+        final local = method == 'group_preference_hold_local';
+        if (!local && (!member || revoked.contains(id))) {
+          return {'allowed': false};
+        }
+        final name = local
+            ? args['name']
+            : inbox.firstWhere((row) => row['id'] == id)['name'];
         holds[id] = {
           'ready': false,
           'kind': 'API key',
-          'title': row['name'],
+          'title': name,
           'key': 'api_key:$id',
           'id': id,
           'deletedAt': now,
@@ -110,10 +118,13 @@ class GroupPreferencesRig {
         };
         return {'allowed': true};
       case 'group_preference_hold_commit':
-        final row = holds[args['id']]!;
+        final row = holds[args['id']];
+        if (row == null) return {'present': false};
         if (row['ready'] != true) logs.add('API key held: ${row['title']}');
         row['ready'] = true;
-        return {'ok': true};
+        return {'present': true};
+      case 'group_preference_hold_ids':
+        return {'ids': holds.keys.toList()};
       case 'group_preference_hold_remove':
         holds.remove(args['id']);
         return {'ok': true};
@@ -133,7 +144,7 @@ class GroupPreferencesRig {
     Map<String, int>? removed,
     Map<String, int>? added,
   }) {
-    final id = 'receipt-${writer}-${_next++}';
+    final id = 'receipt-$writer-${_next++}';
     inbox.add({
       'id': id,
       'group': group,
@@ -143,8 +154,8 @@ class GroupPreferencesRig {
         'kind': key ? 'key' : 'setting',
         'revision': revision,
         'value': value,
-        if (removed != null) 'removed': removed,
-        if (added != null) 'added': added,
+        'removed': ?removed,
+        'added': ?added,
       },
     });
     return id;

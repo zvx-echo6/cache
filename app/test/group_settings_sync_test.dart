@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -66,7 +67,7 @@ class _Device {
       fields: {theme, watched, shortcuts},
       read: (name) async =>
           settings.containsKey(name) ? canonical(settings[name]) : null,
-      write: (name, value) async {
+      write: (name, value, _) async {
         settings[name] = value;
         applied++;
         return true;
@@ -97,6 +98,7 @@ class _Device {
         readPrivate: (id) async => private[id],
         writePrivate: (id, value) async => private[id] = value,
         deletePrivate: (id) async => private.remove(id),
+        heldSlots: () async => private.keys,
       ),
     );
   }
@@ -126,6 +128,212 @@ void main() {
   late Directory root;
   setUp(() => root = Directory.systemTemp.createTempSync('e8-app-'));
   tearDown(() => root.deleteSync(recursive: true));
+
+  test('E8 fix acknowledges every stale scalar in the same round', () async {
+    final d = _Device('acks', root);
+    await d.sync.tick();
+    d.bridge.offer(theme, 'light', 300, from: 'newer');
+    d.bridge.offer(theme, 'other', 200, from: 'older');
+    await d.sync.tick();
+    expect(d.settings[theme], 'light');
+    expect(d.bridge.inbox, isEmpty, reason: 'both writer cursors advanced');
+    await d.sync.tick();
+    expect(d.applied, 1);
+  });
+
+  test('E8 fix a lost catalogue hold does not stall the next tick', () async {
+    final d = _Device('lost-at-commit', root);
+    d.keys[keyName] = oldValue;
+    await d.sync.tick();
+    final id = d.bridge.offer(keyName, newValue, 300, key: true);
+    d.failAfterWrite = true;
+    await d.sync.tick();
+    expect(d.keys[keyName] == newValue, isTrue);
+    d.bridge.holds.remove(id);
+    d.restart();
+    d.failAfterWrite = false;
+    d.bridge.offer(theme, 'light', 400);
+    await d.sync.tick();
+    expect(d.settings[theme], 'light');
+    expect(d.bridge.recovery, isEmpty);
+    expect(d.output.any((line) => line.contains(keyName)), isTrue);
+  });
+
+  test('E8 fix a missing vault hold clears the dead recovery row', () async {
+    final d = _Device('lost-at-restore', root);
+    d.keys[keyName] = oldValue;
+    final id = d.bridge.offer(keyName, newValue, 300, key: true);
+    await d.sync.tick();
+    expect(d.bridge.recovery, hasLength(1));
+    d.private.remove('held.$id');
+    expect(await d.sync.restoreKey(id), isFalse);
+    expect(d.bridge.recovery, isEmpty);
+    expect(d.output.any((line) => line.contains(keyName)), isTrue);
+  });
+
+  test('E8 fix restoring a held key first holds the current key', () async {
+    final d = _Device('restore-replaces', root);
+    d.keys[keyName] = oldValue;
+    final first = d.bridge.offer(keyName, newValue, 300, key: true);
+    await d.sync.tick();
+    d.bridge.now = 500;
+    d.keys[keyName] = laterValue;
+    await d.sync.tick();
+    expect(await d.sync.restoreKey(first), isTrue);
+    expect(d.keys[keyName] == oldValue, isTrue);
+    expect(d.bridge.recovery, hasLength(1));
+    final displaced = d.bridge.recovery.single['id'];
+    expect(d.private['held.$displaced'] == laterValue, isTrue);
+  });
+
+  test('E8 fix switching Groups off skips all preference writes', () async {
+    final d = _Device('groups-switch', root);
+    d.bridge.groupsOn = false;
+    d.settings[theme] = 'other';
+    d.keys[keyName] = oldValue;
+    await d.sync.tick();
+    expect(File(d.path).existsSync(), isFalse);
+    expect(d.private.keys, isEmpty);
+    expect(d.bridge.calls, ['group_preference_status']);
+
+    d.bridge.groupsOn = true;
+    await d.sync.tick();
+    final disk = File(d.path).readAsStringSync();
+    final journal = d.private['state'];
+    d.bridge.groupsOn = false;
+    d.settings[theme] = 'light';
+    d.sync.settingEdited(theme, canonical('other'), canonical('light'));
+    d.keys[keyName] = newValue;
+    await d.sync.linkedKeyApplied(keyName);
+    await d.sync.tick();
+    expect(File(d.path).readAsStringSync() == disk, isTrue);
+    expect(d.private['state'] == journal, isTrue);
+  });
+
+  test('E8 fix a group winner beats a late offline Linked edit', () async {
+    final ten = DateTime(2026, 12, 19, 10).millisecondsSinceEpoch;
+    final fiveLater = ten + const Duration(minutes: 5).inMilliseconds;
+    final phone = GroupPreferencesRig('P')..now = ten - 1;
+    final tablet = GroupPreferencesRig('T')..enabled = false;
+    final group = _Device('A', root)..bridge.now = ten - 1000;
+    final observer = _Device('Q', root, mode: 'TakeTheirs');
+    await group.sync.tick();
+    final applyingGroup = Completer<void>();
+    final allowGroupWriteToFinish = Completer<void>();
+    addTearDown(() {
+      if (!allowGroupWriteToFinish.isCompleted) {
+        allowGroupWriteToFinish.complete();
+      }
+    });
+
+    Future<(SettingsSync, ValueNotifier<String>)> device(
+      GroupPreferencesRig bridge,
+      String peer,
+    ) async {
+      final dir = Directory('${root.path}/${bridge.writer}')..createSync();
+      final core = _Core(bridge)
+        ..peers = [
+          {
+            'id': peer,
+            'linked': 1,
+            'link': {'mode': 'match'},
+          },
+        ];
+      final sharing = SharingState(
+        policy: DataPolicy(
+          settings: AppSettings(settingsDirOverride: dir),
+          probe: FakeProbe(ConnectionKind.wifi),
+        ),
+        supportDir: () async => dir,
+        kinds: const [],
+        groupExchange: true,
+        opener: (_) async => core,
+      );
+      await sharing.setUp();
+      final value = ValueNotifier('dark');
+      final sync = SettingsSync(
+        sharing: sharing,
+        settings: [
+          SyncedSetting(
+            key: theme,
+            group: SettingsGroupId.appearance,
+            label: 'Theme',
+            listenable: value,
+            read: () => value.value,
+            write: (next) async {
+              value.value = next as String;
+              if (bridge == phone &&
+                  next == 'light' &&
+                  !applyingGroup.isCompleted) {
+                applyingGroup.complete();
+                await allowGroupWriteToFinish.future;
+              }
+              return true;
+            },
+          ),
+        ],
+        keys: () => [],
+        storeKey: (_, _) async => false,
+        dir: () async => Directory('${dir.path}/settings-sync'),
+        now: () => DateTime.fromMillisecondsSinceEpoch(bridge.now),
+      );
+      addTearDown(() {
+        sync.dispose();
+        sharing.dispose();
+        value.dispose();
+      });
+      await sync.start();
+      await sync.tick();
+      return (sync, value);
+    }
+
+    File log(String device, String writer) =>
+        File('${root.path}/$device/settings-sync/log/$writer.jsonl');
+    final (p, phoneValue) = await device(phone, 'T');
+    final (t, tabletValue) = await device(tablet, 'P');
+    tablet.now = ten;
+    tabletValue.value = 'other';
+    await t.flush();
+
+    phone.now = fiveLater;
+    group.bridge.now = fiveLater;
+    group.settings[theme] = 'light';
+    await group.sync.tick();
+    phone.receiveSettings(group.bridge);
+    final groupPass = () async {
+      for (var i = 0; !applyingGroup.isCompleted && i < 50; i++) {
+        await p.tick();
+        if (!applyingGroup.isCompleted) {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+        }
+      }
+    }();
+    await applyingGroup.future.timeout(const Duration(seconds: 2));
+    expect(phoneValue.value, 'light');
+    log('P', 'T').parent.createSync(recursive: true);
+    await log('T', 'T').copy(log('P', 'T').path);
+    await p.pull();
+    expect(phoneValue.value, 'light', reason: 'the 10:00 edit is older');
+    allowGroupWriteToFinish.complete();
+    await groupPass;
+    await p.pull();
+    expect(phoneValue.value, 'light', reason: 'the write has now settled');
+    for (var i = 0; !log('P', 'P').existsSync() && i < 50; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+    await p.flush();
+    await log('P', 'P').copy(log('T', 'P').path);
+    await t.pull();
+    expect(tabletValue.value, 'light');
+    await p.tick();
+    group.bridge.receiveSettings(phone);
+    await group.sync.tick();
+    expect(group.settings[theme], 'light');
+    observer.bridge.receiveSettings(phone);
+    observer.bridge.receiveSettings(group.bridge);
+    await observer.sync.tick();
+    expect(observer.settings[theme], 'light');
+  });
 
   test(
     'three writers seed once, use a stable latest winner, and never echo it',
@@ -418,7 +626,7 @@ void main() {
       d.bridge.now = 400;
       expect(await d.sync.restoreKey(held['id'] as String), isTrue);
       expect(d.keys[keyName] == oldValue, isTrue);
-      expect(await d.sync.recoveryRows(), isEmpty);
+      expect(await d.sync.recoveryRows(), hasLength(1));
       final retained = jsonEncode([
         d.bridge.logs,
         d.output,
@@ -433,7 +641,7 @@ void main() {
           reason: 'a dummy value reached a non-secret output',
         );
       }
-      expect(d.bridge.logs, ['API key held: $keyName']);
+      expect(d.bridge.logs, List.filled(2, 'API key held: $keyName'));
     },
   );
 
@@ -518,7 +726,7 @@ void main() {
   );
 
   test(
-    'SettingsSync applies a group field through its ordinary setter without a Linked event',
+    'SettingsSync applies a group field through its ordinary setter and relays its revision to a sending link',
     () async {
       final bridge = GroupPreferencesRig('app')..mode = 'TakeTheirs';
       final core = _Core(bridge)
@@ -577,10 +785,10 @@ void main() {
       await sync.flush();
       expect(activeTheme.value, 'light');
       expect(sync.linkWith('linked'), SettingsLink.match);
-      expect(
-        File('${root.path}/settings-sync/log/app.jsonl').existsSync(),
-        isFalse,
-      );
+      final log = File('${root.path}/settings-sync/log/app.jsonl');
+      final event = SettingsEvent.fromLine(log.readAsLinesSync().single)!;
+      expect(event.at, 300);
+      expect(event.value, 'light');
     },
   );
 

@@ -281,6 +281,17 @@ class SettingsLogState {
   /// When each setting last changed here (made here, or taken from another device: that change's time), by key.
   final Map<String, int> localAt = {};
 
+  /// Group imports fence older Linked changes even when the previous value
+  /// matches. Ordinary Linked conflict rules still use [localAt].
+  final Map<String, int> groupAt = {};
+
+  void markGroupApplied(String key, int at) {
+    if (at > (groupAt[key] ?? 0)) groupAt[key] = at;
+    if (at > (localAt[key] ?? 0)) localAt[key] = at;
+    final pending = waiting[key];
+    if (pending != null && pending.at <= at) waiting.remove(key);
+  }
+
   /// Each setting's value as last seen, by key ([canonical]).
   final Map<String, String> last = {};
 
@@ -322,6 +333,7 @@ class SettingsLogState {
   /// The key names only: a key itself is never kept here.
   Map<String, Object?> toJson() => {
     'localAt': localAt,
+    if (groupAt.isNotEmpty) 'groupAt': groupAt,
     'last': last,
     'seen': seen,
     'keys': {for (final e in keysFor.entries) e.key: e.value.toList()..sort()},
@@ -338,6 +350,9 @@ class SettingsLogState {
     if (j is! Map) return;
     for (final e in ((j['localAt'] as Map?) ?? const {}).entries) {
       if (e.value is int) localAt['${e.key}'] = e.value as int;
+    }
+    for (final e in ((j['groupAt'] as Map?) ?? const {}).entries) {
+      if (e.value is int) groupAt['${e.key}'] = e.value as int;
     }
     for (final e in ((j['last'] as Map?) ?? const {}).entries) {
       if (e.value is String) last['${e.key}'] = e.value as String;

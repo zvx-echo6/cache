@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:test/test.dart';
 
 import '../../../app/test/support/group_preferences_rig.dart';
+import '../../../app/lib/sharing/settings_log.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../bin/keystore.dart';
 import '../bin/server_settings_sync.dart';
@@ -30,6 +31,7 @@ void main() {
   final logs = <String>[];
   final appliedKeys = <String>[];
   final linkOffers = <Map<String, String>>[];
+  final linkedInbox = <String, Map<String, String>>{};
   final peers = <Map<String, dynamic>>[
     {
       'id': 'linked',
@@ -53,7 +55,11 @@ void main() {
     groupCall: bridge.call,
     onGroupKeyChanged: appliedKeys.add,
     setSecrets: (_, keys) async => linkOffers.add({...keys}),
-    takeSecrets: () async => {},
+    takeSecrets: () async {
+      final batch = {...linkedInbox};
+      linkedInbox.clear();
+      return batch;
+    },
   );
 
   setUp(() {
@@ -70,12 +76,100 @@ void main() {
     logs.clear();
     appliedKeys.clear();
     linkOffers.clear();
+    linkedInbox.clear();
     server = newServer();
   });
   tearDown(() {
     server.stop();
     root.deleteSync(recursive: true);
   });
+
+  test(
+    'E8 fix a Linked setting publishes to the group at its edit time',
+    () async {
+      const field = 'appearance.theme';
+      writeSettings('dark');
+      await server.start();
+      await server.tick();
+      bridge.now = 500;
+      final log = file('settings-sync/log/linked.jsonl')
+        ..createSync(recursive: true);
+      log.writeAsStringSync(
+        '${const SettingsEvent(at: 400, dev: 'linked', key: field, value: 'light').toLine()}\n',
+      );
+      await server.tick();
+      expect(
+        jsonDecode(file('settings.json').readAsStringSync())['theme'],
+        'light',
+      );
+      expect(bridge.events[field]['value'], 'light');
+      expect(bridge.events[field]['revision'], 400);
+    },
+  );
+
+  test('E8 fix an already ticked key updates after Linked receipt', () async {
+    store.set(keyName, beforeKey);
+    bridge.keyNames = {keyName};
+    await server.start();
+    await server.tick();
+    expect(bridge.offeredKeys, [keyName]);
+    bridge.now = 400;
+    linkedInbox['linked'] = {keyName: afterKey};
+    await server.tick();
+    expect(store.get(keyName) == afterKey, isTrue);
+    expect(bridge.offeredKeys, [keyName]);
+    expect(bridge.projected['keys'][keyName]['value'] == afterKey, isTrue);
+  });
+
+  test(
+    'E8 fix an older keystore rewrite preserves held values and journal',
+    () async {
+      store.set(keyName, beforeKey);
+      await server.start();
+      final id = bridge.offer(keyName, afterKey, 300, key: true);
+      await server.tick();
+      expect(bridge.recovery, hasLength(1));
+      expect(store.readGroupPrivate('state') != null, isTrue);
+      server.stop();
+      keyFile.writeAsStringSync(
+        jsonEncode({
+          'v': 1,
+          'keys': {keyName: afterKey},
+        }),
+      );
+      store = KeyStore(keyFile, trackGroupKeys: true);
+      server = newServer();
+      await server.start();
+      final journalSurvived = store.readGroupPrivate('state') != null;
+      final result = await server.groupBrowserCall(
+        'group_key_recovery_restore',
+        {'id': id},
+      );
+      expect(result['ok'], isTrue);
+      expect(journalSurvived, isTrue);
+      expect(store.get(keyName) == beforeKey, isTrue);
+      if (!Platform.isWindows) {
+        expect(
+          File('${keyFile.path}.group-keys').statSync().mode & 0x1ff,
+          0x180,
+        );
+      }
+    },
+  );
+
+  test(
+    'E8 fix orphaned vault slots expire under the normal retention',
+    () async {
+      const slot = 'held.orphan';
+      store.writeGroupPrivate(slot, beforeKey);
+      await server.start();
+      await server.tick();
+      expect(store.readGroupPrivate(slot) != null, isTrue);
+      bridge.now += const Duration(days: 31).inMilliseconds;
+      await server.tick();
+      expect(store.readGroupPrivate(slot) == null, isTrue);
+    },
+  );
 
   test(
     'the headless helper seeds, applies the newest group setting and keeps the Linked log independent',
@@ -97,7 +191,8 @@ void main() {
       expect(server.applied, 1);
       await server.fileChanged('settings.json');
       await server.tick();
-      expect(file('settings-sync/log/linux.jsonl').existsSync(), isFalse);
+      final linked = file('settings-sync/log/linux.jsonl').readAsLinesSync();
+      expect(SettingsEvent.fromLine(linked.single)?.value, 'parchment');
       expect(bridge.events['appearance.theme']['revision'], revision);
       expect(bridge.events['appearance.theme']['value'], 'dark');
       expect(peers.single['link'], {'mode': 'match'});
@@ -193,7 +288,7 @@ void main() {
       );
       expect(restored['ok'], isTrue);
       expect(store.get(keyName) == beforeKey, isTrue);
-      expect(bridge.recovery, isEmpty);
+      expect(bridge.recovery, hasLength(1));
     },
   );
 
@@ -211,6 +306,8 @@ void main() {
         'group_preference_publish',
         'group_preference_inbox',
         'group_preference_hold',
+        'group_preference_hold_local',
+        'group_preference_hold_ids',
         'group_preference_hold_commit',
       ]) {
         await expectLater(
