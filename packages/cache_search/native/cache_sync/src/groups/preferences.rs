@@ -260,7 +260,7 @@ impl Inner {
     }
 
     fn places_preference_generation(&self, group: GroupId) -> Option<String> {
-        self.circles.notebook_policy(Circle::group(group, Kind::Notebooks)).map(|(generation, _)| hex(&generation))
+        self.circles.notebook_policy(Circle::group(group, Kind::Notebooks)).map(|policy| hex(&policy.generation))
     }
 
     fn local_preference_policies(&self) -> (bool, Vec<Policy>) {
