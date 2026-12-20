@@ -3,23 +3,20 @@
 import argparse
 from collections import Counter, defaultdict
 import csv
-import itertools
 import math
 from pathlib import Path
 import re
 from statistics import median
 import sys
 
-ARMS = ("kokoro-int8", "kokoro-fp32", "joe-fp32")
+ARMS = ("kokoro-v1-int8", "kokoro-v1-fp32", "joe-fp32", "kokoro-v019-int8", "kokoro-v019-fp32")
 THREADS = (1, 2, 4)
-PHRASES = ("kuna", "overland", "emerald-meridian", "eagle", "idaho-city",
+PHRASES = ("digits", "kuna", "overland", "emerald-meridian", "eagle", "idaho-city",
            "east-1100-south", "oneida", "pocatello", "passage-90")
 METRICS = ("app_to_ready_ms", "load_ms", "input_setup_ms", "first_chunk_ms", "gen_ms", "rtf")
 MEMORY = ("vmrss_before_load_kib", "vmhwm_before_load_kib",
           "vmrss_before_kib", "vmhwm_before_kib", "vmrss_peak_kib", "vmhwm_peak_kib")
 DELIVERY = ("return_only", "whole_callback", "multiple_callbacks", "callbacks_plus_return")
-EXPECTED_REPEATS = Counter([("cold", index, 0) for index in range(1, 6)] +
-                           [("warm", 1, index) for index in range(1, 21)])
 
 
 def p95(values):
@@ -50,7 +47,7 @@ def parse_session(path):
             row["phase"] not in ("cold", "warm") or row["delivery"] not in DELIVERY or
             row["sample_rate"] != (22050 if arm == "joe-fp32" else 24000) or
             row["input_mode"] != ("piper_named_ipa" if arm == "joe-fp32" else "kokoro_name_lexicon") or
-            row["samples"] <= 0 or row["sid"] != 0 or
+            row["samples"] <= 0 or row["sid"] != (3 if arm.startswith("kokoro-v1-") else 0) or
             not re.fullmatch("[0-9a-f]{64}", row["wav_sha256"])):
             raise ValueError(f"unexpected voice, phrase, delivery, or PCM in repeat {row['repeat']}")
     for field in ("arm", "threads", "phrase", "pid", "process_start_elapsed_ms",
@@ -58,6 +55,24 @@ def parse_session(path):
         if len({row[field] for row in rows}) != 1:
             raise ValueError(f"{field} changed during one session")
     return rows
+
+
+def read_plan(path):
+    sessions = {}
+    settings = set()
+    with path.open(newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file, delimiter="\t", strict=True):
+            key = (row["arm"], int(row["threads"]), row["phrase"], int(row["cold_index"]))
+            if row["session"] in sessions or key in settings:
+                raise ValueError(f"duplicate planned session {row['session']}")
+            warm = int(row["warm_runs"])
+            if not 0 <= warm <= 20:
+                raise ValueError(f"invalid warm count for {row['session']}")
+            sessions[row["session"]] = (*key, warm)
+            settings.add(key)
+    if not sessions:
+        raise ValueError("empty run plan")
+    return sessions
 
 
 def summary(writer, key, phase, rows):
@@ -82,6 +97,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path, help="output directory from run-pixel.sh")
     args = parser.parse_args()
+    try:
+        plan = read_plan(args.run_directory / "run-plan.tsv")
+    except (KeyError, TypeError, ValueError, OSError, csv.Error) as error:
+        print(f"Cannot read run plan: {error}", file=sys.stderr)
+        return 1
+    planned_groups = defaultdict(Counter)
+    for arm, threads, phrase, cold, warm in plan.values():
+        expected = planned_groups[(arm, threads, phrase)]
+        expected[("cold", cold, 0)] += 1
+        expected.update(("warm", cold, index) for index in range(1, warm + 1))
+
     grouped = defaultdict(list)
     processes = set()
     errors = []
@@ -89,6 +115,11 @@ def main():
         try:
             rows = parse_session(path)
             first = rows[0]
+            expected = plan.get(path.stem)
+            if expected is None or expected[:4] != (
+                first["arm"], first["threads"], first["phrase"], first["cold_index"]
+            ):
+                raise ValueError("session differs from the device run plan")
             process = (first["pid"], first["process_start_elapsed_ms"])
             if process in processes:
                 raise ValueError("process identity was already used by another cold session")
@@ -105,12 +136,12 @@ def main():
         "max_vmrss_kib", "max_vmhwm_kib", "max_rss_minus_preload_kib",
         "max_hwm_minus_preload_kib", "runs_without_during_sample",
     ])
-    for key in itertools.product(ARMS, THREADS, PHRASES):
+    for key, expected in planned_groups.items():
         rows = grouped[key]
         observed = Counter((row["phase"], row["cold_index"], row["repeat"]) for row in rows)
-        if observed != EXPECTED_REPEATS:
-            missing = sum((EXPECTED_REPEATS - observed).values())
-            extra = sum((observed - EXPECTED_REPEATS).values())
+        if observed != expected:
+            missing = sum((expected - observed).values())
+            extra = sum((observed - expected).values())
             errors.append(f"{'/'.join(map(str, key))}: {missing} missing rows, {extra} unexpected rows")
         for phase in ("cold", "warm-first", "warm"):
             if phase == "warm-first":
@@ -122,8 +153,9 @@ def main():
 
     if errors:
         print("\n".join(errors), file=sys.stderr)
-    print(f"Validated {sum(len(rows) for rows in grouped.values())}/2025 rows from "
-          f"{len(processes)}/405 fresh processes.", file=sys.stderr)
+    planned_rows = sum(warm + 1 for *_, warm in plan.values())
+    print(f"Read {sum(len(rows) for rows in grouped.values())}/{planned_rows} rows from "
+          f"{len(processes)}/{len(plan)} planned fresh processes.", file=sys.stderr)
     return 1 if errors else 0
 
 

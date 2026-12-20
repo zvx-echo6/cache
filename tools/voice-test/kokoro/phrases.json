@@ -108,5 +108,16 @@
         "ipa": "ˈaɪdəhˌoʊ sˈɪɾi"
       }
     ]
+  },
+  {
+    "id": "digits",
+    "text": "In 300 feet, turn left onto East 1100 South.",
+    "ipa": "ɪn θɹˈiː hˈʌndɹəd fˈiːt, tˈɜːn lˈɛft ˌɑːntʊ ˈiːst ɪlˈɛvən hˈʌndɹəd sˈaʊθ.",
+    "english_numbers": [
+      {"digits": "300", "start": 3, "end": 6, "spoken": "three hundred"}
+    ],
+    "names": [
+      {"name": "East 1100 South", "start": 28, "end": 43, "ipa": "ˈiːst ɪlˈɛvən hˈʌndɹəd sˈaʊθ"}
+    ]
   }
 ]

@@ -104,14 +104,19 @@ class MainActivity : Activity() {
         }
         val fixture = phrases.getJSONObject(requireNotNull(phrase) { "Supply a fixture phrase or exact text" })
         require(requestedText == null || requestedText == fixture.getString("text"))
-        val inputMode = if (arm == Arm.JOE) "piper_named_ipa" else "kokoro_name_lexicon"
+        val frontend = arm.frontend?.let(fixture::getJSONObject)
+        val inputMode = if (frontend == null) "piper_named_ipa" else "kokoro_name_lexicon"
         val processStartMs = Process.getStartElapsedRealtime()
         log.event("app_start id=$id pid=${Process.myPid()} process_start_elapsed_ms=$processStartMs " +
             "engine=$ENGINE sdk=${Build.VERSION.SDK_INT} model=${Build.MODEL} arm=${arm.key} " +
-            "threads=$threads sid=0 speed=1.0 length_scale=${arm.lengthScale} silence_scale=1.0 " +
+            "threads=$threads sid=${arm.sid} speaker=${arm.speaker} speed=1.0 " +
+            "length_scale=${arm.lengthScale} silence_scale=1.0 " +
             "phrase=$phrase runs=$runs cold_index=$coldIndex input_mode=$inputMode " +
             "file_cache=ordinary_os_cache")
-        log.event("inputs fixture=$fixture carrier_additions=${fixtures.getJSONObject("carrier_additions")}")
+        log.event("inputs original=${JSONObject.quote(fixture.getString("text"))} " +
+            "english_numbers=${fixture.getJSONArray("english_numbers")} " +
+            "submitted=${frontend ?: fixture.getJSONArray("joe_sentences")} " +
+            "carrier_additions=${arm.frontend?.let { fixtures.getJSONObject("carrier_additions").getJSONObject(it) }}")
         val beforeLoad = log.memory("before_load")
         val timer = Executors.newSingleThreadScheduledExecutor()
         val wav = File(cacheDir, "timing.wav")
@@ -126,17 +131,18 @@ class MainActivity : Activity() {
                 val appReadyMs = milliseconds(ready - processStartMs * 1_000_000L)
                 val sampleRate = tts.sampleRate()
                 check(sampleRate == arm.sampleRate) { "Expected ${arm.sampleRate} Hz, got $sampleRate" }
+                check(arm.sid == 0 || tts.numSpeakers() > arm.sid) { "Selected speaker is missing" }
                 log.event("load_end id=$id load_ms=$loadMs app_to_ready_ms=$appReadyMs sample_rate=$sampleRate")
                 log.memory("after_load")
                 for (index in 0..runs) {
                     val phase = if (index == 0) "cold" else "warm"
                     val requestStart = now()
-                    val submitted = if (arm == Arm.JOE) "" else fixture.getString("kokoro_text")
+                    val submitted = frontend?.getString("text").orEmpty()
                     val generation = GenerationConfig(
-                        sid = 0,
+                        sid = arm.sid,
                         speed = 1.0f,
                         silenceScale = 1.0f,
-                        phonemeCodepoints = if (arm == Arm.JOE) {
+                        phonemeCodepoints = if (frontend == null) {
                             val sentences = fixture.getJSONArray("joe_sentences")
                             Array(sentences.length()) { sentences.getString(it).codePoints().toArray() }
                         } else null,
@@ -155,7 +161,7 @@ class MainActivity : Activity() {
                     val totalGapMs = milliseconds(delivery.gapsNs.sum())
                     val peak = measured.memory
                     csv.println(listOf(
-                        id, arm.key, threads, phrase, phase, index, coldIndex, Process.myPid(), processStartMs, 0,
+                        id, arm.key, threads, phrase, phase, index, coldIndex, Process.myPid(), processStartMs, arm.sid,
                         inputMode, appReadyMs, loadMs, milliseconds(inputSetupNs), firstMs,
                         delivery.firstSource, genMs, rtf, delivery.callbackCount, delivery.callbackFrames,
                         delivery.kind, measured.audio.samples.size, sampleRate, audioMs,
@@ -192,13 +198,24 @@ class MainActivity : Activity() {
     }
 }
 
-private enum class Arm(val key: String, val modelFile: String, val sampleRate: Int, val lengthScale: Float) {
-    INT8("kokoro-int8", "model.int8.onnx", 24000, 1.0f),
-    FP32("kokoro-fp32", "model.onnx", 24000, 1.0f),
-    JOE("joe-fp32", "model.onnx", 22050, 1.15f);
+private enum class Arm(
+    val key: String,
+    val directory: String,
+    val modelFile: String,
+    val sampleRate: Int,
+    val lengthScale: Float,
+    val sid: Int,
+    val speaker: String,
+    val frontend: String?,
+) {
+    V1_INT8("kokoro-v1-int8", "kokoro-v1", "model.int8.onnx", 24000, 1.0f, 3, "af_heart", "kokoro_v1"),
+    V1_FP32("kokoro-v1-fp32", "kokoro-v1", "model.onnx", 24000, 1.0f, 3, "af_heart", "kokoro_v1"),
+    V019_INT8("kokoro-v019-int8", "kokoro", "model.int8.onnx", 24000, 1.0f, 0, "af", "kokoro_v019"),
+    V019_FP32("kokoro-v019-fp32", "kokoro", "model.onnx", 24000, 1.0f, 0, "af", "kokoro_v019"),
+    JOE("joe-fp32", "joe", "model.onnx", 22050, 1.15f, 0, "joe", null);
 
     fun config(models: File, threads: Int): OfflineTtsConfig {
-        val dir = File(models, if (this == JOE) "joe" else "kokoro")
+        val dir = File(models, directory)
         fun asset(name: String): String = File(dir, name).also {
             check(it.isFile && it.length() > 0) { "Missing model input: $it" }
         }.absolutePath
@@ -215,7 +232,7 @@ private enum class Arm(val key: String, val modelFile: String, val sampleRate: I
                 lengthScale = lengthScale,
             )
         }
-        return OfflineTtsConfig(model = model, maxNumSentences = 1, silenceScale = 1.0f)
+        return OfflineTtsConfig(model = model, ruleFsts = "", maxNumSentences = 1, silenceScale = 1.0f)
     }
 }
 

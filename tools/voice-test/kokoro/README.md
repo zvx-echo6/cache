@@ -42,7 +42,7 @@ bash tools/voice-test/run-pixel.sh /path/VoiceTiming-arm64.apk /path/models /pat
 ```
 
 The script verifies host hashes, installs the harness for user 10, streams the
-eight payload files into its external directory, verifies the phone copies,
+eight default payload files into its external directory, verifies the phone copies,
 then records results. For secondary users, Android's adb file transfer uses
 `content write` and `content read`. The provider checks the shell UID and
 serves the harness's known model paths and CSV/log files. The script pulls each
@@ -51,15 +51,26 @@ it tries to retrieve the interrupted session before uninstalling. If evidence
 cannot be retrieved, it leaves the harness installed for recovery.
 [Android multi-user adb reference](https://source.android.com/docs/devices/admin/multi-user-testing)
 
-The intent extras are `session`, `arm`, `phrase`, `threads`, `runs`,
-`cold_index`, `play=false` and `release_samples`. Matching fixture `text`
-can be supplied in place of `phrase`. The plans are five fresh processes per
-arm, thread count and fixture, with 20 warm repeats in the first process.
-The passage is a 90-word replacement assembled from the eight audited
-sentences. It runs last and exercises multiple callbacks. A cold run starts
-with a fresh process under the normal OS file cache.
+The default quick run uses v1.0 `af_heart` int8, v1.0 `af_heart` FP32 and Joe
+FP32 at 2 and 4 threads. The five task sentences and the digits prompt each
+get three fresh processes and eight consecutive warm repeats in the first
+process. The timed block has a 40-minute limit after upload and readback.
+The quick run records the 15- and 60-second post-unload samples for each arm
+on Kuna at two threads. Every synthesis collects its usual memory and gap data.
 
-On Sherman, summarise the pulled CSVs with:
+`--full` expands the run to 1, 2 and 4 threads, five fresh processes and
+20 warm repeats per arm, thread count and fixture. It adds the original
+three hard Idaho rows and the 90-word replacement. Use `--full --legacy` to
+add both optional v0.19 arms and their payload. `--plan` prints the selected
+matrix without touching the device.
+
+The intent extras are `session`, `arm`, `phrase`, `threads`, `runs`,
+`cold_index`, `play=false` and `release_samples`. A matching fixture `text`
+can be supplied in place of `phrase`. A cold run starts with a fresh process
+under the normal OS file cache.
+
+On Sherman, summarise the pulled CSVs with the plan bundled in the run
+directory.
 
 ```bash
 python3 -B tools/voice-test/summarise.py /path/new-run > /path/new-run/summary.tsv
@@ -76,21 +87,23 @@ RSS, plus each utterance's checksum after conversion to WAV.
 
 ## Model identities
 
-Both Kokoro arms use official English-only 82M v0.19 exports, speaker ID 0
-(`af`, Bella/Sarah blend). They share identical tokens and voice data.
-The carrier uses the official English lexicon and stock frontend. The
-December 19 gate's name-only substitution, stress and US IPA conversion run
-during staging. Each session logs its original text, replacement text, IPA,
-UTF-16 spans and override IDs. The recorded listening gate used the v1.0
-82M `af_heart` speaker. This APK benchmarks the English-only export with
-the same method and a v0.19 speaker.
-[Official Sherpa voice list](https://k2-fsa.github.io/sherpa/onnx/tts/all/English/kokoro-en-v0_19.html) ·
-[Kokoro v0.19 weights and lineage](https://huggingface.co/hexgrad/kLegacy/blob/main/v0.19/README.md)
+The default Kokoro arms use official Kokoro 82M v1.0, speaker ID 3
+(`af_heart`). All four files used by the December 19 int8 research match
+the official archive byte for byte. The FP32 archive shares the identical
+voices, vocabulary and US English lexicon. The harness supplies only that
+lexicon and no Chinese text rules. The digits fixture expands its carrier
+quantity to `three hundred` before stock English lexicon lookup. The street
+name uses the gated name-only IPA for `East 1100 South`. Each session logs
+its original text, submitted text, English digit expansion, IPA, UTF-16
+name spans and override IDs.
+[Official v1.0 release and speaker list](https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese-English/kokoro-multi-lang-v1_0.html)
 
-Kokoro v0.19 weights are Apache-2.0. Hexgrad describes less than 100 hours of
-public-domain, permissively licensed and closed-provider synthetic recordings
-with IPA labels. The legacy card does not enumerate all the individual source
-recordings or synthetic providers. The bundled runtime is Sherpa
+Kokoro weights are Apache-2.0. Hexgrad describes public-domain, permissively
+licensed and closed-provider synthetic recordings with IPA labels. The v1.0
+card credits Koniwa `tnc` (CC BY 3.0) and SIWIS (CC BY 4.0).
+The optional v0.19 arms use speaker ID 0 (`af`, Bella/Sarah blend).
+The bundled runtime is Sherpa
 (Apache-2.0) and ONNX Runtime (MIT). Joe's upstream collection is MIT and
 its model card identifies the CC0 Joe dataset and CC0 Flemish rdh base.
+[Kokoro v1.0 weights and lineage](https://huggingface.co/hexgrad/Kokoro-82M) ·
 [Joe model card](https://huggingface.co/rhasspy/piper-voices/blob/3aa81dc90fa03bbac332095ba85e1f705d495d13/en/en_US/joe/medium/MODEL_CARD)

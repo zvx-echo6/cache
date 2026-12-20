@@ -15,6 +15,8 @@ private val resultName = Regex("${sessionIdPattern.pattern}\\.(csv|log)")
 private val modelFiles = setOf(
     "kokoro/model.onnx", "kokoro/model.int8.onnx", "kokoro/voices.bin",
     "kokoro/tokens.txt", "kokoro/lexicon.txt", "joe/model.onnx", "joe/tokens.txt",
+    "kokoro-v1/model.onnx", "kokoro-v1/model.int8.onnx", "kokoro-v1/voices.bin",
+    "kokoro-v1/tokens.txt", "kokoro-v1/lexicon.txt",
     "fixtures.json",
 )
 

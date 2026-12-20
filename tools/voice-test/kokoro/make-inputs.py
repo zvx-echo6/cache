@@ -79,10 +79,8 @@ def combine_passage(rows):
             "joe_sentences": [row["ipa"] for row in sequence]}
 
 
-def make_inputs(rows, models, original_path):
-    kokoro = models / "kokoro"
+def make_overlay(rows, kokoro, original_path):
     ids = token_ids(kokoro / "tokens.txt")
-    piper = token_ids(models / "joe/tokens.txt")
     original = original_path.read_text()
     lexicon = {}
     for line in original.splitlines():
@@ -107,7 +105,7 @@ def make_inputs(rows, models, original_path):
                     added[word] = phones
 
     entries = dict(added)
-    fixtures = {}
+    inputs = {}
     number = 0
     for row in rows:
         text = row["text"]
@@ -129,11 +127,18 @@ def make_inputs(rows, models, original_path):
             audit.append({**span, "native_tokens": phones, "lexicon_entries": replacements,
                           "token_ids_by_word": [[ids[symbol] for symbol in part]
                                                 for part in phones.split()]})
-        sentences = row["joe_sentences"] if "joe_sentences" in row else [row["ipa"]]
-        fixtures[row["id"]] = {
-            "text": row["text"], "kokoro_text": text, "overrides": list(reversed(audit)),
-            "joe_sentences": [piper_phones(ipa, piper.keys()) for ipa in sentences],
-        }
+        # The fixed digits fixture spells out its carrier quantity before the
+        # native lexicon sees it. The street number is inside the audited name.
+        for span in reversed(row.get("english_numbers", [])):
+            assert row["text"][span["start"]:span["end"]] == span["digits"], span
+            assert all(span["end"] <= name["start"] for name in row["names"]), span
+            for word in span["spoken"].split():
+                # The legacy English lexicon groups some adjacent IPA symbols.
+                assert word in lexicon and all(
+                    symbol in ids or all(char in ids for char in symbol) for symbol in lexicon[word]
+                ), word
+            text = text[:span["start"]] + span["spoken"] + text[span["end"]:]
+        inputs[row["id"]] = {"text": text, "overrides": list(reversed(audit))}
 
     # Keep the complete stock lexicon plus the same additions as the gate.
     with (kokoro / "lexicon.txt").open("w") as file:
@@ -142,16 +147,31 @@ def make_inputs(rows, models, original_path):
             file.write("\n")
         for word, phones in entries.items():
             file.write(word + " || " + " ".join(phones) + "\n")
-    (models / "fixtures.json").write_text(json.dumps(
-        {"carrier_additions": added, "phrases": fixtures}, ensure_ascii=False, indent=2) + "\n")
+    return inputs, added
 
 
 def main():
-    models, lexicon = map(Path, sys.argv[1:])
+    models, v1_lexicon, legacy_lexicon = map(Path, sys.argv[1:])
     phrases = json.loads(Path(__file__).with_name("phrases.json").read_text())
     by_id = {row["id"]: row for row in phrases}
     rows = [by_id[key] for key in ORDER]
-    make_inputs(rows + [combine_passage(rows)], models, lexicon)
+    rows += [by_id["digits"], combine_passage(rows)]
+    v1, v1_carrier = make_overlay(rows, models / "kokoro-v1", v1_lexicon)
+    legacy, legacy_carrier = make_overlay(rows, models / "kokoro", legacy_lexicon)
+    piper = token_ids(models / "joe/tokens.txt")
+    fixtures = {}
+    for row in rows:
+        key = row["id"]
+        sentences = row["joe_sentences"] if "joe_sentences" in row else [row["ipa"]]
+        fixtures[key] = {
+            "text": row["text"], "english_numbers": row.get("english_numbers", []),
+            "kokoro_v1": v1[key], "kokoro_v019": legacy[key],
+            "joe_sentences": [piper_phones(ipa, piper.keys()) for ipa in sentences],
+        }
+    (models / "fixtures.json").write_text(json.dumps({
+        "carrier_additions": {"kokoro_v1": v1_carrier, "kokoro_v019": legacy_carrier},
+        "phrases": fixtures,
+    }, ensure_ascii=False, indent=2) + "\n")
 
 
 if __name__ == "__main__":
