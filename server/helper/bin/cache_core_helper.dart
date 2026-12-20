@@ -126,7 +126,6 @@ Future<void> main() async {
     open: (c) => FfiRegionsEngine.open(lib, c),
     log: log,
   );
-  final groupExchange = Platform.environment['CACHE_GROUP_EXCHANGE'] == '1';
   final data = dirs.data;
   if (data == null) log('CACHE_DATA is not set: no sharing host');
   final SharingHost? sharing = data == null
