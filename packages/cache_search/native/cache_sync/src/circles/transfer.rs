@@ -871,7 +871,8 @@ impl Catalogue {
             }),
             manifest: transfer.manifest.clone(), projection: None, index_rejected: false,
             location: Location::Private, available: true,
-            deleted: false, automatic: false, linked: BTreeSet::new(), incoming: true,
+            deleted: false, automatic: false, restored_locally: false, restored_linked_files: BTreeMap::new(),
+            linked: BTreeSet::new(), incoming: true,
             directory: Some(stage.id.clone()), group_version: Some(transfer.manifest.version), seen,
         };
         // Once a catalogue replacement has started, an I/O failure can
@@ -1079,8 +1080,9 @@ mod tests {
             kind: Kind::Notebooks, origin: Origin::Local, manifest: prior.manifest(Kind::Notebooks).unwrap(),
             projection: None,
             index_rejected: false,
-            location: Location::Private, available: true, deleted: false, automatic: false,
-            linked: BTreeSet::new(), incoming: true, directory: None, group_version: None, seen: BTreeMap::new(),
+            location: Location::Private, available: true, deleted: false, automatic: false, restored_locally: false,
+            restored_linked_files: BTreeMap::new(), linked: BTreeSet::new(), incoming: true,
+            directory: None, group_version: None, seen: BTreeMap::new(),
         };
         assert!(installed.already_has(&prior, &prior.manifest(Kind::Notebooks).unwrap()));
         assert!(!installed.already_has(&current, &current.manifest(Kind::Notebooks).unwrap()));

@@ -319,6 +319,13 @@ pub struct Item {
     deleted: bool,
     /// Legacy scans cannot establish that a notebook is non-private.
     automatic: bool,
+    /// A file restored without proof can be shared by an explicit item choice.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    restored_locally: bool,
+    /// The local restore becomes a new linked version with the peer's
+    /// tombstone in its history. That history does not change its origin.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    restored_linked_files: BTreeMap<String, String>,
     /// A subset of the manifest in today's linked view.
     linked: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -601,6 +608,15 @@ fn component_source_path<'a>(paths: Option<&'a ComponentPaths>, folder: Folder, 
 }
 
 impl State {
+    fn root_scan_items(&self, folder: Folder) -> impl DoubleEndedIterator<Item = (&str, &ItemId, &Item)> {
+        self.items.iter().filter_map(move |(id, item)| match &item.location {
+            Location::Root { folder: f, unit } if *f == folder && !item.deleted && !self.rooted_group_items.contains(id) => {
+                Some((unit.as_str(), id, item))
+            }
+            _ => None,
+        })
+    }
+
     fn component_source_path<'a>(&'a self, id: &ItemId, folder: Folder, path: &'a str) -> &'a str {
         component_source_path(self.root_component_paths.get(id), folder, path)
     }
@@ -1379,6 +1395,8 @@ impl Catalogue {
                 available: true,
                 deleted: false,
                 automatic: false,
+                restored_locally: false,
+                restored_linked_files: BTreeMap::new(),
                 linked: BTreeSet::new(),
                 incoming: false,
                 directory: None,
@@ -1516,16 +1534,10 @@ impl Catalogue {
             let protected: BTreeSet<_> = state.held.values().filter(|row| row.locks_root(folder, &path) && self.recovery_in_progress(row))
                 .flat_map(|row| row.live_manifest_paths(folder).filter_map(|path| folder.unit(&path).map(str::to_owned)))
                 .collect();
-            let known: BTreeMap<String, ItemId> = state
-                .items
-                .iter()
-                .filter_map(|(id, item)| match &item.location {
-                    Location::Root { folder: f, unit } if *f == folder && !item.deleted && !state.rooted_group_items.contains(id) => {
-                        Some((unit.clone(), id.clone()))
-                    }
-                    _ => None,
-                })
-                .collect();
+            let absent_linked: BTreeSet<_> = state.held.values()
+                .filter_map(|row| row.absent_linked_path(folder, &path)).collect();
+            let known: BTreeMap<String, ItemId> = state.root_scan_items(folder)
+                .map(|(unit, id, _)| (unit.to_owned(), id.clone())).collect();
             // Group installs track their exact files. More than one writer can
             // share a layer or regions directory with ordinary local content.
             let mut projected = BTreeSet::new();
@@ -1552,7 +1564,7 @@ impl Catalogue {
             }).collect();
             let mut candidates: BTreeMap<&str, Vec<ManifestFile>> = BTreeMap::new();
             for (rel, entry) in scan.files {
-                if !entry.deleted && folder.valid(rel) && !projected.contains(rel) {
+                if !entry.deleted && folder.valid(rel) && !projected.contains(rel) && !absent_linked.contains(rel.as_str()) {
                     if let Some(unit) = folder.unit(rel) {
                         if pending.contains(unit) { continue; }
                         let mut entry = entry.clone();
@@ -1615,27 +1627,12 @@ impl Catalogue {
                     .map(|file| file.path.clone())
                     .collect();
                 let id = known.get(unit).cloned().unwrap_or_else(|| ItemId(token()));
-                let item = state.items.entry(id).or_insert_with(|| Item {
-                    kind,
-                    origin: Origin::Local,
-                    manifest: Manifest::default(),
-                    projection: None,
-                    index_rejected: false,
-                    location: Location::Root {
-                        folder,
-                        unit: unit.to_owned(),
-                    },
-                    available: true,
-                    deleted: false,
-                    automatic: kind != Kind::Notebooks,
-                    linked: BTreeSet::new(),
-                    incoming: false,
-                    directory: None,
-                    group_version: None,
-                    seen: BTreeMap::new(),
-                });
+                let item = state.items.entry(id).or_insert_with(|| Item::new_root(kind, folder, unit));
+                item.restored_linked_files.retain(|path, hash| files.iter().find(|file| &file.path == path)
+                    .is_none_or(|file| &file.entry.hash == hash && file.entry.ver.by == self.me));
                 if item.origin == Origin::Local
                     && files.iter().any(|file| {
+                        if item.restored_linked_files.contains_key(&file.path) { return false; }
                         let foreign =
                             |entry: &Entry| entry.ver.by != self.me || entry.hist.iter().any(|v| v.by != self.me);
                         foreign(&file.entry)
@@ -1956,7 +1953,29 @@ impl Catalogue {
 }
 
 impl Item {
+    fn new_root(kind: Kind, folder: Folder, unit: &str) -> Self {
+        Self {
+            kind,
+            origin: Origin::Local,
+            manifest: Manifest::default(),
+            projection: None,
+            index_rejected: false,
+            location: Location::Root { folder, unit: unit.to_owned() },
+            available: true,
+            deleted: false,
+            automatic: kind != Kind::Notebooks,
+            restored_locally: false,
+            restored_linked_files: BTreeMap::new(),
+            linked: BTreeSet::new(),
+            incoming: false,
+            directory: None,
+            group_version: None,
+            seen: BTreeMap::new(),
+        }
+    }
+
     fn selected_by_default(&self, circle: Circle) -> bool {
+        if self.restored_locally { return false; }
         match &self.origin {
             Origin::Local => self.automatic,
             Origin::Linked => self.kind == Kind::Maps && self.automatic
