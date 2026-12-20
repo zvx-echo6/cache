@@ -294,6 +294,11 @@ Future<void> main() async {
     history: history,
     applySharedChanges: () async { await nbSync?.run(); },
     notebookPurged: nbSync?.changed,
+    purgeExpiredFiles: () async {
+      if (sharing == null || !sharing.running || !sharing.groupExchange || sharing.status['groups_off'] == true) return false;
+      final result = await sharing.call('group_recovery_purge_expired', const {}, trusted: true);
+      return result['files_pending'] == true;
+    },
     log: log,
   );
   await serveLines(

@@ -54,6 +54,8 @@ class _StoragePageState extends State<StoragePage> {
   bool _focusLoaded = false;
   bool _focusScheduled = false;
   bool _focusMissing = false;
+  int _earlyFileExpiryCount = 0;
+  bool _earlyFileExpiryShown = false;
   String? _highlightedItem;
   Timer? _highlightTimer;
 
@@ -62,6 +64,7 @@ class _StoragePageState extends State<StoragePage> {
     super.initState();
     u.measure();
     final deleted = _deleted;
+    if (deleted != null) unawaited(_loadEarlyFileExpiry(deleted));
     if (deleted?.hosted == true) {
       unawaited(d.hub.settings.reload().catchError((Object error) {
         logError('Storage retention could not be refreshed', error: error);
@@ -78,6 +81,29 @@ class _StoragePageState extends State<StoragePage> {
   Future<void> _loadFocus(RecentlyDeleted? deleted) async {
     await deleted?.refresh();
     if (mounted) setState(() => _focusLoaded = true);
+  }
+
+  Future<void> _loadEarlyFileExpiry(RecentlyDeleted deleted) async {
+    final count = await deleted.earlyFileExpiryCount();
+    if (mounted && count > 0) setState(() => _earlyFileExpiryCount = count);
+  }
+
+  Widget _earlyFileExpiryNote(BuildContext context) {
+    if (!_earlyFileExpiryShown) {
+      _earlyFileExpiryShown = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        if (!context.mounted) {
+          _earlyFileExpiryShown = false;
+          return;
+        }
+        final deleted = _deleted;
+        if (deleted != null) unawaited(deleted.markEarlyFileExpirySeen());
+      });
+    }
+    return NoteText(_earlyFileExpiryCount == 1
+        ? '1 item was removed early to keep free space'
+        : '$_earlyFileExpiryCount items were removed early to keep free space');
   }
 
   void _focusRecovery(RecentlyDeleted? deleted) {
@@ -244,6 +270,7 @@ class _StoragePageState extends State<StoragePage> {
       children: [
         GroupLabel('Recently deleted', key: _recoveryHeading),
         if (_focusMissing) Semantics(liveRegion: true, child: const NoteText('That item is no longer in Recently deleted.')),
+        if (_earlyFileExpiryCount > 0) Builder(builder: _earlyFileExpiryNote),
         Wrap(
           spacing: 12, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center,
           children: [
@@ -286,6 +313,7 @@ class _StoragePageState extends State<StoragePage> {
                       'Notebook' => Icons.book_outlined,
                       'Saved place' => Icons.place_outlined,
                       'Chat' => Icons.chat_bubble_outline,
+                      'Folder' => Icons.folder_outlined,
                       _ => Icons.description_outlined,
                     },
                     title: _displayTitle(item),
@@ -365,7 +393,10 @@ class _StoragePageState extends State<StoragePage> {
             Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _Bar(sizes: [for (final kind in kinds) u.bytesOf(kind.id)], colors: colors, free: free ?? 0),
+                _Bar(
+                  sizes: [for (final kind in kinds) u.bytesOf(kind.id), _deleted?.heldFileBytes ?? 0],
+                  colors: colors, free: free ?? 0,
+                ),
                 const SizedBox(height: 6),
                 Text(
                   [

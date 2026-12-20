@@ -692,6 +692,12 @@ class SharingState extends ChangeNotifier {
     return _driver.callQuiet(method, args);
   }
 
+  /// Local file recovery belongs to the engine on this device, including when this is a browser tab.
+  Future<Map<String, dynamic>> fileRecoveryCall(String method, Map<String, Object?> args) async {
+    if (!running || !_groupSyncAllowed) return const {};
+    return _driver.callQuiet(method, args);
+  }
+
   String get name => (status['name'] as String?) ?? deviceName;
 
   /// The entry points the person entered (the engine's `entry_points`), as last read. The browser receives the server's
@@ -775,8 +781,9 @@ class SharingState extends ChangeNotifier {
         for (final e in (status['log'] as List? ?? const []).whereType<Map>())
           {
             ...e.cast<String, dynamic>(),
-            if (groupExchange && e['recoveryKey'] is String && (e['recoveryKey'] as String).startsWith('api_key:'))
-              'recently_deleted_key': e['recoveryKey'],
+            if (e['recoveryKey'] case final String key
+                when fileRecoveryKey(key) != null || (groupExchange && key.startsWith('api_key:')))
+              'recently_deleted_key': key,
           },
         ..._extraLog,
       ]..sort((a, b) => ((b['at'] as int?) ?? 0).compareTo((a['at'] as int?) ?? 0));

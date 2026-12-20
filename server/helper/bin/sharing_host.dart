@@ -1423,6 +1423,7 @@ class SharingHost {
   ///  - change: `group_rename`, `group_remove`, `group_leave`. The phones ask for the screen lock before a removal; a browser gives the
   ///    password again (`POST /auth/confirm`), and `group_remove` (like `unlink`) is refused without it ([freshMethods]);
   ///  - Groups on or off on this device: `groups_set_enabled`. `group_delete_item` moves a publication to recovery.
+  ///  - Storage recovery: restore and purge held files, and acknowledge the early-removal notice.
   ///  - location settings: `group_set_location`, `group_pause_all`, `group_place_settings`. A browser may switch sharing on and off, but it
   ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart); the host gives the engine this server's
   ///    own fixed place itself ([deviceLocationMethods]).
@@ -1433,6 +1434,8 @@ class SharingHost {
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
     'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled',
     ...groupInventoryReads, ...groupPreferenceBrowserMethods, 'group_delete_item',
+    'group_recovery_restore', 'group_recovery_purge', 'group_recovery_purge_expired', 'group_recovery_purge_all',
+    'group_early_expiry_mark_seen',
   };
 
   static const Set<String> groupPreferenceBrowserMethods = {
@@ -1443,6 +1446,7 @@ class SharingHost {
 
   static const Set<String> groupInventoryReads = {
     'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status', 'group_recovery_list',
+    'group_early_expiry_status',
   };
 
   /// This server's fixed location (a Linux machine has no GPS): read, set from a browser and cleared. The host keeps it with its settings
@@ -1571,6 +1575,7 @@ class SharingHost {
       return r;
     }
     if (!trusted && method == 'set_link' && (groupExchange || onLinkSet != null)) return _setBrowserLink(args, fresh: fresh);
+    if (!trusted && method == 'group_recovery_purge_expired') return _locked(() => _engine(method));
     return _locked(() => _engine(method, args.cast<String, Object?>()));
   }
 

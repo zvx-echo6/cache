@@ -965,7 +965,7 @@ void main() {
     }
   });
 
-  test('group inventory is registered by the host and browser calls can only read or delete it', () async {
+  test('group inventory is registered by the host and browser calls can read, delete and recover files', () async {
     final disabled = host(poll: const Duration(hours: 1));
     await disabled.setUp();
     expect(opened.single.argsOf('register_circle_root'), isEmpty);
@@ -997,12 +997,21 @@ void main() {
       'group_item_status': {},
       'group_sync_status': {'group': 'group-1'},
       'group_delete_item': {'id': 'item-1'},
+      'group_recovery_list': {'includeExpired': true, 'key': 'group:hold'},
+      'group_recovery_restore': {'id': 'group:hold'},
+      'group_recovery_purge': {'id': 'linked:hold'},
+      'group_recovery_purge_expired': {},
+      'group_recovery_purge_all': {},
+      'group_early_expiry_status': {},
+      'group_early_expiry_mark_seen': {},
     };
     for (final entry in calls.entries) {
       final result = await h.invoke('sharing.call', {'method': entry.key, 'args': entry.value});
       expect(result, {'ok': true}, reason: entry.key);
       expect(core.argsOf(entry.key), [entry.value], reason: entry.key);
     }
+    await h.invoke('sharing.call', {'method': 'group_recovery_purge_expired', 'args': {'now': 9999999999999}});
+    expect(core.argsOf('group_recovery_purge_expired'), [{}, {}], reason: 'the engine checks expiry with the host clock');
 
     final outside = File('${tmp.path}/outside')..writeAsStringSync('outside');
     final sibling = File('${docs.path}/zimsX/test.zim')

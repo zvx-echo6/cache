@@ -271,6 +271,8 @@ String activityText(ActivityEntry e) {
       return '${_dev(e)} left';
     case 'removed':
       return '${_who(e)} removed ${_dev(e)}';
+    case 'item_deleted':
+      return e.text('message') ?? 'item deleted';
     case 'place':
       final p = placeEventOf(e);
       return p == null ? 'a place event' : placeEventText(p);

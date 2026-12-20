@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../history/conversation_store.dart';
 import '../notebook/notebook_store.dart';
+import '../sharing/groups_models.dart' show GroupSyncCall, fileRecoveryKey;
 import 'recovery_retry.dart';
 
 class RecentlyDeletedItem {
@@ -22,6 +23,7 @@ class RecentlyDeletedItem {
         bytes = batch.bytes,
         notebookBatch = batch.id,
         keyHoldId = null,
+        syncFile = false,
         chat = null;
 
   RecentlyDeletedItem.chat(DeletedConversation value)
@@ -36,6 +38,7 @@ class RecentlyDeletedItem {
         bytes = value.bytes,
         notebookBatch = null,
         keyHoldId = null,
+        syncFile = false,
         chat = value;
 
   RecentlyDeletedItem.apiKey(Map<String, dynamic> row)
@@ -50,7 +53,28 @@ class RecentlyDeletedItem {
         bytes = 0,
         notebookBatch = null,
         keyHoldId = row['id'] as String,
+        syncFile = false,
         chat = null;
+
+  RecentlyDeletedItem.file(Map row, String recoveryKey)
+      : key = recoveryKey,
+        kind = _fileKind(row),
+        title = row['private'] == true ? 'Private ${_fileKind(row).toLowerCase()}' : row['title'] as String? ?? '',
+        private = row['private'] == true,
+        parent = row['parent'] as String?,
+        entryCount = null,
+        deletedAt = DateTime.fromMillisecondsSinceEpoch(row['deletedAt'] as int, isUtc: true),
+        expiresAt = DateTime.fromMillisecondsSinceEpoch(row['expiresAt'] as int, isUtc: true),
+        bytes = row['bytes'] as int,
+        notebookBatch = null,
+        keyHoldId = null,
+        syncFile = true,
+        chat = null;
+
+  static String _fileKind(Map row) => switch (row['kind']) {
+    'Folder' || 'folder' => 'Folder',
+    _ => 'File',
+  };
 
   final String key, kind, title;
   final bool private;
@@ -60,6 +84,7 @@ class RecentlyDeletedItem {
   final int bytes;
   final String? notebookBatch;
   final String? keyHoldId;
+  final bool syncFile;
   final DeletedConversation? chat;
 }
 
@@ -76,6 +101,7 @@ class RecentlyDeleted extends ChangeNotifier {
     this.keyHolds,
     this.restoreKey,
     this.purgeKeys,
+    this.fileRecovery,
     this.hosted = false,
     DateTime Function()? now,
     this.log,
@@ -90,6 +116,7 @@ class RecentlyDeleted extends ChangeNotifier {
   final Future<List<Map<String, dynamic>>> Function()? keyHolds;
   final Future<bool> Function(String id)? restoreKey;
   final Future<int> Function({required bool expired})? purgeKeys;
+  final GroupSyncCall? fileRecovery;
   final bool hosted;
   final DateTime Function() _clock;
   Duration _hostClockOffset = Duration.zero;
@@ -100,6 +127,8 @@ class RecentlyDeleted extends ChangeNotifier {
   bool loaded = false;
   bool unavailable = false;
   bool _filesPending = false;
+  bool _syncFilesPending = false;
+  int _syncHeldBytes = 0;
   bool _active = false;
   bool _disposed = false;
   Timer? _timer;
@@ -108,9 +137,11 @@ class RecentlyDeleted extends ChangeNotifier {
   DateTime? _lastExpiryAttempt;
   Future<void> _tail = Future.value();
 
-  bool get hasDue => _filesPending || items.any((item) => !item.expiresAt.isAfter(now()));
+  bool get hasDue => _filesPending || _syncFilesPending || items.any((item) => !item.expiresAt.isAfter(now()));
   bool get _notebooksDue => items.any((item) => item.notebookBatch != null && !item.expiresAt.isAfter(now()));
-  int get heldBytes => items.fold(0, (bytes, item) => bytes + item.bytes);
+  /// The engine measures reclaimable space in its holding directories.
+  int get heldFileBytes => _syncHeldBytes;
+  int get heldBytes => items.where((item) => !item.syncFile).fold(heldFileBytes, (bytes, item) => bytes + item.bytes);
 
   Future<T> _serial<T>(Future<T> Function() run) {
     final result = _tail.then((_) => run());
@@ -149,6 +180,21 @@ class RecentlyDeleted extends ChangeNotifier {
       newItems.addAll(items.where((item) => item.keyHoldId != null));
       unavailable = true;
     }
+    _syncFilesPending = false;
+    _syncHeldBytes = 0;
+    try {
+      final files = await fileRecovery?.call('group_recovery_list', {'includeExpired': true});
+      if (files != null) {
+        newItems.addAll([
+          for (final row in (files['items'] as List? ?? const []).whereType<Map>())
+            if (fileRecoveryKey(row['key']) case final key?) RecentlyDeletedItem.file(row, key),
+        ]);
+        _syncFilesPending = files['files_pending'] == true;
+        _syncHeldBytes = files['held_bytes'] as int? ?? 0;
+      }
+    } catch (error) {
+      log?.call(error);
+    }
     items = newItems..sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
     if (hosted && !unavailable && !_disposed) {
       final keys = items.map((item) => item.key).toSet();
@@ -163,6 +209,24 @@ class RecentlyDeleted extends ChangeNotifier {
     _schedule();
   });
 
+  Future<int> earlyFileExpiryCount() async {
+    try {
+      final status = await fileRecovery?.call('group_early_expiry_status', const {});
+      return status?['count'] as int? ?? 0;
+    } catch (error) {
+      log?.call(error);
+      return 0;
+    }
+  }
+
+  Future<void> markEarlyFileExpirySeen() async {
+    try {
+      await fileRecovery?.call('group_early_expiry_mark_seen', const {});
+    } catch (error) {
+      log?.call(error);
+    }
+  }
+
   void resume() {
     _active = true;
     unawaited(_sweep());
@@ -175,7 +239,7 @@ class RecentlyDeleted extends ChangeNotifier {
 
   Future<void> _sweep() => _serial(() async {
     if (_disposed || !_active) return;
-    final wasPending = _filesPending;
+    final wasPending = _filesPending || _syncFilesPending;
     await _read();
     final current = now();
     final freshDeadline = items.any((item) => !item.expiresAt.isAfter(current) &&
@@ -194,7 +258,7 @@ class RecentlyDeleted extends ChangeNotifier {
       }
       _recordOutcome(failed || unavailable || hasDue);
     }
-    if (wasPending && !_filesPending && !_disposed) onPurged();
+    if (wasPending && !_filesPending && !_syncFilesPending && !_disposed) onPurged();
     _schedule();
   });
 
@@ -237,6 +301,16 @@ class RecentlyDeleted extends ChangeNotifier {
         throw const CacheSearchException('unavailable', 'This API key is no longer available to restore.');
       }
       laterEdit = false;
+    } else if (item.syncFile) {
+      final reply = await fileRecovery?.call('group_recovery_restore', {'id': item.key});
+      if (reply?['ok'] != true) {
+        throw switch (reply?['reason']) {
+          'missing' || 'expired' => const CacheSearchException('not_found', 'That item is no longer in Recently deleted.'),
+          'conflict' => const CacheSearchException('conflict', ''),
+          _ => const CacheSearchException('unavailable', 'Could not restore this item. Try again.'),
+        };
+      }
+      laterEdit = false;
     } else {
       laterEdit = (await notebooks.restoreDeletedBatch(item.notebookBatch!)).withLaterEdit;
       if (!_disposed) onNotebookRestored?.call(item);
@@ -248,7 +322,7 @@ class RecentlyDeleted extends ChangeNotifier {
   });
 
   Future<int> purge({required bool expired}) => _serial(() async {
-    final wasPending = _filesPending;
+    final wasPending = _filesPending || _syncFilesPending;
     var succeeded = false;
     int count;
     try {
@@ -258,10 +332,10 @@ class RecentlyDeleted extends ChangeNotifier {
     } finally {
       await _read();
       if (!hosted) _recordOutcome(!succeeded || unavailable || hasDue);
-      if (wasPending && !_filesPending && !_disposed) onPurged();
+      if (wasPending && !_filesPending && !_syncFilesPending && !_disposed) onPurged();
       _schedule();
     }
-    if (_filesPending) {
+    if (_filesPending || _syncFilesPending) {
       throw const CacheSearchException('io_error', 'Some retained files could not be removed. Clean up will retry.');
     }
     return count;
@@ -279,6 +353,11 @@ class RecentlyDeleted extends ChangeNotifier {
         return expired ? await store.purgeExpiredDeletedConversations() : await store.purgeAllDeletedConversations();
       }(),
       if (purgeKeys case final purge?) purge(expired: expired),
+      if (fileRecovery case final call?)
+        () async {
+          final reply = await call(expired ? 'group_recovery_purge_expired' : 'group_recovery_purge_all', const {});
+          return reply['count'] as int? ?? 0;
+        }(),
     ]);
     final count = counts.fold(0, (sum, count) => sum + count);
     if (count > 0 && !_disposed) onPurged();

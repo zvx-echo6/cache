@@ -12,6 +12,7 @@ class RecoveryExpiry implements OpHandler {
     required this.applySharedChanges,
     required this.log,
     this.notebookPurged,
+    this.purgeExpiredFiles,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
@@ -20,6 +21,7 @@ class RecoveryExpiry implements OpHandler {
   final Future<void> Function() applySharedChanges;
   final void Function(String) log;
   final void Function()? notebookPurged;
+  final Future<bool> Function()? purgeExpiredFiles;
   final DateTime Function() _now;
   Timer? _timer;
   Duration? _interval;
@@ -132,6 +134,12 @@ class RecoveryExpiry implements OpHandler {
     if (op != 'recovery.sweep') return status();
     final result = await sweep();
     _schedule();
-    return result;
+    // The sync engine runs its own background sweep. Clean up asks it to run now.
+    try {
+      if (await purgeExpiredFiles?.call() != true) return result;
+    } catch (_) {
+      // Keep the cleanup warning when the file sweep could not finish.
+    }
+    return {...result, 'has_due': true, 'recovery_warning': true};
   }
 }

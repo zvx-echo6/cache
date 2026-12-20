@@ -7,6 +7,25 @@ import '../bin/history_ops.dart';
 import '../bin/recovery_expiry.dart';
 
 void main() {
+  test('browser Clean up asks the sync engine to expire held files and reports pending removal', () async {
+    final dir = Directory.systemTemp.createTempSync('host-file-recovery-expiry');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final history = HistoryOps(Directory('${dir.path}/history'));
+    var sweeps = 0;
+    final host = RecoveryExpiry(
+      notebook: (_, _) => {'batches': []},
+      applySharedChanges: () async {},
+      history: history, log: (_) {},
+      purgeExpiredFiles: () async => ++sweeps == 1,
+    );
+    addTearDown(host.stop);
+    expect(await host.sweep(), {'has_due': false});
+    expect(sweeps, 0, reason: 'the sync engine owns its background sweep');
+    expect(await host.handle('recovery.sweep', {}), {'has_due': true, 'recovery_warning': true});
+    expect(await host.handle('recovery.sweep', {}), {'has_due': false});
+    expect(sweeps, 2);
+  });
+
   test('the host finishes received restores before expiry and retries failed unlinks without a tab', () async {
     final dir = Directory.systemTemp.createTempSync('host-recovery-expiry');
     addTearDown(() => dir.deleteSync(recursive: true));

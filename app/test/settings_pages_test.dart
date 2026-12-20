@@ -20,10 +20,67 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/file_recovery_fake.dart';
 import 'support/settings_rig.dart';
 import 'support/notebook_fake.dart';
 
 void main() {
+  for (final (count, line) in [
+    (1, '1 item was removed early to keep free space'),
+    (3, '3 items were removed early to keep free space'),
+  ]) {
+    testWidgets('Storage shows the early removal notice for $count and acknowledges it on open', (tester) async {
+      final notebook = fakeNotebook(FakeNotebookBackend());
+      final engine = FileRecoveryFake(DateTime.now)..earlyCount = count;
+      final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: engine.call);
+      await r.storage.recentlyDeleted!.refresh();
+      expect(engine.earlyCount, count, reason: 'background refresh does not acknowledge the notice');
+      await r.show(tester, StoragePage(deps: r.deps));
+      await tester.pumpAndSettle();
+      expect(find.text(line), findsOneWidget);
+      expect(engine.earlyCount, 0);
+      expect(engine.calls.where((call) => call.$1 == 'group_early_expiry_mark_seen'), hasLength(1));
+      await r.show(tester, const SizedBox.shrink());
+      await r.show(tester, StoragePage(deps: r.deps));
+      await tester.pumpAndSettle();
+      expect(find.text(line), findsNothing);
+      expect(engine.calls.where((call) => call.$1 == 'group_early_expiry_mark_seen'), hasLength(1));
+      await r.dispose(tester);
+    });
+  }
+
+  for (final (key, line, gone) in [
+    ('group:op', 'Jo deleted atlas.gguf in Family · Restore it from Recently deleted', false),
+    ('linked:op', 'Tablet deleted atlas.gguf · Restore it from Recently deleted', false),
+    ('linked:gone', 'Tablet deleted atlas.gguf · Restore it from Recently deleted', true),
+  ]) {
+    testWidgets('Sharing activity opens Storage at $key', (tester) async {
+      final engine = FileRecoveryFake(DateTime.now);
+      if (!gone) engine.hold(key, 'atlas.gguf', 'Deleted by Jo');
+      final notebook = fakeNotebook(FakeNotebookBackend());
+      final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: engine.call);
+      r.sync.log.add({'text': line, 'at': DateTime.now().millisecondsSinceEpoch, 'recoveryKey': key});
+      await tester.runAsync(r.sharing.setUp);
+      openRecentlyDeleted = (context, key) => Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => StoragePage(deps: r.deps, itemKey: key)));
+      addTearDown(() => openRecentlyDeleted = null);
+      await r.show(tester, SharingPage(sharing: r.sharing));
+      await tester.tap(find.text('Activity'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(line));
+      await tester.pumpAndSettle();
+      expect(tester.widget<StoragePage>(find.byType(StoragePage)).itemKey, key);
+      if (gone) {
+        expect(find.text('That item is no longer in Recently deleted.').hitTestable(), findsOneWidget);
+      } else {
+        final row = find.byKey(ValueKey(key));
+        expect(row.hitTestable(), findsOneWidget);
+        expect(tester.widget<SettingsRow>(row).selected, isTrue);
+      }
+      await r.dispose(tester);
+    });
+  }
+
   testWidgets('Sharing activity scrolls to the held item, highlights it and handles a stale tap', (tester) async {
     final backend = FakeNotebookBackend();
     final notebook = fakeNotebook(backend);
