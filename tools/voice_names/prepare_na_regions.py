@@ -23,6 +23,8 @@ FLOOR = 80 * GIB
 RESERVE = 256 * 1024**2
 CHUNK = 1024**2
 MISSING = {"ca-yukon": "Excluded from this run. The prior count could not obtain its official MD5 sidecar."}
+MEXICO_ALIAS = "https://download.geofabrik.de/north-america/mexico-latest.osm.pbf"
+MEXICO_CURRENT = "https://download.geofabrik.de/north-america/mexico/mexico-latest.osm.pbf"
 
 
 class Pause(Exception):
@@ -74,9 +76,15 @@ def checkpoint(directory, region):
 
 class OfficialRedirects(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        aliases = [req.full_url]
+        for suffix in ("", ".md5"):
+            if req.full_url == MEXICO_ALIAS + suffix:
+                # Geofabrik moved Mexico's latest alias into its own directory.
+                aliases.append(MEXICO_CURRENT + suffix)
         # Geofabrik redirects the latest alias to the same region's dated snapshot.
-        dated = re.escape(req.full_url).replace(r"\-latest\.osm\.pbf", r"-[0-9]{6}\.osm\.pbf")
-        if newurl != req.full_url and not re.fullmatch(dated, newurl):
+        dated = [re.escape(url).replace(r"\-latest\.osm\.pbf", r"-[0-9]{6}\.osm\.pbf")
+                 for url in aliases]
+        if newurl not in aliases and not any(re.fullmatch(pattern, newurl) for pattern in dated):
             raise ValueError(f"download redirected outside the approved Geofabrik extracts: {newurl}")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 

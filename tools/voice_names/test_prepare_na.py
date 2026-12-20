@@ -12,7 +12,7 @@ from prepare_na import (
     SCHEMA, binding, context_region, eligible_stratum, final_feed, index_region,
     json_lines, language_evidence, make_item, select,
 )
-from prepare_na_regions import OfficialRedirects, Pause, check_disk
+from prepare_na_regions import MEXICO_ALIAS, MEXICO_CURRENT, OfficialRedirects, Pause, check_disk
 
 
 def record(osm_id, kind="road", osm_type="way", cell=1, tag_key="", tag_value=""):
@@ -174,6 +174,18 @@ class RegionalTests(unittest.TestCase):
         self.assertEqual(handler.redirect_request(req, None, 302, "", {}, dated).full_url, dated)
         with self.assertRaisesRegex(ValueError, "outside"):
             handler.redirect_request(req, None, 302, "", {}, dated.replace("idaho", "utah"))
+
+    def test_official_mexico_alias_allows_the_provider_relocation(self):
+        handler = OfficialRedirects()
+        for suffix in ("", ".md5"):
+            request = Request(MEXICO_ALIAS + suffix)
+            relocated = MEXICO_CURRENT + suffix
+            redirected = handler.redirect_request(request, None, 302, "", {}, relocated)
+            self.assertEqual(redirected.full_url, relocated)
+            dated = relocated.replace("latest", "261219")
+            self.assertEqual(handler.redirect_request(redirected, None, 302, "", {}, dated).full_url, dated)
+            with self.assertRaisesRegex(ValueError, "outside"):
+                handler.redirect_request(request, None, 302, "", {}, relocated.replace("mexico/", "canada/"))
 
     @patch("prepare_na_regions.shutil.disk_usage")
     @patch("prepare_na_regions.subprocess.run")
