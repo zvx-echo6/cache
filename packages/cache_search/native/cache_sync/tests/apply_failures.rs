@@ -513,7 +513,7 @@ fn an_active_replica_can_delete_the_version_it_received() {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).iter().any(|(_, data)| data == b"active group version"))
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
     assert_eq!(call(&c, "group_recovery_restore", json!({"id":op}))["reason"], "conflict");
-    assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":third_expiry})), json!({"count":1,"files_pending":false}));
+    assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":third_expiry})), json!({"count":1,"files_pending":false,"files_failed":false}));
     assert_eq!(held(&c)["held_bytes"], 0);
     let id = copies(&b).remove(0).0;
     assert_eq!(call(&b, "group_delete_item", json!({"id":id})), json!({"ok":true}));

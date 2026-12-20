@@ -324,7 +324,8 @@ impl HeldItem {
             "title":(!self.private).then(|| self.title()), "private":self.private, "parent":parent,
             "entryCount":null, "deletedAt":self.change.at, "heldAt":self.hold.map(|hold| hold.at),
             "expiresAt":self.expires_at(), "bytes":self.bytes(),
-            "device":self.change.author, "member":self.actor.member, "circle":self.deletion.circle, "itemId":self.item_id})
+            "device":self.change.author, "member":self.actor.member, "circle":self.deletion.circle, "itemId":self.item_id,
+            "announced":self.announced})
     }
 }
 
@@ -977,13 +978,14 @@ impl Catalogue {
                 && key.is_none_or(|key| key == recovery_key || key == id)).then(|| (row.hold.at, json!({
                     "id": id, "key": recovery_key, "kind": "API key", "title": row.name, "private": false,
                     "parent": null, "entryCount": null, "deletedAt": row.hold.at, "heldAt": row.hold.at,
-                    "expiresAt": row.hold.expires_at, "bytes": 0,
+                    "expiresAt": row.hold.expires_at, "bytes": 0, "announced": row.ready,
                 })))
         }));
         rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row, None)).fold(0u64, u64::saturating_add);
         json!({"items":rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(), "held_bytes":held_bytes,
-            "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)})
+            "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move),
+            "files_failed":state.held.values().any(|row| row.retry_at != 0)})
     }
 
     pub(crate) fn prepare_key_hold(&self, id: &str, name: &str, at: u64, days: u64) -> Result<()> {
@@ -1404,7 +1406,8 @@ impl Catalogue {
             let files_gone = if let Some(key) = key {
                 let Some(row) = state.held.get(bare_recovery_id(key)).filter(|row| row.matches_key(key)) else {
                     return Ok(json!({"ok":false,"reason":"missing","count":0,
-                        "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)}));
+                        "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move),
+                        "files_failed":state.held.values().any(|row| row.retry_at != 0)}));
                 };
                 !row.pending_move && row.files().filter(|file| row.was_held(file)).any(|file| {
                     self.held_file(row, file).is_ok_and(|path| path_exists(&path).is_ok_and(|present| !present))
@@ -1450,7 +1453,8 @@ impl Catalogue {
             if !early_removed.is_empty() {
                 state.early_expired_latest_at = Some(utc_stamp(now));
             }
-            let mut result = json!({"count":purged,"files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)});
+            let mut result = json!({"count":purged,"files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move),
+                "files_failed":state.held.values().any(|row| row.retry_at != 0)});
             if !early_removed.is_empty() {
                 result["early_removed_keys"] = json!(early_removed);
             }
@@ -1983,7 +1987,9 @@ mod tests {
             fs::remove_file(marker).unwrap();
             holding.join().unwrap().unwrap();
             assert!(hashing, "the fixture did not reach hashing");
-            assert_eq!(during_hash.expect("listing waited for the hash")["files_pending"], true);
+            let reply = during_hash.expect("listing waited for the hash");
+            assert_eq!(reply["files_pending"], true);
+            assert_eq!(reply["files_failed"], false);
         });
         assert_eq!(catalogue.recovery_list(false, now_ms(), None)["items"].as_array().unwrap().len(), 1);
     }
@@ -2046,7 +2052,10 @@ mod tests {
         fs::rename(&directory, &saved).unwrap();
         fs::write(&directory, b"unlink blocker").unwrap();
         let cleanup = deadline - DAY_MS;
-        assert_eq!(catalogue.purge_held(None, cleanup, false).unwrap(), json!({"count":0,"files_pending":true}));
+        let failed = catalogue.purge_held(None, cleanup, false).unwrap();
+        assert_eq!(failed["count"], 0);
+        assert_eq!(failed["files_pending"], true);
+        assert_eq!(failed["files_failed"], true);
         assert_eq!(catalogue.state.lock().unwrap().held[id].retry_at, cleanup + FIRST_RETRY_MS);
         assert_eq!(catalogue.recovery_list(true, cleanup, None)["items"][0]["expiresAt"], deadline);
         assert!(!catalogue.held_expiry_due(cleanup + 1));
@@ -2058,8 +2067,33 @@ mod tests {
         assert_eq!(catalogue.state.lock().unwrap().held[id].retry_at, retry + FIRST_RETRY_MS * 2);
         fs::remove_file(&directory).unwrap();
         fs::rename(&saved, &directory).unwrap();
-        assert_eq!(catalogue.purge_held(None, retry + FIRST_RETRY_MS * 2, true).unwrap(), json!({"count":1,"files_pending":false}));
+        let completed = catalogue.purge_held(None, retry + FIRST_RETRY_MS * 2, true).unwrap();
+        assert_eq!(completed, json!({"count":1,"files_pending":false,"files_failed":false}));
         assert_eq!(catalogue.recovery_list(true, deadline, None)["held_bytes"], 0);
+    }
+
+    #[test]
+    fn recovery_list_reports_whether_a_linked_file_hold_was_announced() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("model.gguf"), b"model").unwrap();
+        let catalogue = Catalogue::open(&device, "device".into(), false).0;
+        let entry = Entry {
+            hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
+            ver: Ver { at: 1, by: "sender".into() }, hist: Vec::new(), ctr: 0,
+        };
+        let file = ManifestFile { folder: Folder::Models, path: "model.gguf".into(), entry };
+        let delete = file.entry.next("sender", 123, String::new(), 0, true);
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        let held = catalogue.hold_linked_file(("models", &root), file, &delete,
+            DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
+
+        assert_eq!(catalogue.recovery_list(true, 123, None)["items"][0]["announced"], false);
+        catalogue.recovery_announced(held.id()).unwrap();
+        assert_eq!(catalogue.recovery_list(true, 123, None)["items"][0]["announced"], true);
     }
 
     #[test]
