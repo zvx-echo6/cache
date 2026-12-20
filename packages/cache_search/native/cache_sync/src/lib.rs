@@ -6019,11 +6019,12 @@ impl SyncEngine {
             "group_early_expiry_mark_seen" => inner.circles.mark_early_expiry_seen(),
             "group_recovery_restore" => {
                 let id = s("id").or_else(|| s("key")).context("id is required")?;
+                let reshare = args["reshare"].as_bool().unwrap_or(false);
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let _update = inner.linked_offer_updates.lock().unwrap();
                     let attached = inner.canonical_shares();
-                    let result = inner.circles.restore_held(&id, now_ms(), &attached)?;
+                    let result = inner.circles.restore_held(&id, now_ms(), &attached, reshare)?;
                     if result["ok"] == true {
                         inner.circles.group_wake.notify_one();
                         inner.wake.notify_one();

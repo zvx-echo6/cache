@@ -312,7 +312,7 @@ impl HeldItem {
         }
     }
 
-    fn row(&self) -> Value {
+    fn row(&self, reshares: bool) -> Value {
         // E4 only holds files admitted to a shared circle. Private items
         // excluded by selection never enter this store.
         let parent = if self.deletion.circle.is_group() {
@@ -325,7 +325,7 @@ impl HeldItem {
             "entryCount":null, "deletedAt":self.change.at, "heldAt":self.hold.map(|hold| hold.at),
             "expiresAt":self.expires_at(), "bytes":self.bytes(),
             "device":self.change.author, "member":self.actor.member, "circle":self.deletion.circle, "itemId":self.item_id,
-            "announced":self.announced})
+            "announced":self.announced, "reshares":reshares})
     }
 }
 
@@ -966,11 +966,36 @@ impl Catalogue {
         Ok(())
     }
 
+    fn row_reshares(state: &State, row: &HeldItem) -> bool {
+        let circle = row.deletion.circle;
+        if !circle.is_group() || row.item.kind != circle.kind { return false; }
+        let Some(scope) = state.get(circle).filter(|scope| scope.selection.enabled && !scope.retired) else { return false; };
+
+        // Restore converts a received deletion back into a group publication before
+        // the serving layer evaluates the same selection this list describes.
+        let mut item = row.item.clone();
+        if !row.local_delete {
+            item.automatic &= !matches!(&row.item.origin, Origin::Linked);
+            item.origin = Origin::Group(GroupPublication {
+                circle,
+                publisher: row.publication.publisher.clone(),
+                item: row.publication.item_id.clone(),
+            });
+        }
+        item.available = true;
+        item.deleted = false;
+        item.incoming = false;
+        item.linked.clear();
+        item.group_version = None;
+        scope.selected(&row.item_id, &item)
+            && (scope.circle.kind != Kind::Notebooks || scope.notebook_visible(&item))
+    }
+
     pub(crate) fn recovery_list(&self, include_expired: bool, now: u64, key: Option<&str>) -> Value {
         let state = self.state.lock().unwrap();
         let mut rows: Vec<_> = state.held.values().filter(|row| {
             !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
-        }).map(|row| (row.change.at, row.row())).collect();
+        }).map(|row| (row.change.at, row.row(Self::row_reshares(&state, row)))).collect();
         let key_holds = self.held_keys.lock().unwrap();
         rows.extend(key_holds.iter().flat_map(|holds| &holds.entries).filter_map(|(id, row)| {
             let recovery_key = format!("api_key:{id}");
@@ -978,7 +1003,7 @@ impl Catalogue {
                 && key.is_none_or(|key| key == recovery_key || key == id)).then(|| (row.hold.at, json!({
                     "id": id, "key": recovery_key, "kind": "API key", "title": row.name, "private": false,
                     "parent": null, "entryCount": null, "deletedAt": row.hold.at, "heldAt": row.hold.at,
-                    "expiresAt": row.hold.expires_at, "bytes": 0, "announced": row.ready,
+                    "expiresAt": row.hold.expires_at, "bytes": 0, "announced": row.ready, "reshares": false,
                 })))
         }));
         rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
@@ -1131,12 +1156,13 @@ impl Catalogue {
         Ok(AppliedDeletion(row))
     }
 
-    pub(crate) fn restore_held(&self, key: &str, now: u64, attached: &BTreeMap<String, PathBuf>) -> Result<Value> {
+    pub(crate) fn restore_held(&self, key: &str, now: u64, attached: &BTreeMap<String, PathBuf>, reshare: bool) -> Result<Value> {
         let id = bare_recovery_id(key);
         let plan = self.change(|state| {
             let Some(row) = state.held.get(id).filter(|row| row.matches_key(key)) else { return Ok(Err("missing")) };
             if row.restoring.is_none() && row.expires_at() <= now { return Ok(Err("expired")); }
             if row.pending_move || state.installing.contains_key(&row.item_id) { return Ok(Err("pending")); }
+            if Self::row_reshares(state, row) && !reshare { return Ok(Err("proof_required")); }
             let projected = state.rooted_group_items.contains(&row.item_id);
             let occupied = row.restoring.is_none() && row.root.is_some() && row.primary_files().filter(|file| row.was_held(file)).any(|file| {
                 self.original_path(row, file).is_ok_and(|p| fs::symlink_metadata(p).is_ok())
@@ -1194,6 +1220,7 @@ impl Catalogue {
         })?;
         let (row, target) = match plan {
             Ok(plan) => plan,
+            Err("proof_required") => return Ok(json!({"ok":false,"error":"proof_required","reshares":true})),
             Err(reason) => return Ok(json!({"ok":false,"reason":reason})),
         };
         let mut item = row.item.clone();
@@ -1844,6 +1871,117 @@ mod tests {
         (catalogue, id, operation, binding)
     }
 
+    fn completed_group_hold(device: &Path, root: &Path) -> (Catalogue, ItemId, String, BTreeMap<String, PathBuf>) {
+        let (catalogue, id, operation, binding) = pending_group_package(device, root);
+        let roots = BTreeMap::from([(Folder::Models, root.to_path_buf())]);
+        let attached = [root.to_path_buf()];
+        catalogue.finish_held_delete(&operation, binding, &roots, &attached).unwrap();
+        (catalogue, id, operation, BTreeMap::from([("models".into(), root.to_path_buf())]))
+    }
+
+    #[test]
+    fn recovery_list_marks_a_selected_group_row_as_resharing() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        let (catalogue, id, _, _) = completed_group_hold(&device, &root);
+        let row = catalogue.recovery_list(true, now_ms(), None)["items"].as_array().unwrap().iter()
+            .find(|row| row["itemId"] == json!(id)).unwrap().clone();
+        assert_eq!(row["reshares"], true);
+    }
+
+    #[test]
+    fn recovery_list_does_not_mark_a_linked_row_as_resharing() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("model.gguf"), b"model").unwrap();
+        let catalogue = Catalogue::open(&device, "device".into(), false).0;
+        let entry = Entry {
+            hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
+            ver: Ver { at: 1, by: "sender".into() }, hist: Vec::new(), ctr: 0,
+        };
+        let file = ManifestFile { folder: Folder::Models, path: "model.gguf".into(), entry };
+        let delete = file.entry.next("sender", now_ms(), String::new(), 0, true);
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        catalogue.hold_linked_file(("models", &root), file, &delete,
+            DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
+        let row = catalogue.recovery_list(true, now_ms(), None)["items"][0].clone();
+        assert!(row["key"].as_str().unwrap().starts_with("linked:"));
+        assert_eq!(row["reshares"], false);
+    }
+
+    #[test]
+    fn recovery_list_clears_resharing_when_the_kind_is_turned_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        let (catalogue, id, operation, shares) = completed_group_hold(&device, &root);
+        let circle = Circle::group([9; 16], Kind::Models);
+        let mut selection = catalogue.selection(circle);
+        selection.items.insert(id.clone(), false);
+        catalogue.set_selection(circle, selection).unwrap();
+        let row = catalogue.recovery_list(true, now_ms(), None)["items"].as_array().unwrap().iter()
+            .find(|row| row["itemId"] == json!(id)).unwrap().clone();
+        assert_eq!(row["reshares"], false);
+        assert_eq!(catalogue.restore_held(&operation, now_ms(), &shares, false).unwrap()["ok"], true);
+        let stamp = catalogue.serving_stamp(circle).unwrap();
+        let records = catalogue.serving_records(circle, false, 0, stamp).unwrap();
+        assert!(records.iter().all(|(_, record)| record.operation != crate::group_serving::RecordOperation::Upsert));
+    }
+
+    #[test]
+    fn restore_requires_reshare_ack_for_a_selected_group_and_leaves_it_held() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        let (catalogue, id, operation, shares) = completed_group_hold(&device, &root);
+        let before = catalogue.recovery_list(true, now_ms(), None);
+        let reply = catalogue.restore_held(&operation, now_ms(), &shares, false).unwrap();
+        assert_eq!(reply, json!({"ok":false,"error":"proof_required","reshares":true}));
+        assert_eq!(catalogue.recovery_list(true, now_ms(), None)["items"], before["items"]);
+        assert!(!catalogue.items(Kind::Models).get(&id).is_some_and(|item| item.available));
+        let restored = catalogue.restore_held(&operation, now_ms(), &shares, true).unwrap();
+        assert_eq!(restored["ok"], true);
+        assert_eq!(catalogue.recovery_list(true, now_ms(), None)["items"], json!([]));
+        let circle = Circle::group([9; 16], Kind::Models);
+        let stamp = catalogue.serving_stamp(circle).unwrap();
+        let records = catalogue.serving_records(circle, false, 0, stamp).unwrap();
+        assert!(records.iter().any(|(published, record)| {
+            published == &id && record.operation == crate::group_serving::RecordOperation::Upsert
+        }));
+    }
+
+    #[test]
+    fn a_linked_recovery_restore_does_not_need_reshare_ack() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("model.gguf"), b"model").unwrap();
+        let catalogue = Catalogue::open(&device, "device".into(), false).0;
+        let entry = Entry {
+            hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
+            ver: Ver { at: 1, by: "sender".into() }, hist: Vec::new(), ctr: 0,
+        };
+        let file = ManifestFile { folder: Folder::Models, path: "model.gguf".into(), entry };
+        let delete = file.entry.next("sender", now_ms(), String::new(), 0, true);
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        let held = catalogue.hold_linked_file(("models", &root), file, &delete,
+            DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
+        assert_eq!(catalogue.restore_held(held.id(), now_ms(), &shares, false).unwrap()["ok"], true);
+        assert_eq!(fs::read(root.join("model.gguf")).unwrap(), b"model");
+    }
+
     #[test]
     fn a_scan_midway_through_a_local_group_delete_cannot_republish_the_root() {
         let temp = tempfile::tempdir().unwrap();
@@ -1886,7 +2024,7 @@ mod tests {
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].1.operation, crate::group_serving::RecordOperation::Delete);
         assert!(catalogue.view(other).changes.is_empty());
-        assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &shares).unwrap()["ok"], true);
+        assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &shares, true).unwrap()["ok"], true);
         for circle in [circle, other] {
             let stamp = catalogue.serving_stamp(circle).unwrap();
             let records = catalogue.serving_records(circle, false, 0, stamp).unwrap();
@@ -1954,7 +2092,7 @@ mod tests {
         let other = root.join("bundle/other.gguf");
         assert_eq!(fs::read(&other).unwrap(), b"other");
         let shares = BTreeMap::from([("models".into(), root.clone())]);
-        assert_eq!(catalogue.restore_held(&op, now_ms(), &shares).unwrap()["ok"], true);
+        assert_eq!(catalogue.restore_held(&op, now_ms(), &shares, false).unwrap()["ok"], true);
         assert_eq!(fs::read(root.join("bundle/first.gguf")).unwrap(), b"first");
         assert_eq!(fs::read(other).unwrap(), b"other");
     }
@@ -2046,7 +2184,7 @@ mod tests {
         let id = row["id"].as_str().unwrap();
         let deadline = row["heldAt"].as_u64().unwrap() + 30 * DAY_MS;
         assert_eq!(row["expiresAt"], deadline);
-        assert_eq!(catalogue.restore_held(id, deadline, &BTreeMap::new()).unwrap()["reason"], "expired");
+        assert_eq!(catalogue.restore_held(id, deadline, &BTreeMap::new(), false).unwrap()["reason"], "expired");
         let directory = catalogue.held_root().join(id);
         let saved = catalogue.held_root().join("test-held-aside");
         fs::rename(&directory, &saved).unwrap();
@@ -2124,7 +2262,7 @@ mod tests {
         assert_eq!(row["expiresAt"], at + 7 * DAY_MS);
         assert!(!catalogue.held_expiry_due(at + 7 * DAY_MS - 1));
         assert!(catalogue.held_expiry_due(at + 7 * DAY_MS));
-        assert_eq!(catalogue.restore_held(held.id(), at + 7 * DAY_MS - 1, &shares).unwrap()["ok"], true);
+        assert_eq!(catalogue.restore_held(held.id(), at + 7 * DAY_MS - 1, &shares, false).unwrap()["ok"], true);
         assert_eq!(fs::read(root.join("late.gguf")).unwrap(), b"model");
     }
 }

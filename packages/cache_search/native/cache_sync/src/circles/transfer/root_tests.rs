@@ -387,14 +387,14 @@ fn zim_activates_after_its_icon_and_index_and_holds_its_archive_first() {
     catalogue.configure_root_installs(&roots, &fixture.space).unwrap();
     let rows = catalogue.recovery_list(false, now_ms(), None);
     let key = rows["items"][0]["key"].as_str().unwrap();
-    assert_eq!(catalogue.restore_held(key, now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert_eq!(catalogue.restore_held(key, now_ms(), &BTreeMap::new(), true).unwrap()["ok"], true);
     let delete = catalogue.prepare_local_group_delete(&transfer.id, &groups, "Local".into(), &BTreeMap::new()).unwrap();
     let verified = catalogue.verify_local_group_delete(delete).unwrap();
     let held = catalogue.commit_local_group_delete(verified, &groups, &BTreeMap::new()).unwrap().unwrap();
     assert!(!fixture.root.join("guide.zim").exists());
     assert!(!fixture.root.join("guide.zim.icon.png").exists());
     assert!(!indexes.join(&index).exists());
-    assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new(), true).unwrap()["ok"], true);
     assert_eq!(fs::read(indexes.join(&index)).unwrap(), data);
     assert!(fixture.root.join("guide.zim").exists());
 }
@@ -927,7 +927,7 @@ fn restoring_after_a_peer_delete_keeps_the_linked_origin_block() {
     }).unwrap();
     let verified = catalogue.verify_group_hold(&key, transfer.generation, &BTreeMap::new(), &[]).unwrap().unwrap();
     catalogue.commit_group_hold(verified, &BTreeMap::new()).unwrap();
-    assert_eq!(catalogue.restore_held(&key, now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert_eq!(catalogue.restore_held(&key, now_ms(), &BTreeMap::new(), true).unwrap()["ok"], true);
     assert!(matches!(catalogue.items(Kind::Models)[&transfer.id].origin, Origin::Group(_)));
     assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("chat.gguf"));
 }
@@ -950,11 +950,11 @@ fn a_group_restore_blocks_linked_before_the_catalogue_commit() {
     let held = catalogue.commit_local_group_delete(verified, &groups, &BTreeMap::new()).unwrap().unwrap();
     let stop = fixture.sync.join("fail-group-root-restore");
     fs::write(&stop, b"").unwrap();
-    assert!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).is_err());
+    assert!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new(), true).is_err());
     assert!(path.is_file());
     assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains("local.gguf"));
     fs::remove_file(stop).unwrap();
-    assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new()).unwrap()["ok"], true);
+    assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &BTreeMap::new(), true).unwrap()["ok"], true);
     assert_eq!(catalogue.items(Kind::Models)[id].origin, Origin::Local);
     assert!(!catalogue.state.lock().unwrap().rooted_group_items.contains(id));
     assert!(!catalogue.linked_group_units(Folder::Models).is_some_and(|paths| paths.contains("local.gguf")));
@@ -1015,7 +1015,7 @@ fn a_rooted_hold_restores_to_an_unused_stable_name() {
     fs::write(&path, b"other model").unwrap();
     let stop = fixture.sync.join("fail-group-root-restore");
     fs::write(&stop, b"").unwrap();
-    assert!(catalogue.restore_held(&hold.key(), now_ms(), &BTreeMap::new()).unwrap_err().to_string().starts_with("test:"));
+    assert!(catalogue.restore_held(&hold.key(), now_ms(), &BTreeMap::new(), true).unwrap_err().to_string().starts_with("test:"));
     let protected = catalogue.pending_linked_paths(Folder::Models, &fixture.root);
     let name = protected.iter().next().unwrap();
     assert_eq!(protected.len(), 1);
@@ -1026,7 +1026,7 @@ fn a_rooted_hold_restores_to_an_unused_stable_name() {
     let catalogue = fixture.open(false);
     assert!(catalogue.linked_group_units(Folder::Models).unwrap().contains(name));
     fs::remove_file(stop).unwrap();
-    let restored = catalogue.restore_held(&hold.key(), now_ms(), &BTreeMap::new()).unwrap();
+    let restored = catalogue.restore_held(&hold.key(), now_ms(), &BTreeMap::new(), true).unwrap();
     assert_eq!(restored["ok"], true, "{restored}");
     let restored_path = fixture.installed_path(&catalogue, &transfer.id);
     assert_ne!(restored_path, path);

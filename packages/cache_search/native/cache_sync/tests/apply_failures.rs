@@ -491,7 +491,7 @@ fn an_active_replica_can_delete_the_version_it_received() {
     assert_eq!(std::fs::metadata(&held_file).unwrap().ino(), inode);
     assert_eq!(std::fs::read(&held_file).unwrap(), b"active group version");
     std::fs::rename(&held_file, held_file.with_extension("aside")).unwrap();
-    assert_eq!(call(&a, "group_recovery_restore", json!({"id":op}))["reason"], "missing_files");
+    assert_eq!(call(&a, "group_recovery_restore", json!({"id":op,"reshare":true}))["reason"], "missing_files");
     std::fs::rename(held_file.with_extension("aside"), &held_file).unwrap();
     let activity = || call(&a, "group_activity", json!({}))["activity"].as_array().unwrap().iter()
         .any(|event| event["kind"] == "item_deleted" && event["data"]["recoveryKey"] == row["key"]
@@ -508,11 +508,11 @@ fn an_active_replica_can_delete_the_version_it_received() {
     assert_eq!(held(&a)["items"][0]["expiresAt"], expires);
     assert_eq!(call(&a, "group_recovery_purge_expired", json!({"now":expires - 1}))["count"], 0);
     assert_eq!(call(&a, "group_recovery_list", json!({"key":row["key"]}))["items"][0]["id"], op);
-    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"]}))["ok"], true);
+    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"],"reshare":true}))["ok"], true);
     common::wait_dbg("the re-add reaches the deleter and the third member", 90, || {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).iter().any(|(_, data)| data == b"active group version"))
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
-    assert_eq!(call(&c, "group_recovery_restore", json!({"id":op}))["reason"], "conflict");
+    assert_eq!(call(&c, "group_recovery_restore", json!({"id":op,"reshare":true}))["reason"], "conflict");
     assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":third_expiry})), json!({"count":1,"files_pending":false,"files_failed":false}));
     assert_eq!(held(&c)["held_bytes"], 0);
     let id = copies(&b).remove(0).0;
@@ -521,7 +521,7 @@ fn an_active_replica_can_delete_the_version_it_received() {
         [&a, &c].into_iter().all(|engine| held(engine)["items"].as_array().unwrap().len() == 1)
     });
     let later = held(&c)["items"][0]["id"].clone();
-    assert_eq!(call(&c, "group_recovery_restore", json!({"id":later}))["ok"], true);
+    assert_eq!(call(&c, "group_recovery_restore", json!({"id":later,"reshare":true}))["ok"], true);
     common::wait_dbg("a non-publisher's restore reaches all members", 90, || {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).len() == 1)
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
@@ -632,7 +632,7 @@ fn interrupted_group_hold(interruption: HoldInterruption) {
     }, || format!("Recovery: {}\nReceiver: {}", held(&receiver), common::brief(&receiver)));
     if moved {
         assert_eq!(held(&receiver)["items"][0]["bytes"], 5);
-        assert_eq!(call(&receiver, "group_recovery_restore", json!({"key":format!("group:{op}")}))["ok"], true);
+        assert_eq!(call(&receiver, "group_recovery_restore", json!({"key":format!("group:{op}"),"reshare":true}))["ok"], true);
     }
     assert_eq!(std::fs::read(&first).unwrap(), b"first");
     let expected: &[u8] = if stale { b"second" } else { b"edited while the first file is held" };
