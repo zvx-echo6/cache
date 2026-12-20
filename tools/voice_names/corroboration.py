@@ -12,6 +12,20 @@ COMPARISON = "broad-us-segments-v1"
 WIKI_HOSTS = {"wikipedia": "en.wikipedia.org", "wiktionary": "en.wiktionary.org"}
 
 
+def wiki_reference(record):
+    title, revision, licence = (record[field] for field in ("page_title", "revision_id", "licence"))
+    if (not isinstance(title, str) or not title.strip()
+            or type(revision) is not int or revision < 1
+            or not isinstance(licence, str) or not licence.strip()):
+        raise ValueError("published evidence needs a page title, revision ID and licence")
+    url = f"https://{WIKI_HOSTS[record['source']]}/w/index.php"
+    return {
+        "page_title": title, "revision_id": revision, "licence": licence,
+        "revision_url": url + "?" + urlencode({"title": title, "oldid": revision}),
+        "history_url": url + "?" + urlencode({"title": title, "action": "history"}),
+    }
+
+
 def source_record(record):
     ipa = record["ipa"]
     if not isinstance(ipa, str):
@@ -21,15 +35,7 @@ def source_record(record):
         raise ValueError("invalid corroborating IPA")
     source = {"kind": record["source"], "ipa": ipa}
     if source["kind"] in WIKI_HOSTS:
-        title, revision, licence = (record[field] for field in ("page_title", "revision_id", "licence"))
-        if (not isinstance(title, str) or not title.strip()
-                or type(revision) is not int or revision < 1
-                or not isinstance(licence, str) or not licence.strip()):
-            raise ValueError("published evidence needs a page title, revision ID and licence")
-        url = f"https://{WIKI_HOSTS[source['kind']]}/w/index.php"
-        source.update(page_title=title, revision_id=revision, licence=licence,
-                      revision_url=url + "?" + urlencode({"title": title, "oldid": revision}),
-                      history_url=url + "?" + urlencode({"title": title, "action": "history"}))
+        source.update(wiki_reference(record))
     elif source["kind"] == "tie_breaker":
         provider, model, record_id = (record[field] for field in ("provider", "model", "record_id"))
         if (not isinstance(provider, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", provider)

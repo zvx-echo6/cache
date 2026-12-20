@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pipeline
 import corroboration
+import published
 from generate import SOL, digest, request_body, strict_json, valid_ipa, validate
 from ipa import canonical, to_joe
 from pipeline import decisions, judge_candidates, reading, results_for
@@ -202,20 +203,22 @@ def judge_outcomes(ledger, items, output_per_item):
     return outcomes, verdicts
 
 
-def device_keys(decision_rows, packer):
-    names = sorted({row["key"] for row in decision_rows if "ipa" in row})
+def device_keys(decision_rows, packer, published_rows=()):
+    names = sorted({row["key"] for row in decision_rows if "ipa" in row}
+                   | {row["key"] for row in published_rows})
     result = subprocess.run([str(packer), "keys"], input=encode(names),
                             encoding="utf-8", capture_output=True, check=True)
     return dict(zip(names, json.loads(result.stdout), strict=True))
 
 
-def packer_input(decision_rows, items, path, coverage_cells, keys):
+def packer_input(decision_rows, items, path, coverage_cells, keys, published_rows=()):
     by_kind = defaultdict(Counter)
     by_unit = defaultdict(Counter)
     all_counts = Counter()
     skipped = []
     rows = 0
     outside_rows = 0
+    published_slots = {(row["cell"], row["scope"], row["key"]): row for row in published_rows}
     with path.open("w", encoding="utf-8") as stream:
         for decision in decision_rows:
             item = items[decision["id"]]
@@ -243,10 +246,21 @@ def packer_input(decision_rows, items, path, coverage_cells, keys):
                 if cell not in coverage_cells:
                     outside_rows += 1
                     continue
+                if (cell, scope, key) in published_slots:
+                    continue
                 row = {"cell": cell, "scope": scope, "key": decision["key"],
                        "ipa": decision["ipa"], "source": decision["source"]}
                 stream.write(encode(row) + "\n")
                 rows += 1
+        for (cell, scope, key), published_row in published_slots.items():
+            device = keys[key]
+            if not device["valid"] or device["key"] != key:
+                raise ValueError(f"invalid exact device key for published reading {published_row['id']}")
+            # Keep the shard wire format. Full source attribution travels in
+            # the companion manifest instead of the generated row's type.
+            stream.write(encode({"cell": cell, "scope": scope, "key": key,
+                                 "ipa": published_row["mapped_ipa"], "source": "model"}) + "\n")
+            rows += 1
     return {"total": all_counts, "by_feature": dict(by_kind), "by_unit": dict(by_unit),
             "pack_inputs": rows, "outside_coverage_inputs": outside_rows,
             "coverage_cells": len(coverage_cells), "unpackable": skipped}
@@ -299,7 +313,12 @@ def main():
     parser.add_argument("--packer", type=Path, required=True)
     parser.add_argument("--cap-history", type=Path)
     parser.add_argument("--corroboration", type=Path, help="offline, feed- and ledger-bound evidence JSON")
+    parser.add_argument("--published-readings", type=Path,
+                        help="offline, feed- and ledger-bound scoped Wikimedia lead transcriptions")
+    parser.add_argument("--kokoro-tokens", type=Path, help="Kokoro v1.0 tokens.txt for published readings")
     args = parser.parse_args()
+    if bool(args.published_readings) != bool(args.kokoro_tokens):
+        parser.error("--published-readings and --kokoro-tokens must be supplied together")
     args.output.mkdir(parents=True, exist_ok=True)
     feed = (args.run / "idaho-items.json").read_bytes()
     feed_sha256 = digest(feed)
@@ -318,12 +337,21 @@ def main():
     cells = set(json.loads(args.coverage_cells.read_bytes()))
     reviewed = corrected
     manifest = None
+    ledger_sha256 = digest(ledger_path.read_bytes()) if args.corroboration or args.published_readings else None
     if args.corroboration:
-        ledger_sha256 = digest(ledger_path.read_bytes())
         records = corroboration.load(args.corroboration, feed_sha256, ledger_sha256)
         reviewed, manifest = corroboration.apply(corrected, items, verdicts, records, cells)
         manifest.update(items_sha256=feed_sha256, ledger_sha256=ledger_sha256)
-    keys = device_keys(reviewed, args.packer)
+    published_manifest = None
+    published_rows = ()
+    if args.published_readings:
+        records = corroboration.load(args.published_readings, feed_sha256, ledger_sha256)
+        vocabulary, vocabulary_sha256 = published.read_vocabulary(args.kokoro_tokens)
+        published_manifest = published.select(records, items, cells, vocabulary)
+        published_manifest.update(items_sha256=feed_sha256, ledger_sha256=ledger_sha256,
+                                  kokoro_tokens_sha256=vocabulary_sha256)
+        published_rows = published_manifest["stored"]
+    keys = device_keys(reviewed, args.packer, published_rows)
     if manifest is not None:
         for entry in manifest["stored"]:
             device = keys[entry["key"]]
@@ -338,7 +366,8 @@ def main():
     (args.output / "device-keys.json").write_text(encode(keys) + "\n", encoding="utf-8")
     stage, models, outcomes, invalid, holds = summarize_attempts(ledger)
     summary = {
-        "decisions": packer_input(reviewed, items, args.output / "packer-input.jsonl", cells, keys),
+        "decisions": packer_input(reviewed, items, args.output / "packer-input.jsonl", cells, keys,
+                                  published_rows),
         "joe_symbol_corrections": corrections,
         "final_cap_usd": usd(ledger.cap),
         "spent": ledger.summary(),
@@ -346,6 +375,15 @@ def main():
         "invalid_receipts": invalid, "unreceipted_attempts": holds,
         "judge_choices": judge_counts,
     }
+    if published_manifest is not None:
+        summary["published_readings"] = {status: len(published_manifest[status])
+                                         for status in ("stored", "held")}
+        (args.output / "source-manifest.json").write_text(
+            json.dumps(published_manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
+        (args.output / "Proposed-voice-name-credits.md").write_text(
+            published.credits(published_manifest), encoding="utf-8",
+        )
     assert sum(hold["reservation_nusd"] for hold in holds) == ledger.spent - ledger.actual
     (args.output / "paid-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps({key: val for key, val in summary.items() if key != "invalid_receipts"},
