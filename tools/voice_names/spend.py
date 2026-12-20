@@ -1,5 +1,6 @@
 """Durable request reservations and Responses API accounting."""
 
+import hashlib
 import json
 import math
 import os
@@ -25,10 +26,11 @@ PICODOLLARS_PER_NANODOLLAR = 1000
 FRAMING_TOKENS = 4096
 BOISE = ZoneInfo("America/Boise")
 BATCH_MODELS = {"luna": LUNA, "sol": SOL, "judge": SOL, "tie-breaker": HAIKU}
-STAGE_ALLOWANCES = {"blind": 59, "judge": 33, "tie-breaker": 2}
+STAGE_ALLOWANCES = {"blind": 59, "judge": 33, "tie-breaker": 3.5}
+STAGE_CAP_NUSD = {stage: int(cap * NANODOLLARS) for stage, cap in STAGE_ALLOWANCES.items()}
 OVERALL_USD = 100
 HELD_USD = 6
-ANTHROPIC_USD = 2
+ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
 HAIKU_REVIEW_STOP = 5
@@ -41,6 +43,12 @@ class Stop(Exception):
     def __init__(self, reason, code=4):
         super().__init__(reason)
         self.code = code
+
+
+class ReservationStop(Stop):
+    def __init__(self, event):
+        super().__init__("Cap stop before dispatch (" + ", ".join(event["limits"]) + ").", 3)
+        self.event = event
 
 
 def usd(nanodollars):
@@ -395,9 +403,16 @@ class BatchLedger(Ledger):
         self.pending_batch = None
         self.collected_batches = 0
         self.actual_pusd = 0
+        self.cap_stop = None
 
     def apply(self, event):
         kind = event["event"]
+        if kind in ("projection_stop", "reservation_stop"):
+            self.cap_stop = event
+        elif kind == "cap_resume":
+            if self.cap_stop is None or self.cap_stop["stop_id"] != event["stop_id"]:
+                raise Stop("The resume record does not match the active cap stop.")
+            self.cap_stop = None
         if kind == "batch_start":
             if self.pending_batch is not None:
                 raise Stop("ledger contains overlapping Batch jobs")
@@ -495,8 +510,7 @@ class BatchLedger(Ledger):
     def enforce_budget(self, requests):
         if self.halted:
             raise Stop("ledger halted because previous response accounting failed")
-        if "projection_stop" in self.notes:
-            raise Stop("Projection stop is recorded. A new decision is required.", 3)
+        self.require_dispatch()
         if "batch_closeout_overdue" in self.notes:
             raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
         total = sum(request["reserve_nusd"] for request in requests)
@@ -505,22 +519,55 @@ class BatchLedger(Ledger):
             exceeded.append("overall")
         if self.spent + total > self.dispatch_cap:
             exceeded.append("held_reserve")
-        for stage, cap in STAGE_ALLOWANCES.items():
+        for stage, cap in STAGE_CAP_NUSD.items():
             added = sum(request["reserve_nusd"] for request in requests if request["allowance"] == stage)
-            if self.stage_spend[stage] + added > cap * NANODOLLARS:
+            if self.stage_spend[stage] + added > cap:
                 exceeded.append(stage)
         added = sum(request["reserve_nusd"] for request in requests if request["provider"] == "anthropic")
-        if self.provider_spend["anthropic"] + added > ANTHROPIC_USD * NANODOLLARS:
+        if self.provider_spend["anthropic"] + added > STAGE_CAP_NUSD["tie-breaker"]:
             exceeded.append("anthropic")
         if exceeded:
-            self.append({
+            event = {
                 "event": "stop", "reason": "request_cap", "limits": exceeded,
                 "stage": requests[0]["stage"], "ids": [item for request in requests for item in request["ids"]],
                 "spent_nusd": self.spent, "next_reserve_nusd": total, "cap_nusd": self.cap,
                 "dispatch_cap_nusd": self.dispatch_cap, "stage_spent_nusd": self.stage_spend,
                 "provider_spent_nusd": self.provider_spend,
-            })
-            raise Stop("Cap stop before dispatch (" + ", ".join(exceeded) + ").", 3)
+            }
+            self.append(event)
+            raise ReservationStop(event)
+
+    def record_cap_stop(self, event):
+        binding = [self.contract, self.notes.get("cap_resume"), event]
+        event = event | {"stop_id": hashlib.sha256(encode(binding).encode()).hexdigest()}
+        self.append(event)
+        self.require_dispatch()
+
+    def require_dispatch(self):
+        if self.cap_stop is not None:
+            stop_id = self.cap_stop["stop_id"]
+            raise Stop(f"Cap stop {stop_id} is recorded. Review pending work before resuming.", 3)
+
+    def resume_cap_stop(self, stop_id):
+        if self.cap_stop is None or stop_id != self.cap_stop["stop_id"]:
+            raise Stop("The resume ID does not match the active cap stop.", 3)
+        self.append({"event": "cap_resume", "stop_id": stop_id,
+                     "kind": self.cap_stop["event"], "collected_batches": self.collected_batches})
+
+    def resuming_reservation(self):
+        resume = self.notes.get("cap_resume", {})
+        return resume.get("kind") == "reservation_stop" and resume["collected_batches"] == self.collected_batches
+
+    def fitting_haiku_prefix(self, stage, specs):
+        limit = STAGE_CAP_NUSD["tie-breaker"]
+        left = min(self.cap - self.spent, self.dispatch_cap - self.spent,
+                   limit - self.stage_spend["tie-breaker"], limit - self.provider_spend["anthropic"])
+        for end, spec in enumerate(specs):
+            left -= self.reservation(stage, "anthropic", spec, 0)["reserve_nusd"]
+            if left < 0:
+                # The normal reservation path records the stop if even one request cannot fit.
+                return specs[:max(1, end)]
+        return specs
 
     def haiku_review_approved(self):
         review = self.notes.get("haiku_review")

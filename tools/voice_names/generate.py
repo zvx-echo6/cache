@@ -22,10 +22,10 @@ from language_context import FIELDS as LANGUAGE_FIELDS, flags_for, metadata, val
 from na_feed import NA_FEED_NAME
 from pipeline import (
     DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, language_counts,
-    run_batch_passes, run_passes, save_decisions, tiebreak_work,
+    record_reservation_stop, run_batch_passes, run_passes, save_decisions, tiebreak_work,
 )
 from spend import (
-    BATCH_MODELS, LUNA, NANODOLLARS, RATES, SOL, BatchLedger, BatchPricing, Ledger, Stop,
+    BATCH_MODELS, LUNA, NANODOLLARS, RATES, SOL, BatchLedger, BatchPricing, Ledger, ReservationStop, Stop,
     check_window, encode, resolved_model,
 )
 
@@ -711,10 +711,12 @@ def finish_batch_session(ledger, out_path, items, selection):
     languages = language_counts(ledger, items, stored, confirmed)
     if languages is not None:
         summary["languages"] = languages
-    if languages is not None or "haiku_review" in ledger.notes:
+    if selection is not None or languages is not None or "haiku_review" in ledger.notes:
         feed_hash = ledger.contract["items_sha256"]
         with ledger.path.open("rb") as source:
             ledger_hash = hashlib.file_digest(source, "sha256").hexdigest()
+        with out_path.open("rb") as source:
+            decisions_hash = hashlib.file_digest(source, "sha256").hexdigest()
         evidence = {
             "items_sha256": feed_hash, "ledger_sha256": ledger_hash, "records": list(confirmed.values()),
         }
@@ -723,11 +725,15 @@ def finish_batch_session(ledger, out_path, items, selection):
             replace_file(path, (encode(evidence) + "\n").encode())
         manifest = {
             "items_path": NA_FEED_NAME, "items_sha256": feed_hash, "ledger_sha256": ledger_hash,
+            "decisions_sha256": decisions_hash,
             "language_counts": languages or {}, "haiku_confirmed": len(confirmed),
             "language_context_by_id": {item["id"]: metadata(item) for item in items if flags_for(item)},
             "haiku_review_approved": ledger.haiku_review_approved(),
             "published_sha256": ledger.contract.get("published_sha256"),
         }
+        if ledger.cap_stop is not None:
+            manifest["cap_stop"] = {field: ledger.cap_stop[field]
+                                    for field in ("stop_id", "reason", "remaining_count")}
         path = ledger.path.with_name(ledger.path.name + ".manifest.json")
         replace_file(path, (encode(manifest) + "\n").encode())
     print("Spend " + encode(summary), flush=True)
@@ -835,6 +841,12 @@ def batch_live(args):
                 raise Stop("ledger halted because previous response accounting failed")
             if "batch_closeout_overdue" in ledger.notes:
                 raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
+            if args.resume_cap_stop:
+                if collect_only or ledger.pending_batch is not None:
+                    raise Stop("A cap stop can be resumed only in a daytime dispatch session.", 3)
+                session.window("submit")
+                haiku.review_gate(ledger, approved_path)
+                ledger.resume_cap_stop(args.resume_cap_stop)
             try:
                 run_batch_passes(
                     ledger, items if selection is not None else eligible_items(items),
@@ -861,6 +873,8 @@ def batch_live(args):
                 print("OpenAI passes finished. See the ledger for held IDs and tie-breaker work.", flush=True)
         except BatchPaused as pause:
             print(pause, flush=True)
+        except ReservationStop as error:
+            record_reservation_stop(ledger, items, selection, error.event)
         finally:
             finish_batch_session(ledger, out_path, items, selection)
     return 0
@@ -890,6 +904,8 @@ def main():
     parser.add_argument("--collect-only", action="store_true", help="poll and collect without opening a new Batch job")
     parser.add_argument("--collect-and-cancel", action="store_true",
                         help="from 21:00 MT, cancel any active Batch job and collect its partial output")
+    parser.add_argument("--resume-cap-stop", metavar="STOP_ID",
+                        help="resume the reviewed cap stop on the same ledger for one job before reforecasting")
     parser.add_argument("--published-readings", type=pathlib.Path,
                         help="feed-bound published lead input produced before the Batch run")
     parser.add_argument("--kokoro-tokens", type=pathlib.Path, help="Kokoro v1.0 tokens.txt")
@@ -903,7 +919,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode != "batch" and (
-            args.collect_and_cancel or args.published_readings or args.kokoro_tokens or args.haiku_key_env
+            args.collect_and_cancel or args.resume_cap_stop or args.published_readings or args.kokoro_tokens or args.haiku_key_env
             or args.haiku_review_approval or args.haiku_reconcile_batch_id or args.haiku_loopback_port is not None
         ):
             raise Stop("Published-first input and Batch closeout require --mode batch.", 2)

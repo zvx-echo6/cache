@@ -9,7 +9,7 @@ from fractions import Fraction
 from ipa import canonical, to_joe
 from language_context import LANGUAGES, flags_for, metadata
 from spend import (
-    BATCH_MODELS, NANODOLLARS, PICODOLLARS_PER_NANODOLLAR, STAGE_ALLOWANCES, Stop, encode, usd,
+    BATCH_MODELS, NANODOLLARS, PICODOLLARS_PER_NANODOLLAR, STAGE_CAP_NUSD, Stop, encode, usd,
 )
 
 CALIBRATION_SIZE = 250
@@ -463,8 +463,8 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
                 ready.add(stage)
         for stage in ("luna", "sol"):
             if reads[stage] is None:
-                remaining[stage].append(item_id)
                 if stage in ready:
+                    remaining[stage].append(item_id)
                     count[stage] += 1
                 else:
                     held.add(item_id)
@@ -477,8 +477,8 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
             continue
         count["judge_eligible"] += 1
         if reads["judge"] is None:
-            remaining["judge"].append(item_id)
             if "judge" in ready:
+                remaining["judge"].append(item_id)
                 count["judge"] += 1
             else:
                 held.add(item_id)
@@ -488,8 +488,8 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
                 and tiebreak_slots(row, published, protected)):
             count["tie_eligible"] += 1
             if reads["tie-breaker"] is None:
-                remaining["tie-breaker"].append(item_id)
                 if "tie-breaker" in ready:
+                    remaining["tie-breaker"].append(item_id)
                     count["tie-breaker"] += 1
                 else:
                     held.add(item_id)
@@ -498,9 +498,9 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
 
     details = {}
     stage_totals = {
-        stage: {"cap_nusd": cap * NANODOLLARS, "accounted_nusd": ledger.stage_spend[stage],
+        stage: {"cap_nusd": cap, "accounted_nusd": ledger.stage_spend[stage],
                 "trend_remaining_nusd": 0, "high_remaining_nusd": 0}
-        for stage, cap in STAGE_ALLOWANCES.items()
+        for stage, cap in STAGE_CAP_NUSD.items()
     }
     for name, count in sorted(counts.items()):
         unit = name.split("/", 1)[0]
@@ -545,9 +545,30 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
     }, dict(remaining), sorted(held)
 
 
+def projection_limits(stats, case):
+    limits = ["dispatch"] if stats[case + "_total_nusd"] > stats["dispatch_cap_nusd"] else []
+    limits.extend(stage for stage, row in stats["stages"].items()
+                  if row["accounted_nusd"] + row[case + "_remaining_nusd"] > row["cap_nusd"])
+    return limits
+
+
+def pending_work(remaining, held):
+    return {"remaining_count": len(set().union(*remaining.values())),
+            "remaining_ids_by_stage": remaining, "held_ids": held}
+
+
+def record_reservation_stop(ledger, items, published, event):
+    eligible = eligible_items(items, published, include_no_baseline=True)
+    sample = ledger.notes.get("batch_calibration", {}).get("ids")
+    sample_ids = set(sample) if sample is not None else {row["id"] for row in calibration_sample(eligible)}
+    _, remaining, held = batch_projection(ledger, eligible, sample_ids, published, map_guards(items))
+    ledger.record_cap_stop(event | pending_work(remaining, held) | {
+        "event": "reservation_stop", "collected_batches": ledger.collected_batches,
+    })
+
+
 def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=None, protected=None):
-    if "projection_stop" in ledger.notes:
-        raise Stop("Projection stop is recorded. A new decision is required.", 3)
+    ledger.require_dispatch()
     checkpoint = {
         "collected_batches": ledger.collected_batches, "calibrated": calibrated,
         "accounted_nusd": ledger.spent,
@@ -556,22 +577,21 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=N
     if all(previous.get(field) == value for field, value in checkpoint.items()):
         return
     stats, remaining, held = batch_projection(ledger, items, sample_ids, published, protected)
-    snapshot = checkpoint | stats
-    over = [case for case in ("trend", "high") if stats[case + "_total_nusd"] > ledger.dispatch_cap]
-    # Persist the latch in the same append as the blocking forecast. A crash
-    # cannot leave a recorded over-budget forecast with dispatch still enabled.
-    if calibrated and over:
-        count = len({item_id for ids in remaining.values() for item_id in ids})
-        ledger.append(snapshot | {
-            "event": "projection_stop", "reason": "remaining_slate_over_cap", "cases": over,
-            "remaining_count": count, "remaining_ids_by_stage": remaining, "held_ids": held,
-        })
-        cases = ", ".join(over)
-        raise Stop(f"Cap stop after projection ({cases}). {count} IDs remain. A new decision is required.", 3)
-    ledger.append(snapshot | {"event": "projection"})
+    trend_limits = projection_limits(stats, "trend")
+    high_limits = projection_limits(stats, "high")
+    snapshot = checkpoint | stats | {"trend_limits": trend_limits, "high_limits": high_limits}
+    warning = f" High-case warning for {', '.join(high_limits)}." if high_limits else ""
     print(f"Projection ${usd(stats['trend_total_nusd'])} trend, "
           f"${usd(stats['high_total_nusd'])} high, "
-          f"${usd(ledger.dispatch_cap)} available for dispatch.", flush=True)
+          f"${usd(ledger.dispatch_cap)} available for dispatch.{warning}", flush=True)
+    # Persist the latch in the same append as the blocking forecast. A crash
+    # cannot leave a recorded over-budget forecast with dispatch still enabled.
+    resumed = ledger.notes.get("cap_resume", {}).get("collected_batches") == ledger.collected_batches
+    if calibrated and trend_limits and not resumed:
+        ledger.record_cap_stop(snapshot | pending_work(remaining, held) | {
+            "event": "projection_stop", "reason": "trend_over_cap", "cases": ["trend"],
+        })
+    ledger.append(snapshot | {"event": "projection"})
 
 
 def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):

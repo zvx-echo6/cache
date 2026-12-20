@@ -481,8 +481,11 @@ class BatchSession:
         key = digest(encode([self.ledger.contract, stage, len(self.ledger.attempts) + 1]).encode())
         specs = []
         lines = []
+        request_count = self.request_count
+        if self.ledger.resuming_reservation():
+            request_count = group_size = 1
         for number, group in enumerate(batch_groups(missing, group_size)):
-            if number == self.request_count:
+            if number == request_count:
                 break
             ids = [row["id"] for row in group]
             body = self.build_request(stage, group, choices)

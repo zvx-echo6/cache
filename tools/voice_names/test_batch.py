@@ -588,7 +588,7 @@ class BatchTest(unittest.TestCase):
             ("full/judge", SOL, (6_601_000,), ["judge"]),
             ("full/judge", SOL, (19_000_000,), ["held_reserve", "judge"]),
             ("full/judge", SOL, (20_000_000,), ["overall", "held_reserve", "judge"]),
-            ("full/tie-breaker", HAIKU, (8_000_000,), ["tie-breaker", "anthropic"]),
+            ("full/tie-breaker", HAIKU, (14_000_000,), ["tie-breaker", "anthropic"]),
         ]
         with self.ledger() as ledger:
             for stage, model, limits, exceeded in cases:
@@ -622,12 +622,12 @@ class BatchTest(unittest.TestCase):
             # This request fits on its own. The previous session's receipt
             # leaves insufficient headroom when the ledger is reopened.
             second = spec | {
-                "body": spec["body"] | {"max_tokens": 7_998_320},
+                "body": spec["body"] | {"max_tokens": 13_998_320},
                 "custom_id": "haiku-2", "ids": ["test-1"],
             }
             reserved = ledger.reservation("full/tie-breaker", "anthropic", second, 2)["reserve_nusd"]
-            self.assertLess(reserved, 2 * NANODOLLARS)
-            self.assertGreater(reserved + actual, 2 * NANODOLLARS)
+            self.assertLess(reserved, 3_500_000_000)
+            self.assertGreater(reserved + actual, 3_500_000_000)
             with self.assertRaisesRegex(Stop, "tie-breaker, anthropic"):
                 ledger.reserve_tiebreak("full/tie-breaker", second)
             with self.assertRaisesRegex(Stop, "short-context"):
@@ -693,7 +693,7 @@ class BatchTest(unittest.TestCase):
             self.assertEqual([row["id"] for row in request_rows(request["body"])], [item["id"]])
             self.assertEqual(published.open_slots(item), [])
 
-    def test_high_case_latches_before_trend_crosses_and_lists_remaining_ids(self):
+    def test_high_case_warns_and_allows_dispatch_when_trend_fits(self):
         items = rows(5)
         sample = items[:1]
         with self.ledger() as ledger:
@@ -701,18 +701,16 @@ class BatchTest(unittest.TestCase):
             stats, remaining, _ = batch_projection(ledger, items, {"test-0"})
             self.assertGreater(stats["high_total_nusd"], stats["trend_total_nusd"])
             ledger.dispatch_cap = stats["trend_total_nusd"]
-            with self.assertRaises(Stop) as stopped:
-                run_batch_passes(ledger, items, self.fail, sample=sample)
-            self.assertEqual(stopped.exception.code, 3)
-        stop, = self.events("projection_stop")
-        self.assertEqual(stop["cases"], ["high"])
-        self.assertEqual(stop["remaining_ids_by_stage"], remaining)
+            with self.assertRaises(BatchPaused):
+                run_batch_passes(ledger, items, lambda stage, group: self.session(ledger).fetch(stage, group, 50),
+                                 sample=sample)
+        projection, = self.events("projection")
+        self.assertEqual(projection["high_limits"], ["dispatch"])
+        self.assertEqual(projection["trend_limits"], [])
+        self.assertFalse(self.events("projection_stop"))
         self.assertEqual(remaining["sol"], [item["id"] for item in items[1:]])
-        self.assertEqual(stop["strata"]["word/25+"]["luna"]["receipted_ids"], 1)
-        with self.ledger() as ledger:
-            with self.assertRaisesRegex(Stop, "new decision"):
-                run_batch_passes(ledger, items, self.fail, sample=sample)
-        self.assertEqual(len(self.events("batch_start")), 2)
+        self.assertEqual(projection["strata"]["word/25+"]["luna"]["receipted_ids"], 1)
+        self.assertEqual(len(self.events("batch_start")), 3)
 
     def test_reforecast_after_each_collection_accounts_for_increased_receipt_cost(self):
         items = rows(8)
@@ -720,7 +718,7 @@ class BatchTest(unittest.TestCase):
         with self.ledger() as ledger:
             self.make_calibrated_fixture(ledger, sample)
             stats, _, _ = batch_projection(ledger, items, {"test-0"})
-            ledger.dispatch_cap = stats["high_total_nusd"] + 1
+            ledger.dispatch_cap = stats["trend_total_nusd"]
             check_batch_projection(ledger, items, {"test-0"}, calibrated=True)
             self.submit(ledger, "full/luna", items[1:2])
             self.api.complete("batch_2", lambda request: reply(
@@ -735,6 +733,32 @@ class BatchTest(unittest.TestCase):
         self.assertEqual((projection["collected_batches"], stop["collected_batches"]), (2, 3))
         self.assertGreater(stop["trend_total_nusd"], projection["trend_total_nusd"])
         self.assertEqual(stop["strata"]["word/25+"]["luna"]["receipted_ids"], 2)
+        self.assertEqual(stop["trend_limits"], ["dispatch"])
+        self.assertNotIn(items[1]["id"], stop["remaining_ids_by_stage"]["luna"])
+
+    def test_stage_trend_stops_and_resume_requires_the_current_stop_id(self):
+        items = rows(5)
+        sample_ids = {items[0]["id"]}
+        with self.ledger() as ledger:
+            self.make_calibrated_fixture(ledger, items[:1])
+            with patch.dict("pipeline.STAGE_CAP_NUSD", blind=0):
+                with self.assertRaises(Stop) as stopped:
+                    check_batch_projection(ledger, items, sample_ids, calibrated=True)
+            self.assertEqual(stopped.exception.code, 3)
+            self.assertEqual(ledger.cap_stop["trend_limits"], ["blind"])
+        with self.ledger() as ledger:
+            stop_id = ledger.cap_stop["stop_id"]
+            with self.assertRaises(Stop):
+                ledger.require_dispatch()
+            with self.assertRaises(Stop):
+                ledger.resume_cap_stop("0" * 64)
+            self.assertEqual(ledger.cap_stop["stop_id"], stop_id)
+            ledger.resume_cap_stop(stop_id)
+        with self.ledger() as ledger:
+            ledger.require_dispatch()
+            self.assertEqual(ledger.notes["cap_resume"]["stop_id"], stop_id)
+            self.assertEqual(ledger.collected_batches, 2)
+            self.assertEqual(len(ledger.attempts), 2)
 
     def test_full_na_fallback_projects_priced_high_case_over_real_dispatch_limit(self):
         items = [

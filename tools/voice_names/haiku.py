@@ -312,11 +312,11 @@ class HaikuSession(BatchSession):
         key = digest(encode([
             self.ledger.contract, stage, uuid.uuid4().hex,
         ]).encode())
-        requests = []
         for spec in specs:
-            custom_id = digest(encode([key, spec["ids"], spec["body"]]).encode())
-            spec["custom_id"] = custom_id
-            requests.append({"custom_id": custom_id, "params": spec["body"]})
+            spec["custom_id"] = digest(encode([key, spec["ids"], spec["body"]]).encode())
+        if self.ledger.resuming_reservation():
+            specs = self.ledger.fitting_haiku_prefix(stage, specs)
+        requests = [{"custom_id": spec["custom_id"], "params": spec["body"]} for spec in specs]
         data = encode({"requests": requests}).encode()
         if len(data) > MAX_FILE_BYTES:
             raise Stop("Haiku Batch request exceeds the local upload bound.")
