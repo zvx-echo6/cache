@@ -2,9 +2,13 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
-from generate import digest
-from idaho_results import audit_ledger, read_jsonl
+import corroboration
+from generate import LUNA, SOL, digest, request_body
+from idaho_results import audit_ledger, judge_outcomes, read_jsonl
+from pipeline import decisions, judge_candidates
 from spend import Ledger, encode
 
 
@@ -39,3 +43,123 @@ class CapAuditTest(unittest.TestCase):
                 stream.write(encode({"event": "stop", "cap_nusd": 15_000_000_000}) + "\n")
             with self.assertRaisesRegex(ValueError, "different ledger"):
                 audit_ledger(path, "fixture", history)
+
+
+class CorroborationTest(unittest.TestCase):
+    base = "kˈɜː dɐlˈiːn"
+    sol_ipa = "kˈɔːɹ dəlˈeɪn"
+    wikipedia_ipa = "ˌkɔːr dəˈleɪn"
+
+    def setUp(self):
+        self.item = {
+            "id": "coeur", "key": "coeur d'alene", "unit": "phrase", "target": "Coeur d'Alene",
+            "kind": "place", "label": "Coeur d'Alene", "locality": True, "frequency": 4, "baseline": self.base,
+            "admin": ["US", "Idaho"], "examples": [], "coverage": [[47945, "road"], [49383, "place"]],
+        }
+        self.record = {
+            "id": "coeur", "key": "Coeur d’Alene", "coverage": [[49383, "place"]],
+            "source": "wikipedia", "ipa": self.wikipedia_ipa,
+            "page_title": "Coeur d'Alene, Idaho", "revision_id": 1390061412,
+            "licence": "CC BY-SA 4.0 International",
+        }
+
+    def replay(self, selected):
+        luna = {"id": "coeur", "decision": "read", "context_dependent": True, "ipa": "kɔɹ dəˈleɪn"}
+        sol = dict(luna, context_dependent=False, ipa=self.sol_ipa)
+        choices = judge_candidates(self.item, luna, sol)
+        self.assertEqual(set(choices.values()), {self.base, self.sol_ipa})
+        choice = next((key for key, ipa in choices.items() if ipa == selected), None)
+        body = request_body(SOL, [self.item], 128, {"coeur": choices})
+        results = [
+            ("full/luna", LUNA, luna),
+            ("full/sol", SOL, sol),
+            ("full/judge", SOL, {"id": "coeur", "choice": choice}),
+        ]
+        ledger = SimpleNamespace(attempts={
+            i: {"stage": stage, "ids": ["coeur"], "attempt": i,
+                "job": digest(encode([stage, "initial", digest(body)]).encode()),
+                "response": {"results": [result], "accounting_stop": False, "usage": {"model": model}}}
+            for i, (stage, model, result) in enumerate(results, 1)
+        })
+        self.items = {"coeur": self.item}
+        self.original = list(decisions(ledger, [self.item]))
+        self.assertEqual(self.original[0]["status"], "keep_joe")
+        _, self.verdicts = judge_outcomes(ledger, self.items, 128)
+
+    def apply(self, *records):
+        return corroboration.apply(self.original, self.items, self.verdicts, records, {47945, 49383})
+
+    def test_whole_name_is_promoted_in_the_verified_place_scope(self):
+        self.replay(self.sol_ipa)
+        for spelling in ("Coeur d'Alene", "Coeur d’Alene"):
+            reviewed, manifest = self.apply(dict(self.record, key=spelling))
+            self.assertEqual(reviewed[0]["ipa"], self.sol_ipa)
+            self.assertEqual(reviewed[0]["coverage"], [[49383, "place"]])
+            self.assertEqual(reviewed[0]["key"], "coeur d'alene")
+            self.assertNotIn("ipa", self.original[0])
+            entry, = manifest["stored"]
+            blind_model, article = entry["sources"]
+            self.assertEqual((blind_model["role"], article["revision_id"]), ("sol", 1390061412))
+            self.assertIn("oldid=1390061412", article["revision_url"])
+            self.assertEqual(entry["verdict"]["choice"], self.original[0]["judge_choice"])
+            self.assertEqual(manifest["material_differences"], [])
+
+    def test_judge_alone_and_material_disagreement_are_held(self):
+        self.replay(self.sol_ipa)
+        self.assertEqual(self.apply()[0], self.original)
+        mismatch = dict(self.record, ipa="ˌkɔːr dəˈlaɪn")
+        for evidence in ([mismatch], [self.record, mismatch]):
+            reviewed, manifest = self.apply(*evidence)
+            self.assertEqual(reviewed, self.original)
+            self.assertEqual(manifest["stored"], [])
+            self.assertEqual(manifest["material_differences"][0]["sources"][0]["ipa"], mismatch["ipa"])
+
+    def test_baseline_and_abstention_do_not_change(self):
+        for selected in (self.base, None):
+            with self.subTest(selected=selected):
+                self.replay(selected)
+                reviewed, manifest = self.apply(self.record)
+                self.assertEqual(reviewed, self.original)
+                self.assertEqual(manifest["stored"], [])
+
+    def test_tie_breaker_input_is_offline_and_requires_another_provider(self):
+        self.replay(self.sol_ipa)
+        record = dict(self.record, source="tie_breaker", provider="another-provider",
+                      model="example", record_id="fixture")
+        with patch("socket.socket", side_effect=AssertionError("unexpected network")):
+            reviewed, manifest = self.apply(record)
+            self.assertEqual(reviewed[0]["ipa"], self.sol_ipa)
+            self.assertEqual(manifest["stored"][0]["sources"][1]["record_id"], "fixture")
+            with self.assertRaisesRegex(ValueError, "different provider"):
+                self.apply(dict(record, provider="openai"))
+
+    def test_exact_key_and_archived_scope_are_required(self):
+        self.replay(self.sol_ipa)
+        with self.assertRaisesRegex(ValueError, "key differs"):
+            self.apply(dict(self.record, key="d'alene"))
+        with self.assertRaisesRegex(ValueError, "outside the archived item"):
+            self.apply(dict(self.record, coverage=[[49383, "road"]]))
+
+    def test_binding_rejects_a_different_feed_or_ledger(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "corroboration.json"
+            path.write_text(encode({"items_sha256": "feed", "ledger_sha256": "ledger",
+                                    "records": [self.record]}))
+            self.assertEqual(corroboration.load(path, "feed", "ledger"), [self.record])
+            for feed, ledger in (("stale", "ledger"), ("feed", "stale")):
+                with self.assertRaisesRegex(ValueError, "corroboration input has a different"):
+                    corroboration.load(path, feed, ledger)
+
+    def test_same_key_map_protection_and_existing_rows_survive(self):
+        self.replay(self.sol_ipa)
+        for other in (
+            {"status": "map_conflict", "coverage": [[49383, "place"]]},
+            {"status": "candidate", "coverage": [[49383, "place"]], "ipa": self.base},
+        ):
+            self.items["older"] = dict(self.item, map_coverage=other["coverage"]
+                                       if other["status"] == "map_conflict" else [])
+            self.original.append(self.original[0] | other | {"id": "older", "unit": "word"})
+            reviewed, manifest = self.apply(self.record)
+            self.assertEqual(reviewed, self.original)
+            self.assertEqual(manifest["stored"], [])
+            self.original.pop()

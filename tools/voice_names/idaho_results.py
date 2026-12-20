@@ -10,7 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pipeline
-from generate import digest, request_body, strict_json, valid_ipa, validate
+import corroboration
+from generate import SOL, digest, request_body, strict_json, valid_ipa, validate
 from ipa import canonical, to_joe
 from pipeline import decisions, judge_candidates, reading, results_for
 from spend import Ledger, encode, priced_usage, usd
@@ -143,6 +144,19 @@ def summarize_attempts(ledger):
 
 def judge_outcomes(ledger, items, output_per_item):
     outcomes = {}
+    verdicts = {}
+    readers = {}
+    for number, attempt in ledger.attempts.items():
+        stage = attempt["stage"]
+        role = stage.split("/")[-1]
+        response = attempt.get("response")
+        if role in ("luna", "sol") and response and not response["accounting_stop"]:
+            for result in response["results"]:
+                readers[stage, result["id"]] = {
+                    "kind": "blind_model", "role": role, "provider": "openai",
+                    "model": response["usage"]["model"], "stage": stage,
+                    "attempt": number, "ipa": reading(result),
+                }
     for prefix in ("cal", "full"):
         stage = prefix + "/judge"
         luna = results_for(ledger, prefix + "/luna")
@@ -160,27 +174,32 @@ def judge_outcomes(ledger, items, output_per_item):
             if attempt["stage"] != stage:
                 continue
             batch = [items[item_id] for item_id in attempt["ids"]]
-            body = request_body("gpt-6.2-sol", batch, output_per_item, choices)
+            body = request_body(SOL, batch, output_per_item, choices)
             assert attempt["job"] in {
                 digest(encode([stage, variant, digest(body)]).encode())
                 for variant in ("initial", "repair")
             }, f"could not reconstruct judge request {attempt['attempt']}"
         for item_id, result in judgments.items():
             choice = result["choice"]
+            verdict = {"stage": stage, "choice": choice, "ipa": None, "reader": None}
+            verdicts[item_id] = verdict
             if choice is None:
                 counts["abstain"] += 1
                 continue
-            selected = compare(choices[item_id][choice])
+            verdict["ipa"] = choices[item_id][choice]
+            selected = compare(verdict["ipa"])
             if selected == compare(items[item_id]["baseline"]):
                 counts["joe"] += 1
-            elif selected == compare(reading(luna.get(item_id))):
-                counts["luna"] += 1
-            elif selected == compare(reading(sol.get(item_id))):
-                counts["sol"] += 1
             else:
-                raise ValueError(f"judge choice was not a supplied reading for {item_id}")
+                for role, replies in (("luna", luna), ("sol", sol)):
+                    if selected == compare(reading(replies.get(item_id))):
+                        verdict["reader"] = readers[prefix + "/" + role, item_id]
+                        counts[role] += 1
+                        break
+                else:
+                    raise ValueError(f"judge choice was not a supplied reading for {item_id}")
         outcomes[stage] = dict(counts)
-    return outcomes
+    return outcomes, verdicts
 
 
 def device_keys(decision_rows, packer):
@@ -279,31 +298,53 @@ def main():
     parser.add_argument("coverage_cells", type=Path)
     parser.add_argument("--packer", type=Path, required=True)
     parser.add_argument("--cap-history", type=Path)
+    parser.add_argument("--corroboration", type=Path, help="offline, feed- and ledger-bound evidence JSON")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     feed = (args.run / "idaho-items.json").read_bytes()
+    feed_sha256 = digest(feed)
     items = {item["id"]: item for item in json.loads(feed)}
     # Use the ledger's accounting logic on a read-only stream. Never open an
     # append handle to the finished paid ledger.
-    ledger = audit_ledger(args.run / "ledger.jsonl", digest(feed), args.cap_history)
+    ledger_path = args.run / "ledger.jsonl"
+    ledger = audit_ledger(ledger_path, feed_sha256, args.cap_history)
     assert ledger.notes["complete"]["attempts"] == len(ledger.attempts)
     assert ledger.notes["complete"]["actual_usd"] == usd(ledger.actual)
     assert ledger.notes["complete"]["accounted_usd"] == usd(ledger.spent)
     paid_decisions = list(read_jsonl(args.run / "decisions.jsonl"))
     corrected = list(decisions(ledger, list(items.values())))
     corrections = corrected_decisions(paid_decisions, corrected, args.output / "joe-decisions.jsonl")
-    keys = device_keys(corrected, args.packer)
+    judge_counts, verdicts = judge_outcomes(ledger, items, ledger.contract["max_output_per_item"])
+    cells = set(json.loads(args.coverage_cells.read_bytes()))
+    reviewed = corrected
+    manifest = None
+    if args.corroboration:
+        ledger_sha256 = digest(ledger_path.read_bytes())
+        records = corroboration.load(args.corroboration, feed_sha256, ledger_sha256)
+        reviewed, manifest = corroboration.apply(corrected, items, verdicts, records, cells)
+        manifest.update(items_sha256=feed_sha256, ledger_sha256=ledger_sha256)
+    keys = device_keys(reviewed, args.packer)
+    if manifest is not None:
+        for entry in manifest["stored"]:
+            device = keys[entry["key"]]
+            if not device["valid"] or device["key"] != entry["key"]:
+                raise ValueError(f"invalid exact device key in corroboration for {entry['id']}")
+        (args.output / "reviewed-decisions.jsonl").write_text(
+            "".join(encode(row) + "\n" for row in reviewed), encoding="utf-8",
+        )
+        (args.output / "corroboration-manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8",
+        )
     (args.output / "device-keys.json").write_text(encode(keys) + "\n", encoding="utf-8")
     stage, models, outcomes, invalid, holds = summarize_attempts(ledger)
     summary = {
-        "decisions": packer_input(corrected, items, args.output / "packer-input.jsonl",
-                                  set(json.loads(args.coverage_cells.read_bytes())), keys),
+        "decisions": packer_input(reviewed, items, args.output / "packer-input.jsonl", cells, keys),
         "joe_symbol_corrections": corrections,
         "final_cap_usd": usd(ledger.cap),
         "spent": ledger.summary(),
         "money_by_stage": stage, "money_by_model": models, "reply_counts": outcomes,
         "invalid_receipts": invalid, "unreceipted_attempts": holds,
-        "judge_choices": judge_outcomes(ledger, items, ledger.contract["max_output_per_item"]),
+        "judge_choices": judge_counts,
     }
     assert sum(hold["reservation_nusd"] for hold in holds) == ledger.spent - ledger.actual
     (args.output / "paid-summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")

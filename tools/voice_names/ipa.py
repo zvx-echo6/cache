@@ -10,6 +10,8 @@ VOWELS = frozenset("iyɨʉɯuɪʏʊeøɘɵɤoɛœɜɞʌɔæɐaɶɑɒəɚɝᵻ")
 STRESS = frozenset("ˈˌ")
 TIED_JOE_PHONES = re.compile(r"t[͜͡]ʃ|d[͜͡]ʒ|a[͜͡][ɪʊ]|[eɔ][͜͡]ɪ|o[͜͡]ʊ")
 TIE_BARS = str.maketrans("", "", "͜͡")
+PROSODY_MARKS = str.maketrans("", "", "ˈˌːˑ")
+RHOTIC_SCHWA = re.compile(r"ə(ː?)ɹ(?![ˈˌ]*[" + "".join(sorted(VOWELS)) + "])")
 
 
 def to_joe(ipa):
@@ -50,3 +52,17 @@ def canonical(ipa):
             stress.append((nucleus is not None, offset if nucleus is None else nucleus, symbol))
         words.append(("".join(phones), tuple(stress)))
     return tuple(words)
+
+
+def corroboration_phones(ipa):
+    """Compare broad US segments in audited external readings.
+
+    External notation can use spaces as syllable breaks, and can omit stress
+    or length. Preserve those features in the selected model IPA for storage.
+    Blind-model agreement still uses canonical() directly.
+    """
+    ipa = "".join(to_joe(ipa).split()).replace("‿", "").strip("/[]")
+    ipa = ipa.replace("ɒ", "ɑ").replace("ɛəɹ", "ɛɹ").replace("ɪəɹ", "ɪɹ")
+    ipa = RHOTIC_SCHWA.sub(r"ɚ\1", ipa)
+    ipa = re.sub(r"ɜ(ː?)ɹ?", r"ɝ\1", ipa)
+    return tuple(phones.translate(PROSODY_MARKS) for phones, _ in canonical(ipa))
