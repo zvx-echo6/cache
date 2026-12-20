@@ -51,6 +51,23 @@ Future<GroupsRig> rigWithMembers(WidgetTester tester) async {
 
 void main() {
   _extraMap();
+  test('position choice prefers exact, then the most recent position at that precision', () {
+    final oldExact = MapMember(
+      group: 'g1', groupName: 'Family', label: 'Sam (1)',
+      position: GroupPosition(dev: 'same', name: 'Sam', thisDevice: false, state: GroupPositionState.live, precision: GroupPrecision.exact, lat: 43.6, lon: -116.2, at: DateTime(2026, 12, 19, 12)),
+    );
+    final newerApprox = MapMember(
+      group: 'g2', groupName: 'The Boys', label: 'Sam (2)',
+      position: GroupPosition(dev: 'same', name: 'Sam', thisDevice: false, state: GroupPositionState.live, precision: GroupPrecision.approx, lat: 43.7, lon: -116.1, at: DateTime(2026, 12, 19, 13)),
+    );
+    final newestExact = MapMember(
+      group: 'g3', groupName: 'Hiking', label: 'Sam',
+      position: GroupPosition(dev: 'same', name: 'Sam', thisDevice: false, state: GroupPositionState.live, precision: GroupPrecision.exact, lat: 43.8, lon: -116.0, at: DateTime(2026, 12, 19, 12, 30)),
+    );
+    expect(MapMember.prefer(oldExact, newerApprox), same(oldExact), reason: 'an approximate place never replaces an available exact place');
+    expect(MapMember.prefer(oldExact, newestExact), same(newestExact), reason: 'newest wins when precision matches');
+  });
+
   test('a member has one colour and one initial, whatever the list says', () {
     expect(memberColor('abc'), memberColor('abc'));
     expect({for (var i = 0; i < 40; i++) memberColor('dev$i')}.length, greaterThan(5));
@@ -88,21 +105,105 @@ void main() {
     final f = (json['features'] as List).cast<Map<String, dynamic>>();
     Map<String, dynamic> prop(String id, String role) => f.firstWhere((x) => (x['properties'] as Map)['id'] == id && (x['properties'] as Map)['role'] == role)['properties'] as Map<String, dynamic>;
     // iPhone: a dot with its initial and "now"
-    expect(prop('g1|iph', 'dot'), containsPair('initial', 'I'));
-    expect(prop('g1|iph', 'dot')['label'], 'iPhone · now');
-    expect(prop('g1|iph', 'dot')['color'], cssColor(memberColor('iph')));
+    expect(prop('iph', 'dot'), containsPair('initial', 'I'));
+    expect(prop('iph', 'dot')['label'], 'iPhone · now');
+    expect(prop('iph', 'dot')['color'], cssColor(memberColor('iph')));
     // Jake: an area (a polygon) and its centre, no dot
-    expect(f.where((x) => (x['properties'] as Map)['id'] == 'g1|jake').map((x) => (x['properties'] as Map)['role']).toSet(), {'area', 'area-centre'});
-    final area = f.firstWhere((x) => (x['properties'] as Map)['id'] == 'g1|jake' && (x['geometry'] as Map)['type'] == 'Polygon');
+    expect(f.where((x) => (x['properties'] as Map)['id'] == 'jake').map((x) => (x['properties'] as Map)['role']).toSet(), {'area', 'area-centre'});
+    final area = f.firstWhere((x) => (x['properties'] as Map)['id'] == 'jake' && (x['geometry'] as Map)['type'] == 'Polygon');
     final ring = ((area['geometry'] as Map)['coordinates'] as List).first as List;
     final far = distanceM(43.62, -116.25, (ring[7] as List)[1] as double, (ring[7] as List)[0] as double);
     expect(far, closeTo(805, 25), reason: 'the area is as wide as the engine says: a mile across here');
-    expect(prop('g1|jake', 'area')['label'], 'Jake\'s phone · 10 min');
+    expect(prop('jake', 'area')['label'], 'Jake\'s phone · 10 min');
     // Kids' tablet: faded and "last known"
-    expect(prop('g1|kid', 'dot')['dim'], true);
-    expect(prop('g1|kid', 'dot')['label'], 'Kids\' tablet · last known 2 h');
+    expect(prop('kid', 'dot')['dim'], true);
+    expect(prop('kid', 'dot')['label'], 'Kids\' tablet · last known 2 h');
     // nothing for paused, off or this device
-    expect(f.any((x) => ['g1|dad', 'g1|mom', 'g1|me'].contains((x['properties'] as Map)['id'])), isFalse);
+    expect(f.any((x) => ['dad', 'mom', 'me'].contains((x['properties'] as Map)['id'])), isFalse);
+    await g.dispose(tester);
+  });
+
+  testWidgets('one shared device is one map member and one dot, with the groups joined on its card', (tester) async {
+    final g = await GroupsRig.create(tester);
+    final now = g.clock;
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: now)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: now)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    expect(g.map.members, hasLength(1));
+    final features = (g.map.geoJson()['features'] as List).cast<Map>();
+    expect(features, hasLength(1));
+    expect((features.single['properties'] as Map)['id'], 'same');
+
+    final m = g.map.members.single;
+    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(
+      key: const ValueKey('open-shared-member'),
+      onPressed: () => showMemberSheet(c, state: g.map, member: m, fmt: const Fmt(UnitSystem.imperial)),
+      child: const Text('open'),
+    ))));
+    await tapKey(tester, g, 'open-shared-member');
+    expect(find.text('Family · The Boys'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a hidden group copy does not hide a shown copy, and hiding both removes the device', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    g.map.setMemberShown('g1', 'same', false);
+    await g.settle(tester);
+    expect(g.map.members, hasLength(1));
+    expect(g.map.members.single.group, 'g2');
+    expect(g.map.members.single.position.lat, 43.7);
+
+    g.map.setMemberShown('g2', 'same', false);
+    await g.settle(tester);
+    expect(g.map.members, isEmpty);
+    expect((g.map.geoJson()['features'] as List), isEmpty);
+    await g.dispose(tester);
+  });
+
+  testWidgets('the exact position wins over an approximate position across shown groups', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', precision: 'approx', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock.subtract(const Duration(minutes: 1)))];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    expect(g.map.members, hasLength(1));
+    expect(g.map.members.single.group, 'g2');
+    expect(g.map.members.single.approximate, isFalse);
+    await g.dispose(tester);
+  });
+
+  testWidgets('sharing counts remain per group when a device belongs to both', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', state: 'sharing', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', state: 'sharing', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    expect(g.map.sharingCount('g1'), 1);
+    expect(g.map.sharingCount('g2'), 1);
     await g.dispose(tester);
   });
 
