@@ -512,7 +512,7 @@ class BatchTest(unittest.TestCase):
             ("full/judge", SOL, (6_601_000,), ["judge"]),
             ("full/judge", SOL, (19_000_000,), ["held_reserve", "judge"]),
             ("full/judge", SOL, (20_000_000,), ["overall", "held_reserve", "judge"]),
-            ("full/tie-breaker", HAIKU, (4_000_000,), ["tie-breaker", "anthropic"]),
+            ("full/tie-breaker", HAIKU, (8_000_000,), ["tie-breaker", "anthropic"]),
         ]
         with self.ledger() as ledger:
             for stage, model, limits, exceeded in cases:
@@ -538,7 +538,7 @@ class BatchTest(unittest.TestCase):
                 "cache_creation_input_tokens": 10, "cache_creation": {"ephemeral_5m_input_tokens": 10},
             }}, [])
         with self.ledger() as ledger:
-            actual = 100 * 100 + 20 * 500 + 50 * 10 + 10 * 125
+            actual = 100 * 50 + 20 * 250 + 50 * 5 + 625
             self.assertEqual(ledger.actual, actual)
             self.assertEqual(ledger.provider_spend["anthropic"], actual)
             self.assertEqual(ledger.stage_spend["tie-breaker"], actual)
@@ -546,7 +546,7 @@ class BatchTest(unittest.TestCase):
             # This request fits on its own. The previous session's receipt
             # leaves insufficient headroom when the ledger is reopened.
             second = spec | {
-                "body": spec["body"] | {"max_tokens": 3_998_320},
+                "body": spec["body"] | {"max_tokens": 7_998_320},
                 "custom_id": "haiku-2", "ids": ["test-1"],
             }
             reserved = ledger.reservation("full/tie-breaker", "anthropic", second, 2)["reserve_nusd"]

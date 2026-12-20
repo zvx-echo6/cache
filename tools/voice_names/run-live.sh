@@ -4,6 +4,9 @@
 # Start the end-of-day pass at 21:00 MT and before 21:29 MT using --collect-and-cancel.
 # Keep the pass open until the provider job is terminal and its receipts are settled.
 # Use the same arguments during the next daytime session to pick up unfinished IDs.
+# For Haiku, pass --haiku-key-env VARIABLE_NAME using the name supplied by cache-pm.
+# After exit 5, review the CSV and supply its batch_id and sha256 in the approval JSON.
+# Its default path is the ledger path plus .haiku-approval.json.
 set +x
 set -euo pipefail
 umask 077

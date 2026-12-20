@@ -43,6 +43,10 @@ def source_record(record):
                 or not all(isinstance(val, str) and val.strip() for val in (model, record_id))):
             raise ValueError("tie-breaker evidence needs a different provider, model and record ID")
         source.update(provider=provider, model=model, record_id=record_id)
+        for field in ("batch_id", "custom_id", "choice", "choice_mapping", "judge_choice",
+                      "language_flags", "language_by_country"):
+            if field in record:
+                source[field] = record[field]
     else:
         raise ValueError("unrecognized corroboration source")
     return source

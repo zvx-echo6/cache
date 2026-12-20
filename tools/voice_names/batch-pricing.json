@@ -18,14 +18,15 @@
     }
   },
   "anthropic": {
-    "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "url": "https://platform.claude.com/docs/en/about-claude/pricing#batch-processing",
     "date_read": "2026-12-20",
-    "tier": "standard",
+    "tier": "batch",
+    "cache_rates_note": "The published Haiku cache multipliers stack with the listed Batch rates.",
     "short_context_max_input": 100000,
     "models": {
       "claude-haiku-5-5": {
-        "short": ["0.10", "0.01", "0.50", "0.125", "0.20"],
-        "long": ["0.50", "0.05", "2.50", "0.625", "1.00"]
+        "short": ["0.05", "0.005", "0.25", "0.0625", "0.10"],
+        "long": ["0.25", "0.025", "1.25", "0.3125", "0.50"]
       }
     }
   },

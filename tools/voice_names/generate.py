@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline-first strict request builder/replayer for the Idaho name review."""
 import argparse
+import hashlib
 import json
 import pathlib
 import re
@@ -12,11 +13,13 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 
-from batch import BatchAPI, BatchPaused, BatchSession, NoRedirect, digest, strict_json
+from batch import BatchAPI, BatchPaused, BatchSession, NoRedirect, digest, replace_file, strict_json
+import haiku
 from ipa import to_joe
+from language_context import flags_for, metadata, validate as validate_languages
 from pipeline import (
-    DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, run_batch_passes, run_passes,
-    save_decisions,
+    DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, language_counts,
+    run_batch_passes, run_passes, save_decisions, tiebreak_work,
 )
 from spend import (
     BATCH_MODELS, LUNA, NANODOLLARS, RATES, SOL, BatchLedger, BatchPricing, Ledger, Stop,
@@ -177,6 +180,7 @@ def request_body(model, group, output_per_item, choices=None):
             contexts.append(admin)
         row = {field: item[field] for field in ("id", "target", "unit", "label", "kind")}
         row["admin"] = contexts.index(admin)
+        row.update(metadata(item))
         if choices is not None:
             row["candidates"] = choices[item["id"]]
             row["examples"] = item.get("examples", [])
@@ -496,6 +500,7 @@ def live_items(raw):
         if item["id"] in ids:
             raise Stop("duplicate live item id", 2)
         ids.add(item["id"])
+        validate_languages(item)
         if (item.get("unit") not in ("word", "phrase") or type(item.get("frequency")) is not int
                 or item["frequency"] < 1 or not isinstance(item.get("admin"), list)
                 or not all(isinstance(value, str) for value in item["admin"])
@@ -550,6 +555,12 @@ PRE_PUBLISHED_SOURCE = {
     "generate.py": "d8f1894cab98e0005651a4076f33ceaa2a3548372580959dfe772ebdf1eeb97d",
     "pipeline.py": "6723cf7509f0d0f6406314be71446c0055ab3646ef9202d1078366ef41987c3a",
     "spend.py": "a28756a8a4fa930db835367f5067bebc394a6c585a52f1403da5924268d1549b",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
+PRE_HAIKU_SOURCE = {
+    "generate.py": "a75274c6b83d06325a9f1aedc490f9389eae07da48a54567f2bfdebe813a6974",
+    "pipeline.py": "9bbddd9f3c797e3e46d8f4cd2cbabd2e17ba5058a8b6f9e8e132faef83275847",
+    "spend.py": "71460d1f62111cc3060ffcfcbf0794389c40899d038fa1dcce8fbff39bb87d82",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
 
@@ -610,7 +621,7 @@ def live(args):
     client = Responses(stdin_key(args), args.loopback_port)
     with Ledger(ledger_path, contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS,
                 resume_sources=(SEQUENTIAL_SOURCE, PRE_JOE_STORAGE_SOURCE,
-                                PRE_BATCH_SOURCE, PRE_PUBLISHED_SOURCE)) as ledger:
+                                PRE_BATCH_SOURCE, PRE_PUBLISHED_SOURCE, PRE_HAIKU_SOURCE)) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:
@@ -632,6 +643,35 @@ def live(args):
     return 0
 
 
+def finish_batch_session(ledger, out_path, items, selection):
+    confirmed = haiku.corroborations(ledger)
+    stored = save_decisions(out_path, ledger, items, selection, confirmed)
+    summary = ledger.summary()
+    languages = language_counts(ledger, items, stored, confirmed)
+    if languages is not None:
+        summary["languages"] = languages
+    if languages is not None or "haiku_review" in ledger.notes:
+        feed_hash = ledger.contract["items_sha256"]
+        with ledger.path.open("rb") as source:
+            ledger_hash = hashlib.file_digest(source, "sha256").hexdigest()
+        evidence = {
+            "items_sha256": feed_hash, "ledger_sha256": ledger_hash, "records": list(confirmed.values()),
+        }
+        if "haiku_review" in ledger.notes:
+            path = ledger.path.with_name(ledger.path.name + ".haiku-corroboration.json")
+            replace_file(path, (encode(evidence) + "\n").encode())
+        manifest = {
+            "items_sha256": feed_hash, "ledger_sha256": ledger_hash,
+            "language_counts": languages or {}, "haiku_confirmed": len(confirmed),
+            "language_context_by_id": {item["id"]: metadata(item) for item in items if flags_for(item)},
+            "haiku_review_approved": ledger.haiku_review_approved(),
+            "published_sha256": ledger.contract.get("published_sha256"),
+        }
+        path = ledger.path.with_name(ledger.path.name + ".manifest.json")
+        replace_file(path, (encode(manifest) + "\n").encode())
+    print("Spend " + encode(summary), flush=True)
+
+
 def batch_live(args):
     if args.cap_usd is not None or args.workers != 1 or args.sol_selection != DEFAULT_SOL_SELECTION:
         raise Stop("Batch mode uses the fixed NA budget, both blind readers and one in-flight job.", 2)
@@ -646,8 +686,10 @@ def batch_live(args):
     contract.update(
         transport="batch-loopback-test" if args.loopback_port is not None else "openai-batch",
         batch_requests=args.batch_requests,
+        haiku_api_version=haiku.API_VERSION,
     )
-    contract["source_sha256"]["batch.py"] = digest(pathlib.Path(__file__).with_name("batch.py").read_bytes())
+    for name in ("batch.py", "haiku.py", "language_context.py"):
+        contract["source_sha256"][name] = digest(pathlib.Path(__file__).with_name(name).read_bytes())
     selection = None
     if bool(args.published_readings) != bool(args.kokoro_tokens):
         raise Stop("Batch requires both the published readings and Kokoro v1.0 vocabulary.", 2)
@@ -681,6 +723,10 @@ def batch_live(args):
         return [row for row in accepted if row["ipa"] is None or selection.pack_ipa(to_joe(row["ipa"]))]
 
     client = BatchAPI(stdin_key(args), args.loopback_port)
+    approved_path = args.haiku_review_approval or ledger_path.with_name(ledger_path.name + ".haiku-approval.json")
+    if approved_path.resolve() in (items_path, ledger_path, out_path):
+        raise Stop("The Haiku approval file must use a separate path.", 2)
+    haiku_enabled = bool(args.haiku_key_env or args.haiku_loopback_port)
     with BatchLedger(ledger_path, contract, pricing) as ledger:
         if ledger.halted and ledger.pending_batch is None and not args.collect_and_cancel:
             raise Stop("ledger halted because previous response accounting failed")
@@ -689,6 +735,17 @@ def batch_live(args):
             lambda stage, group, choices: batch_request_body(stage, group, args.max_output_tokens, choices),
             accept, args.batch_requests,
         )
+
+        def anthropic_session():
+            if not haiku_enabled:
+                raise Stop("Configure the Anthropic environment variable name with --haiku-key-env.", 2)
+            key = ("claude-loopback-fixture-key" if args.haiku_loopback_port is not None
+                   else haiku.key_from_environment(args.haiku_key_env))
+            return haiku.HaikuSession(
+                ledger, haiku.HaikuAPI(key, args.haiku_loopback_port), clock=session.now,
+                reconcile_id=args.haiku_reconcile_batch_id,
+            )
+
         try:
             if selection is not None and "published_selection" not in ledger.notes:
                 ledger.append({"event": "published_selection", **selection.manifest})
@@ -699,29 +756,47 @@ def batch_live(args):
             elif collect_only:
                 session.window("collect")
             pending = ledger.pending_batch
+            active = session
+            if pending is not None and pending.get("provider") == "anthropic":
+                active = anthropic_session()
             if pending is not None and "batch_create_intent" not in pending:
                 if collect_only:
                     raise BatchPaused("The saved Batch reservation is awaiting submission.")
-                session.submit(pending)
-            session.collect(closeout=closeout)
+                active.submit(pending)
+            active.collect(closeout=closeout)
             collect_only |= session.now().hour >= 21
             if ledger.halted:
                 raise Stop("ledger halted because previous response accounting failed")
             if "batch_closeout_overdue" in ledger.notes:
                 raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
-            run_batch_passes(
-                ledger, items if selection is not None else eligible_items(items),
-                lambda stage, group, choices=None: session.fetch(
-                    stage, group, args.batch_size, choices, collect_only=collect_only,
-                ),
-                published=selection,
-            )
-            print("OpenAI passes finished. See the ledger for held IDs and tie-breaker work.", flush=True)
+            try:
+                run_batch_passes(
+                    ledger, items if selection is not None else eligible_items(items),
+                    lambda stage, group, choices=None: session.fetch(
+                        stage, group, args.batch_size, choices, collect_only=collect_only,
+                    ),
+                    published=selection,
+                )
+            except Stop as error:
+                if error.code == 3:
+                    haiku.review_gate(ledger, approved_path)
+                raise
+            haiku.review_gate(ledger, approved_path)
+            if haiku_enabled:
+                for stage, work in tiebreak_work(ledger, items, selection):
+                    if work:
+                        if active is session:
+                            active = anthropic_session()
+                        active.fetch_work(stage, work, collect_only=collect_only)
+                if "haiku_complete" not in ledger.notes:
+                    ledger.append({"event": "haiku_complete", "confirmed": len(haiku.corroborations(ledger))})
+                print("OpenAI and Haiku passes finished.", flush=True)
+            else:
+                print("OpenAI passes finished. See the ledger for held IDs and tie-breaker work.", flush=True)
         except BatchPaused as pause:
             print(pause, flush=True)
         finally:
-            save_decisions(out_path, ledger, items, selection)
-            print("Spend " + encode(ledger.summary()), flush=True)
+            finish_batch_session(ledger, out_path, items, selection)
     return 0
 
 
@@ -752,12 +827,28 @@ def main():
     parser.add_argument("--published-readings", type=pathlib.Path,
                         help="feed-bound published lead input produced before the Batch run")
     parser.add_argument("--kokoro-tokens", type=pathlib.Path, help="Kokoro v1.0 tokens.txt")
+    parser.add_argument("--haiku-key-env", metavar="VARIABLE_NAME",
+                        help="name of the operator-supplied Anthropic API key environment variable")
+    parser.add_argument("--haiku-review-approval", type=pathlib.Path,
+                        help="JSON approval with the reviewed batch_id and review sheet sha256")
+    parser.add_argument("--haiku-reconcile-batch-id",
+                        help="terminal Anthropic batch ID to verify after an ambiguous create outcome")
+    parser.add_argument("--haiku-loopback-port", type=int, help="test only, Anthropic fixture on 127.0.0.1")
     args = parser.parse_args()
     try:
-        if args.mode != "batch" and (args.collect_and_cancel or args.published_readings or args.kokoro_tokens):
+        if args.mode != "batch" and (
+            args.collect_and_cancel or args.published_readings or args.kokoro_tokens or args.haiku_key_env
+            or args.haiku_review_approval or args.haiku_reconcile_batch_id or args.haiku_loopback_port is not None
+        ):
             raise Stop("Published-first input and Batch closeout require --mode batch.", 2)
         if args.loopback_port is not None and not 1 <= args.loopback_port <= 65535:
             raise Stop("loopback port must be 1..65535", 2)
+        if args.haiku_loopback_port is not None and (
+            args.loopback_port is None or not 1 <= args.haiku_loopback_port <= 65535
+        ):
+            raise Stop("Haiku loopback requires the OpenAI loopback and a port from 1 to 65535.", 2)
+        if args.haiku_key_env and args.loopback_port is not None and args.haiku_loopback_port is None:
+            raise Stop("An OpenAI loopback run can use only a Haiku loopback transport.", 2)
         return run(args)
     except Stop as error:
         print(error, file=sys.stderr)

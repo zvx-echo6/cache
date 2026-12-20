@@ -5,6 +5,7 @@ import re
 from corroboration import WIKI_HOSTS, wiki_reference
 from generate import PHONE, digest, strict_json, valid_ipa
 from ipa import RHOTIC_SCHWA, to_joe
+from language_context import metadata
 from prepare_idaho import name_key
 
 LICENCE = "CC BY-SA 4.0"
@@ -154,7 +155,7 @@ def select(records, items, coverage_cells, kokoro_symbols):
             "licence_url": LICENCE_URL, "selection_rule": RULE, "variant_rule": variant_rule,
             "variant_index": index, "original_transcription": variant["transcription"],
             "notation": variant["notation"],
-        } | result
+        } | result | metadata(item)
         for field in ("source_markup", "respelling", "respelling_markup", "language"):
             if field in variant:
                 entry[field] = variant[field]

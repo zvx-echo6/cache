@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from fractions import Fraction
 
 from ipa import canonical, to_joe
+from language_context import LANGUAGES, flags_for, metadata
 from spend import (
     BATCH_MODELS, NANODOLLARS, PICODOLLARS_PER_NANODOLLAR, STAGE_ALLOWANCES, Stop, encode, usd,
 )
@@ -250,7 +251,7 @@ class PublishedSelection:
             yield {field: source[field] for field in ("id", "key", "unit", "target", "baseline")} | {
                 "status": "candidate", "source": "model", "published": True,
                 "ipa": ipa, "coverage": [[record["cell"], record["scope"]]],
-            }
+            } | metadata(source)
 
 
 def eligible_items(items, published=None):
@@ -346,6 +347,53 @@ def needs_corroboration(item, luna, sol, choices, judgment):
             and chosen in (canonical(reading(luna)), canonical(reading(sol))))
 
 
+def map_guards(items):
+    protected = defaultdict(set)
+    for item in items:
+        if item.get("map_ipa") or item.get("map_conflict"):
+            for pair in item.get("map_coverage", []):
+                protected[tuple(pair)].add(item["key"])
+    return protected
+
+
+def tiebreak_slots(item, published, protected):
+    coverage = published.open_slots(item) if published is not None else item.get("coverage", ())
+    scope = "road" if item["kind"] == "road" else "place"
+    return [
+        pair for pair in coverage if pair[1] == scope
+        and not (item["unit"] == "word" and any(
+            item["key"] in name for name in protected.get(tuple(pair), ())
+        ))
+    ]
+
+
+def tiebreak_work(ledger, items, published):
+    eligible = eligible_items(items, published)
+    protected = map_guards(items)
+    sample = set(ledger.notes["batch_calibration"]["ids"])
+    for phase in ("cal", "full"):
+        luna = results_for(ledger, phase + "/luna")
+        sol = results_for(ledger, phase + "/sol")
+        judgments = results_for(ledger, phase + "/judge")
+        work = []
+        for item in eligible:
+            item_id = item["id"]
+            if (item_id in sample) != (phase == "cal") or item_id not in judgments:
+                continue
+            left, right = luna.get(item_id), sol.get(item_id)
+            choices = judge_candidates(item, left, right)
+            judgment = judgments[item_id]
+            if not choices or not needs_corroboration(item, left, right, choices, judgment):
+                continue
+            coverage = tiebreak_slots(item, published, protected)
+            if coverage:
+                work.append({
+                    "item": item, "coverage": coverage, "candidates": choices, "judge_choice": judgment["choice"],
+                    "blind_reads": {"luna": reading(left), "sol": reading(right)},
+                })
+        yield phase + "/tie-breaker", work
+
+
 def batch_receipt_rates(ledger, strata):
     """Allocate each priced request across its IDs, including billed repairs."""
     per_stratum_ids = defaultdict(set)
@@ -386,7 +434,7 @@ def fallback_rate(ledger, stage, unit):
     return sum(Fraction(str(quantity)) * rate for quantity, rate in zip(quantities, (rates[0], rates[2])))
 
 
-def batch_projection(ledger, items, sample_ids):
+def batch_projection(ledger, items, sample_ids, published=None, protected=None):
     """Forecast known outstanding work and model the still-unknown stage volume."""
     strata = {row["id"]: stratum(row) for row in items}
     rates = batch_receipt_rates(ledger, strata)
@@ -397,6 +445,7 @@ def batch_projection(ledger, items, sample_ids):
     counts = defaultdict(Counter)
     remaining = defaultdict(list)
     held = set()
+    protected = map_guards(items) if protected is None else protected
     for row in items:
         item_id = row["id"]
         name = strata[item_id]
@@ -432,7 +481,8 @@ def batch_projection(ledger, items, sample_ids):
                 held.add(item_id)
             continue
         count["finished_judges"] += 1
-        if needs_corroboration(row, reads["luna"], reads["sol"], choices, reads["judge"]):
+        if (needs_corroboration(row, reads["luna"], reads["sol"], choices, reads["judge"])
+                and tiebreak_slots(row, published, protected)):
             count["tie_eligible"] += 1
             if reads["tie-breaker"] is None:
                 remaining["tie-breaker"].append(item_id)
@@ -440,6 +490,8 @@ def batch_projection(ledger, items, sample_ids):
                     count["tie-breaker"] += 1
                 else:
                     held.add(item_id)
+            elif not reads["tie-breaker"].get("confirmed"):
+                held.add(item_id)
 
     details = {}
     stage_totals = {
@@ -472,13 +524,8 @@ def batch_projection(ledger, items, sample_ids):
         for stage, (trend, high) in volume.items():
             fallback = fallback_rate(ledger, stage, unit)
             rate, uncached_rate, measured = rates.get((stage, name), (fallback, fallback, 0))
-            trend_units, high_units = trend, high
-            if stage == "tie-breaker" and not measured:
-                # The plan's fallback budgets a full request even for a short tail.
-                trend_units = 50 * math.ceil(trend / 50)
-                high_units = 50 * math.ceil(high / 50)
-            trend_cost = math.ceil(trend_units * rate)
-            high_cost = math.ceil(high_units * uncached_rate * HIGH_TOKEN_FACTOR)
+            trend_cost = math.ceil(trend * rate)
+            high_cost = math.ceil(high * uncached_rate * HIGH_TOKEN_FACTOR)
             details.setdefault(name, {})[stage] = {
                 "receipted_ids": measured, "cost_per_id_nusd": float(rate),
                 "trend_remaining_items": math.ceil(trend), "high_remaining_items": math.ceil(high),
@@ -495,7 +542,7 @@ def batch_projection(ledger, items, sample_ids):
     }, dict(remaining), sorted(held)
 
 
-def check_batch_projection(ledger, items, sample_ids, *, calibrated):
+def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=None, protected=None):
     if "projection_stop" in ledger.notes:
         raise Stop("Projection stop is recorded. A new decision is required.", 3)
     checkpoint = {
@@ -505,7 +552,7 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated):
     previous = ledger.notes.get("projection", {})
     if all(previous.get(field) == value for field, value in checkpoint.items()):
         return
-    stats, remaining, held = batch_projection(ledger, items, sample_ids)
+    stats, remaining, held = batch_projection(ledger, items, sample_ids, published, protected)
     snapshot = checkpoint | stats
     over = [case for case in ("trend", "high") if stats[case + "_total_nusd"] > ledger.dispatch_cap]
     # Persist the latch in the same append as the blocking forecast. A crash
@@ -525,13 +572,17 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated):
 
 
 def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
+    protected = map_guards(items)
     if published is not None:
         items = eligible_items(items, published)
     sample = calibration_sample(items) if sample is None else sample
     sample_ids = {row["id"] for row in sample}
     calibrated = "batch_calibration" in ledger.notes
     if calibrated or ledger.collected_batches:
-        check_batch_projection(ledger, items, sample_ids, calibrated=calibrated)
+        check_batch_projection(ledger, items, sample_ids, calibrated=calibrated,
+                               published=published, protected=protected)
+    if "openai_complete" in ledger.notes:
+        return
 
     def run_group(phase, rows):
         luna = fetch(f"{phase}/luna", rows)
@@ -543,32 +594,31 @@ def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
     if not calibrated:
         run_group("cal", sample)
         ledger.append({"event": "batch_calibration", "ids": [row["id"] for row in sample]})
-        check_batch_projection(ledger, items, sample_ids, calibrated=True)
+        check_batch_projection(ledger, items, sample_ids, calibrated=True,
+                               published=published, protected=protected)
     remaining = sorted(
         (row for row in items if row["id"] not in sample_ids),
         key=lambda row: (not priority(row), -row["frequency"], row["id"]),
     )
     run_group("full", remaining)
     if "openai_complete" not in ledger.notes:
-        _, pending, held = batch_projection(ledger, items, sample_ids)
+        _, pending, held = batch_projection(ledger, items, sample_ids, published, protected)
         ledger.append({
             "event": "openai_complete", "remaining_ids_by_stage": pending, "held_ids": held,
         } | ledger.summary())
 
 
-def decisions(ledger, items):
+def decisions(ledger, items, confirmed=None):
     luna = results_for(ledger, "cal/luna") | results_for(ledger, "full/luna")
     sol = results_for(ledger, "cal/sol") | results_for(ledger, "full/sol")
     judgments = results_for(ledger, "cal/judge") | results_for(ledger, "full/judge")
-    protected = defaultdict(set)
-    for item in items:
-        if item.get("map_ipa") or item.get("map_conflict"):
-            for pair in item.get("map_coverage", []):
-                protected[tuple(pair)].add(item["key"])
+    protected = map_guards(items)
+    confirmed = confirmed or {}
 
     for item in items:
         item_id = item["id"]
         row = {field: item[field] for field in ("id", "key", "unit", "target", "baseline")}
+        row.update(metadata(item))
         first, second = luna.get(item_id), sol.get(item_id)
         left, right = reading(first), reading(second)
         base = canonical(item["baseline"])
@@ -591,17 +641,53 @@ def decisions(ledger, items):
                 ]
             if coverage:
                 row.update(status="candidate", ipa=to_joe(left), source="model", coverage=coverage)
+        elif item_id in confirmed:
+            evidence = confirmed[item_id]
+            row.update(status="candidate", ipa=evidence["ipa"], source="model",
+                       coverage=evidence["coverage"], corroboration_id=evidence["record_id"])
         yield row
 
 
-def save_decisions(path, ledger, items, published=None):
+def save_decisions(path, ledger, items, published=None, confirmed=None):
     temporary = path.with_name(path.name + ".tmp")
-    rows = decisions(ledger, items)
+    rows = decisions(ledger, items, confirmed)
     if published is not None:
         rows = published.apply(rows)
+    stored = set()
     with temporary.open("w", encoding="utf-8") as output:
         for row in rows:
             output.write(encode(row) + "\n")
+            if "ipa" in row and row["coverage"]:
+                stored.add(row["id"])
         output.flush()
         os.fsync(output.fileno())
     temporary.replace(path)
+    return stored
+
+
+def language_counts(ledger, items, stored, confirmed):
+    if not any(metadata(item) for item in items):
+        return None
+    by_role = defaultdict(set)
+    for request in ledger.attempts.values():
+        receipt = request.get("response")
+        if receipt is not None and not receipt["accounting_stop"]:
+            by_role[request["stage"].rsplit("/", 1)[-1]].update(row["id"] for row in receipt["results"])
+    fields = ("items", "luna_results", "sol_results", "judge_results", "haiku_results",
+              "haiku_confirmed", "stored")
+    counts = {label: dict.fromkeys(fields, 0) for label in (*LANGUAGES, "both", "unflagged")}
+    for item in items:
+        item_id = item["id"]
+        labels = flags_for(item) or {"unflagged"}
+        if labels.issuperset(LANGUAGES):
+            labels.add("both")
+        for label in labels:
+            row = counts[label]
+            row["items"] += 1
+            row["luna_results"] += item_id in by_role["luna"]
+            row["sol_results"] += item_id in by_role["sol"]
+            row["judge_results"] += item_id in by_role["judge"]
+            row["haiku_results"] += item_id in by_role["tie-breaker"]
+            row["haiku_confirmed"] += item_id in confirmed
+            row["stored"] += item_id in stored
+    return counts

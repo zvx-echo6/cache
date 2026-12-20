@@ -30,6 +30,8 @@ OVERALL_USD = 100
 HELD_USD = 6
 ANTHROPIC_USD = 2
 REQUEST_ATTEMPTS = 2
+HAIKU_REVIEW_LIMIT = 200
+HAIKU_REVIEW_STOP = 5
 
 
 class Stop(Exception):
@@ -122,12 +124,12 @@ class BatchPricing:
         ]:
             raise ValueError("unexpected pricing columns")
         self.rates = {}
-        for provider, tier, models in (
-            ("openai", "batch", (LUNA, SOL)),
-            ("anthropic", "standard", (HAIKU,)),
+        for provider, models in (
+            ("openai", (LUNA, SOL)),
+            ("anthropic", (HAIKU,)),
         ):
             source = record[provider]
-            if source["tier"] != tier or not source["url"] or not source["date_read"]:
+            if source["tier"] != "batch" or not source["url"] or not source["date_read"]:
                 raise ValueError("missing official pricing provenance")
             for model in models:
                 for context in ("short", "long"):
@@ -165,8 +167,9 @@ class BatchPricing:
                     or reasoning > output):
                 raise ValueError("inconsistent usage details")
         else:
-            if (usage.get("service_tier") not in (None, "standard")
+            if (usage.get("service_tier") not in (None, "standard", "batch")
                     or usage.get("inference_geo") not in (None, "global")
+                    or usage.get("speed") not in (None, "standard")
                     or any((usage.get("server_tool_use") or {}).values())):
                 raise ValueError("unpriced Anthropic usage")
             cached = tokens(usage.get("cache_read_input_tokens") or 0)
@@ -176,6 +179,9 @@ class BatchPricing:
             if tokens(usage.get("cache_creation_input_tokens") or 0) != short + long:
                 raise ValueError("inconsistent Anthropic cache writes")
             input_total = tokens(usage["input_tokens"]) + cached + short + long
+            reasoning = tokens((usage.get("output_tokens_details") or {}).get("thinking_tokens", 0))
+            if reasoning > output:
+                raise ValueError("inconsistent Anthropic thinking usage")
         ordinary = input_total - cached - short - long
         if ordinary < 0:
             raise ValueError("inconsistent input usage")
@@ -370,7 +376,7 @@ class Ledger:
 
 
 class BatchLedger(Ledger):
-    """One cumulative budget and one unsettled OpenAI Batch job per slate."""
+    """One cumulative budget and at most one unsettled provider job per slate."""
 
     def __init__(self, path, contract, pricing):
         super().__init__(path, contract | {
@@ -407,6 +413,8 @@ class BatchLedger(Ledger):
                     self.apply(response)
                 self.pending_batch = None
                 self.collected_batches += 1
+                if "haiku_review" in event:
+                    self.notes["haiku_review"] = event["haiku_review"]
             elif kind == "batch_create_deferred":
                 del batch["batch_create_intent"]
             else:
@@ -439,7 +447,8 @@ class BatchLedger(Ledger):
             receipt = request.get("response")
             if not receipt or receipt.get("disposition") != "cancelled_unfinished":
                 attempted.update(request["ids"])
-            if not receipt or receipt.get("disposition") == "unreconciled" or receipt["accounting_stop"]:
+            if (not receipt or receipt.get("disposition") in ("unreconciled", "held_unbilled")
+                    or receipt["accounting_stop"]):
                 blocked.update(request["ids"])
             else:
                 accepted.update((row["id"], row) for row in receipt["results"])
@@ -453,14 +462,17 @@ class BatchLedger(Ledger):
             raise Stop("provider or model does not match the budgeted stage")
         allowance = "blind" if suffix in ("luna", "sol") else suffix
         body = spec["body"]
-        if body.get("tools") or body.get("service_tier") not in (None, "standard", "default"):
+        allowed_tiers = (None, "standard_only") if provider == "anthropic" else (None, "default")
+        if body.get("tools") or body.get("service_tier") not in allowed_tiers:
             raise Stop("tools or service tier are outside the recorded text pricing")
-        if provider == "anthropic" and body.get("inference_geo") not in (None, "global"):
+        if provider == "anthropic" and (
+            body.get("inference_geo") not in (None, "global") or body.get("speed") not in (None, "standard")
+        ):
             raise Stop("Haiku requires the recorded global pricing")
         output_limit = tokens(body["max_tokens" if provider == "anthropic" else "max_output_tokens"])
         input_limit = len(encode(body).encode()) + FRAMING_TOKENS
-        if provider == "anthropic" and input_limit > self.pricing.record[provider]["short_context_max_input"]:
-            raise Stop("Haiku request exceeds the short-context input bound")
+        if provider == "anthropic" and input_limit >= self.pricing.record[provider]["short_context_max_input"]:
+            raise Stop(f"Haiku request for {spec['ids'][0]} exceeds the short-context input bound.")
         input_rate, cache_rate, output_rate, write_short, write_long = self.pricing.rate(
             provider, model, input_limit,
         )
@@ -474,6 +486,8 @@ class BatchLedger(Ledger):
         }
         if "choices" in spec:
             event["choices"] = spec["choices"]
+        if "tiebreak" in spec:
+            event["tiebreak"] = spec["tiebreak"]
         return event
 
     def enforce_budget(self, requests):
@@ -506,18 +520,35 @@ class BatchLedger(Ledger):
             })
             raise Stop("Cap stop before dispatch (" + ", ".join(exceeded) + ").", 3)
 
-    def reserve_batch(self, key, stage, specs, file_sha256):
+    def haiku_review_approved(self):
+        review = self.notes.get("haiku_review")
+        approval = self.notes.get("haiku_review_approved")
+        return bool(review and approval and all(approval[key] == review[key] for key in ("batch_id", "sha256")))
+
+    def haiku_pilot(self):
+        review = self.notes.get("haiku_review")
+        return not (review and review["has_results"] and self.haiku_review_approved())
+
+    def reserve_batch(self, key, stage, specs, file_sha256, *, provider="openai", save_input=None):
         with self.lock:
             if self.pending_batch is not None:
                 raise Stop("collect the existing Batch job before reserving a new one")
+            pilot = provider == "anthropic" and self.haiku_pilot()
+            if provider == "anthropic":
+                if "haiku_review" in self.notes and not self.haiku_review_approved():
+                    raise Stop("Haiku review approval is required before another batch.", HAIKU_REVIEW_STOP)
+                if pilot and sum(len(spec["ids"]) for spec in specs) > HAIKU_REVIEW_LIMIT:
+                    raise Stop("The Haiku review batch may cover at most 200 IDs.")
             requests = [
-                self.reservation(stage, "openai", spec, number)
+                self.reservation(stage, provider, spec, number)
                 for number, spec in enumerate(specs, len(self.attempts) + 1)
             ]
             self.enforce_budget(requests)
+            if save_input is not None:
+                save_input()
             self.append({
                 "event": "batch_start", "key": key, "stage": stage,
-                "file_sha256": file_sha256, "requests": requests,
+                "file_sha256": file_sha256, "requests": requests, "provider": provider, "pilot": pilot,
             })
             return self.pending_batch
 
@@ -546,7 +577,7 @@ class BatchLedger(Ledger):
         charge = request["reserve_nusd"]
         if usage is not None:
             charge = usage["cost_nusd"]
-        elif disposition in ("not_executed", "cancelled_unfinished"):
+        elif disposition in ("not_executed", "cancelled_unfinished", "held_unbilled"):
             charge = 0
         return {
             "event": "response", "attempt": request["attempt"], "http_status": status,
