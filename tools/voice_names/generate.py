@@ -13,10 +13,12 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 
-from batch import BatchAPI, BatchPaused, BatchSession, NoRedirect, digest, replace_file, strict_json
+from batch import (
+    BATCH_GROUPING, BatchAPI, BatchPaused, BatchSession, NoRedirect, admin_region, digest, replace_file, strict_json,
+)
 import haiku
 from ipa import to_joe
-from language_context import flags_for, metadata, validate as validate_languages
+from language_context import FIELDS as LANGUAGE_FIELDS, flags_for, metadata, validate as validate_languages
 from na_feed import NA_FEED_NAME
 from pipeline import (
     DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, language_counts,
@@ -170,9 +172,14 @@ LIVE_PROMPT = (
     "corresponding entry in contexts. Use only these Joe speech symbols, and spaces between "
     f"spoken words: {LETTERS}{MODIFIERS}. Example encodings: wˈʊd, dʒˈɑːn, ɹˈɛd ɹˈɪvɚ."
 )
+BATCH_REQUEST_ENCODING = "regional-prefix-and-language-v1"
+BATCH_CONTEXT_NOTE = (
+    "Append any extra indices to the row's admin context, then look up each index in areas. "
+    "A row's lang index, when present, selects its language evidence in languages."
+)
 
 
-def request_body(model, group, output_per_item, choices=None):
+def request_input(group, choices):
     contexts = []
     public = []
     for item in group:
@@ -188,29 +195,82 @@ def request_body(model, group, output_per_item, choices=None):
         elif item["unit"] == "word" and item.get("examples"):
             row["examples"] = item["examples"][:2]
         public.append(row)
-    judging = choices is not None
-    return encode({
+    return {"contexts": contexts, "items": public}
+
+
+def response_body(model, user_content, output_limit, judging):
+    return {
         "model": model, "service_tier": "default", "store": False,
         "input": [
             {"role": "system", "content": JUDGE_PROMPT if judging else LIVE_PROMPT},
-            {"role": "user", "content": encode({"contexts": contexts, "items": public})},
+            {"role": "user", "content": user_content},
         ],
-        "tools": [], "max_output_tokens": max(16, len(group) * output_per_item),
+        "tools": [], "max_output_tokens": max(16, output_limit),
         "text": {"format": {
             "type": "json_schema", "strict": True,
             "name": "idaho_judgments" if judging else "idaho_readings",
             "schema": JUDGE_SCHEMA if judging else SCHEMA,
         }},
-    }).encode()
+    }
+
+
+def request_body(model, group, output_per_item, choices=None):
+    body = response_body(model, encode(request_input(group, choices)), len(group) * output_per_item,
+                         choices is not None)
+    return encode(body).encode()
+
+
+def compact_batch_input(group, choices):
+    payload = request_input(group, choices)
+    contexts = payload["contexts"]
+    areas = {area: index for index, area in enumerate(dict.fromkeys(
+        area for context in contexts for area in context
+    ))}
+    prefixes = {}
+    for context in contexts:
+        region = admin_region(context)
+        prefix = prefixes.get(region, context)
+        while prefix != context[:len(prefix)]:
+            prefix = prefix[:-1]
+        prefixes[region] = prefix
+    region_indices = {region: index for index, region in enumerate(prefixes)}
+    payload["areas"] = list(areas)
+    payload["contexts"] = [[areas[area] for area in prefix] for prefix in prefixes.values()]
+
+    languages = {}
+    profiles = []
+    for row in payload["items"]:
+        context = contexts[row["admin"]]
+        region = admin_region(context)
+        row["admin"] = region_indices[region]
+        extra = context[len(prefixes[region]):]
+        if extra:
+            row["extra"] = [areas[area] for area in extra]
+        evidence = {field: row.pop(field) for field in LANGUAGE_FIELDS if field in row}
+        if evidence:
+            key = encode(evidence)
+            if key not in languages:
+                languages[key] = len(profiles)
+                profiles.append(evidence)
+            row["lang"] = languages[key]
+    if profiles:
+        payload["languages"] = profiles
+    return payload
 
 
 def batch_request_body(stage, group, output_per_item, choices):
     model = BATCH_MODELS[stage.rsplit("/", 1)[-1]]
-    body = strict_json(request_body(model, group, output_per_item, choices))
+    user_content = json.dumps(compact_batch_input(group, choices), ensure_ascii=False,
+                              sort_keys=True, separators=(",", ":"))
+    body = response_body(model, user_content, len(group) * output_per_item, choices is not None)
     del body["service_tier"]
-    # Explicit mode with no breakpoints avoids writing a different cache for
-    # each public-name group. Batch tier is selected by the endpoint itself.
-    body["prompt_cache_options"] = {"mode": "explicit"}
+    prompt = body["input"][0]["content"] + "\n" + BATCH_CONTEXT_NOTE
+    body["input"][0] = {"role": "developer", "content": [{
+        "type": "input_text", "text": prompt, "prompt_cache_breakpoint": {"mode": "explicit"},
+    }]}
+    # Cache the shared instructions and schema when long enough. Keep all
+    # changing name data after the only breakpoint.
+    body["prompt_cache_options"] = {"mode": "explicit", "ttl": "30m"}
     return body
 
 
@@ -690,6 +750,8 @@ def batch_live(args):
         transport="batch-loopback-test" if args.loopback_port is not None else "openai-batch",
         items_path=NA_FEED_NAME,
         batch_requests=args.batch_requests,
+        batch_grouping=BATCH_GROUPING,
+        batch_request_encoding=BATCH_REQUEST_ENCODING,
         haiku_api_version=haiku.API_VERSION,
     )
     for name in ("batch.py", "haiku.py", "language_context.py", "na_feed.py"):

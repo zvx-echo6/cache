@@ -15,12 +15,15 @@ from unittest.mock import patch
 import batch
 import generate
 from batch import BatchAPI, BatchHTTPError, BatchPaused, BatchSession, strict_json
-from pipeline import PublishedSelection, batch_projection, check_batch_projection, decisions, judge_candidates, run_batch_passes
+from pipeline import (
+    PublishedSelection, batch_projection, batch_receipt_rates, check_batch_projection,
+    decisions, judge_candidates, run_batch_passes,
+)
 from spend import (
     BOISE, FRAMING_TOKENS, HAIKU, LUNA, NANODOLLARS, SOL, BatchLedger, BatchPricing, Stop,
     check_window, encode,
 )
-from test_live import TEST_BEARER, USAGE, fixture_items, reply, request_rows
+from test_live import TEST_BEARER, USAGE, fixture_items, reply, request_payload, request_rows
 
 
 def boise(hour, minute=0):
@@ -168,6 +171,75 @@ class BatchTest(unittest.TestCase):
         })
         self.assertEqual((fractional["cost_nusd"], fractional["cost_pusd"]), (63, 62500))
 
+    def test_compact_payload_preserves_all_old_fields_for_blind_and_judge(self):
+        group = rows(3)
+        group[0].update(target="Café", label="Café Road", admin=["US", "New Mexico", "Mexico"],
+                        examples=["Café Road", "Café Creek", "Café Heights"],
+                        language_flags=["es", "fr"], language_by_country={"Canada": ["fr"], "Mexico": ["es"]})
+        group[1].update(admin=["US", "Idaho"], language_flags=[], language_by_country={})
+        group[2].update(admin=["US", "New Mexico", "Mexico"])
+        for stage, choices in (
+            ("full/luna", None),
+            ("full/judge", {row["id"]: {"c0": "bˈɔɪsi", "c1": "kˈæʃ"} for row in group}),
+        ):
+            with self.subTest(stage=stage):
+                current = generate.batch_request_body(stage, group, 128, choices)
+                previous = strict_json(generate.request_body(current["model"], group, 128, choices))
+                self.assertEqual(request_payload(current), request_payload(previous))
+                self.assertEqual(current["text"], previous["text"])
+                self.assertEqual(current["max_output_tokens"], previous["max_output_tokens"])
+                self.assertEqual(current["input"][0]["content"][0]["text"],
+                                 previous["input"][0]["content"] + "\n" + generate.BATCH_CONTEXT_NOTE)
+                wire = strict_json(current["input"][1]["content"])
+                self.assertEqual(wire["areas"], ["US", "New Mexico", "Mexico", "Idaho"])
+                self.assertEqual(wire["contexts"], [[0, 1, 2], [0, 3]])
+                self.assertEqual([item.get("lang") for item in wire["items"]], [0, 1, None])
+                self.assertIn("Café", current["input"][1]["content"])
+
+    def test_batch_packs_by_admin_in_stable_stage_order(self):
+        items = rows(6)
+        for index, area in enumerate(("Utah", "Idaho", "Utah", "Idaho", "Texas", "Utah")):
+            items[index]["admin"] = ["US", area]
+        with self.ledger() as ledger:
+            with self.assertRaises(BatchPaused):
+                self.session(ledger, count=2).fetch("cal/luna", items, 2)
+            requests = self.api.requests()
+            self.assertEqual([request["ids"] for request in ledger.pending_batch["requests"]], [
+                ["test-1", "test-3"], ["test-4", "test-0"],
+            ])
+            self.assertEqual([request_payload(request["body"])["contexts"] for request in requests],
+                             [[["US", "Idaho"]], [["US", "Texas"], ["US", "Utah"]]])
+            self.api.complete("batch_0")
+            session = self.session(ledger)
+            session.collect()
+            with self.assertRaises(BatchPaused):
+                session.fetch("cal/luna", items, 2)
+            self.assertEqual([row["id"] for row in request_rows(self.api.requests("batch_1")[0]["body"])],
+                             ["test-2", "test-5"])
+
+    def test_shared_region_keeps_each_items_ordered_admin_tail(self):
+        items = rows(3)
+        items[0]["admin"] = ["US", "Idaho", "Canada", "Alberta"]
+        items[1]["admin"] = ["US", "Idaho", "Canada", "Quebec"]
+        items[2]["admin"] = ["US", "Utah", "Idaho"]
+        body = generate.batch_request_body("full/luna", items, 128, None)
+        wire = strict_json(body["input"][1]["content"])
+        self.assertEqual(wire["contexts"], [[0, 1, 2], [0, 5, 1]])
+        self.assertEqual([row.get("extra") for row in wire["items"]], [[3], [4], None])
+        self.assertEqual(request_payload(body), generate.request_input(items, None))
+
+    def test_high_case_ignores_cache_read_discount_and_retains_observed_write_premium(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/sol", rows(1))
+            self.api.complete("batch_0", lambda request: reply(request["body"], usage={
+                "input_tokens": 100, "output_tokens": 40,
+                "input_tokens_details": {"cached_tokens": 60, "cache_write_tokens": 10,
+                                         "cache_write_tokens_details": {"ttl_30m_tokens": 10}},
+            }))
+            self.session(ledger).collect()
+            trend, high, count = batch_receipt_rates(ledger, {"test-0": "word/25+"})["sol", "word/25+"]
+            self.assertEqual((trend, high, count), (245500, 302500, 1))
+
     def test_submit_poll_and_reverse_order_collection_across_three_sessions(self):
         items = rows(2)
         with self.ledger() as ledger:
@@ -177,7 +249,11 @@ class BatchTest(unittest.TestCase):
             for request in requests:
                 self.assertEqual((request["method"], request["url"]), ("POST", "/v1/responses"))
                 self.assertNotIn("service_tier", request["body"])
-                self.assertEqual(request["body"]["prompt_cache_options"], {"mode": "explicit"})
+                self.assertEqual(request["body"]["prompt_cache_options"], {"mode": "explicit", "ttl": "30m"})
+                first, last = request["body"]["input"]
+                self.assertEqual(first["role"], "developer")
+                self.assertEqual(first["content"][0]["prompt_cache_breakpoint"], {"mode": "explicit"})
+                self.assertEqual(last["role"], "user")
                 reserve += (len(encode(request["body"])) + FRAMING_TOKENS) * 125 + 128 * 250
             self.assertEqual(ledger.spent, reserve)
             self.assertEqual(len({request["custom_id"] for request in requests}), 2)

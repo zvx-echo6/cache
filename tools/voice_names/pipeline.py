@@ -407,13 +407,15 @@ def batch_receipt_rates(ledger, strata):
             continue
         suffix = request["stage"].rsplit("/", 1)[-1]
         rates = ledger.pricing.rate(request["provider"], request["model"], usage["input_tokens"])
-        uncached = (
-            (usage["input_tokens"] - usage["cache_write_short_tokens"]
-             - usage["cache_write_long_tokens"]) * rates[0] + usage["output_tokens"] * rates[2]
-            + usage["cache_write_short_tokens"] * rates[3] + usage["cache_write_long_tokens"] * rates[4]
+        # Future high-case input earns no cache-read discount. If observed
+        # cache writes cost extra, retain their premium in that estimate.
+        no_hit = (
+            usage["input_tokens"] * rates[0] + usage["output_tokens"] * rates[2]
+            + usage["cache_write_short_tokens"] * (rates[3] - rates[0])
+            + usage["cache_write_long_tokens"] * (rates[4] - rates[0])
         )
         per_id = Fraction(usage["cost_pusd"], PICODOLLARS_PER_NANODOLLAR * len(request["ids"]))
-        uncached_per_id = uncached / len(request["ids"])
+        uncached_per_id = no_hit / len(request["ids"])
         for item_id in request["ids"]:
             key = suffix, strata[item_id]
             per_stratum_ids[key].add(item_id)

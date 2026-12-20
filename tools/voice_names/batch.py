@@ -21,6 +21,18 @@ ACTIVE = {"validating", "in_progress", "finalizing", "cancelling"}
 TERMINAL = {"completed", "expired", "failed", "cancelled"}
 METADATA_KEY = "voice_names_batch"
 CLOSEOUT_POLL_SECONDS = 5
+BATCH_GROUPING = "admin-region-then-profile-v1"
+
+
+def admin_region(admin):
+    return tuple(admin[:2])
+
+
+def batch_groups(rows, size):
+    """Keep regional groups adjacent and preserve the stage order within equal admin profiles."""
+    ordered = sorted(rows, key=lambda row: (admin_region(row["admin"]), tuple(row["admin"])))
+    for start in range(0, len(ordered), size):
+        yield ordered[start:start + size]
 
 
 def collection_deadline(local):
@@ -460,7 +472,7 @@ class BatchSession:
         accepted, blocked = self.ledger.stage_progress(stage)
         missing = [
             row for row in rows if row["id"] not in accepted and row["id"] not in blocked
-        ][:group_size * self.request_count]
+        ]
         if not missing:
             return accepted
         if collect_only:
@@ -469,8 +481,9 @@ class BatchSession:
         key = digest(encode([self.ledger.contract, stage, len(self.ledger.attempts) + 1]).encode())
         specs = []
         lines = []
-        for start in range(0, len(missing), group_size):
-            group = missing[start:start + group_size]
+        for number, group in enumerate(batch_groups(missing, group_size)):
+            if number == self.request_count:
+                break
             ids = [row["id"] for row in group]
             body = self.build_request(stage, group, choices)
             custom_id = digest(encode([key, ids, body]).encode())

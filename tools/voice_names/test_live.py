@@ -52,7 +52,26 @@ def reply(request, rows=None, usage=USAGE):
 
 
 def request_rows(request):
-    return json.loads(request["input"][1]["content"])["items"]
+    return request_payload(request)["items"]
+
+
+def request_payload(request):
+    payload = json.loads(request["input"][1]["content"])
+    if "areas" in payload:
+        areas = payload.pop("areas")
+        prefixes = payload.pop("contexts")
+        contexts = []
+        evidence = payload.pop("languages", [])
+        for row in payload["items"]:
+            indices = prefixes[row["admin"]] + row.pop("extra", [])
+            context = [areas[index] for index in indices]
+            if context not in contexts:
+                contexts.append(context)
+            row["admin"] = contexts.index(context)
+            if "lang" in row:
+                row.update(evidence[row.pop("lang")])
+        payload["contexts"] = contexts
+    return payload
 
 
 class Loopback:
