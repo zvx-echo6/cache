@@ -1,0 +1,24 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.k2fsa.sherpa.onnx'
+    compileSdk 36
+    buildToolsVersion '36.0.0'
+
+    defaultConfig {
+        applicationId 'com.k2fsa.sherpa.onnx.voicetiming'
+        minSdk 29
+        targetSdk 36
+        versionCode 20261219
+        versionName '2.0.4-voice-timing'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+}

@@ -17,6 +17,11 @@
 # A download already in <work folder>/downloads is not fetched again (it is still checked).
 set -euo pipefail
 
+if [[ ${1:-} == --kokoro ]]; then
+  shift
+  exec bash "$(dirname "${BASH_SOURCE[0]}")/kokoro/prepare-android.sh" "$@"
+fi
+
 work=${1:?usage: prepare.sh <work folder>}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
