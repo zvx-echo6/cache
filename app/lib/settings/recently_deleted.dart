@@ -24,6 +24,7 @@ class RecentlyDeletedItem {
         notebookBatch = batch.id,
         keyHoldId = null,
         syncFile = false,
+        announced = true,
         chat = null;
 
   RecentlyDeletedItem.chat(DeletedConversation value)
@@ -39,6 +40,7 @@ class RecentlyDeletedItem {
         notebookBatch = null,
         keyHoldId = null,
         syncFile = false,
+        announced = true,
         chat = value;
 
   RecentlyDeletedItem.apiKey(Map<String, dynamic> row)
@@ -54,6 +56,7 @@ class RecentlyDeletedItem {
         notebookBatch = null,
         keyHoldId = row['id'] as String,
         syncFile = false,
+        announced = true,
         chat = null;
 
   RecentlyDeletedItem.file(Map row, String recoveryKey)
@@ -69,12 +72,10 @@ class RecentlyDeletedItem {
         notebookBatch = null,
         keyHoldId = null,
         syncFile = true,
+        announced = row['announced'] != false,
         chat = null;
 
-  static String _fileKind(Map row) => switch (row['kind']) {
-    'Folder' || 'folder' => 'Folder',
-    _ => 'File',
-  };
+  static String _fileKind(Map row) => row['kind'] as String? ?? 'File';
 
   final String key, kind, title;
   final bool private;
@@ -85,7 +86,10 @@ class RecentlyDeletedItem {
   final String? notebookBatch;
   final String? keyHoldId;
   final bool syncFile;
+  final bool announced;
   final DeletedConversation? chat;
+
+  bool dueAt(DateTime time) => announced && !expiresAt.isAfter(time);
 }
 
 /// The Storage view and device expiry use the same snapshot. Linux owns its
@@ -137,9 +141,9 @@ class RecentlyDeleted extends ChangeNotifier {
   DateTime? _lastExpiryAttempt;
   Future<void> _tail = Future.value();
 
-  bool get hasDue => _filesPending || _syncFilesPending || items.any((item) => !item.expiresAt.isAfter(now()));
+  bool get hasDue => _filesPending || _syncFilesPending || items.any((item) => item.dueAt(now()));
   bool get _notebooksDue => items.any((item) => item.notebookBatch != null && !item.expiresAt.isAfter(now()));
-  /// The engine measures reclaimable space in its holding directories.
+  /// Byte total for the file holds visible with the current Groups setting.
   int get heldFileBytes => _syncHeldBytes;
   int get heldBytes => items.where((item) => !item.syncFile).fold(heldFileBytes, (bytes, item) => bytes + item.bytes);
 
@@ -180,19 +184,18 @@ class RecentlyDeleted extends ChangeNotifier {
       newItems.addAll(items.where((item) => item.keyHoldId != null));
       unavailable = true;
     }
-    _syncFilesPending = false;
-    _syncHeldBytes = 0;
     try {
       final files = await fileRecovery?.call('group_recovery_list', {'includeExpired': true});
-      if (files != null) {
-        newItems.addAll([
-          for (final row in (files['items'] as List? ?? const []).whereType<Map>())
-            if (fileRecoveryKey(row['key']) case final key?) RecentlyDeletedItem.file(row, key),
-        ]);
-        _syncFilesPending = files['files_pending'] == true;
-        _syncHeldBytes = files['held_bytes'] as int? ?? 0;
-      }
+      final rows = [
+        for (final row in (files?['items'] as List? ?? const []).whereType<Map>())
+          if (fileRecoveryKey(row['key']) case final key?) RecentlyDeletedItem.file(row, key),
+      ];
+      _syncHeldBytes = files?['held_bytes'] as int? ?? 0;
+      _syncFilesPending = files?['files_pending'] == true;
+      newItems.addAll(rows);
     } catch (error) {
+      newItems.addAll(items.where((item) => item.syncFile));
+      unavailable = true;
       log?.call(error);
     }
     items = newItems..sort((a, b) => b.deletedAt.compareTo(a.deletedAt));
@@ -242,14 +245,15 @@ class RecentlyDeleted extends ChangeNotifier {
     final wasPending = _filesPending || _syncFilesPending;
     await _read();
     final current = now();
-    final freshDeadline = items.any((item) => !item.expiresAt.isAfter(current) &&
+    final freshDeadline = items.any((item) => item.dueAt(current) &&
         _lastExpiryAttempt?.isBefore(item.expiresAt) == true);
     if (!hosted && (_retry.ready(current) || freshDeadline)) {
       _lastExpiryAttempt = current;
       var failed = unavailable;
       if (hasDue) {
         try {
-          await _purge(expired: true);
+          final result = await _purge(expired: true);
+          failed = failed || result.filesFailed == true;
         } catch (error) {
           failed = true;
           log?.call(error);
@@ -280,7 +284,7 @@ class RecentlyDeleted extends ChangeNotifier {
     if (!hosted && !waiting && (unavailable || hasDue)) delay = _retryInterval;
     for (final item in items) {
       final wait = item.expiresAt.difference(current);
-      if (wait > Duration.zero && (delay == null || wait < delay)) delay = wait;
+      if (item.announced && wait > Duration.zero && (delay == null || wait < delay)) delay = wait;
     }
     if (delay != null) _timer = Timer(delay, () => unawaited(_sweep()));
   }
@@ -324,10 +328,10 @@ class RecentlyDeleted extends ChangeNotifier {
   Future<int> purge({required bool expired}) => _serial(() async {
     final wasPending = _filesPending || _syncFilesPending;
     var succeeded = false;
-    int count;
+    ({int count, bool? filesFailed}) result;
     try {
       if (expired) _lastExpiryAttempt = now();
-      count = await _purge(expired: expired);
+      result = await _purge(expired: expired);
       succeeded = true;
     } finally {
       await _read();
@@ -335,14 +339,18 @@ class RecentlyDeleted extends ChangeNotifier {
       if (wasPending && !_filesPending && !_syncFilesPending && !_disposed) onPurged();
       _schedule();
     }
-    if (_filesPending || _syncFilesPending) {
+    if (_filesPending || (result.filesFailed ?? _syncFilesPending)) {
       throw const CacheSearchException('io_error', 'Some retained files could not be removed. Clean up will retry.');
     }
-    return count;
+    if (!expired && items.any((item) => !item.syncFile || result.filesFailed == null)) {
+      throw const CacheSearchException('io_error', 'Some items could not be removed. Try again.');
+    }
+    return result.count;
   });
 
-  Future<int> _purge({required bool expired}) async {
+  Future<({int count, bool? filesFailed})> _purge({required bool expired}) async {
     final store = history();
+    bool? filesFailed;
     final counts = await Future.wait([
       () async {
         if (expired && _notebooksDue) await beforeExpiry?.call();
@@ -356,12 +364,13 @@ class RecentlyDeleted extends ChangeNotifier {
       if (fileRecovery case final call?)
         () async {
           final reply = await call(expired ? 'group_recovery_purge_expired' : 'group_recovery_purge_all', const {});
+          filesFailed = reply['files_failed'] as bool?;
           return reply['count'] as int? ?? 0;
         }(),
     ]);
     final count = counts.fold(0, (sum, count) => sum + count);
     if (count > 0 && !_disposed) onPurged();
-    return count;
+    return (count: count, filesFailed: filesFailed);
   }
 
   @override

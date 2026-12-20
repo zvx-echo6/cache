@@ -190,6 +190,8 @@ class SettingsRig {
     bool roadSources = false,
     NotebookRecovery? recoveryNotebooks,
     GroupSyncCall? fileRecovery,
+    bool groupExchange = false,
+    bool? Function()? groupsOffAtStart,
     bool hostedStorage = false,
     ConversationStore Function(Directory)? historyStore,
   }) async {
@@ -285,6 +287,8 @@ class SettingsRig {
       supportDir: () async => r.dir,
       kinds: [DataKind(id: 'models', label: 'Models', icon: Icons.memory, shared: () => {'models': r.modelsDir})],
       opener: (_) async => r.sync,
+      groupExchange: groupExchange,
+      groupsOffAtStart: groupsOffAtStart,
     );
     r.hub = SettingsHub(
       sharing: r.sharing,

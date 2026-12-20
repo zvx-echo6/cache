@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache/sharing/groups_models.dart' show GroupSyncCall;
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -13,6 +14,7 @@ List<String> linkCodeLines(WidgetTester tester) => tester
 /// A sync engine with no network: remembers shares and peers, and answers like the real one.
 class FakeSync implements SyncCoreLike {
   final calls = <String>[];
+  GroupSyncCall? fileRecovery;
   /// Each call's arguments, by method.
   final argsOf = <String, List<Map<String, Object?>>>{};
   final policies = <Map<String, Object?>>[];
@@ -114,6 +116,10 @@ class FakeSync implements SyncCoreLike {
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
     calls.add(method);
     argsOf.putIfAbsent(method, () => []).add(Map.of(args));
+    final recovery = fileRecovery;
+    if (recovery != null && (method.startsWith('group_recovery_') || method.startsWith('group_early_expiry_'))) {
+      return recovery(method, args);
+    }
     if (method == 'set_policy') policies.add(Map.of(args));
     switch (method) {
       case 'status':

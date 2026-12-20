@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show MatrixUtils, RenderAbstractViewport;
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import '../../platform/app_recording_base.dart';
 import 'package:share_plus/share_plus.dart';
@@ -51,11 +52,13 @@ class _StoragePageState extends State<StoragePage> {
   RecentlyDeletedItem? _restoredWithLaterEdit;
   final _recoveryHeading = GlobalKey();
   final _focusRow = GlobalKey();
+  final _earlyExpiryNote = GlobalKey();
   bool _focusLoaded = false;
   bool _focusScheduled = false;
   bool _focusMissing = false;
   int _earlyFileExpiryCount = 0;
   bool _earlyFileExpiryShown = false;
+  bool _earlyExpiryCheckScheduled = false;
   String? _highlightedItem;
   Timer? _highlightTimer;
 
@@ -88,22 +91,23 @@ class _StoragePageState extends State<StoragePage> {
     if (mounted && count > 0) setState(() => _earlyFileExpiryCount = count);
   }
 
-  Widget _earlyFileExpiryNote(BuildContext context) {
-    if (!_earlyFileExpiryShown) {
+  void _checkEarlyExpiryVisibility() {
+    if (_earlyFileExpiryCount == 0 || _earlyFileExpiryShown || _earlyExpiryCheckScheduled) return;
+    _earlyExpiryCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _earlyExpiryCheckScheduled = false;
+      final noticeContext = _earlyExpiryNote.currentContext;
+      if (!mounted || noticeContext == null || ModalRoute.of(noticeContext)?.isCurrent == false) return;
+      final notice = noticeContext.findRenderObject();
+      if (notice == null || !notice.attached) return;
+      final viewport = RenderAbstractViewport.maybeOf(notice);
+      if (viewport == null) return;
+      final bounds = MatrixUtils.transformRect(notice.getTransformTo(viewport), notice.paintBounds);
+      if (!viewport.paintBounds.overlaps(bounds)) return;
       _earlyFileExpiryShown = true;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
-        if (!context.mounted) {
-          _earlyFileExpiryShown = false;
-          return;
-        }
-        final deleted = _deleted;
-        if (deleted != null) unawaited(deleted.markEarlyFileExpirySeen());
-      });
-    }
-    return NoteText(_earlyFileExpiryCount == 1
-        ? '1 item was removed early to keep free space'
-        : '$_earlyFileExpiryCount items were removed early to keep free space');
+      final deleted = _deleted;
+      if (deleted != null) unawaited(deleted.markEarlyFileExpirySeen());
+    });
   }
 
   void _focusRecovery(RecentlyDeleted? deleted) {
@@ -228,7 +232,6 @@ class _StoragePageState extends State<StoragePage> {
       try {
         await _deleted!.purge(expired: false);
         if (mounted) setState(_failedItems.clear);
-        if (mounted && _deleted!.items.isNotEmpty) say(context, 'Some items could not be removed. Try again.');
       } finally {
         await u.measure();
       }
@@ -270,7 +273,13 @@ class _StoragePageState extends State<StoragePage> {
       children: [
         GroupLabel('Recently deleted', key: _recoveryHeading),
         if (_focusMissing) Semantics(liveRegion: true, child: const NoteText('That item is no longer in Recently deleted.')),
-        if (_earlyFileExpiryCount > 0) Builder(builder: _earlyFileExpiryNote),
+        if (_earlyFileExpiryCount > 0)
+          NoteText(
+            _earlyFileExpiryCount == 1
+                ? '1 item was removed early to keep free space'
+                : '$_earlyFileExpiryCount items were removed early to keep free space',
+            key: _earlyExpiryNote,
+          ),
         Wrap(
           spacing: 12, runSpacing: 4, crossAxisAlignment: WrapCrossAlignment.center,
           children: [
@@ -310,8 +319,12 @@ class _StoragePageState extends State<StoragePage> {
                     compact: desktop,
                     selected: item.key == _highlightedItem,
                     icon: switch (item.kind) {
-                      'Notebook' => Icons.book_outlined,
+                      'Book' => Icons.menu_book_outlined,
+                      'Notebook' || 'Notebook file' => Icons.book_outlined,
                       'Saved place' => Icons.place_outlined,
+                      'Map area' => Icons.map_outlined,
+                      'Model' => Icons.memory,
+                      'Video' => Icons.play_circle_outline,
                       'Chat' => Icons.chat_bubble_outline,
                       'Folder' => Icons.folder_outlined,
                       _ => Icons.description_outlined,
@@ -386,7 +399,8 @@ class _StoragePageState extends State<StoragePage> {
                   trailing: Text(formatBytes(u.reserveBytes), style: TextStyle(fontSize: 14, color: k.secondary)),
                 ),
               ];
-        return SettingsPage(
+        _checkEarlyExpiryVisibility();
+        final page = SettingsPage(
           title: 'Storage',
           eager: widget.itemKey != null,
           children: [
@@ -394,8 +408,8 @@ class _StoragePageState extends State<StoragePage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 _Bar(
-                  sizes: [for (final kind in kinds) u.bytesOf(kind.id), _deleted?.heldFileBytes ?? 0],
-                  colors: colors, free: free ?? 0,
+                  sizes: [for (final kind in kinds) u.bytesOf(kind.id)],
+                  colors: colors, free: free ?? 0, heldFiles: _deleted?.heldFileBytes ?? 0,
                 ),
                 const SizedBox(height: 6),
                 Text(
@@ -440,6 +454,13 @@ class _StoragePageState extends State<StoragePage> {
                 ],
               ),
           ],
+        );
+        return NotificationListener<Notification>(
+          onNotification: (notice) {
+            if (notice is ScrollNotification || notice is ScrollMetricsNotification) _checkEarlyExpiryVisibility();
+            return false;
+          },
+          child: page,
         );
       },
     );
@@ -486,19 +507,20 @@ class _StoragePageState extends State<StoragePage> {
   }
 }
 
-/// The usage bar: each kind in its colour, then the free space.
+/// The usage bar: each kind in its colour, then held files and free space.
 class _Bar extends StatelessWidget {
-  const _Bar({required this.sizes, required this.colors, required this.free});
+  const _Bar({required this.sizes, required this.colors, required this.free, required this.heldFiles});
 
   final List<int> sizes;
   final List<Color> colors;
   final int free;
+  final int heldFiles;
 
   @override
   Widget build(BuildContext context) {
     final k = context.t;
-    final total = sizes.fold<int>(0, (a, b) => a + b) + free;
-    return ClipRRect(
+    final total = sizes.fold<int>(heldFiles + free, (a, b) => a + b);
+    final bar = ClipRRect(
       borderRadius: BorderRadius.circular(5),
       child: Container(
         height: 10,
@@ -511,10 +533,31 @@ class _Bar extends StatelessWidget {
                   flex: (sizes[i] * 10000 / total).round().clamp(1, 10000),
                   child: Container(margin: const EdgeInsets.only(right: 2), color: colors[i % colors.length]),
                 ),
+            if (heldFiles > 0)
+              Flexible(
+                flex: (heldFiles * 10000 / total).round().clamp(1, 10000),
+                child: Container(margin: const EdgeInsets.only(right: 2), color: k.text),
+              ),
             Spacer(flex: total > 0 ? (free * 10000 ~/ total).clamp(1, 10000) : 1),
           ],
         ),
       ),
+    );
+    if (heldFiles == 0) return bar;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        bar,
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            SizedBox.square(dimension: 8, child: ColoredBox(color: k.text)),
+            const SizedBox(width: 6),
+            Flexible(child: Text('Recently deleted files · ${formatBytes(heldFiles)}',
+              style: TextStyle(fontSize: 12, color: k.secondary))),
+          ],
+        ),
+      ],
     );
   }
 }

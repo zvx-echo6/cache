@@ -25,6 +25,7 @@ import 'groups_models.dart';
 import 'group_share_choices.dart';
 import 'stored_group_presence.dart';
 import 'identity_keep.dart';
+import 'linked_file_recovery.dart';
 import 'nearby.dart' show EngineCall;
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
@@ -694,7 +695,8 @@ class SharingState extends ChangeNotifier {
 
   /// Local file recovery belongs to the engine on this device, including when this is a browser tab.
   Future<Map<String, dynamic>> fileRecoveryCall(String method, Map<String, Object?> args) async {
-    if (!running || !_groupSyncAllowed) return const {};
+    if (!running) return const {};
+    if (!onServer && !_groupSyncAllowed) return linkedFileRecovery(_driver.callQuiet, method, args);
     return _driver.callQuiet(method, args);
   }
 

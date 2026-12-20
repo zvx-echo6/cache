@@ -6,6 +6,7 @@ import 'package:test/test.dart';
 
 import '../../../app/lib/sharing/groups_models.dart';
 import '../../../app/lib/sharing/share_rules.dart' show kLibraryNotShared;
+import '../../../app/test/support/file_recovery_fake.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../bin/line_protocol.dart';
@@ -41,6 +42,7 @@ class FakeCore implements SyncCoreLike {
   bool? groupsOff;
   String? groupNotebookRevision;
   Map<String, dynamic> Function(String, Map<String, Object?>)? catalogueReply;
+  FileRecoveryFake? fileRecovery;
 
   /// `groups` rows: {group, location: {state, precision}}.
   List<Map<String, dynamic>> groupRows = [];
@@ -53,6 +55,10 @@ class FakeCore implements SyncCoreLike {
     if (closed) throw const CacheSearchException('sync', 'Sharing is stopped');
     calls.add((method, args));
     if (failures.containsKey(method)) throw failures[method]!;
+    final recovery = fileRecovery;
+    if (recovery != null && (method.startsWith('group_recovery_') || method.startsWith('group_early_expiry_'))) {
+      return recovery.call(method, args);
+    }
     switch (method) {
       case 'sync_now':
         return syncReply;
@@ -963,6 +969,47 @@ void main() {
       await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
       expect(c.names(m), isEmpty, reason: '$m never reaches the engine');
     }
+  });
+
+  test('browser file recovery scopes restore and both purges to linked holds with Groups off', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    final recovery = FileRecoveryFake(DateTime.now)
+      ..hold('group:expired', 'Group file', 'Deleted by Jo · Family', expired: true, bytes: 8000)
+      ..hold('linked:expired', 'Old linked file', 'Deleted by Tablet', expired: true)
+      ..hold('linked:restored', 'Linked file', 'Deleted by Tablet')
+      ..hold('linked:unannounced', 'Moving linked file', 'Deleted by Tablet', expired: true, announced: false);
+    core
+      ..groupsOff = true
+      ..fileRecovery = recovery;
+    await h.call('sync_now', {});
+    Future<Map<String, dynamic>> call(String method, [Map<String, dynamic> args = const {}]) => h.call(method, args);
+    final list = await call('group_recovery_list', {'includeExpired': true});
+    expect((list['items'] as List).map((row) => row['key']), ['linked:expired', 'linked:restored', 'linked:unannounced']);
+    expect(list['held_bytes'], 3072);
+    expect((await call('group_recovery_restore', {'id': 'group:expired'}))['ok'], isFalse);
+    expect((await call('group_recovery_restore', {'id': 'linked:restored'}))['ok'], isTrue);
+    expect(await h.purgeExpiredFileHolds(), isFalse);
+    expect(recovery.rows.map((row) => row['key']), ['group:expired', 'linked:unannounced']);
+    expect((await call('group_recovery_purge_all'))['count'], 1);
+    expect(recovery.rows.single['key'], 'group:expired');
+    expect(core.argsOf('group_recovery_restore'), [{'id': 'linked:restored'}]);
+    expect(core.argsOf('group_recovery_purge'), [{'id': 'linked:expired'}, {'id': 'linked:unannounced'}]);
+  });
+
+  test('host Clean up prefers explicit file failures and supports the legacy pending reply', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final recovery = FileRecoveryFake(DateTime.now)..filesPending = true;
+    opened.single.fileRecovery = recovery;
+    expect(await h.purgeExpiredFileHolds(), isTrue);
+    recovery.filesFailed = false;
+    expect(await h.purgeExpiredFileHolds(), isFalse);
+    recovery
+      ..filesPending = false
+      ..filesFailed = true;
+    expect(await h.purgeExpiredFileHolds(), isTrue);
   });
 
   test('group inventory is registered by the host and browser calls can read, delete and recover files', () async {

@@ -23,6 +23,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/file_recovery_fake.dart';
 import 'support/groups_rig.dart';
 import 'support/settings_rig.dart';
 
@@ -822,16 +823,20 @@ void _always() {
     await g.dispose(tester);
   });
 
-  testWidgets('the file recovery source stops calling the engine when Groups is off', (tester) async {
+  testWidgets('file recovery keeps linked rows and bytes when Groups is switched off', (tester) async {
     final g = await GroupsRig.create(tester, groupExchange: true);
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('linked:hold', 'Linked file', 'Deleted by Tablet', bytes: 1200)
+      ..hold('group:hold', 'Group file', 'Deleted by Jo · Family', bytes: 900);
+    g.fake.fileRecovery = engine.call;
     await g.start(tester);
     Future<Map<String, dynamic>> list() => g.sharing.fileRecoveryCall('group_recovery_list', {'includeExpired': true});
-    await list();
-    expect(g.fake.argsOf['group_recovery_list'], hasLength(1));
+    expect((await list())['held_bytes'], 2100);
     await tester.runAsync(() => g.sharing.setGroupsEnabled(false));
     expect(g.sharing.groupsOff, isTrue);
-    expect(await list(), isEmpty);
-    expect(g.fake.argsOf['group_recovery_list'], hasLength(1));
+    final reply = await list();
+    expect((reply['items'] as List).single['key'], 'linked:hold');
+    expect(reply['held_bytes'], 1200);
     await g.dispose(tester);
   });
 

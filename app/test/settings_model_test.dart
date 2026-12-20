@@ -94,29 +94,84 @@ void main() {
     return recently;
   }
 
-  test('file recovery maps group, linked, folder and private holds', () async {
+  test('file recovery maps the engine kinds and masks private book and map titles', () async {
     final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
       ..hold('group:model', 'atlas.gguf', 'Deleted by Jo · Family', kind: 'Model', bytes: 500)
-      ..hold('linked:book', 'guide.zim', 'Deleted by Tablet', kind: 'Book')
-      ..hold('group:folder', 'Trip', 'Deleted by Jo · Family', kind: 'Folder')
-      ..hold('linked:private', 'Hidden file', 'Deleted by Tablet', private: true)
+      ..hold('linked:book', 'guide.zim', 'Deleted by Tablet', kind: 'Book', private: true)
+      ..hold('group:map', 'Trip', 'Deleted by Jo · Family', kind: 'Map area', private: true)
+      ..hold('group:video', 'clip.mp4', 'Deleted by Jo · Family', kind: 'Video')
+      ..hold('linked:notebook', 'photo.jpg', 'Deleted by Tablet', kind: 'Notebook file')
+      ..hold('linked:item', 'Held item', 'Deleted by Tablet', kind: 'Item')
+      ..hold('linked:file', 'Held file', 'Deleted by Tablet')
       ..hold('api_key:key', 'Key hold', '', kind: 'API key', bytes: 0);
     final recently = fileRecovery(engine);
     await recently.refresh();
     final items = {for (final item in recently.items) item.key: item};
-    expect(items.keys, unorderedEquals(['group:model', 'linked:book', 'group:folder', 'linked:private']));
-    expect(items['group:model']?.kind, 'File');
+    expect(items.map((key, item) => MapEntry(key, item.kind)), {
+      'group:model': 'Model', 'linked:book': 'Book', 'group:map': 'Map area', 'group:video': 'Video',
+      'linked:notebook': 'Notebook file', 'linked:item': 'Item', 'linked:file': 'File',
+    });
     expect(items['group:model']?.title, 'atlas.gguf');
     expect(items['group:model']?.parent, 'Deleted by Jo · Family');
     expect(items['group:model']?.bytes, 500);
     expect(items['group:model']?.deletedAt, engine.now().subtract(const Duration(days: 23)));
     expect(items['group:model']?.expiresAt, engine.now().add(const Duration(days: 7)));
-    expect(items['linked:book']?.title, 'guide.zim');
+    expect(items['linked:book']?.title, 'Private book');
     expect(items['linked:book']?.parent, 'Deleted by Tablet');
-    expect(items['group:folder']?.kind, 'Folder');
-    expect(items['linked:private']?.private, isTrue);
-    expect(items['linked:private']?.title, 'Private file');
+    expect(items['group:map']?.title, 'Private map area');
+    expect(items['group:map']?.private, isTrue);
   });
+
+  test('a transient recovery list failure keeps held rows and bytes until the next successful read', () async {
+    final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+      ..hold('linked:hold', 'Held file', 'Deleted by Tablet');
+    final recently = fileRecovery(engine);
+    await recently.refresh();
+    engine.failList = true;
+    await recently.refresh();
+    expect(recently.items.single.key, 'linked:hold');
+    expect(recently.heldBytes, 1024);
+    expect(recently.unavailable, isTrue);
+    engine.failList = false;
+    engine.rows.clear();
+    await recently.refresh();
+    expect(recently.items, isEmpty);
+    expect(recently.heldBytes, 0);
+    expect(recently.unavailable, isFalse);
+  });
+
+  for (final (failed, pending, warns) in [(null, true, true), (false, true, false), (true, false, true)]) {
+    test('file purge warning uses files_failed=$failed with files_pending=$pending', () async {
+      final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+        ..filesFailed = failed
+        ..filesPending = pending
+        ..hold('linked:held', 'Held file', 'Deleted by Tablet', expired: true);
+      final recently = fileRecovery(engine);
+      for (final expired in [true, false]) {
+        final purge = recently.purge(expired: expired);
+        if (warns) {
+          await expectLater(purge, throwsA(isA<Exception>()));
+        } else {
+          expect(await purge, 0);
+        }
+      }
+      expect(recently.items.single.key, 'linked:held');
+    });
+  }
+
+  for (final announced in [null, true, false]) {
+    testWidgets('expiry sweep checks rows with announced=$announced', (tester) async {
+      final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+        ..hold('linked:held', 'Held file', 'Deleted by Tablet', expired: true, announced: announced);
+      final recently = fileRecovery(engine);
+      recently.resume();
+      await tester.pump();
+      expect(engine.calls.any((call) => call.$1 == 'group_recovery_purge_expired'), announced != false);
+      expect(recently.items.map((item) => item.key), announced == false ? ['linked:held'] : isEmpty);
+      expect(recently.hasDue, isFalse);
+      recently.pause();
+    });
+  }
 
   test('heldBytes and hasDue include expired sync files', () async {
     final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
