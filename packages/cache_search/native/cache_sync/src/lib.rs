@@ -6013,13 +6013,18 @@ impl SyncEngine {
             }
             "group_recovery_list" => {
                 let key = s("id").or_else(|| s("key"));
-                Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms(), key.as_deref()))
+                let attached = inner.canonical_shares();
+                Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms(), key.as_deref(), &attached))
             }
             "group_early_expiry_status" => Ok(inner.circles.early_expiry_status()),
             "group_early_expiry_mark_seen" => inner.circles.mark_early_expiry_seen(),
             "group_recovery_restore" => {
+                let reshare = match args.get("reshare") {
+                    None => false,
+                    Some(Value::Bool(reshare)) => *reshare,
+                    Some(_) => return Ok(json!({"ok":false,"error":"bad_args"})),
+                };
                 let id = s("id").or_else(|| s("key")).context("id is required")?;
-                let reshare = args["reshare"].as_bool().unwrap_or(false);
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let _update = inner.linked_offer_updates.lock().unwrap();

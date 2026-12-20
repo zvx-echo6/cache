@@ -385,7 +385,7 @@ fn zim_activates_after_its_icon_and_index_and_holds_its_archive_first() {
     fs::remove_file(stop).unwrap();
     let catalogue = Catalogue::open(&fixture.sync, fixture.local.to_string(), true).0;
     catalogue.configure_root_installs(&roots, &fixture.space).unwrap();
-    let rows = catalogue.recovery_list(false, now_ms(), None);
+    let rows = catalogue.recovery_list(false, now_ms(), None, &BTreeMap::new());
     let key = rows["items"][0]["key"].as_str().unwrap();
     assert_eq!(catalogue.restore_held(key, now_ms(), &BTreeMap::new(), true).unwrap()["ok"], true);
     let delete = catalogue.prepare_local_group_delete(&transfer.id, &groups, "Local".into(), &BTreeMap::new()).unwrap();

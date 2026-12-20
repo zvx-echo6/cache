@@ -408,7 +408,7 @@ fn removed_member_cannot_resume_group_data_after_restart_but_linked_item_keeps_u
     let (old_view, old_rows) = scoped::list(&receiver, scoped::key(&provider), request, None, false).unwrap();
     let old_window = scoped::window(&old_rows[0]);
     std::thread::scope(|threads| {
-        let in_flight = threads.spawn(|| scoped::raw_window(&receiver, scoped::key(&provider), request, old_view.clone(), &old_window));
+        let in_flight = threads.spawn(|| scoped::raw_window(&receiver, scoped::key(&provider), request, old_view, &old_window));
         common::wait("the group file range is held", 20, || waiting.exists());
         call(&provider, "share_add", json!({"id":"models","name":"Models","path":root}));
         call(&receiver, "share_join", json!({"id":"models","name":"Models","path":linked_root}));
@@ -423,7 +423,7 @@ fn removed_member_cannot_resume_group_data_after_restart_but_linked_item_keeps_u
         std::fs::read(linked_root.join("model.gguf")).is_ok_and(|found| found == bytes)
     });
     assert_eq!(
-        scoped::raw_window(&receiver, scoped::key(&provider), request, old_view.clone(), &old_window),
+        scoped::raw_window(&receiver, scoped::key(&provider), request, old_view, &old_window),
         json!({"ok":false,"error":"group sync refused"}),
         "a subsequent window from the removed identity is refused at the provider",
     );
@@ -593,6 +593,12 @@ fn an_active_replica_can_delete_the_version_it_received() {
     assert_eq!(held(&a)["items"][0]["expiresAt"], expires);
     assert_eq!(call(&a, "group_recovery_purge_expired", json!({"now":expires - 1}))["count"], 0);
     assert_eq!(call(&a, "group_recovery_list", json!({"key":row["key"]}))["items"][0]["id"], op);
+    let activity_before = call(&a, "group_activity", json!({}));
+    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"]})),
+        json!({"ok":false,"error":"proof_required","reshares":true}));
+    assert_eq!(call(&a, "group_activity", json!({})), activity_before);
+    assert!(!file.exists());
+    assert_eq!(std::fs::metadata(&held_file).unwrap().ino(), inode);
     assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"],"reshare":true}))["ok"], true);
     common::wait_dbg("the re-add reaches the deleter and the third member", 90, || {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).iter().any(|(_, data)| data == b"active group version"))

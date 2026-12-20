@@ -422,7 +422,7 @@ fn group_packages_bind_sealed_indexes_to_visible_sources_and_commit_together() {
     assert_eq!(local_hold["held_bytes"].as_u64().unwrap(), (zim.len() + b"icon".len()) as u64);
     assert!(indexes.join(&new_manifest).is_file());
     std::fs::remove_dir_all(indexes.join(&alternate)).unwrap();
-    assert_eq!(call(&a, "group_recovery_restore", json!({"id":local_hold["items"][0]["key"]}))["ok"], true, "{local_hold}");
+    assert_eq!(call(&a, "group_recovery_restore", json!({"id":local_hold["items"][0]["key"],"reshare":true}))["ok"], true, "{local_hold}");
     assert!(indexes.join(&new_manifest).is_file());
     assert!(root.join("atlas.zim").is_file());
     a.close();
