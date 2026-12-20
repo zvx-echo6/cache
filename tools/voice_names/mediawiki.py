@@ -19,6 +19,7 @@ from datetime import timezone
 
 from batch import NoRedirect, digest, strict_json
 from corroboration import WIKI_HOSTS, wiki_reference
+from na_feed import NA_FEED_NAME
 from prepare_idaho import name_key
 from published import LICENCE
 from spend import Stop, encode
@@ -342,10 +343,12 @@ def collect_region(cache, places):
 
 
 def collect_feed(items_path, manifest_path, cache, output):
+    if items_path.name != NA_FEED_NAME:
+        raise Stop(f"MediaWiki collection requires the North America feed named {NA_FEED_NAME}.")
     raw = items_path.read_bytes()
     feed_hash = digest(raw)
     manifest = read_json(manifest_path)
-    if manifest["items"]["sha256"] != feed_hash:
+    if manifest["items"] != {"path": NA_FEED_NAME, "bytes": len(raw), "sha256": feed_hash}:
         raise Stop("NA witness manifest belongs to a different feed.")
     if not manifest.get("ready"):
         raise Stop("NA witness manifest is not finalized.")
@@ -382,7 +385,7 @@ def collect_feed(items_path, manifest_path, cache, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--items", required=True, type=pathlib.Path)
+    parser.add_argument("--na-feed", "--items", dest="items", required=True, type=pathlib.Path)
     parser.add_argument("--manifest", required=True, type=pathlib.Path)
     parser.add_argument("--cache", required=True, type=pathlib.Path)
     parser.add_argument("--out", required=True, type=pathlib.Path)

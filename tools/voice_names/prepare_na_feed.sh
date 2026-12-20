@@ -36,7 +36,7 @@ python3 -B "$prep/prepare_na.py" finalize "$feed" "$readings" "$proof"
 
 (
   cd "$feed"
-  sha256sum manifest.json items.json draft.jsonl draft-manifest.json targets.jsonl \
+  sha256sum manifest.json na-feed.json draft.jsonl draft-manifest.json targets.jsonl \
     joe.json joe-readings.jsonl witnesses/*.jsonl.gz > SHA256SUMS.tmp
   sha256sum -c SHA256SUMS.tmp
   mv -- SHA256SUMS.tmp SHA256SUMS

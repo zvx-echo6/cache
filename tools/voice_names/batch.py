@@ -11,7 +11,7 @@ import urllib.request
 import uuid
 from datetime import datetime
 
-from spend import BOISE, Stop, check_window, encode, tokens
+from spend import BOISE, COLLECTION_END_HOUR, COLLECTION_END_MINUTE, Stop, check_window, encode, tokens
 
 RESPONSES_PATH = "/v1/responses"
 API_ROOT = "https://api.openai.com/v1"
@@ -21,6 +21,10 @@ ACTIVE = {"validating", "in_progress", "finalizing", "cancelling"}
 TERMINAL = {"completed", "expired", "failed", "cancelled"}
 METADATA_KEY = "voice_names_batch"
 CLOSEOUT_POLL_SECONDS = 5
+
+
+def collection_deadline(local):
+    return local.replace(hour=COLLECTION_END_HOUR, minute=COLLECTION_END_MINUTE, second=0, microsecond=0)
 
 
 def digest(value):
@@ -198,7 +202,7 @@ class BatchSession:
         current = self.now()
         check_window(self.ledger, operation, current)
         if isinstance(self.api, BatchTransport) and operation != "submit":
-            limit = current.replace(hour=21, minute=29, second=0, microsecond=0)
+            limit = collection_deadline(current)
             self.api.timeout = min(30, (limit - current).total_seconds())
         return current
 
@@ -306,7 +310,7 @@ class BatchSession:
                     cancel_sent = self.status(document) in self.terminal | {self.cancelling}
             if document is None or self.status(document) in self.active:
                 now = self.now()
-                deadline = now.replace(hour=21, minute=29, second=0, microsecond=0)
+                deadline = collection_deadline(now)
                 self.sleep(max(0, min(CLOSEOUT_POLL_SECONDS, (deadline - now).total_seconds())))
                 reply = self.closeout_request(batch, batch_id, "retrieve", lambda: self.api.retrieve(batch_id))
                 if reply is not None:
@@ -353,9 +357,7 @@ class BatchSession:
                 raise Stop(f"Batch {batch_id or 'submission'} closeout unconfirmed. {error}", error.code) from None
             raise
         if overdue:
-            cutoff = datetime.fromisoformat(submitted).astimezone(BOISE).replace(
-                hour=21, minute=30, second=0, microsecond=0,
-            )
+            cutoff = collection_deadline(datetime.fromisoformat(submitted).astimezone(BOISE))
             terminal_at = self.terminal_time(document)
             if terminal_at is None or terminal_at >= cutoff:
                 self.ledger.append({

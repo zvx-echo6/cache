@@ -15,7 +15,7 @@ from unittest.mock import patch
 import batch
 import generate
 from batch import BatchAPI, BatchHTTPError, BatchPaused, BatchSession, strict_json
-from pipeline import batch_projection, check_batch_projection, run_batch_passes
+from pipeline import PublishedSelection, batch_projection, check_batch_projection, decisions, judge_candidates, run_batch_passes
 from spend import (
     BOISE, FRAMING_TOKENS, HAIKU, LUNA, NANODOLLARS, SOL, BatchLedger, BatchPricing, Stop,
     check_window, encode,
@@ -362,12 +362,12 @@ class BatchTest(unittest.TestCase):
         with self.ledger() as ledger:
             for operation, instant in (("submit", boise(7, 59)), ("submit", boise(21)),
                                        ("collect", boise(1)), ("collect", boise(7, 59)),
-                                       ("collect", boise(21, 29)), ("closeout", boise(20, 59))):
+                                       ("collect", boise(21, 30)), ("closeout", boise(20, 59))):
                 with self.subTest(operation=operation, instant=instant):
                     with self.assertRaises(Stop):
                         check_window(ledger, operation, instant.astimezone(timezone.utc))
             for operation, instant in (("submit", boise(8)), ("submit", boise(20, 59)),
-                                       ("collect", boise(8)), ("collect", boise(21, 28)),
+                                       ("collect", boise(8)), ("collect", boise(21, 29)),
                                        ("closeout", boise(21))):
                 check_window(ledger, operation, instant.astimezone(timezone.utc))
             summer = datetime(2026, 7, 1, 14, tzinfo=timezone.utc)
@@ -580,6 +580,43 @@ class BatchTest(unittest.TestCase):
             self.session(ledger).collect()
         ledger.append({"event": "batch_calibration", "ids": [row["id"] for row in sample]})
 
+    def test_null_joe_baselines_receive_both_reads_and_explicit_batch_decisions(self):
+        items = [row | {"baseline": None} for row in rows(2)]
+        with self.ledger() as ledger:
+            for model in ("luna", "sol"):
+                self.submit(ledger, f"cal/{model}", items, len(items))
+                job = f"batch_{len(self.api.jobs) - 1}"
+                self.assertEqual([row["id"] for row in request_rows(self.api.requests(job)[0]["body"])],
+                                 [row["id"] for row in items])
+                self.api.complete(job, lambda request: reply(request["body"], [
+                    {"id": row["id"], "decision": "read", "context_dependent": False,
+                     "ipa": "bˈɔɪzi" if model == "sol" and row == items[1] else "bˈɔɪsi"}
+                    for row in items
+                ]))
+                self.session(ledger).collect()
+            first, second = decisions(ledger, items, accept_without_baseline=True)
+            self.assertEqual((first["status"], first["ipa"]), ("candidate", "bˈɔɪsi"))
+            self.assertEqual(second["status"], "held_no_baseline")
+            self.assertNotIn("ipa", second)
+            self.assertIsNone(judge_candidates(items[1],
+                              ledger.stage_progress("cal/luna")[0][second["id"]],
+                              ledger.stage_progress("cal/sol")[0][second["id"]]))
+            self.assertEqual([row["status"] for row in decisions(ledger, items)], ["keep_joe", "keep_joe"])
+
+    def test_null_joe_baseline_does_not_skip_reads_when_published_slots_are_settled(self):
+        item = rows(1)[0] | {"baseline": None}
+        record = {"id": item["id"], "key": item["key"], "cell": 47946, "scope": "road"}
+        published = PublishedSelection({"stored": [record], "held": []}, lambda ipa: ipa)
+        with self.ledger() as ledger:
+            with self.assertRaises(BatchPaused):
+                run_batch_passes(
+                    ledger, [item], lambda stage, group: self.session(ledger).fetch(stage, group, 50),
+                    published=published,
+                )
+            request, = self.api.requests()
+            self.assertEqual([row["id"] for row in request_rows(request["body"])], [item["id"]])
+            self.assertEqual(published.open_slots(item), [])
+
     def test_high_case_latches_before_trend_crosses_and_lists_remaining_ids(self):
         items = rows(5)
         sample = items[:1]
@@ -639,7 +676,7 @@ class BatchTest(unittest.TestCase):
             self.assertGreater(stats["strata"]["word/25+"]["tie-breaker"]["high_remaining_nusd"], 0)
 
     def test_cli_batches_blind_and_judge_leaves_haiku_for_review(self):
-        feed = self.root / "feed.json"
+        feed = self.root / "na-feed.json"
         out = self.root / "out.jsonl"
         feed.write_text(encode(rows(2)), encoding="utf-8")
         args = [
@@ -696,7 +733,7 @@ class BatchTest(unittest.TestCase):
                 [[47946, "place"]], [[47946, "place"], [47946, "road"]],
             ], strict=True)
         ]
-        feed = self.root / "feed.json"
+        feed = self.root / "na-feed.json"
         source = self.root / "published.json"
         tokens = self.root / "kokoro.txt"
         out = self.root / "out.jsonl"

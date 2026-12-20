@@ -14,6 +14,7 @@ from pathlib import Path
 
 from generate import digest, valid_ipa
 from ipa import to_joe
+from na_feed import NA_FEED_NAME
 from pipeline import stratum
 from prepare_idaho import name_key
 from prepare_na_regions import MISSING, checkpoint, check_disk, file_hash, headroom, log, region_list
@@ -449,7 +450,7 @@ def final_feed(args):
     expected = sum(row["total"] for row in manifest["selected_25_plus"].get("North America", {}).values())
     if not expected:
         raise ValueError("selection has no 25+ items")
-    items = args.output / "items.json"
+    items = args.output / NA_FEED_NAME
     with atomic_text(items) as out:
         out.write(b"[")
         for item, reading in zip(json_lines(args.output / "draft.jsonl"), json_lines(args.phones), strict=True):
@@ -470,7 +471,7 @@ def final_feed(args):
     full_scope = Counter(source["country"] for source in manifest["regions"]) == {
         "US": 51, "Canada": 12, "Mexico": 1,
     }
-    output = dict(manifest, items=binding(items), joe=joe, counts=counts,
+    output = dict(manifest, items=binding(items) | {"path": NA_FEED_NAME}, joe=joe, counts=counts,
                   ready=full_scope and set(manifest["missing_regions"]) == set(MISSING))
     with atomic_text(args.output / "manifest.json") as out:
         write_line(out, output)

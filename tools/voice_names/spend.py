@@ -32,6 +32,7 @@ ANTHROPIC_USD = 2
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
 HAIKU_REVIEW_STOP = 5
+COLLECTION_END_HOUR, COLLECTION_END_MINUTE = 21, 30
 
 
 class Stop(Exception):
@@ -53,10 +54,11 @@ def encode(value):
 def check_window(ledger, operation, now=None):
     local = datetime.now(BOISE) if now is None else now.astimezone(BOISE)
     minute = local.hour * 60 + local.minute
+    collection_end = COLLECTION_END_HOUR * 60 + COLLECTION_END_MINUTE
     begin, end = {
         "submit": (8 * 60, 21 * 60),
-        "collect": (8 * 60, 21 * 60 + 29),
-        "closeout": (21 * 60, 21 * 60 + 29),
+        "collect": (8 * 60, collection_end),
+        "closeout": (21 * 60, collection_end),
     }[operation]
     if not begin <= minute < end:
         ledger.append({

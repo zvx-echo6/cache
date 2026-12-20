@@ -255,7 +255,7 @@ class MediaWikiTest(unittest.TestCase):
             self.assertEqual(server.errors, [])
 
     def test_regional_checkpoint_resumes_and_validates_witness_binding(self):
-        feed = self.root / "items.json"
+        feed = self.root / "na-feed.json"
         manifest = self.root / "manifest.json"
         output = self.root / "published.json"
         witness = self.root / "us-idaho.jsonl.gz"
@@ -271,7 +271,7 @@ class MediaWikiTest(unittest.TestCase):
                 "items": [{"unit": "phrase", "key": "boise"}],
             }) + "\n")
         manifest.write_text(encode({
-            "items": {"sha256": digest(data)}, "ready": True,
+            "items": {"path": "na-feed.json", "bytes": len(data), "sha256": digest(data)}, "ready": True,
             "witnesses": {"us-idaho": {
                 "path": witness.name, "sha256": hashed_file(witness), "admin": ["US", "Idaho"],
             }},

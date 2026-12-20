@@ -254,10 +254,11 @@ class PublishedSelection:
             } | metadata(source)
 
 
-def eligible_items(items, published=None):
+def eligible_items(items, published=None, *, include_no_baseline=False):
     return [
         row for row in items if not row.get("map_ipa") and not row.get("map_conflict")
-        and (published is None or published.open_slots(row))
+        and (published is None or (include_no_baseline and row["baseline"] is None)
+             or published.open_slots(row))
     ]
 
 
@@ -574,7 +575,7 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=N
 def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
     protected = map_guards(items)
     if published is not None:
-        items = eligible_items(items, published)
+        items = eligible_items(items, published, include_no_baseline=True)
     sample = calibration_sample(items) if sample is None else sample
     sample_ids = {row["id"] for row in sample}
     calibrated = "batch_calibration" in ledger.notes
@@ -608,7 +609,7 @@ def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
         } | ledger.summary())
 
 
-def decisions(ledger, items, confirmed=None):
+def decisions(ledger, items, confirmed=None, *, accept_without_baseline=False):
     luna = results_for(ledger, "cal/luna") | results_for(ledger, "full/luna")
     sol = results_for(ledger, "cal/sol") | results_for(ledger, "full/sol")
     judgments = results_for(ledger, "cal/judge") | results_for(ledger, "full/judge")
@@ -623,7 +624,8 @@ def decisions(ledger, items, confirmed=None):
         left, right = reading(first), reading(second)
         base = canonical(item["baseline"])
         coverage = item.get("coverage", [])
-        row.update(status="keep_joe", coverage=coverage)
+        status = "held_no_baseline" if accept_without_baseline and base is None else "keep_joe"
+        row.update(status=status, coverage=coverage)
         if item_id in judgments:
             row["judge_choice"] = judgments[item_id]["choice"]
         if item.get("map_conflict"):
@@ -631,7 +633,8 @@ def decisions(ledger, items, confirmed=None):
         elif item.get("map_ipa"):
             row.update(status="protected" if canonical(item["map_ipa"]) == base else "candidate",
                        ipa=to_joe(item["map_ipa"]), source="osm", coverage=item["map_coverage"])
-        elif base is not None and left is not None and canonical(left) == canonical(right) != base:
+        elif ((base is not None or accept_without_baseline) and left is not None
+              and canonical(left) == canonical(right) != base):
             if item["unit"] == "word":
                 # A word can match inside a hyphenated or punctuated protected
                 # name as well as at a space. Preserve the whole name in scope.
@@ -648,9 +651,9 @@ def decisions(ledger, items, confirmed=None):
         yield row
 
 
-def save_decisions(path, ledger, items, published=None, confirmed=None):
+def save_decisions(path, ledger, items, published=None, confirmed=None, *, accept_without_baseline=False):
     temporary = path.with_name(path.name + ".tmp")
-    rows = decisions(ledger, items, confirmed)
+    rows = decisions(ledger, items, confirmed, accept_without_baseline=accept_without_baseline)
     if published is not None:
         rows = published.apply(rows)
     stored = set()

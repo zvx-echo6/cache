@@ -15,6 +15,7 @@ from pathlib import Path
 from ipa import canonical
 from language_context import LANGUAGES, flags_for, validate
 from listen_score import score
+from na_feed import NA_FEED_NAME
 from prepare_idaho import name_key
 
 HERE = Path(__file__).resolve().parent
@@ -382,7 +383,7 @@ def run_helper(args, evidence, mode, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag, help_text in {
-        "items": "the run's exact feed JSON array",
+        "items": "the run's exact feed JSON array (na-feed.json for North America)",
         "decisions": "the completed run's scoped decision JSONL",
         "output": "a new directory for Listen.html, Audio and private Evidence",
         "dart": "pinned Sherman Dart binary",
@@ -392,11 +393,14 @@ def main():
         "tts-models": "read-only kokharness models directory",
         "whisper-models": "directory containing the three pinned small.en files from listen-models.tsv",
     }.items():
-        parser.add_argument(f"--{flag}", type=Path, required=True, help=help_text)
+        aliases = ("--na-feed",) if flag == "items" else ()
+        parser.add_argument(f"--{flag}", *aliases, type=Path, required=True, help=help_text)
     parser.add_argument("--witnesses", type=Path, help="the feed's regional witnesses directory")
     parser.add_argument("--per-language", type=int, default=20, help="sample size per language (default 20)")
     parser.add_argument("--seed", type=int, default=SEED, help=f"fixed sampling and A/B seed (default {SEED})")
     args = parser.parse_args()
+    if args.witnesses is not None and args.items.name != NA_FEED_NAME:
+        parser.error(f"the North America feed must be named {NA_FEED_NAME}")
     if args.per_language < 1:
         parser.error("--per-language must be positive")
     roots = {"tts": args.tts_models.resolve(), "whisper": args.whisper_models.resolve()}

@@ -156,13 +156,17 @@ class UnionTests(unittest.TestCase):
 
         readings(example)
         final_feed(Args)
-        items = (self.root / "items.json").read_bytes()
+        feed = self.root / "na-feed.json"
+        items = feed.read_bytes()
         self.assertEqual(live_items(items)[0]["baseline"], "ɹˈɪvɚ")
-        self.assertFalse(json.loads((self.root / "manifest.json").read_text())["ready"])
+        final = json.loads((self.root / "manifest.json").read_text())
+        self.assertFalse(final["ready"])
+        self.assertEqual(final["items"], binding(feed) | {"path": "na-feed.json"})
+        self.assertFalse((self.root / "items.json").exists())
         readings(dict(example, id="foreign"))
         with self.assertRaisesRegex(ValueError, "does not match"):
             final_feed(Args)
-        self.assertEqual((self.root / "items.json").read_bytes(), items)
+        self.assertEqual(feed.read_bytes(), items)
 
 
 class RegionalTests(unittest.TestCase):

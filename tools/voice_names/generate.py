@@ -17,6 +17,7 @@ from batch import BatchAPI, BatchPaused, BatchSession, NoRedirect, digest, repla
 import haiku
 from ipa import to_joe
 from language_context import flags_for, metadata, validate as validate_languages
+from na_feed import NA_FEED_NAME
 from pipeline import (
     DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, language_counts,
     run_batch_passes, run_passes, save_decisions, tiebreak_work,
@@ -645,7 +646,7 @@ def live(args):
 
 def finish_batch_session(ledger, out_path, items, selection):
     confirmed = haiku.corroborations(ledger)
-    stored = save_decisions(out_path, ledger, items, selection, confirmed)
+    stored = save_decisions(out_path, ledger, items, selection, confirmed, accept_without_baseline=True)
     summary = ledger.summary()
     languages = language_counts(ledger, items, stored, confirmed)
     if languages is not None:
@@ -661,7 +662,7 @@ def finish_batch_session(ledger, out_path, items, selection):
             path = ledger.path.with_name(ledger.path.name + ".haiku-corroboration.json")
             replace_file(path, (encode(evidence) + "\n").encode())
         manifest = {
-            "items_sha256": feed_hash, "ledger_sha256": ledger_hash,
+            "items_path": NA_FEED_NAME, "items_sha256": feed_hash, "ledger_sha256": ledger_hash,
             "language_counts": languages or {}, "haiku_confirmed": len(confirmed),
             "language_context_by_id": {item["id"]: metadata(item) for item in items if flags_for(item)},
             "haiku_review_approved": ledger.haiku_review_approved(),
@@ -677,6 +678,8 @@ def batch_live(args):
         raise Stop("Batch mode uses the fixed NA budget, both blind readers and one in-flight job.", 2)
     if not 1 <= args.batch_requests <= 100:
         raise Stop("Batch requests per job must be 1..100.", 2)
+    if pathlib.Path(args.items).name != NA_FEED_NAME:
+        raise Stop(f"Batch mode requires the North America feed named {NA_FEED_NAME}.", 2)
     items_path, ledger_path, out_path = live_paths(args)
     raw_items = items_path.read_bytes()
     items = live_items(raw_items)
@@ -685,10 +688,11 @@ def batch_live(args):
     del contract["rates_nusd"]
     contract.update(
         transport="batch-loopback-test" if args.loopback_port is not None else "openai-batch",
+        items_path=NA_FEED_NAME,
         batch_requests=args.batch_requests,
         haiku_api_version=haiku.API_VERSION,
     )
-    for name in ("batch.py", "haiku.py", "language_context.py"):
+    for name in ("batch.py", "haiku.py", "language_context.py", "na_feed.py"):
         contract["source_sha256"][name] = digest(pathlib.Path(__file__).with_name(name).read_bytes())
     selection = None
     if bool(args.published_readings) != bool(args.kokoro_tokens):
@@ -806,7 +810,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--items", required=True)
+    parser.add_argument("--items", "--na-feed", required=True, help="use na-feed.json for North America Batch runs")
     parser.add_argument("--responses")
     parser.add_argument("--out", required=True)
     parser.add_argument("--requests-out")

@@ -326,7 +326,7 @@ class HaikuTest(unittest.TestCase):
         self.assertFalse(any(TEST_BEARER.encode() in path.read_bytes() for path in self.root.iterdir()))
 
     def test_cli_language_review_and_same_scope_promotion(self):
-        feed = self.root / "items.json"
+        feed = self.root / "na-feed.json"
         out = self.root / "decisions.jsonl"
         source = self.root / "published.json"
         vocab = self.root / "kokoro.txt"
