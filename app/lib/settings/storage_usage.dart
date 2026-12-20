@@ -127,7 +127,7 @@ class StorageUsage extends ChangeNotifier {
   /// The bytes of the kind [id] (0 before it is measured).
   int bytesOf(String id) => _bytes[id] ?? 0;
 
-  int get usedBytes => _bytes.values.fold(0, (a, b) => a + b);
+  int get usedBytes => _bytes.values.fold(recentlyDeleted?.heldFileBytes ?? 0, (a, b) => a + b);
 
   /// What Cache always leaves for the phone (10% of the storage, 5 to 20 GB).
   int get reserveBytes => reserveFor(totalBytes);

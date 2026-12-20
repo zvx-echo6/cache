@@ -496,6 +496,14 @@ class JoinRequest {
   static List<JoinRequest> listFrom(Map<String, dynamic> answer) => [for (final r in (answer['requests'] as List?) ?? const []) JoinRequest.fromJson(r)];
 }
 
+/// The engine uses these prefixes for file holds. API key holds have their own recovery path.
+String? fileRecoveryKey(Object? key) =>
+    key is String && (key.startsWith('group:') || key.startsWith('linked:')) ? key : null;
+
+/// Older engines did not say whether a restore publishes to a group.
+bool fileRestoreReshares(String key, Object? reshares) =>
+    reshares is bool ? reshares : key.startsWith('group:');
+
 /// One line of a group's activity log (`group_activity`): [kind] says what happened and [data] holds what that kind needs. Kinds are
 /// open: a reader shows one it does not know as a plain line (see `activityText`).
 class ActivityEntry {
@@ -518,6 +526,8 @@ class ActivityEntry {
 
   /// This device did it (it added, removed or renamed): no notification is made for it.
   bool get byThisDevice => data['self'] == true;
+
+  String? get recentlyDeletedKey => kind == 'item_deleted' ? fileRecoveryKey(data['recoveryKey']) : null;
 
   factory ActivityEntry.fromJson(Object? json) {
     final j = _map(json);

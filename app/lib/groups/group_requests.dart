@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../screens/settings/storage_page.dart' show openRecentlyDeleted;
 import '../screens/settings/widgets.dart';
 import '../sharing/groups_models.dart';
 import '../theme.dart';
@@ -147,23 +148,32 @@ class _ActivityPageState extends State<ActivityPage> {
         if (rows != null && rows.isNotEmpty)
           SettingsGroup(
             rows: [
-              for (final e in rows)
-                SettingsRow(
-                  key: ValueKey('activity-${e.n}'),
-                  titleLines: 3,
-                  title: activityText(e),
-                  status: [Part('${_dayText(e.at, now)} ${clockText(e.at)}')],
-                  icon: _placeOf(e) == null ? Icons.history : Icons.place_outlined,
-                  chevron: _placeOf(e) != null && widget.openPlace != null,
-                  onTap: _placeOf(e) == null || widget.openPlace == null ? null : () => _open(_placeOf(e)!),
-                ),
+              for (final e in rows) _activityRow(e, now),
             ],
           ),
       ],
     );
   }
 
-  GroupPlaceEvent? _placeOf(ActivityEntry e) => placeEventOf(e);
+  Widget _activityRow(ActivityEntry entry, DateTime now) {
+    final place = placeEventOf(entry);
+    final key = entry.recentlyDeletedKey;
+    final openRecovery = openRecentlyDeleted;
+    final VoidCallback? onTap = switch ((place, key)) {
+      (final place?, _) when widget.openPlace != null => () => _open(place),
+      (_, final key?) when openRecovery != null => () => openRecovery(context, key),
+      _ => null,
+    };
+    return SettingsRow(
+      key: ValueKey('activity-${entry.n}'),
+      titleLines: 3,
+      title: activityText(entry),
+      status: [Part('${_dayText(entry.at, now)} ${clockText(entry.at)}')],
+      icon: place == null ? Icons.history : Icons.place_outlined,
+      chevron: onTap != null,
+      onTap: onTap,
+    );
+  }
 
   void _open(GroupPlaceEvent p) {
     Navigator.of(context).popUntil((r) => r.isFirst);

@@ -25,6 +25,7 @@ import 'groups_models.dart';
 import 'group_share_choices.dart';
 import 'stored_group_presence.dart';
 import 'identity_keep.dart';
+import 'linked_file_recovery.dart';
 import 'nearby.dart' show EngineCall;
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
@@ -692,6 +693,34 @@ class SharingState extends ChangeNotifier {
     return _driver.callQuiet(method, args);
   }
 
+  /// Local file recovery belongs to the engine on this device, including when this is a browser tab.
+  Future<Map<String, dynamic>> fileRecoveryCall(String method, Map<String, Object?> args) => _fileRecovery(method, args);
+
+  Future<Map<String, dynamic>> _fileRecovery(String method, Map<String, Object?> args, {OwnerProof? proof}) async {
+    if (!running) return const {};
+    final GroupSyncCall call = proof == null
+        ? _driver.callQuiet
+        : (method, args) => _driver.callFresh(method, args, proof.fresh, refresh: false);
+    if (!onServer && !_groupSyncAllowed) return linkedFileRecovery(call, method, args);
+    return call(method, args);
+  }
+
+  /// Null means the owner check was declined or could not be completed.
+  Future<Map<String, dynamic>?> restoreFileHold(String key, {required bool reshares, AskOwner? askOwner}) async {
+    if (!running || _disposed) return const {};
+    Future<Map<String, dynamic>?> checkedRestore() async {
+      final proof = askOwner == null ? null : await _ownerProof(askOwner);
+      if (proof == null) return null;
+      return _fileRecovery('group_recovery_restore', {'id': key, 'reshare': true}, proof: proof);
+    }
+
+    final reply = reshares
+        ? await checkedRestore()
+        : await fileRecoveryCall('group_recovery_restore', {'id': key});
+    if (reply?['error'] == 'proof_required') return checkedRestore();
+    return reply;
+  }
+
   String get name => (status['name'] as String?) ?? deviceName;
 
   /// The entry points the person entered (the engine's `entry_points`), as last read. The browser receives the server's
@@ -775,8 +804,9 @@ class SharingState extends ChangeNotifier {
         for (final e in (status['log'] as List? ?? const []).whereType<Map>())
           {
             ...e.cast<String, dynamic>(),
-            if (groupExchange && e['recoveryKey'] is String && (e['recoveryKey'] as String).startsWith('api_key:'))
-              'recently_deleted_key': e['recoveryKey'],
+            if (e['recoveryKey'] case final String key
+                when fileRecoveryKey(key) != null || (groupExchange && key.startsWith('api_key:')))
+              'recently_deleted_key': key,
           },
         ..._extraLog,
       ]..sort((a, b) => ((b['at'] as int?) ?? 0).compareTo((a['at'] as int?) ?? 0));

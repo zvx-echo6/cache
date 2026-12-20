@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cache/app_state.dart';
@@ -20,10 +21,233 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/file_recovery_fake.dart';
 import 'support/settings_rig.dart';
 import 'support/notebook_fake.dart';
 
 void main() {
+  testWidgets('phone Storage checks the screen lock for re-sharing and retries a stale local-only row once', (tester) async {
+    const lock = MethodChannel('co.cache/device_lock');
+    var prompts = 0;
+    var answer = 'cancelled';
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(lock, (call) async {
+      if (call.method == 'available') return true;
+      expect(call.method, 'confirm');
+      prompts++;
+      return answer;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(lock, null));
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('linked:local', 'Linked file', 'Deleted by Tablet')
+      ..hold('group:local', 'Local group copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:reshare', 'Shared group copy', 'Deleted by Jo · Family', reshares: true)
+      ..hold('group:legacy', 'Legacy group copy', 'Deleted by Jo · Family')
+      ..hold('group:stale', 'Stale group copy', 'Deleted by Jo · Family', reshares: false)
+      ..reshareRequired.add('group:stale');
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    late SettingsRig r;
+    r = await SettingsRig.create(tester, recoveryNotebooks: notebook, groupExchange: true,
+      fileRecovery: (method, args) => r.sharing.fileRecoveryCall(method, args));
+    r.sync.fileRecovery = engine.call;
+    await tester.runAsync(r.sharing.setUp);
+    await r.show(tester, StoragePage(deps: r.deps));
+    await tester.pumpAndSettle();
+
+    Future<void> restore(String key) async {
+      final row = find.byKey(ValueKey(key));
+      final button = find.descendant(of: row, matching: find.text('Restore'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await restore('linked:local');
+    await restore('group:local');
+    expect(prompts, 0);
+    expect(r.sync.argsOf['group_recovery_restore'], [{'id': 'linked:local'}, {'id': 'group:local'}]);
+
+    await restore('group:reshare');
+    expect(prompts, 1);
+    expect(r.sync.argsOf['group_recovery_restore'], hasLength(2));
+    expect(find.byKey(const ValueKey('group:reshare')), findsOneWidget);
+    answer = 'ok';
+    await restore('group:reshare');
+    await restore('group:legacy');
+    await restore('group:stale');
+    expect(prompts, 4);
+    expect(r.sync.argsOf['group_recovery_restore']!.skip(2), [
+      {'id': 'group:reshare', 'reshare': true},
+      {'id': 'group:legacy', 'reshare': true},
+      {'id': 'group:stale'},
+      {'id': 'group:stale', 'reshare': true},
+    ]);
+    expect(engine.rows, isEmpty);
+    await r.dispose(tester);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
+  for (final (count, line) in [
+    (1, '1 item was removed early to keep free space'),
+    (3, '3 items were removed early to keep free space'),
+  ]) {
+    testWidgets('Storage shows the early removal notice for $count and acknowledges it on open', (tester) async {
+      final notebook = fakeNotebook(FakeNotebookBackend());
+      final engine = FileRecoveryFake(DateTime.now)..earlyCount = count;
+      final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: engine.call);
+      await r.storage.recentlyDeleted!.refresh();
+      expect(engine.earlyCount, count, reason: 'background refresh does not acknowledge the notice');
+      await r.show(tester, StoragePage(deps: r.deps));
+      await tester.pumpAndSettle();
+      expect(find.text(line), findsOneWidget);
+      expect(engine.earlyCount, 0);
+      expect(engine.calls.where((call) => call.$1 == 'group_early_expiry_mark_seen'), hasLength(1));
+      await r.show(tester, const SizedBox.shrink());
+      await r.show(tester, StoragePage(deps: r.deps));
+      await tester.pumpAndSettle();
+      expect(find.text(line), findsNothing);
+      expect(engine.calls.where((call) => call.$1 == 'group_early_expiry_mark_seen'), hasLength(1));
+      await r.dispose(tester);
+    });
+  }
+
+  testWidgets('Storage acknowledges early removal only after the mounted notice scrolls into view', (tester) async {
+    const line = '1 item was removed early to keep free space';
+    final engine = FileRecoveryFake(DateTime.now)..earlyCount = 1;
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    final listReply = Completer<void>();
+    final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: (method, args) async {
+      if (method == 'group_recovery_list') await listReply.future;
+      return engine.call(method, args);
+    });
+    tester.view.physicalSize = const Size(1080, 765);
+    // A deep link mounts the whole section before its recovery lookup finishes.
+    await r.show(tester, StoragePage(deps: r.deps, itemKey: 'linked:hold'));
+    await tester.pumpAndSettle();
+    final notice = find.text(line);
+    expect(notice, findsOneWidget);
+    expect(notice.hitTestable(), findsNothing);
+    expect(engine.calls.where((call) => call.$1 == 'group_early_expiry_mark_seen'), isEmpty);
+    await tester.ensureVisible(notice);
+    await tester.pumpAndSettle();
+    expect(notice.hitTestable(), findsOneWidget);
+    expect(engine.calls.where((call) => call.$1 == 'group_early_expiry_mark_seen'), hasLength(1));
+    listReply.complete();
+    await tester.pumpAndSettle();
+    await r.dispose(tester);
+  });
+
+  testWidgets('Storage labels held file space and shows the engine kind and icon', (tester) async {
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('group:book', 'Hidden title', 'Deleted by Jo · Family', kind: 'Book');
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: engine.call);
+    await r.show(tester, StoragePage(deps: r.deps));
+    await tester.pumpAndSettle();
+    expect(find.text('Recently deleted files · 1 KB'), findsOneWidget);
+    final row = find.byKey(const ValueKey('group:book'));
+    expect(tester.widget<SettingsRow>(row).icon, Icons.menu_book_outlined);
+    expect(find.descendant(of: row, matching: find.textContaining('Book · Deleted by Jo · Family', findRichText: true)),
+        findsOneWidget);
+    await r.dispose(tester);
+  });
+
+  testWidgets('a failed file list does not report that a linked recovery target is gone', (tester) async {
+    const key = 'linked:hold';
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold(key, 'Held file', 'Deleted by Tablet')
+      ..failList = true;
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: engine.call);
+    await r.show(tester, StoragePage(deps: r.deps, itemKey: key));
+    await tester.pumpAndSettle();
+    expect(find.text('Could not read recently deleted items.'), findsOneWidget);
+    expect(find.text('That item is no longer in Recently deleted.'), findsNothing);
+    engine.failList = false;
+    await r.storage.recentlyDeleted!.refresh();
+    await tester.pumpAndSettle();
+    expect(tester.widget<SettingsRow>(find.byKey(const ValueKey(key))).selected, isTrue);
+    await r.dispose(tester);
+  });
+
+  testWidgets('linked file holds stay visible and their Storage actions work with Groups off', (tester) async {
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('linked:hold', 'Linked book', 'Deleted by Tablet', kind: 'Book')
+      ..hold('group:hold', 'Group book', 'Deleted by Jo · Family', kind: 'Book', bytes: 8192);
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    late SettingsRig r;
+    r = await SettingsRig.create(tester, recoveryNotebooks: notebook, groupExchange: true, groupsOffAtStart: () => true,
+      fileRecovery: (method, args) => r.sharing.fileRecoveryCall(method, args));
+    r.sync.fileRecovery = engine.call;
+    await tester.runAsync(r.sharing.setUp);
+    await r.show(tester, StoragePage(deps: r.deps));
+    await tester.pumpAndSettle();
+    expect(find.text('Linked book'), findsOneWidget);
+    expect(find.text('Group book'), findsNothing);
+    expect(find.text('Recently deleted files · 1 KB'), findsOneWidget);
+    expect(r.storage.recentlyDeleted!.heldBytes, 1024);
+    await tester.tap(find.text('Restore'));
+    await tester.pumpAndSettle();
+    expect(engine.rows.single['key'], 'group:hold');
+
+    engine
+      ..hold('linked:another', 'Current linked book', 'Deleted by Tablet', kind: 'Book')
+      ..hold('linked:expired', 'Expired linked book', 'Deleted by Tablet', kind: 'Book', expired: true);
+    await r.storage.recentlyDeleted!.refresh();
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Clean up'));
+    final cleanupSpinner = find.descendant(of: find.byKey(const ValueKey('clean-up')),
+      matching: find.byType(CircularProgressIndicator));
+    await tester.pump();
+    for (var i = 0; i < 80 && cleanupSpinner.evaluate().isNotEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+    }
+    expect(cleanupSpinner, findsNothing);
+    await tester.pumpAndSettle();
+    expect(engine.rows.map((row) => row['key']), ['group:hold', 'linked:another']);
+
+    await tester.tap(find.text('Free the space now'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Free the space now'));
+    await tester.pumpAndSettle();
+    expect(engine.rows.single['key'], 'group:hold');
+    expect(r.storage.recentlyDeleted!.heldBytes, 0);
+    expect(find.text('Group book'), findsNothing);
+    await r.dispose(tester);
+  });
+
+  for (final (key, line, gone) in [
+    ('group:op', 'Jo deleted atlas.gguf in Family · Restore it from Recently deleted', false),
+    ('linked:op', 'Tablet deleted atlas.gguf · Restore it from Recently deleted', false),
+    ('linked:gone', 'Tablet deleted atlas.gguf · Restore it from Recently deleted', true),
+  ]) {
+    testWidgets('Sharing activity opens Storage at $key', (tester) async {
+      final engine = FileRecoveryFake(DateTime.now);
+      if (!gone) engine.hold(key, 'atlas.gguf', 'Deleted by Jo');
+      final notebook = fakeNotebook(FakeNotebookBackend());
+      final r = await SettingsRig.create(tester, recoveryNotebooks: notebook, fileRecovery: engine.call);
+      r.sync.log.add({'text': line, 'at': DateTime.now().millisecondsSinceEpoch, 'recoveryKey': key});
+      await tester.runAsync(r.sharing.setUp);
+      openRecentlyDeleted = (context, key) => Navigator.of(context).push(
+        MaterialPageRoute<void>(builder: (_) => StoragePage(deps: r.deps, itemKey: key)));
+      addTearDown(() => openRecentlyDeleted = null);
+      await r.show(tester, SharingPage(sharing: r.sharing));
+      await tester.tap(find.text('Activity'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(line));
+      await tester.pumpAndSettle();
+      expect(tester.widget<StoragePage>(find.byType(StoragePage)).itemKey, key);
+      if (gone) {
+        expect(find.text('That item is no longer in Recently deleted.').hitTestable(), findsOneWidget);
+      } else {
+        final row = find.byKey(ValueKey(key));
+        expect(row.hitTestable(), findsOneWidget);
+        expect(tester.widget<SettingsRow>(row).selected, isTrue);
+      }
+      await r.dispose(tester);
+    });
+  }
+
   testWidgets('Sharing activity scrolls to the held item, highlights it and handles a stale tap', (tester) async {
     final backend = FakeNotebookBackend();
     final notebook = fakeNotebook(backend);

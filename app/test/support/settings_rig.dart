@@ -24,6 +24,7 @@ import 'package:cache/settings/storage_usage.dart';
 import 'package:cache/settings/recently_deleted.dart';
 import 'package:cache/notebook/notebook_store.dart';
 import 'package:cache/settings/web_search_setup.dart';
+import 'package:cache/sharing/groups_models.dart' show GroupSyncCall;
 import 'package:cache/sharing/sharing_state.dart';
 import 'package:cache/theme.dart';
 import 'package:cache/video/token_store.dart';
@@ -188,6 +189,9 @@ class SettingsRig {
     // The road sources (511 road events, WZDx road work), made from the data file in the assets.
     bool roadSources = false,
     NotebookRecovery? recoveryNotebooks,
+    GroupSyncCall? fileRecovery,
+    bool groupExchange = false,
+    bool? Function()? groupsOffAtStart,
     bool hostedStorage = false,
     ConversationStore Function(Directory)? historyStore,
   }) async {
@@ -223,6 +227,8 @@ class SettingsRig {
         restoreChat: (id, deletion) => r.chat.restoreDeletedConversation(id, deletion),
         onPurged: () {},
         hosted: hostedStorage,
+        fileRecovery: fileRecovery,
+        restoreFile: (key, {required reshares, askOwner}) => r.sharing.restoreFileHold(key, reshares: reshares, askOwner: askOwner),
       ),
       kinds: [
         DataKind(
@@ -282,6 +288,8 @@ class SettingsRig {
       supportDir: () async => r.dir,
       kinds: [DataKind(id: 'models', label: 'Models', icon: Icons.memory, shared: () => {'models': r.modelsDir})],
       opener: (_) async => r.sync,
+      groupExchange: groupExchange,
+      groupsOffAtStart: groupsOffAtStart,
     );
     r.hub = SettingsHub(
       sharing: r.sharing,

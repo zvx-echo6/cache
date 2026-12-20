@@ -12,6 +12,7 @@ class RecoveryExpiry implements OpHandler {
     required this.applySharedChanges,
     required this.log,
     this.notebookPurged,
+    this.purgeExpiredFiles,
     DateTime Function()? now,
   }) : _now = now ?? DateTime.now;
 
@@ -20,6 +21,7 @@ class RecoveryExpiry implements OpHandler {
   final Future<void> Function() applySharedChanges;
   final void Function(String) log;
   final void Function()? notebookPurged;
+  final Future<bool> Function()? purgeExpiredFiles;
   final DateTime Function() _now;
   Timer? _timer;
   Duration? _interval;
@@ -56,7 +58,7 @@ class RecoveryExpiry implements OpHandler {
   }
 
   Future<void> _background({bool atDeadline = false}) async {
-    if ((atDeadline || _retry.ready(_now())) && status()['has_due'] == true) await sweep();
+    if ((atDeadline || _retry.ready(_now())) && (purgeExpiredFiles != null || status()['has_due'] == true)) await sweep();
     _schedule();
   }
 
@@ -111,6 +113,11 @@ class RecoveryExpiry implements OpHandler {
     // Chat expiry can still make progress when the notebook pass cannot.
     try {
       history.purgeExpired();
+    } catch (_) {
+      failed = true;
+    }
+    try {
+      if (await purgeExpiredFiles?.call() == true) failed = true;
     } catch (_) {
       failed = true;
     }

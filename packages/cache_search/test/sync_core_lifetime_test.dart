@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:cache_search/src/errors.dart';
+import 'package:cache_search/src/sync_core_io.dart' show decodeSyncReply;
 import 'package:cache_search/src/sync_core_lifetime.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -19,6 +21,18 @@ Future<T> invoke<T>(
 }
 
 void main() {
+  test('the native file restore proof refusal remains a structured reply', () {
+    const reply = '{"ok":false,"error":"proof_required","reshares":true}';
+    expect(decodeSyncReply('group_recovery_restore', reply), {
+      'ok': false, 'error': 'proof_required', 'reshares': true,
+    });
+    expect(() => decodeSyncReply('group_share_commit', reply), throwsA(isA<CacheSearchException>()));
+    expect(
+      () => decodeSyncReply('group_recovery_restore', '{"kind":"io","error":"Restore failed"}'),
+      throwsA(isA<CacheSearchException>().having((error) => error.code, 'code', 'io')),
+    );
+  });
+
   test(
     'concurrent calls finish independently before one shared close',
     () async {
