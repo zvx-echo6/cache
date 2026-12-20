@@ -1,0 +1,109 @@
+{
+  "provenance": "Archived December 19 Idaho Wikipedia study, lead excerpts. Titles and revision IDs are from the recorded Action API responses. CC BY-SA 4.0.",
+  "pages": [
+    {
+      "requested_title": "Acequia, Idaho",
+      "title": "Acequia, Idaho",
+      "ns": 0,
+      "pageid": 110749,
+      "pageprops": {},
+      "revisions": [
+        {
+          "revid": 1378234478,
+          "slots": {
+            "main": {
+              "content": "| coordinates              = {{coord|42|40|08|N|113|35|49|W|region:US_type:city|display=inline,title}}\n'''Acequia''' (pronounced ''ah-SEE-kwa'') is a city in [[Minidoka County, Idaho|Minidoka County]], [[Idaho]], United States"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "requested_title": "Boise, Idaho",
+      "title": "Boise, Idaho",
+      "ns": 0,
+      "pageid": 37357,
+      "pageprops": {},
+      "revisions": [
+        {
+          "revid": 1391679610,
+          "slots": {
+            "main": {
+              "content": "| coordinates = {{coord|43|36|57|N|116|12|06|W|region:US-ID|display=inline,title}}\n'''Boise''' ({{IPAc-en|local|audio=EN-US-Boise.ogg|ˈ|b|ɔɪ|s|i}} also {{IPAc-en|b|ɔɪ|z|i}}) is the [[List of capitals in the United States|capital]] and [[List of cities in Idaho|most populous city]] in the U.S. state of [[Idaho]]. It is the [[county seat]] of [[Ada County, Idaho|Ada County]]"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "requested_title": "Coeur d'Alene, Idaho",
+      "title": "Coeur d'Alene, Idaho",
+      "ns": 0,
+      "pageid": 110718,
+      "pageprops": {},
+      "revisions": [
+        {
+          "revid": 1390061412,
+          "slots": {
+            "main": {
+              "content": "| coordinates              = {{coord|47|41|34|N|116|46|48|W|region:US-ID_type:city|display=inline,title}}\n'''Coeur d'Alene''' ({{IPAc-en|ˌ|k|ɔːr|_|d|ə|ˈ|l|eɪ|n|audio=EN-US-CoeurdAlene.ogg}} {{respell|KOR|_|də|LAYN}}) is a city in and the [[county seat]] of [[Kootenai County, Idaho]], United States. It is the most populous city in [[North Idaho]] with a population of 54,628 at the [[2020 United States census|2020 census]], and now an estimated 58,555 as of 2026. Coeur d'Alene is currently growing at a rate of 1.04% annually and its population has increased by 6.55% since the most recent census, while the Coeur d'Alene [[metropolitan statistical area]] has an estimated 188,000 people. Coeur d'Alene is located about {{convert|30|mi|round=5}} east of [[Spokane, Washington]], with which it forms the bi-state [[Spokane–Coeur d'Alene combined statistical area]]"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "requested_title": "Weippe, Idaho",
+      "title": "Weippe, Idaho",
+      "ns": 0,
+      "pageid": 110672,
+      "pageprops": {},
+      "revisions": [
+        {
+          "revid": 1382632633,
+          "slots": {
+            "main": {
+              "content": "| coordinates              = {{coord|46|22|38|N|115|56|22|W|region:US_type:city|display=inline,title}}\n'''Weippe''' ({{IPAc-en|ˈ|w|iː|aɪ|p|}} or {{IPAc-en|w|i|ˈ|aɪ|p|}}) is a city in [[Clearwater County, Idaho|Clearwater County]], [[Idaho]], United States"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "requested_title": "Ada",
+      "title": "Ada",
+      "ns": 0,
+      "pageid": 630,
+      "pageprops": {
+        "disambiguation": ""
+      },
+      "revisions": [
+        {
+          "revid": 1385044681,
+          "slots": {
+            "main": {
+              "content": "'''Ada''' may refer to:"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "requested_title": "Amalga",
+      "title": "Amalga, Utah",
+      "ns": 0,
+      "pageid": 136933,
+      "pageprops": {},
+      "revisions": [
+        {
+          "revid": 1370195524,
+          "slots": {
+            "main": {
+              "content": "|coordinates              = {{coord|41|52|30|N|111|53|48|W|region:US_type:city|display=inline,title}}\n'''Amalga''' ({{IPAc-en|ə|ˈ|m|æ|l|g|ə}} {{respell|ə|MAL|gə}}) is a town in [[Cache County, Utah|Cache County]], [[Utah]], United States"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

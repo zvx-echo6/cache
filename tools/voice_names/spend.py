@@ -51,8 +51,12 @@ def encode(value):
 def check_window(ledger, operation, now=None):
     local = datetime.now(BOISE) if now is None else now.astimezone(BOISE)
     minute = local.hour * 60 + local.minute
-    end = 21 * 60 if operation == "submit" else 21 * 60 + 30
-    if not 8 * 60 <= minute < end:
+    begin, end = {
+        "submit": (8 * 60, 21 * 60),
+        "collect": (8 * 60, 21 * 60 + 29),
+        "closeout": (21 * 60, 21 * 60 + 29),
+    }[operation]
+    if not begin <= minute < end:
         ledger.append({
             "event": "window_refusal", "operation": operation, "at": local.isoformat(),
             "timezone": BOISE.key,
@@ -432,8 +436,9 @@ class BatchLedger(Ledger):
         for request in self.attempts.values():
             if request["stage"] != stage:
                 continue
-            attempted.update(request["ids"])
             receipt = request.get("response")
+            if not receipt or receipt.get("disposition") != "cancelled_unfinished":
+                attempted.update(request["ids"])
             if not receipt or receipt.get("disposition") == "unreconciled" or receipt["accounting_stop"]:
                 blocked.update(request["ids"])
             else:
@@ -476,6 +481,8 @@ class BatchLedger(Ledger):
             raise Stop("ledger halted because previous response accounting failed")
         if "projection_stop" in self.notes:
             raise Stop("Projection stop is recorded. A new decision is required.", 3)
+        if "batch_closeout_overdue" in self.notes:
+            raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
         total = sum(request["reserve_nusd"] for request in requests)
         exceeded = []
         if self.spent + total > self.cap:
@@ -539,7 +546,7 @@ class BatchLedger(Ledger):
         charge = request["reserve_nusd"]
         if usage is not None:
             charge = usage["cost_nusd"]
-        elif disposition == "not_executed":
+        elif disposition in ("not_executed", "cancelled_unfinished"):
             charge = 0
         return {
             "event": "response", "attempt": request["attempt"], "http_status": status,

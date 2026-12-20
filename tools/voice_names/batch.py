@@ -4,11 +4,14 @@ import hashlib
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from spend import Stop, check_window, encode, tokens
+from datetime import datetime
+
+from spend import BOISE, Stop, check_window, encode, tokens
 
 RESPONSES_PATH = "/v1/responses"
 API_ROOT = "https://api.openai.com/v1"
@@ -17,6 +20,7 @@ MAX_FILE_BYTES = 128 * 1024 * 1024
 ACTIVE = {"validating", "in_progress", "finalizing", "cancelling"}
 TERMINAL = {"completed", "expired", "failed", "cancelled"}
 METADATA_KEY = "voice_names_batch"
+CLOSEOUT_POLL_SECONDS = 5
 
 
 def digest(value):
@@ -52,6 +56,7 @@ class BatchAPI:
         self.key = key
         self.root = API_ROOT if loopback_port is None else f"http://127.0.0.1:{loopback_port}/v1"
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        self.timeout = 180
 
     def request(self, path, body=None, content_type="application/json", *, file=False):
         headers = {"Authorization": "Bearer " + self.key}
@@ -60,13 +65,13 @@ class BatchAPI:
         request = urllib.request.Request(self.root + path, data=body, headers=headers)
         limit = MAX_FILE_BYTES if file else MAX_DOCUMENT_BYTES
         try:
-            with self.opener.open(request, timeout=180) as response:
+            with self.opener.open(request, timeout=self.timeout) as response:
                 payload = response.read(limit + 1)
         except urllib.error.HTTPError as error:
             error.close()
-            raise Stop(f"OpenAI Batch endpoint returned HTTP {error.code}.") from None
+            raise BatchHTTPError(error.code) from None
         except Exception:
-            raise Stop("OpenAI Batch transport failed.") from None
+            raise BatchTransportError("OpenAI Batch transport failed.") from None
         if len(payload) > limit or self.key.encode() in payload:
             raise Stop("OpenAI Batch reply exceeded its limit or contained a credential.")
         if file:
@@ -100,6 +105,9 @@ class BatchAPI:
     def retrieve(self, batch_id):
         return self.request("/batches/" + provider_id(batch_id))
 
+    def cancel(self, batch_id):
+        return self.request("/batches/" + provider_id(batch_id) + "/cancel", b"")
+
     def list_page(self, after):
         query = {"limit": 100}
         if after is not None:
@@ -112,6 +120,23 @@ class BatchAPI:
 
 class BatchPaused(Exception):
     """The current session has no more authorized Batch work."""
+
+
+class BatchHTTPError(Stop):
+    def __init__(self, status):
+        super().__init__(f"OpenAI Batch endpoint returned HTTP {status}.")
+        self.status = status
+
+
+class BatchTransportError(Stop):
+    """The status or outcome may be recoverable through another provider read."""
+
+
+def retryable_closeout(error, operation):
+    if isinstance(error, BatchTransportError):
+        return True
+    status = error.status
+    return status in (408, 429) or status >= 500 or operation == "cancel" and status in (400, 409)
 
 
 def store_file(path, data):
@@ -143,16 +168,25 @@ def matches(document, batch):
 
 
 class BatchSession:
-    def __init__(self, ledger, api, build_request, accept, request_count, clock=None):
+    def __init__(self, ledger, api, build_request, accept, request_count, clock=None, sleep=None):
         self.ledger = ledger
         self.api = api
         self.build_request = build_request
         self.accept = accept
         self.request_count = request_count
         self.clock = clock
+        self.sleep = time.sleep if sleep is None else sleep
+
+    def now(self):
+        return datetime.now(BOISE) if self.clock is None else self.clock().astimezone(BOISE)
 
     def window(self, operation):
-        check_window(self.ledger, operation, None if self.clock is None else self.clock())
+        current = self.now()
+        check_window(self.ledger, operation, current)
+        if isinstance(self.api, BatchAPI) and operation != "submit":
+            limit = current.replace(hour=21, minute=29, second=0, microsecond=0)
+            self.api.timeout = min(30, (limit - current).total_seconds())
+        return current
 
     def artifact(self, batch_key, kind):
         return self.ledger.path.with_name(f"{self.ledger.path.name}.{batch_key}.{kind}.jsonl")
@@ -187,6 +221,13 @@ class BatchSession:
         self.ledger.append({"event": "batch_submitted", "key": batch["key"], "batch_id": batch_id})
         return batch_id
 
+    def verify_batch(self, batch, batch_id, document):
+        if document.get("id") != batch_id or not matches(document, batch):
+            raise Stop("OpenAI Batch status does not match the saved job")
+        if document.get("status") not in ACTIVE | TERMINAL:
+            raise Stop("OpenAI Batch returned an unknown status")
+        return document
+
     def submit(self, batch):
         self.window("submit")
         key = batch["key"]
@@ -196,8 +237,8 @@ class BatchSession:
         if "batch_upload" not in batch:
             input_file = self.api.upload(data)
             self.ledger.append({"event": "batch_upload", "key": key, "input_file_id": input_file})
-        self.window("submit")
-        self.ledger.append({"event": "batch_create_intent", "key": key})
+        at = self.window("submit")
+        self.ledger.append({"event": "batch_create_intent", "key": key, "at": at.isoformat()})
         try:
             self.window("submit")
         except Stop:
@@ -208,22 +249,92 @@ class BatchSession:
         )
         raise BatchPaused(f"Submitted {batch_id} for {batch['stage']}. Collect in a later daytime session.")
 
-    def collect(self):
+    def closeout_request(self, batch, batch_id, operation, request):
+        self.window("collect")
+        try:
+            return request()
+        except (BatchHTTPError, BatchTransportError) as error:
+            if not retryable_closeout(error, operation):
+                raise
+            self.ledger.append({
+                "event": "batch_closeout_retry", "key": batch["key"], "batch_id": batch_id,
+                "operation": operation, "error": str(error), "at": self.now().isoformat(),
+            })
+            return None
+
+    def drain(self, batch, batch_id, document):
+        """Request cancellation, then wait for a terminal status before settlement."""
+        cancel_sent = document is not None and document["status"] == "cancelling"
+        while document is None or document["status"] in ACTIVE:
+            if not cancel_sent:
+                self.window("collect")
+                self.ledger.append({
+                    "event": "batch_cancel_requested", "key": batch["key"], "batch_id": batch_id,
+                    "at": self.now().isoformat(), "status": document and document["status"],
+                })
+                reply = self.closeout_request(batch, batch_id, "cancel", lambda: self.api.cancel(batch_id))
+                if reply is not None:
+                    document = self.verify_batch(batch, batch_id, reply)
+                    cancel_sent = document["status"] in TERMINAL | {"cancelling"}
+            if document is None or document["status"] in ACTIVE:
+                now = self.now()
+                deadline = now.replace(hour=21, minute=29, second=0, microsecond=0)
+                self.sleep(max(0, min(CLOSEOUT_POLL_SECONDS, (deadline - now).total_seconds())))
+                reply = self.closeout_request(batch, batch_id, "retrieve", lambda: self.api.retrieve(batch_id))
+                if reply is not None:
+                    document = self.verify_batch(batch, batch_id, reply)
+                    cancel_sent |= document["status"] == "cancelling"
+        return document
+
+    def collect(self, *, closeout=False):
+        if closeout:
+            self.window("closeout")
         batch = self.ledger.pending_batch
         if batch is None or "batch_create_intent" not in batch:
             return
-        self.window("collect")
-        batch_id = (batch["batch_submitted"]["batch_id"] if "batch_submitted" in batch
-                    else self.recover(batch))
-        self.window("collect")
-        document = self.api.retrieve(batch_id)
-        if document.get("id") != batch_id or not matches(document, batch):
-            raise Stop("OpenAI Batch status does not match the saved job")
-        state = document.get("status")
-        if state in ACTIVE:
-            raise BatchPaused(f"{batch_id} for {batch['stage']} is {state}. Collect in a later daytime session.")
-        if state not in TERMINAL:
-            raise Stop("OpenAI Batch returned an unknown status")
+        submitted = batch["batch_create_intent"].get("at")
+        overdue = submitted and datetime.fromisoformat(submitted).astimezone(BOISE).date() < self.now().date()
+        closing = closeout or self.now().hour >= 21 or overdue
+        batch_id = None
+        try:
+            self.window("collect")
+            batch_id = (batch["batch_submitted"]["batch_id"] if "batch_submitted" in batch
+                        else self.recover(batch))
+            if closing:
+                reply = self.closeout_request(batch, batch_id, "retrieve", lambda: self.api.retrieve(batch_id))
+                document = self.verify_batch(batch, batch_id, reply) if reply is not None else None
+                document = self.drain(batch, batch_id, document)
+            else:
+                self.window("collect")
+                document = self.verify_batch(batch, batch_id, self.api.retrieve(batch_id))
+                if document["status"] in ACTIVE:
+                    if self.now().hour >= 21:
+                        closing = True
+                        document = self.drain(batch, batch_id, document)
+                    else:
+                        state = document["status"]
+                        raise BatchPaused(
+                            f"{batch_id} for {batch['stage']} is {state}. Collect in a later daytime session.",
+                        )
+        except Stop as error:
+            if closing:
+                self.ledger.append({
+                    "event": "batch_closeout_unconfirmed", "key": batch["key"], "batch_id": batch_id,
+                    "at": self.now().isoformat(),
+                })
+                raise Stop(f"Batch {batch_id or 'submission'} closeout unconfirmed. {error}", error.code) from None
+            raise
+        state = document["status"]
+        if overdue:
+            cutoff = datetime.fromisoformat(submitted).astimezone(BOISE).replace(
+                hour=21, minute=30, second=0, microsecond=0,
+            )
+            terminal_at = document.get(state + "_at")
+            if terminal_at is None or datetime.fromtimestamp(terminal_at, BOISE) >= cutoff:
+                self.ledger.append({
+                    "event": "batch_closeout_overdue", "key": batch["key"], "batch_id": batch_id,
+                    "terminal_at": terminal_at, "cutoff": cutoff.isoformat(),
+                })
         requests = {request["job"]: request for request in batch["requests"]}
         results = {}
         files = {}
@@ -262,6 +373,8 @@ class BatchSession:
             error = row.get("error") or {}
             if ok or (isinstance(raw, dict) and raw.get("usage") is not None):
                 disposition = "priced"
+            elif state == "cancelled" and error.get("code") in ("batch_cancelled", "batch_canceled"):
+                disposition = "cancelled_unfinished"
             elif (state == "failed" and not document.get("in_progress_at")
                   or state == "expired" and error.get("code") == "batch_expired"):
                 disposition = "not_executed"
@@ -295,12 +408,18 @@ class BatchSession:
             # A terminal batch may omit rows for work that never ran. Once the
             # completed count and token totals reconcile, missing IDs can be
             # retried without retaining a phantom charge or repeating billed work.
+        if document.get("usage") is not None or (state == "cancelled" and counts.get("failed") == 0):
             for receipt in receipts:
                 if receipt["disposition"] == "unreconciled" and receipt["custom_id"] not in results:
-                    receipt.update(disposition="not_executed", charged_nusd=0)
+                    disposition = "cancelled_unfinished" if state == "cancelled" else "not_executed"
+                    receipt.update(disposition=disposition, charged_nusd=0)
         self.ledger.append({
             "event": "batch_terminal", "key": batch["key"], "batch": document, "files": files,
             "responses": receipts,
+            "cancelled_unfinished_ids": [
+                item for request, receipt in zip(batch["requests"], receipts, strict=True)
+                if receipt["disposition"] == "cancelled_unfinished" for item in request["ids"]
+            ],
         })
         if self.ledger.halted:
             raise Stop("Batch usage exceeded its reservation or could not be priced. The ledger is halted.")

@@ -5,7 +5,7 @@ import io
 import tempfile
 import threading
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import batch
 import generate
-from batch import BatchAPI, BatchPaused, BatchSession, strict_json
+from batch import BatchAPI, BatchHTTPError, BatchPaused, BatchSession, strict_json
 from pipeline import batch_projection, check_batch_projection, run_batch_passes
 from spend import (
     BOISE, FRAMING_TOKENS, HAIKU, LUNA, NANODOLLARS, SOL, BatchLedger, BatchPricing, Stop,
@@ -65,6 +65,11 @@ class FakeBatch:
 
     def retrieve(self, batch_id):
         self.calls.append(("retrieve", batch_id))
+        return self.jobs[batch_id].copy()
+
+    def cancel(self, batch_id):
+        self.calls.append(("cancel", batch_id))
+        self.jobs[batch_id]["status"] = "cancelling"
         return self.jobs[batch_id].copy()
 
     def list_page(self, after):
@@ -357,16 +362,17 @@ class BatchTest(unittest.TestCase):
         with self.ledger() as ledger:
             for operation, instant in (("submit", boise(7, 59)), ("submit", boise(21)),
                                        ("collect", boise(1)), ("collect", boise(7, 59)),
-                                       ("collect", boise(21, 30))):
+                                       ("collect", boise(21, 29)), ("closeout", boise(20, 59))):
                 with self.subTest(operation=operation, instant=instant):
                     with self.assertRaises(Stop):
                         check_window(ledger, operation, instant.astimezone(timezone.utc))
             for operation, instant in (("submit", boise(8)), ("submit", boise(20, 59)),
-                                       ("collect", boise(8)), ("collect", boise(21, 29))):
+                                       ("collect", boise(8)), ("collect", boise(21, 28)),
+                                       ("closeout", boise(21))):
                 check_window(ledger, operation, instant.astimezone(timezone.utc))
             summer = datetime(2026, 7, 1, 14, tzinfo=timezone.utc)
             check_window(ledger, "submit", summer)
-        self.assertEqual(len(self.events("window_refusal")), 5)
+        self.assertEqual(len(self.events("window_refusal")), 6)
         self.assertEqual(self.events("window_refusal")[0]["at"], "2026-12-20T07:59:00-07:00")
 
     def test_window_closes_after_upload_and_open_hold_resumes(self):
@@ -389,6 +395,111 @@ class BatchTest(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "window closed for collect"):
                 self.session(ledger, clock=lambda: boise(3)).collect()
         self.assertEqual([name for name, _ in self.api.calls], ["upload", "create"])
+
+    def test_end_of_day_cancels_collects_and_requeues_only_unfinished_across_days(self):
+        items = rows(2)
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", items)
+        self.api.jobs["batch_0"]["status"] = "in_progress"
+        current = boise(21)
+
+        def wait(seconds):
+            nonlocal current
+            current += timedelta(seconds=seconds)
+            self.api.complete("batch_0", omit=(1,), state="cancelled")
+
+        with self.ledger() as ledger:
+            session = self.session(ledger, clock=lambda: current)
+            session.sleep = wait
+            session.collect(closeout=True)
+            self.assertIsNone(ledger.pending_batch)
+            self.assertEqual(ledger.actual, 14100)
+            self.assertEqual(ledger.spent, 14100)
+            with self.assertRaisesRegex(Stop, "window closed"):
+                session.fetch("cal/luna", items, 1)
+        event, = self.events("batch_terminal")
+        self.assertEqual(event["cancelled_unfinished_ids"], ["test-1"])
+        self.assertEqual([name for name, _ in self.api.calls], [
+            "upload", "create", "retrieve", "cancel", "retrieve", "file",
+        ])
+        with self.ledger() as ledger:
+            morning = self.session(ledger, clock=lambda: boise(8) + timedelta(days=1))
+            with self.assertRaisesRegex(BatchPaused, "Submitted"):
+                morning.fetch("cal/luna", items, 1)
+            request, = self.api.requests("batch_1")
+            self.assertEqual([r["id"] for r in request_rows(request["body"])], ["test-1"])
+            self.api.complete("batch_1")
+            morning.collect()
+            self.assertEqual(ledger.actual, 28200)
+
+    def test_second_cancelled_attempt_does_not_exhaust_requeue(self):
+        items = rows(1)
+        with self.ledger() as ledger:
+            for number in range(2):
+                self.submit(ledger, "cal/luna", items)
+                self.api.complete(f"batch_{number}", omit=(0,), state="cancelled")
+                self.session(ledger).collect()
+                self.assertEqual(ledger.spent, 0)
+            self.submit(ledger, "cal/luna", items)
+        self.assertEqual(len(self.events("batch_start")), 3)
+
+    def test_closeout_deadline_records_unconfirmed_provider_state(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            current = boise(21, 28)
+
+            def wait(seconds):
+                nonlocal current
+                current += timedelta(seconds=seconds)
+
+            session = self.session(ledger, clock=lambda: current)
+            session.sleep = wait
+            with self.assertRaisesRegex(Stop, "window closed"):
+                session.collect(closeout=True)
+            self.assertIsNotNone(ledger.pending_batch)
+            self.assertEqual(len(self.events("batch_closeout_unconfirmed")), 1)
+            self.assertEqual([call for call in self.api.calls if call[0] == "cancel"], [("cancel", "batch_0")])
+
+    def test_closeout_attempts_cancel_when_initial_retrieve_is_unavailable(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            self.api.jobs["batch_0"]["status"] = "in_progress"
+            retrieve = self.api.retrieve
+            session = self.session(ledger, clock=lambda: boise(21))
+            session.sleep = lambda _: self.api.complete("batch_0", omit=(0,), state="cancelled")
+            failures = iter([True])
+
+            def flaky(batch_id):
+                if next(failures, False):
+                    raise BatchHTTPError(503)
+                return retrieve(batch_id)
+
+            with patch.object(self.api, "retrieve", side_effect=flaky):
+                session.collect(closeout=True)
+            self.assertEqual(ledger.spent, 0)
+            self.assertIsNone(ledger.pending_batch)
+        failure, = self.events("batch_closeout_retry")
+        self.assertEqual(failure["operation"], "retrieve")
+        self.assertEqual(self.events("batch_terminal")[0]["cancelled_unfinished_ids"], ["test-0"])
+
+    def test_overdue_provider_job_is_cancelled_and_freezes_new_dispatch(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+        morning = boise(8) + timedelta(days=1)
+        with self.ledger() as ledger:
+            session = self.session(ledger, clock=lambda: morning)
+
+            def finish(_):
+                self.api.complete("batch_0", omit=(0,), state="cancelled")
+                self.api.jobs["batch_0"]["cancelled_at"] = int(morning.timestamp())
+
+            session.sleep = finish
+            session.collect()
+            self.assertIsNone(ledger.pending_batch)
+            with self.assertRaisesRegex(Stop, "missed its closeout cutoff"):
+                session.fetch("cal/luna", rows(1), 1)
+        self.assertEqual(len(self.events("batch_start")), 1)
+        self.assertEqual(len(self.events("batch_closeout_overdue")), 1)
 
     def test_batch_and_haiku_caps_apply_atomically(self):
         def spec(model, limit, item_number):
@@ -533,13 +644,14 @@ class BatchTest(unittest.TestCase):
         feed.write_text(encode(rows(2)), encoding="utf-8")
         args = [
             "generate.py", "--mode", "batch", "--key-stdin", "--items", str(feed),
-            "--ledger", str(self.path), "--out", str(out),
+            "--ledger", str(self.path), "--out", str(out), "--loopback-port", "1",
         ]
 
         def invoke(*options):
             with patch.object(generate.sys, "argv", args + list(options)), \
                     patch.object(generate, "BatchAPI", return_value=self.api), \
                     patch.object(generate, "stdin_key", return_value=TEST_BEARER), \
+                    patch.object(batch.BatchSession, "now", return_value=boise(10)), \
                     patch.object(batch, "check_window", lambda ledger, op, _: check_window(ledger, op, boise(10))), \
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(generate.main(), 0)
@@ -576,6 +688,62 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(strict_json(line)["status"], "keep_joe")
         self.assertEqual(len(self.api.jobs), 3)
 
+    def test_cli_published_first_uses_both_readers_for_open_slots_only(self):
+        items = [
+            row | {"unit": "phrase", "kind": "place", "locality": True, "coverage": coverage}
+            for row, coverage in zip(rows(4), [
+                [[47946, "place"]], [[47946, "place"], [47946, "road"]],
+                [[47946, "place"]], [[47946, "place"], [47946, "road"]],
+            ], strict=True)
+        ]
+        feed = self.root / "feed.json"
+        source = self.root / "published.json"
+        tokens = self.root / "kokoro.txt"
+        out = self.root / "out.jsonl"
+        feed.write_text(encode(items), encoding="utf-8")
+        tokens.write_text("".join(f"{c} {i}\n" for i, c in enumerate(sorted((generate.PHONE | {" "}) - {"ɬ"}))),
+                          encoding="utf-8")
+        source.write_text(encode({
+            "items_sha256": generate.digest(feed.read_bytes()), "ledger_sha256": None,
+            "records": [{
+                "id": item["id"], "key": item["key"], "coverage": [[47946, "place"]],
+                "source": "wikipedia", "source_scope": "fixture place witness",
+                "page_title": item["target"], "revision_id": i + 1, "licence": "CC BY-SA 4.0",
+                "variants": [{"notation": "ipa", "transcription": "kˈæʃ" if i < 2 else "kˈæɬ"}],
+            } for i, item in enumerate(items)],
+        }), encoding="utf-8")
+        args = [
+            "generate.py", "--mode", "batch", "--items", str(feed), "--ledger", str(self.path),
+            "--out", str(out), "--published-readings", str(source), "--kokoro-tokens", str(tokens),
+        ]
+
+        def invoke():
+            with patch.object(generate.sys, "argv", args), \
+                    patch.object(generate, "BatchAPI", return_value=self.api), \
+                    patch.object(generate, "stdin_key", return_value=TEST_BEARER), \
+                    patch.object(batch.BatchSession, "now", return_value=boise(10)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(generate.main(), 0)
+
+        invoke()
+        self.api.complete("batch_0")
+        invoke()
+        self.api.complete("batch_1")
+        invoke()
+        for job in ("batch_0", "batch_1"):
+            request, = self.api.requests(job)
+            self.assertEqual({row["id"] for row in request_rows(request["body"])}, {"test-1", "test-3"})
+        selected, = self.events("published_selection")
+        self.assertEqual(len(selected["stored"]), 2)
+        self.assertEqual(len(selected["held"]), 2)
+        decisions = [strict_json(line) for line in out.read_bytes().splitlines()]
+        overrides = {(row["id"], tuple(pair), row["ipa"]) for row in decisions if "ipa" in row
+                     for pair in row["coverage"]}
+        self.assertEqual(overrides, {
+            ("test-0", (47946, "place"), "kˈæʃ"), ("test-1", (47946, "place"), "kˈæʃ"),
+            ("test-1", (47946, "road"), "bˈɔɪsi"), ("test-3", (47946, "road"), "bˈɔɪsi"),
+        })
+
     def test_http_transport_routes_with_loopback_only(self):
         provider = self.api
         observations = []
@@ -609,6 +777,9 @@ class BatchTest(unittest.TestCase):
                         assert body["completion_window"] == "24h"
                         assert body["endpoint"] == "/v1/responses"
                         document = provider.create(body["input_file_id"], body["metadata"]["voice_names_batch"])
+                    elif path == "/v1/batches/batch_0/cancel":
+                        assert self.command == "POST"
+                        document = provider.cancel("batch_0")
                     elif path.startswith("/v1/batches/"):
                         document = provider.retrieve(path.rsplit("/", 1)[-1])
                     else:
@@ -632,9 +803,11 @@ class BatchTest(unittest.TestCase):
             try:
                 with self.ledger() as ledger:
                     self.submit(ledger, "cal/luna", rows(1))
-                provider.complete("batch_0")
+                provider.jobs["batch_0"]["status"] = "in_progress"
                 with self.ledger() as ledger:
-                    self.session(ledger).collect()
+                    session = self.session(ledger, clock=lambda: boise(21))
+                    session.sleep = lambda _: provider.complete("batch_0", state="cancelled")
+                    session.collect(closeout=True)
                     self.assertEqual(ledger.actual, 14100)
             finally:
                 server.shutdown()
@@ -642,6 +815,7 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(observations, [
             ("POST", "/v1/files"), ("POST", "/v1/batches"), ("GET", "/v1/batches/batch_0"),
+            ("POST", "/v1/batches/batch_0/cancel"), ("GET", "/v1/batches/batch_0"),
             ("GET", "/v1/files/file-output-batch_0/content"),
         ])
         for path in self.root.iterdir():

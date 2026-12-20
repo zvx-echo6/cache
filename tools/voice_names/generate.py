@@ -13,8 +13,9 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 
 from batch import BatchAPI, BatchPaused, BatchSession, NoRedirect, digest, strict_json
+from ipa import to_joe
 from pipeline import (
-    DEFAULT_SOL_SELECTION, SOL_SELECTIONS, eligible_items, run_batch_passes, run_passes,
+    DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, run_batch_passes, run_passes,
     save_decisions,
 )
 from spend import (
@@ -545,6 +546,12 @@ PRE_BATCH_SOURCE = {
     "spend.py": "1d335a1d39ea55cdc1467c5c188f114ee5f8b265eb751eab28fde82fc65b2097",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
+PRE_PUBLISHED_SOURCE = {
+    "generate.py": "d8f1894cab98e0005651a4076f33ceaa2a3548372580959dfe772ebdf1eeb97d",
+    "pipeline.py": "6723cf7509f0d0f6406314be71446c0055ab3646ef9202d1078366ef41987c3a",
+    "spend.py": "a28756a8a4fa930db835367f5067bebc394a6c585a52f1403da5924268d1549b",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
 
 
 def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
@@ -602,7 +609,8 @@ def live(args):
                              loopback=args.loopback_port is not None)
     client = Responses(stdin_key(args), args.loopback_port)
     with Ledger(ledger_path, contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS,
-                resume_sources=(SEQUENTIAL_SOURCE, PRE_JOE_STORAGE_SOURCE, PRE_BATCH_SOURCE)) as ledger:
+                resume_sources=(SEQUENTIAL_SOURCE, PRE_JOE_STORAGE_SOURCE,
+                                PRE_BATCH_SOURCE, PRE_PUBLISHED_SOURCE)) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:
@@ -632,7 +640,6 @@ def batch_live(args):
     items_path, ledger_path, out_path = live_paths(args)
     raw_items = items_path.read_bytes()
     items = live_items(raw_items)
-    eligible = eligible_items(items)
     pricing = BatchPricing.load()
     contract = live_contract(raw_items, args.batch_size, args.max_output_tokens)
     del contract["rates_nusd"]
@@ -641,35 +648,79 @@ def batch_live(args):
         batch_requests=args.batch_requests,
     )
     contract["source_sha256"]["batch.py"] = digest(pathlib.Path(__file__).with_name("batch.py").read_bytes())
+    selection = None
+    if bool(args.published_readings) != bool(args.kokoro_tokens):
+        raise Stop("Batch requires both the published readings and Kokoro v1.0 vocabulary.", 2)
+    if not args.published_readings and args.loopback_port is None:
+        raise Stop("Batch requires the published-first input before dispatch.", 2)
+    if args.published_readings:
+        import published
+
+        records, source_hash = published.load_input(args.published_readings, contract["items_sha256"])
+        symbols, tokens_hash = published.read_vocabulary(args.kokoro_tokens)
+        contract["published_sha256"] = source_hash
+        contract["kokoro_tokens_sha256"] = tokens_hash
+        for name in ("published.py", "corroboration.py"):
+            contract["source_sha256"][name] = digest(pathlib.Path(__file__).with_name(name).read_bytes())
+        cells = {cell for item in items for cell, _ in item.get("coverage", ())}
+        manifest = published.select(records, {item["id"]: item for item in items}, cells, symbols)
+
+        def pack_ipa(ipa):
+            if published.voice_compatible(ipa, symbols):
+                mapped = published.kokoro_spelling(ipa)
+                if valid_ipa(mapped):
+                    return mapped
+            return None
+
+        selection = PublishedSelection(manifest, pack_ipa)
+
+    def accept(request, reply):
+        accepted = accept_batch_reply(request, reply)
+        if selection is None or "choices" in request:
+            return accepted
+        return [row for row in accepted if row["ipa"] is None or selection.pack_ipa(to_joe(row["ipa"]))]
+
     client = BatchAPI(stdin_key(args), args.loopback_port)
     with BatchLedger(ledger_path, contract, pricing) as ledger:
-        if ledger.halted:
+        if ledger.halted and ledger.pending_batch is None and not args.collect_and_cancel:
             raise Stop("ledger halted because previous response accounting failed")
         session = BatchSession(
             ledger, client,
             lambda stage, group, choices: batch_request_body(stage, group, args.max_output_tokens, choices),
-            accept_batch_reply, args.batch_requests,
+            accept, args.batch_requests,
         )
         try:
-            if args.collect_only:
+            if selection is not None and "published_selection" not in ledger.notes:
+                ledger.append({"event": "published_selection", **selection.manifest})
+            closeout = args.collect_and_cancel or session.now().hour >= 21
+            collect_only = args.collect_only or closeout
+            if closeout:
+                session.window("closeout")
+            elif collect_only:
                 session.window("collect")
             pending = ledger.pending_batch
             if pending is not None and "batch_create_intent" not in pending:
-                if args.collect_only:
+                if collect_only:
                     raise BatchPaused("The saved Batch reservation is awaiting submission.")
                 session.submit(pending)
-            session.collect()
+            session.collect(closeout=closeout)
+            collect_only |= session.now().hour >= 21
+            if ledger.halted:
+                raise Stop("ledger halted because previous response accounting failed")
+            if "batch_closeout_overdue" in ledger.notes:
+                raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
             run_batch_passes(
-                ledger, eligible,
+                ledger, items if selection is not None else eligible_items(items),
                 lambda stage, group, choices=None: session.fetch(
-                    stage, group, args.batch_size, choices, collect_only=args.collect_only,
+                    stage, group, args.batch_size, choices, collect_only=collect_only,
                 ),
+                published=selection,
             )
             print("OpenAI passes finished. See the ledger for held IDs and tie-breaker work.", flush=True)
         except BatchPaused as pause:
             print(pause, flush=True)
         finally:
-            save_decisions(out_path, ledger, items)
+            save_decisions(out_path, ledger, items, selection)
             print("Spend " + encode(ledger.summary()), flush=True)
     return 0
 
@@ -696,8 +747,15 @@ def main():
     parser.add_argument("--workers", type=int, default=1, help="maximum in-flight live requests")
     parser.add_argument("--batch-requests", type=int, default=100, help="Responses requests per Batch job")
     parser.add_argument("--collect-only", action="store_true", help="poll and collect without opening a new Batch job")
+    parser.add_argument("--collect-and-cancel", action="store_true",
+                        help="from 21:00 MT, cancel any active Batch job and collect its partial output")
+    parser.add_argument("--published-readings", type=pathlib.Path,
+                        help="feed-bound published lead input produced before the Batch run")
+    parser.add_argument("--kokoro-tokens", type=pathlib.Path, help="Kokoro v1.0 tokens.txt")
     args = parser.parse_args()
     try:
+        if args.mode != "batch" and (args.collect_and_cancel or args.published_readings or args.kokoro_tokens):
+            raise Stop("Published-first input and Batch closeout require --mode batch.", 2)
         if args.loopback_port is not None and not 1 <= args.loopback_port <= 65535:
             raise Stop("loopback port must be 1..65535", 2)
         return run(args)

@@ -9,7 +9,7 @@ import corroboration
 import published
 from generate import LUNA, PHONE, SOL, digest, request_body
 from idaho_results import audit_ledger, judge_outcomes, packer_input, read_jsonl
-from pipeline import decisions, judge_candidates
+from pipeline import PublishedSelection, decisions, judge_candidates
 from spend import Ledger, encode
 
 
@@ -171,11 +171,14 @@ class CorroborationTest(unittest.TestCase):
             "variants": [{"notation": "ipa", "transcription": self.wikipedia_ipa}],
         } | changes
         manifest = published.select([record], self.items, {47945, 49383}, kokoro_symbols)
+        selection = PublishedSelection(
+            manifest, lambda ipa: ipa if published.voice_compatible(ipa, kokoro_symbols) else None,
+        )
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "packer.jsonl"
             key = self.item["key"]
-            packer_input(original, self.items, path, {47945, 49383},
-                         {key: {"key": key, "valid": True}}, manifest["stored"])
+            packer_input(selection.apply(original), self.items, path, {47945, 49383},
+                         {key: {"key": key, "valid": True}})
             return list(read_jsonl(path)), manifest
 
     def test_published_reading_replaces_agreeing_models_in_place_only(self):
@@ -244,7 +247,7 @@ class CorroborationTest(unittest.TestCase):
         for variant, expected in cases:
             with self.subTest(variant=variant):
                 rows, manifest = self.pack_published(reviewed, PHONE | {" ", "ᵊ"}, variants=[variant])
-                self.assertEqual([row["ipa"] for row in rows], [self.sol_ipa])
+                self.assertEqual(rows, [])
                 self.assertEqual(manifest["stored"], [])
                 held, = manifest["held"]
                 self.assertEqual({field: held[field] for field in expected}, expected)
@@ -258,7 +261,7 @@ class CorroborationTest(unittest.TestCase):
         self.assertEqual(rows[0]["ipa"], "ˈkɔːɹlə")
         self.assertEqual(manifest["stored"][0]["mapping"], mapping)
 
-    def test_wiktionary_applies_only_to_an_idaho_place_sense(self):
+    def test_wiktionary_applies_only_to_a_place_sense_in_the_items_region(self):
         self.replay(self.base)
         changes = {"source": "wiktionary", "page_title": "Coeur d'Alene"}
         rows, _ = self.pack_published(self.original, **changes)
@@ -266,6 +269,22 @@ class CorroborationTest(unittest.TestCase):
         rows, manifest = self.pack_published(self.original, place_region="Idaho", **changes)
         self.assertEqual(rows[0]["ipa"], "ˌkɔːɹ dəˈleɪn")
         self.assertIn("en.wiktionary.org", manifest["stored"][0]["revision_url"])
+        self.item.update(admin=["Canada", "Québec"], regions=["ca-quebec"])
+        rows, manifest = self.pack_published(self.original, place_region="ca-quebec", **changes)
+        self.assertEqual(len(rows), 1)
+        rows, _ = self.pack_published(self.original, place_region="ca-ontario", **changes)
+        self.assertEqual(rows, [])
+
+    def test_held_name_blocks_its_exact_slot_and_component_model_word(self):
+        self.replay(self.sol_ipa)
+        candidate = self.original[0] | {"ipa": self.sol_ipa, "status": "candidate", "source": "model"}
+        candidate["coverage"] = [[49383, "place"], [49383, "road"]]
+        component = candidate | {"id": "word", "key": "coeur", "unit": "word"}
+        selection = PublishedSelection({"stored": [], "held": [
+            {"key": candidate["key"], "cell": 49383, "scope": "place"},
+        ]}, lambda ipa: ipa)
+        for row in selection.apply([candidate, component]):
+            self.assertEqual(row["coverage"], [[49383, "road"]])
 
     def test_nurse_normalization_keeps_length_on_the_vowel(self):
         value = published.mapped_reading({"notation": "ipa", "transcription": "bɝːd"}, PHONE | {" "})

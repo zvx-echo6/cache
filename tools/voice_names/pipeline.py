@@ -204,8 +204,60 @@ def project_calibration(ledger, items, sample, luna, sol, sol_selection=DEFAULT_
     }
 
 
-def eligible_items(items):
-    return [row for row in items if not row.get("map_ipa") and not row.get("map_conflict")]
+class PublishedSelection:
+    """Select model work by exact place slot and merge published candidates."""
+
+    def __init__(self, manifest, pack_ipa):
+        self.manifest = manifest
+        self.pack_ipa = pack_ipa
+        self.blocked = defaultdict(set)
+        self.held_names = defaultdict(set)
+        for status in ("stored", "held"):
+            for row in manifest[status]:
+                pair = row["cell"], row["scope"]
+                self.blocked[row["key"]].add(pair)
+                if status == "held":
+                    self.held_names[pair].add(row["key"])
+
+    def open_slots(self, row):
+        key = row["key"]
+        blocked = self.blocked.get(key, ())
+        return [
+            pair for pair in row.get("coverage", ()) if tuple(pair) not in blocked
+            and (row["unit"] != "word" or not any(
+                key in name for name in self.held_names.get(tuple(pair), ())
+            ))
+        ]
+
+    def apply(self, decision_rows):
+        item_rows = {}
+        for row in decision_rows:
+            item_rows[row["id"]] = row
+            if "ipa" in row:
+                ipa = self.pack_ipa(row["ipa"])
+                if ipa is None:
+                    row = row.copy()
+                    del row["ipa"], row["source"]
+                    row["status"] = "unmappable"
+                else:
+                    row = row | {"coverage": self.open_slots(row), "ipa": ipa}
+            yield row
+        for record in self.manifest["stored"]:
+            source = item_rows[record["id"]]
+            ipa = self.pack_ipa(record["mapped_ipa"])
+            if ipa is None:
+                raise ValueError("stored published IPA does not map to both voices")
+            yield {field: source[field] for field in ("id", "key", "unit", "target", "baseline")} | {
+                "status": "candidate", "source": "model", "published": True,
+                "ipa": ipa, "coverage": [[record["cell"], record["scope"]]],
+            }
+
+
+def eligible_items(items, published=None):
+    return [
+        row for row in items if not row.get("map_ipa") and not row.get("map_conflict")
+        and (published is None or published.open_slots(row))
+    ]
 
 
 def calibration(ledger, eligible, fetch=None, sol_selection=DEFAULT_SOL_SELECTION):
@@ -472,7 +524,9 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated):
           f"${usd(ledger.dispatch_cap)} available for dispatch.", flush=True)
 
 
-def run_batch_passes(ledger, items, fetch, *, sample=None):
+def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
+    if published is not None:
+        items = eligible_items(items, published)
     sample = calibration_sample(items) if sample is None else sample
     sample_ids = {row["id"] for row in sample}
     calibrated = "batch_calibration" in ledger.notes
@@ -540,10 +594,13 @@ def decisions(ledger, items):
         yield row
 
 
-def save_decisions(path, ledger, items):
+def save_decisions(path, ledger, items, published=None):
     temporary = path.with_name(path.name + ".tmp")
+    rows = decisions(ledger, items)
+    if published is not None:
+        rows = published.apply(rows)
     with temporary.open("w", encoding="utf-8") as output:
-        for row in decisions(ledger, items):
+        for row in rows:
             output.write(encode(row) + "\n")
         output.flush()
         os.fsync(output.fileno())

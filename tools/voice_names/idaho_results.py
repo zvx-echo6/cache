@@ -203,22 +203,20 @@ def judge_outcomes(ledger, items, output_per_item):
     return outcomes, verdicts
 
 
-def device_keys(decision_rows, packer, published_rows=()):
-    names = sorted({row["key"] for row in decision_rows if "ipa" in row}
-                   | {row["key"] for row in published_rows})
+def device_keys(decision_rows, packer):
+    names = sorted({row["key"] for row in decision_rows if "ipa" in row})
     result = subprocess.run([str(packer), "keys"], input=encode(names),
                             encoding="utf-8", capture_output=True, check=True)
     return dict(zip(names, json.loads(result.stdout), strict=True))
 
 
-def packer_input(decision_rows, items, path, coverage_cells, keys, published_rows=()):
+def packer_input(decision_rows, items, path, coverage_cells, keys):
     by_kind = defaultdict(Counter)
     by_unit = defaultdict(Counter)
     all_counts = Counter()
     skipped = []
     rows = 0
     outside_rows = 0
-    published_slots = {(row["cell"], row["scope"], row["key"]): row for row in published_rows}
     with path.open("w", encoding="utf-8") as stream:
         for decision in decision_rows:
             item = items[decision["id"]]
@@ -235,6 +233,8 @@ def packer_input(decision_rows, items, path, coverage_cells, keys, published_row
                 continue
             device = keys[decision["key"]]
             key = device["key"]
+            if decision.get("published") and (not device["valid"] or key != decision["key"]):
+                raise ValueError(f"invalid exact device key for published reading {decision['id']}")
             if not device["valid"]:
                 skipped.append({"id": item["id"], "key": key, "key_bytes": device["bytes"],
                                 "reason": "invalid device key"})
@@ -246,21 +246,10 @@ def packer_input(decision_rows, items, path, coverage_cells, keys, published_row
                 if cell not in coverage_cells:
                     outside_rows += 1
                     continue
-                if (cell, scope, key) in published_slots:
-                    continue
                 row = {"cell": cell, "scope": scope, "key": decision["key"],
                        "ipa": decision["ipa"], "source": decision["source"]}
                 stream.write(encode(row) + "\n")
                 rows += 1
-        for (cell, scope, key), published_row in published_slots.items():
-            device = keys[key]
-            if not device["valid"] or device["key"] != key:
-                raise ValueError(f"invalid exact device key for published reading {published_row['id']}")
-            # Keep the shard wire format. Full source attribution travels in
-            # the companion manifest instead of the generated row's type.
-            stream.write(encode({"cell": cell, "scope": scope, "key": key,
-                                 "ipa": published_row["mapped_ipa"], "source": "model"}) + "\n")
-            rows += 1
     return {"total": all_counts, "by_feature": dict(by_kind), "by_unit": dict(by_unit),
             "pack_inputs": rows, "outside_coverage_inputs": outside_rows,
             "coverage_cells": len(coverage_cells), "unpackable": skipped}
@@ -343,15 +332,19 @@ def main():
         reviewed, manifest = corroboration.apply(corrected, items, verdicts, records, cells)
         manifest.update(items_sha256=feed_sha256, ledger_sha256=ledger_sha256)
     published_manifest = None
-    published_rows = ()
     if args.published_readings:
-        records = corroboration.load(args.published_readings, feed_sha256, ledger_sha256)
+        records, _ = published.load_input(args.published_readings, feed_sha256, ledger_sha256)
         vocabulary, vocabulary_sha256 = published.read_vocabulary(args.kokoro_tokens)
         published_manifest = published.select(records, items, cells, vocabulary)
         published_manifest.update(items_sha256=feed_sha256, ledger_sha256=ledger_sha256,
                                   kokoro_tokens_sha256=vocabulary_sha256)
-        published_rows = published_manifest["stored"]
-    keys = device_keys(reviewed, args.packer, published_rows)
+    packed_decisions = reviewed
+    if published_manifest is not None:
+        selection = pipeline.PublishedSelection(
+            published_manifest, lambda ipa: ipa if published.voice_compatible(ipa, vocabulary) else None,
+        )
+        packed_decisions = list(selection.apply(reviewed))
+    keys = device_keys(packed_decisions, args.packer)
     if manifest is not None:
         for entry in manifest["stored"]:
             device = keys[entry["key"]]
@@ -366,8 +359,7 @@ def main():
     (args.output / "device-keys.json").write_text(encode(keys) + "\n", encoding="utf-8")
     stage, models, outcomes, invalid, holds = summarize_attempts(ledger)
     summary = {
-        "decisions": packer_input(reviewed, items, args.output / "packer-input.jsonl", cells, keys,
-                                  published_rows),
+        "decisions": packer_input(packed_decisions, items, args.output / "packer-input.jsonl", cells, keys),
         "joe_symbol_corrections": corrections,
         "final_cap_usd": usd(ledger.cap),
         "spent": ledger.summary(),

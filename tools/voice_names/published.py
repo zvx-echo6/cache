@@ -3,7 +3,7 @@
 import re
 
 from corroboration import WIKI_HOSTS, wiki_reference
-from generate import PHONE, digest, valid_ipa
+from generate import PHONE, digest, strict_json, valid_ipa
 from ipa import RHOTIC_SCHWA, to_joe
 from prepare_idaho import name_key
 
@@ -11,6 +11,19 @@ LICENCE = "CC BY-SA 4.0"
 LICENCE_URL = "https://creativecommons.org/licenses/by-sa/4.0/"
 WIKI_NAMES = {"wikipedia": "Wikipedia", "wiktionary": "Wiktionary"}
 RULE = "published-reading-wins"
+
+
+def load_input(path, items_sha256, ledger_sha256=None):
+    raw = path.read_bytes()
+    document = strict_json(raw)
+    if document["items_sha256"] != items_sha256:
+        raise ValueError("published readings belong to a different feed")
+    bound_ledger = document.get("ledger_sha256")
+    if bound_ledger is not None and bound_ledger != ledger_sha256:
+        raise ValueError("published readings belong to a different ledger")
+    if not isinstance(document["records"], list):
+        raise ValueError("published readings require a records array")
+    return document["records"], digest(raw)
 
 
 def read_vocabulary(path):
@@ -34,6 +47,15 @@ def choose_variant(variants):
         if variant.get("local") is True:
             return variant, index, "explicitly local"
     return variants[0], 0, "first listed" if len(variants) > 1 else "only reading"
+
+
+def kokoro_spelling(ipa):
+    # Keep the rhotic NURSE vowel and any length mark without Joe's ɝ glyph.
+    return re.sub(r"ɝ(ː?)", r"ɜ\1ɹ", ipa)
+
+
+def voice_compatible(ipa, kokoro_symbols):
+    return valid_ipa(ipa) and kokoro_symbols.issuperset(kokoro_spelling(ipa))
 
 
 def mapped_reading(variant, kokoro_symbols):
@@ -70,7 +92,7 @@ def mapped_reading(variant, kokoro_symbols):
     ipa = to_joe(ipa.replace(".", "")).replace("ɒ", "ɑ").replace("ɛəɹ", "ɛɹ").replace("ɪəɹ", "ɪɹ")
     ipa = RHOTIC_SCHWA.sub(r"ɚ\1", ipa)
     # Rhotic NURSE needs a shared spelling: Kokoro lacks Joe's single ɝ glyph.
-    ipa = re.sub(r"ɝ(ː?)", r"ɜ\1ɹ", ipa)
+    ipa = kokoro_spelling(ipa)
     ipa = re.sub(r"ɜː(?!ɹ)", "ɜːɹ", ipa)
     unsupported = {
         voice: sorted(set(ipa) - symbols)
@@ -88,6 +110,14 @@ def mapped_reading(variant, kokoro_symbols):
     return result
 
 
+def own_place_region(item, record):
+    region = record.get("place_region")
+    if not isinstance(region, str) or not region:
+        return False
+    regions = item.get("regions") or item.get("admin", ())
+    return name_key(region) in {name_key(value) for value in regions}
+
+
 def select(records, items, coverage_cells, kokoro_symbols):
     """Resolve the source for each exact device key, cell and place scope."""
     by_slot = {}
@@ -100,9 +130,7 @@ def select(records, items, coverage_cells, kokoro_symbols):
         key = name_key(record["key"])
         if item is None or item["key"] != key:
             continue
-        if source == "wiktionary" and (
-            item["kind"] != "place" or "Idaho" not in item["admin"] or record.get("place_region") != "Idaho"
-        ):
+        if source == "wiktionary" and not own_place_region(item, record):
             continue
         for pair in record["coverage"]:
             cell, scope = pair
@@ -111,14 +139,13 @@ def select(records, items, coverage_cells, kokoro_symbols):
                 continue
             slot = (cell, scope, key)
             choices = by_slot.setdefault(slot, {})
-            if source in choices:
-                raise ValueError(f"multiple {source} records for {slot}; supply one verified lead")
-            choices[source] = (item, record, reference)
+            choices.setdefault(source, []).append((item, record, reference))
 
     manifest = {"rule": RULE, "stored": [], "held": []}
     for (cell, scope, key), choices in sorted(by_slot.items()):
         source = "wikipedia" if "wikipedia" in choices else "wiktionary"
-        item, record, reference = choices[source]
+        matches = sorted(choices[source], key=lambda match: (match[2]["page_title"], match[2]["revision_id"]))
+        item, record, reference = matches[0]
         variant, index, variant_rule = choose_variant(record["variants"])
         result = mapped_reading(variant, kokoro_symbols)
         entry = reference | {
@@ -128,11 +155,22 @@ def select(records, items, coverage_cells, kokoro_symbols):
             "variant_index": index, "original_transcription": variant["transcription"],
             "notation": variant["notation"],
         } | result
-        if "source_markup" in variant:
-            entry["source_markup"] = variant["source_markup"]
+        for field in ("source_markup", "respelling", "respelling_markup", "language"):
+            if field in variant:
+                entry[field] = variant[field]
         if "mapping" in variant:
             entry.update(mapping=variant["mapping"], mapping_reference=variant.get("mapping_reference"))
-        manifest["held" if "reason" in result else "stored"].append(entry)
+        if len(matches) > 1:
+            alternatives = [
+                reference | mapped_reading(choose_variant(record["variants"])[0], kokoro_symbols)
+                for _, record, reference in matches
+            ]
+            if any("reason" in candidate or candidate.get("mapped_ipa") != result.get("mapped_ipa")
+                   for candidate in alternatives):
+                entry.update(reason="conflicting published readings for this place slot", alternatives=alternatives)
+            else:
+                entry["matching_revisions"] = [reference for _, _, reference in matches[1:]]
+        manifest["held" if "reason" in entry else "stored"].append(entry)
     return manifest
 
 
