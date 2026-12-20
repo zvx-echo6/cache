@@ -11,6 +11,7 @@ import 'package:cache/location/position_source.dart' show LocationPermissionStat
 import 'package:cache/platform/device_lock.dart';
 import 'package:cache/platform/owner_check.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
+import 'package:cache/screens/settings/storage_page.dart' show openRecentlyDeleted;
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/group_share_choices.dart';
 import 'package:cache/sharing/groups_models.dart';
@@ -22,6 +23,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'support/file_recovery_fake.dart';
 import 'support/groups_rig.dart';
 import 'support/settings_rig.dart';
 
@@ -801,6 +803,40 @@ void _always() {
     final top = tester.getTopLeft(find.byKey(const ValueKey('activity-9'))).dy;
     expect(top, lessThan(tester.getTopLeft(find.byKey(const ValueKey('activity-1'))).dy));
     expect(find.textContaining('PM'), findsWidgets, reason: 'each line has its time');
+    await g.dispose(tester);
+  });
+
+  testWidgets('a group file delete activity row opens its recorded recovery key', (tester) async {
+    final g = await GroupsRig.create(tester);
+    const message = 'Jo deleted guide.zim in Family · Restore it from Recently deleted';
+    g.fake.add('g1', 'Family', who: family());
+    g.fake.activity.add(activityRow(1, 'item_deleted', {'message': message, 'recoveryKey': 'group:held-op'}));
+    String? opened;
+    openRecentlyDeleted = (_, key) => opened = key;
+    addTearDown(() => openRecentlyDeleted = null);
+    await g.start(tester);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'group-activity');
+    await tapKey(tester, g, 'activity-1');
+    expect(opened, 'group:held-op');
+    expect(find.text(message), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('file recovery keeps linked rows and bytes when Groups is switched off', (tester) async {
+    final g = await GroupsRig.create(tester, groupExchange: true);
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('linked:hold', 'Linked file', 'Deleted by Tablet', bytes: 1200)
+      ..hold('group:hold', 'Group file', 'Deleted by Jo · Family', bytes: 900);
+    g.fake.fileRecovery = engine.call;
+    await g.start(tester);
+    Future<Map<String, dynamic>> list() => g.sharing.fileRecoveryCall('group_recovery_list', {'includeExpired': true});
+    expect((await list())['held_bytes'], 2100);
+    await tester.runAsync(() => g.sharing.setGroupsEnabled(false));
+    expect(g.sharing.groupsOff, isTrue);
+    final reply = await list();
+    expect((reply['items'] as List).single['key'], 'linked:hold');
+    expect(reply['held_bytes'], 1200);
     await g.dispose(tester);
   });
 

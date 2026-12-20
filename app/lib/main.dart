@@ -1280,6 +1280,8 @@ class _CacheAppState extends State<CacheApp> {
       if (item.kind == 'Saved place') unawaited(placeNotebookDeps.placesChanged?.call());
     },
     hosted: plat.isWeb,
+    fileRecovery: sharing.fileRecoveryCall,
+    restoreFile: sharing.restoreFileHold,
     keyHolds: sharing.groupExchange ? settingsSync.groupKeyRecoveryRows : null,
     restoreKey: sharing.groupExchange ? settingsSync.restoreGroupKey : null,
     purgeKeys: sharing.groupExchange ? ({required expired}) => settingsSync.purgeGroupKeys(expired: expired) : null,
@@ -1808,6 +1810,7 @@ class _CacheAppState extends State<CacheApp> {
       }
       // A linked device's settings changes arrived: applied at once.
       if (ids.contains(kSettingsShareId) && settingsSync.started) unawaited(settingsSync.pull());
+      _recoveryChanged();
     };
     // A browser tab: the server applied settings from a linked device to its files, so the tab reads them again (no saving).
     if (plat.isWeb) {

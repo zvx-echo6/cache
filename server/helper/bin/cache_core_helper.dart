@@ -294,6 +294,7 @@ Future<void> main() async {
     history: history,
     applySharedChanges: () async { await nbSync?.run(); },
     notebookPurged: nbSync?.changed,
+    purgeExpiredFiles: sharing?.purgeExpiredFileHolds,
     log: log,
   );
   await serveLines(

@@ -27,6 +27,7 @@ import 'package:flutter/material.dart' show Icons;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart';
+import 'support/file_recovery_fake.dart';
 import 'support/notebook_fake.dart';
 
 class _SettingsHost implements CoreTransport {
@@ -79,6 +80,184 @@ void main() {
 
   setUp(() => dir = Directory.systemTemp.createTempSync('settings-model'));
   tearDown(() => dir.deleteSync(recursive: true));
+
+  RecentlyDeleted fileRecovery(FileRecoveryFake engine) {
+    final recently = RecentlyDeleted(
+      notebooks: fakeNotebook(FakeNotebookBackend()),
+      history: () => null,
+      restoreChat: (_, _) async => false,
+      onPurged: () {},
+      fileRecovery: engine.call,
+      restoreFile: (key, {required reshares, askOwner}) => engine.call('group_recovery_restore', {'id': key}),
+      now: engine.now,
+    );
+    addTearDown(recently.dispose);
+    return recently;
+  }
+
+  test('file recovery maps the engine kinds and masks private book and map titles', () async {
+    final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+      ..hold('group:model', 'atlas.gguf', 'Deleted by Jo · Family', kind: 'Model', bytes: 500)
+      ..hold('linked:book', 'guide.zim', 'Deleted by Tablet', kind: 'Book', private: true)
+      ..hold('group:map', 'Trip', 'Deleted by Jo · Family', kind: 'Map area', private: true)
+      ..hold('group:video', 'clip.mp4', 'Deleted by Jo · Family', kind: 'Video')
+      ..hold('linked:notebook', 'photo.jpg', 'Deleted by Tablet', kind: 'Notebook file')
+      ..hold('linked:item', 'Held item', 'Deleted by Tablet', kind: 'Item')
+      ..hold('linked:file', 'Held file', 'Deleted by Tablet')
+      ..hold('api_key:key', 'Key hold', '', kind: 'API key', bytes: 0);
+    final recently = fileRecovery(engine);
+    await recently.refresh();
+    final items = {for (final item in recently.items) item.key: item};
+    expect(items.map((key, item) => MapEntry(key, item.kind)), {
+      'group:model': 'Model', 'linked:book': 'Book', 'group:map': 'Map area', 'group:video': 'Video',
+      'linked:notebook': 'Notebook file', 'linked:item': 'Item', 'linked:file': 'File',
+    });
+    expect(items['group:model']?.title, 'atlas.gguf');
+    expect(items['group:model']?.parent, 'Deleted by Jo · Family');
+    expect(items['group:model']?.bytes, 500);
+    expect(items['group:model']?.deletedAt, engine.now().subtract(const Duration(days: 23)));
+    expect(items['group:model']?.expiresAt, engine.now().add(const Duration(days: 7)));
+    expect(items['linked:book']?.title, 'Private book');
+    expect(items['linked:book']?.parent, 'Deleted by Tablet');
+    expect(items['group:map']?.title, 'Private map area');
+    expect(items['group:map']?.private, isTrue);
+  });
+
+  test('a transient recovery list failure keeps held rows and bytes until the next successful read', () async {
+    final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+      ..hold('linked:hold', 'Held file', 'Deleted by Tablet');
+    final recently = fileRecovery(engine);
+    await recently.refresh();
+    engine.failList = true;
+    await recently.refresh();
+    expect(recently.items.single.key, 'linked:hold');
+    expect(recently.heldBytes, 1024);
+    expect(recently.unavailable, isTrue);
+    engine.failList = false;
+    engine.rows.clear();
+    await recently.refresh();
+    expect(recently.items, isEmpty);
+    expect(recently.heldBytes, 0);
+    expect(recently.unavailable, isFalse);
+  });
+
+  for (final (failed, pending, warns) in [(null, true, true), (false, true, false), (true, false, true)]) {
+    test('file purge warning uses files_failed=$failed with files_pending=$pending', () async {
+      final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+        ..filesFailed = failed
+        ..filesPending = pending
+        ..hold('linked:held', 'Held file', 'Deleted by Tablet', expired: true);
+      final recently = fileRecovery(engine);
+      for (final expired in [true, false]) {
+        final purge = recently.purge(expired: expired);
+        if (warns) {
+          await expectLater(purge, throwsA(isA<Exception>()));
+        } else {
+          expect(await purge, 0);
+        }
+      }
+      expect(recently.items.single.key, 'linked:held');
+    });
+  }
+
+  for (final announced in [null, true, false]) {
+    testWidgets('expiry sweep checks rows with announced=$announced', (tester) async {
+      final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+        ..hold('linked:held', 'Held file', 'Deleted by Tablet', expired: true, announced: announced);
+      final recently = fileRecovery(engine);
+      recently.resume();
+      await tester.pump();
+      expect(engine.calls.any((call) => call.$1 == 'group_recovery_purge_expired'), announced != false);
+      expect(recently.items.map((item) => item.key), announced == false ? ['linked:held'] : isEmpty);
+      expect(recently.hasDue, isFalse);
+      recently.pause();
+    });
+  }
+
+  test('heldBytes and hasDue include expired sync files', () async {
+    final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+      ..hold('linked:expired', 'Old file', 'Deleted by Tablet', bytes: 350, expired: true)
+      ..hold('group:current', 'Current file', 'Deleted by Jo · Family', bytes: 650);
+    final recently = fileRecovery(engine);
+    await recently.refresh();
+    expect(recently.heldBytes, 1000);
+    expect(StorageUsage(kinds: const [], freeIn: () => null, recentlyDeleted: recently).usedBytes, 1000);
+    expect(recently.hasDue, isTrue);
+    expect(engine.calls.single.$1, 'group_recovery_list');
+    expect(engine.calls.single.$2, {'includeExpired': true});
+  });
+
+  test('restoring a file sends its full recovery key', () async {
+    final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+      ..hold('linked:restore', 'guide.zim', 'Deleted by Tablet');
+    final recently = fileRecovery(engine);
+    await recently.refresh();
+    expect(recently.items, hasLength(1));
+    expect(await recently.restore(recently.items.single), isFalse);
+    expect(engine.calls.map((call) => call.$1), contains('group_recovery_restore'));
+    expect(engine.calls.singleWhere((call) => call.$1 == 'group_recovery_restore').$2, {'id': 'linked:restore'});
+    expect(recently.items, isEmpty);
+    expect(recently.heldBytes, 0);
+  });
+
+  test('purge-expired and purge-all add file counts to the notebook and chat counts', () async {
+    final now = DateTime.utc(2026, 12, 19);
+    final engine = FileRecoveryFake(() => now)
+      ..hold('linked:expired', 'Old file', 'Deleted by Tablet', expired: true)
+      ..hold('group:kept', 'New file', 'Deleted by Jo · Family');
+    final book = fakeNotebook(FakeNotebookBackend()..recoveryNow = () => now.millisecondsSinceEpoch);
+    await book.start();
+    final entry = await book.saveEntry(notebookId: book.journal!.id, occurredAt: now.toIso8601String(), title: 'Held note');
+    await book.deleteEntryToBatch(entry.id);
+    final history = ConversationStore.memory(now: () => now);
+    addTearDown(history.close);
+    await history.delete(history.create(title: 'Held chat').id);
+    var purges = 0;
+    final recently = RecentlyDeleted(
+      notebooks: book, history: () => history, restoreChat: (_, _) async => false,
+      onPurged: () => purges++, fileRecovery: engine.call, now: () => now,
+    );
+    addTearDown(recently.dispose);
+    expect(await recently.purge(expired: true), 1);
+    expect(recently.items, hasLength(3));
+    expect(engine.rows.single['key'], 'group:kept');
+    expect(await recently.purge(expired: false), 3);
+    expect(engine.calls.map((call) => call.$1), containsAll(['group_recovery_purge_expired', 'group_recovery_purge_all']));
+    expect(recently.items, isEmpty);
+    expect(purges, 2);
+  });
+
+  testWidgets('the expiry sweep includes held files at their deadline', (tester) async {
+    var now = DateTime.utc(2026, 12, 19);
+    final engine = FileRecoveryFake(() => now)
+      ..hold('linked:due', 'Old file', 'Deleted by Tablet');
+    engine.rows.single['expiresAt'] = now.add(const Duration(seconds: 5)).millisecondsSinceEpoch;
+    final recently = fileRecovery(engine);
+    recently.resume();
+    await tester.pump();
+    expect(recently.items, hasLength(1));
+    expect(recently.hasDue, isFalse);
+    now = now.add(const Duration(seconds: 5));
+    await tester.pump(const Duration(seconds: 5));
+    expect(engine.rows, isEmpty);
+    expect(recently.heldBytes, 0);
+    expect(recently.hasDue, isFalse);
+    recently.pause();
+  });
+
+  test('a stopped engine gives an empty file source and leaves recovery available', () async {
+    final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+      ..hold('group:off', 'Held file', 'Deleted by Jo · Family');
+    final recently = fileRecovery(engine);
+    await recently.refresh();
+    expect(recently.items, hasLength(1));
+    engine.running = false;
+    await recently.refresh();
+    expect(recently.items, isEmpty);
+    expect(recently.heldBytes, 0);
+    expect(recently.unavailable, isFalse);
+    expect(await recently.purge(expired: false), 0);
+  });
 
   test('Storage and direct notebook recovery share one restore and purge queue', () async {
     final backend = _PurgeProbe(finish: Completer<void>());
