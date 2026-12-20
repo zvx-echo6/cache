@@ -924,6 +924,7 @@ impl Catalogue {
             state.get_or_insert(transfer.circle).waiting_space.remove(&transfer.id);
             let mut old_dir = None;
             if let Some(item) = state.items.get(&transfer.id) {
+                incoming.restored_locally = item.restored_locally;
                 if item.already_has(&transfer.offer, &transfer.manifest) {
                     return Ok((false, None));
                 }

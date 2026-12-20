@@ -713,6 +713,18 @@ impl Catalogue {
             }
         }
         cache.entries.remove(&key);
+        #[cfg(test)]
+        {
+            let device = self.private.parent().expect("device directory");
+            let marker = device.join("hold-linked-recovery-hash");
+            if marker.exists() {
+                fs::write(device.join("linked-recovery-hash-waiting"), b"").ok()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while marker.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
         let sealed = snapshot_files(root, folder, part, source)?;
         let rows = sealed.files.iter().map(|file| {
             let hash = hash_file(&file.full).ok()?;

@@ -147,6 +147,8 @@ struct Row {
     saved_places: bool,
     selected: bool,
     would_send: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    restored_locally: bool,
 }
 
 struct FileChoice {
@@ -154,6 +156,7 @@ struct FileChoice {
     size: u64,
     automatic: bool,
     sendable: bool,
+    restored_locally: bool,
     manifest: blake3::Hash,
 }
 
@@ -197,7 +200,7 @@ fn digest(value: &impl Serialize) -> blake3::Hash {
 }
 
 impl Inventory<'_> {
-    fn rows(&self, scope: &CircleState) -> Vec<Row> {
+    fn rows(&self, scope: &CircleState, preview: bool) -> Vec<Row> {
         match self {
             Self::Files(items) => items
                 .iter()
@@ -212,7 +215,9 @@ impl Inventory<'_> {
                         private_included: false,
                         saved_places: false,
                         selected,
-                        would_send: selected && item.sendable,
+                        would_send: selected && item.sendable && (!item.restored_locally
+                            || preview && scope.selection.items.get(id) == Some(&true)),
+                        restored_locally: item.restored_locally,
                     }
                 })
                 .collect(),
@@ -253,6 +258,7 @@ impl Inventory<'_> {
                             saved_places: book.places,
                             selected,
                             would_send: selected,
+                            restored_locally: false,
                         }
                     })
                     .collect()
@@ -273,6 +279,7 @@ impl Inventory<'_> {
                             item.size,
                             item.automatic,
                             item.sendable,
+                            item.restored_locally,
                             item.manifest.as_bytes(),
                         )
                     })
@@ -301,6 +308,14 @@ impl Inventory<'_> {
             }
             Self::NotebooksOff => false,
         }
+    }
+
+    fn restore_ticks(&self, scope: &CircleState) -> Vec<ItemId> {
+        let Self::Files(items) = self else { return Vec::new() };
+        if !scope.selection.enabled || scope.retired { return Vec::new(); }
+        scope.selection.items.iter()
+            .filter(|&(id, &on)| on && items.get(id).is_some_and(|item| item.restored_locally))
+            .map(|(id, _)| id.clone()).collect()
     }
 }
 
@@ -496,8 +511,9 @@ impl Catalogue {
                     FileChoice {
                         name,
                         size,
-                        automatic: item.selected_by_default(circle),
+                        automatic: !item.restored_locally && item.selected_by_default(circle),
                         sendable,
+                        restored_locally: item.restored_locally,
                         manifest: digest(manifest),
                     },
                 )
@@ -710,7 +726,7 @@ impl KindListing<'_> {
             .inventory
             .as_ref()
             .into_iter()
-            .flat_map(|inventory| inventory.rows(&scope))
+            .flat_map(|inventory| inventory.rows(&scope, false))
             .filter(|row| row.selected)
             .collect();
         json!({
@@ -751,7 +767,7 @@ impl ChoiceReply<'_> {
                 json!({"group": group, "roster_version": self.roster_version, "kinds": kinds})
             }
             ReplyBody::Preview(preview) => {
-                let mut rows = preview.inventory.rows(&preview.proposed);
+                let mut rows = preview.inventory.rows(&preview.proposed, true);
                 rows.sort_by(|a, b| a.id.cmp(&b.id));
                 let total_bytes = rows
                     .iter()
@@ -864,6 +880,7 @@ pub(crate) fn call<'a>(
         let (selection, notebooks) = draft.policy(current, inventory)?;
         let mut proposed = CircleState::new(circle);
         proposed.selection = selection;
+        proposed.retired = current.retired;
         proposed
             .notebook_aliases
             .clone_from(&current.notebook_aliases);
@@ -871,7 +888,8 @@ pub(crate) fn call<'a>(
             proposed.notebook_choices.clone_from(&choices.choices);
             proposed.notebook_public_choices.clone_from(&choices.public);
         }
-        let widening = widens(current, &proposed, inventory);
+        let restore_ticks = if previewing || committing { inventory.restore_ticks(&proposed) } else { Vec::new() };
+        let widening = widens(current, &proposed, inventory) || !restore_ticks.is_empty();
         if widening && !previewing {
             if !committing {
                 return Err(ChoiceError::Widening);
@@ -880,12 +898,12 @@ pub(crate) fn call<'a>(
                 return Err(ChoiceError::ProofRequired);
             }
         }
-        Ok((proposed, notebooks, widening))
+        Ok((proposed, notebooks, widening, restore_ticks))
     };
     if previewing {
         let state = catalogue.state.lock().unwrap();
         let inventory = inventory(&state);
-        let (proposed, _, widening) = evaluate(&state, &inventory)?;
+        let (proposed, _, widening, _) = evaluate(&state, &inventory)?;
         let generation = state
             .get(circle)
             .map_or([0; 16], |scope| scope.selection_generation);
@@ -908,7 +926,10 @@ pub(crate) fn call<'a>(
     let (kinds, projection_changed) = catalogue
         .change(|state| {
             let inventory = inventory(state);
-            let (proposed, notebooks, _) = evaluate(state, &inventory)?;
+            let (proposed, notebooks, _, restore_ticks) = evaluate(state, &inventory)?;
+            for id in restore_ticks {
+                state.items.get_mut(&id).expect("restored item in inventory").restored_locally = false;
+            }
             let changed = state.set_selection(circle, proposed.selection, notebooks, committing)?;
             Ok((
                 catalogue.share_listing(state, group.id(), notebook_inventory),

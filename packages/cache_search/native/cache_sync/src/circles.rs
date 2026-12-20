@@ -464,6 +464,7 @@ impl CircleState {
             },
             Audience::Group(_) => {
                 self.selection.enabled
+                    && !item.restored_locally
                     && explicit.unwrap_or_else(|| item.selected_by_default(self.circle))
             }
         }
@@ -562,6 +563,8 @@ struct RootScan<'a> {
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 struct State {
+    #[serde(skip)]
+    generation: u64,
     items: BTreeMap<ItemId, Item>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     package_indexes: Option<packages::Indexes>,
@@ -962,6 +965,7 @@ impl Catalogue {
         let mut next = current.clone();
         let result = apply(&mut next)?;
         if next != *current {
+            next.generation = current.generation.wrapping_add(1);
             if self.bridge_enabled || !current.bridge.is_empty() {
                 next.prune_group_waiting();
                 self.record_bridge_changes(&current, &mut next)?;
@@ -1535,6 +1539,7 @@ impl Catalogue {
                 .flat_map(|row| row.live_manifest_paths(folder).filter_map(|path| folder.unit(&path).map(str::to_owned)))
                 .collect();
             let absent_linked: BTreeSet<_> = state.held.values()
+                .filter(|row| row.is_linked_hold())
                 .filter_map(|row| row.absent_linked_path(folder, &path)).collect();
             let known: BTreeMap<String, ItemId> = state.root_scan_items(folder)
                 .map(|(unit, id, _)| (unit.to_owned(), id.clone())).collect();
@@ -1975,7 +1980,6 @@ impl Item {
     }
 
     fn selected_by_default(&self, circle: Circle) -> bool {
-        if self.restored_locally { return false; }
         match &self.origin {
             Origin::Local => self.automatic,
             Origin::Linked => self.kind == Kind::Maps && self.automatic

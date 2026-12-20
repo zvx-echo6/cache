@@ -1042,6 +1042,7 @@ struct ActivityNote {
     at: u64,
     text: String,
     recovery_key: Option<String>,
+    restored_locally: bool,
 }
 
 impl Run {
@@ -1050,7 +1051,11 @@ impl Run {
     }
 
     fn push_note(&mut self, text: String, recovery_key: Option<String>) {
-        self.log.push(ActivityNote { at: now_ms(), text, recovery_key });
+        self.push_activity(text, recovery_key, false);
+    }
+
+    fn push_activity(&mut self, text: String, recovery_key: Option<String>, restored_locally: bool) {
+        self.log.push(ActivityNote { at: now_ms(), text, recovery_key, restored_locally });
         if self.log.len() > 200 {
             self.log.drain(..self.log.len() - 200);
         }
@@ -6029,8 +6034,12 @@ impl SyncEngine {
                     let _one = inner.round.lock().await;
                     let _update = inner.linked_offer_updates.lock().unwrap();
                     let attached = inner.canonical_shares();
+                    let key = inner.circles.held_recovery_key(&id);
                     let result = inner.circles.restore_held(&id, now_ms(), &attached, reshare)?;
                     if result["ok"] == true {
+                        inner.run.lock().unwrap().push_activity(
+                            "Restored a retained item".into(), key, result["restored_locally"] == true,
+                        );
                         inner.circles.group_wake.notify_one();
                         inner.wake.notify_one();
                     }
@@ -6977,6 +6986,7 @@ impl SyncEngine {
             "log": run.log.iter().rev().take(50).map(|note| {
                 let mut row = json!({"at": note.at, "text": note.text});
                 if let Some(key) = &note.recovery_key { row["recoveryKey"] = json!(key); }
+                if note.restored_locally { row["restored_locally"] = json!(true); }
                 row
             }).collect::<Vec<_>>(),
         });

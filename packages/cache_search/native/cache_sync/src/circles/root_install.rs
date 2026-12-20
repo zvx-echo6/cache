@@ -399,6 +399,7 @@ impl Catalogue {
             return false;
         }
         let mut item = incoming.clone();
+        item.restored_locally = old.restored_locally;
         item.location.clone_from(&old.location);
         item.directory = None;
         item.seen.clear();
@@ -609,6 +610,9 @@ impl Catalogue {
                 return Ok(None);
             }
             let available = item.available;
+            if let Some(previous) = state.items.get(id) {
+                item.restored_locally = previous.restored_locally;
+            }
             item.index_rejected = packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state),
                 install.files.as_ref().map(|plan| &plan.aliases));
             let old = state.items.insert(id.clone(), item);
