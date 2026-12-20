@@ -369,12 +369,14 @@ class BuildController extends ChangeNotifier {
 
   /// Whether the device can delete a whole built library.
   bool get canDeleteLibrary => api is BuildLibraryDeleteApi;
+  bool Function()? guardLibraryDelete;
+  Future<void> Function(String id)? beforeBookRemove;
 
   /// Deletes a built library: its books, search data and PDF copies on the device. The PDFs the person gave are not touched.
   Future<void> deleteLibrary(String id) async {
     final a = api;
     if (a is! BuildLibraryDeleteApi) return;
-    await a.deleteLibrary(id);
+    await a.deleteLibrary(id, group: guardLibraryDelete?.call() ?? false);
     libraries = [for (final x in libraries) if (x.id != id) x];
     books.remove(id);
     notifyListeners();
@@ -387,6 +389,7 @@ class BuildController extends ChangeNotifier {
   }
 
   Future<void> removeBook(String libraryId, String docId) async {
+    await beforeBookRemove?.call(libraryId);
     await api.removeBook(libraryId, docId);
     await loadBooks(libraryId);
     unawaited(refresh());

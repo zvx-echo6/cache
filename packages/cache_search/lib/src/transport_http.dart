@@ -77,7 +77,7 @@ class HttpTransport implements CoreTransport {
       reason = DiagnosticReason.exception;
       final err = body['error'];
       if (err is Map) {
-        throw CacheSearchException((err['code'] ?? 'internal').toString(), (err['message'] ?? '').toString());
+        throw CacheSearchException.fromWire(err);
       }
       if (err is List && err.length >= 2) throw CacheSearchException(err[0].toString(), err[1].toString());
       throw CacheSearchException('internal', 'Cache Server answered ${res.statusCode} with an error');

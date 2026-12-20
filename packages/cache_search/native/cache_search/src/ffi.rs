@@ -1159,8 +1159,15 @@ pub unsafe extern "C" fn cs_layers_tile(h: *mut Handle, layer: *const c_char, z:
 #[no_mangle]
 pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut cache_sync::SyncEngine {
     match guarded(|| {
-        let cfg: cache_sync::Config = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
-        cache_sync::SyncEngine::open(cfg).map_err(|e| Error::internal(format!("{e:#}")))
+        #[derive(serde::Deserialize)]
+        struct SyncOpen {
+            #[serde(flatten)]
+            engine: cache_sync::Config,
+            group_notebook_db: Option<std::path::PathBuf>,
+        }
+        let cfg: SyncOpen = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
+        cache_sync::SyncEngine::open(cfg.engine).map(|engine| engine.with_group_notebook_db(cfg.group_notebook_db))
+            .map_err(|e| Error::internal(format!("{e:#}")))
     }) {
         Ok(e) => Box::into_raw(Box::new(e)),
         Err(e) => {
@@ -1201,10 +1208,15 @@ pub unsafe extern "C" fn cs_sync_call(s: *mut cache_sync::SyncEngine, method: *c
         Ok(match e.call(m, &args) {
             Ok(v) => v,
             // `kind` is the stable name of a failure the app tells apart (a link code from a newer Cache); the text is for people.
-            Err(err) => match cache_sync::error_kind(&err) {
-                Some(kind) => serde_json::json!({"error": format!("{err:#}"), "kind": kind}),
-                None => serde_json::json!({"error": format!("{err:#}")}),
-            },
+            Err(err) => {
+                if let Some(folder) = err.downcast_ref::<cache_sync::ContainsGroupItems>() {
+                    serde_json::json!({"error": "contains_group_items", "kind": "contains_group_items", "items": folder.items})
+                } else if let Some(kind) = cache_sync::error_kind(&err) {
+                    serde_json::json!({"error": format!("{err:#}"), "kind": kind})
+                } else {
+                    serde_json::json!({"error": format!("{err:#}")})
+                }
+            }
         })
     });
     let v = out.unwrap_or_else(|e| serde_json::json!({"error": e.message}));

@@ -13,6 +13,7 @@ import 'format.dart';
 import 'token_store.dart';
 import '../platform.dart' as plat;
 import 'video_media.dart';
+import '../sharing/groups_models.dart';
 import 'video_prefs.dart';
 import '../platform/app_log.dart' show logError;
 
@@ -128,6 +129,26 @@ class VideoState extends ChangeNotifier {
 
   /// Whether deleting a saved video also deletes it from linked devices sharing Videos.
   final bool Function()? deleteReachesOtherDevices;
+  GroupDeletion? groupDeletion;
+
+  GroupDeleteTarget _videoTarget(DownloadedVideo video) =>
+      (folder: 'videos', name: '${video.instance}/${video.uuid}', path: video.path);
+
+  void _forgetSavedVideo(String instance, String uuid) {
+    tasks.removeWhere((t) => t.instance == instance && t.uuid == uuid && !t.isActive);
+    prefs.clearPosition(VideoPrefs.keyOf(instance: instance, uuid: uuid));
+  }
+
+  /// A group hold has already removed the published files. Clean up the
+  /// playback position and task row using the last committed unit paths.
+  Future<void> applyGroupChanges(GroupSyncUpdate update) async {
+    if (!ready || !update.snapshot.enabled || !update.snapshot.available) return;
+    await refresh(requireReadable: update.full);
+    final locallySaved = {for (final video in saved) (video.instance, video.uuid)};
+    final removed = await prefs.applyGroupDeletes(update, locallySaved: locallySaved, videosRoot: dir);
+    tasks.removeWhere((t) => !t.isActive && removed.contains((t.instance, t.uuid)));
+    if (!_disposed && removed.isNotEmpty) notifyListeners();
+  }
 
   /// Where each video was left and the captions choice, on this device only (beside the app's other files, never in the shared
   /// videos folder). Tests give one in memory.
@@ -364,7 +385,7 @@ class VideoState extends ChangeNotifier {
   }
 
   /// Reloads the instance list and the saved videos from the core.
-  Future<void> refresh({DiagnosticRecorderGetter? diagnostics}) async {
+  Future<void> refresh({DiagnosticRecorderGetter? diagnostics, bool requireReadable = false}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _videoSpan(recorder, DiagnosticSuboperation.videoRefresh);
     try {
@@ -375,7 +396,10 @@ class VideoState extends ChangeNotifier {
           final u = await _readToken(_k(i.id, 'user'), diagnostics: () => recorder);
           if (u != null) _users[i.id] = u;
         }
-      } catch (e) { _videoFailure(span, e); }
+      } catch (e) {
+        if (requireReadable) rethrow;
+        _videoFailure(span, e);
+      }
       await _adoptServerJobs(diagnostics: () => recorder);
       if (!_disposed) notifyListeners();
     } catch (e) {
@@ -428,7 +452,27 @@ class VideoState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics);
     final span = _videoSpan(recorder, DiagnosticSuboperation.videoInstanceRemove);
     try {
-      await core.removeInstance(id, deleteDownloads: deleteDownloads);
+      final groups = groupDeletion;
+      if (deleteDownloads && groups != null && groups.enabled()) {
+        final installed = (await core.downloads()).where((d) => d.instance == id).toList();
+        final held = await groups.holdAll(installed.map(_videoTarget).toList());
+        if (held.isEmpty) {
+          await core.removeInstance(id, deleteDownloads: true);
+        } else {
+          for (final d in installed) {
+            if (!held.contains(_videoTarget(d))) await core.delete(d.instance, d.uuid);
+            _forgetSavedVideo(d.instance, d.uuid);
+          }
+          for (final task in tasks.where((t) => t.instance == id).toList()) {
+            if (task.isActive) await cancel(task, diagnostics: () => recorder);
+            if (!installed.any((d) => d.uuid == task.uuid)) await core.delete(id, task.uuid);
+            dismiss(task);
+          }
+          await core.removeInstance(id);
+        }
+      } else {
+        await core.removeInstance(id, deleteDownloads: deleteDownloads);
+      }
       await _forget(id, diagnostics: () => recorder);
       _users.remove(id);
       await refresh(diagnostics: () => recorder);
@@ -759,6 +803,16 @@ class VideoState extends ChangeNotifier {
     final span = _videoSpan(recorder, DiagnosticSuboperation.videoDownloadRemove);
     try {
       if (task.isActive) await cancel(task, diagnostics: () => recorder);
+      final groups = groupDeletion;
+      final installed = groups?.enabled() == true
+          ? (await core.downloads()).where((d) => d.instance == task.instance && d.uuid == task.uuid).firstOrNull
+          : null;
+      if (installed != null) {
+        await deleteSaved(installed);
+        tasks.remove(task);
+        notifyListeners();
+        return;
+      }
       try {
         await core.delete(task.instance, task.uuid);
       } catch (e) { _videoFailure(span, e); }
@@ -782,13 +836,14 @@ class VideoState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> deleteSaved(DownloadedVideo d) async {
+  Future<void> deleteSaved(DownloadedVideo d, {bool groupDelete = true}) async {
     final recorder = diagnosticRecorder(diagnostics);
     final span = _videoSpan(recorder, DiagnosticSuboperation.videoSavedDelete);
     try {
-      await core.delete(d.instance, d.uuid);
-      tasks.removeWhere((t) => t.instance == d.instance && t.uuid == d.uuid && !t.isActive);
-      prefs.clearPosition(VideoPrefs.keyOf(instance: d.instance, uuid: d.uuid));
+      final target = _videoTarget(d);
+      final held = groupDelete && (await groupDeletion?.hold(target.folder, target.name, path: target.path) ?? false);
+      if (!held) await core.delete(d.instance, d.uuid);
+      _forgetSavedVideo(d.instance, d.uuid);
       await refresh(diagnostics: () => recorder);
     } catch (e) {
       _videoFailure(span, e);

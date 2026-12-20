@@ -91,6 +91,9 @@ pub const NAMES_MAX: usize = 256;
 pub struct GroupState {
     pub chain: Chain,
     pub keys: KeyRing,
+    /// Local incarnation of this head and Groups switch state, persisted with the roster.
+    #[serde(default, with = "hexs")]
+    sync_generation: [u8; 16],
     /// Changes waiting to be applied on the head roster.
     #[serde(default)]
     pub pending: Vec<PendingOp>,
@@ -119,7 +122,23 @@ impl GroupState {
     pub fn new(first: Roster) -> io::Result<Self> {
         let keys = KeyRing::new(&first);
         let chain = Chain::new(first).map_err(invalid)?;
-        Ok(Self { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default(), proof_history: BTreeMap::new(), names: BTreeMap::new() })
+        Ok(Self::from_verified_chain(chain, keys))
+    }
+
+    /// Starts local state for a chain and key ring already checked during admission.
+    pub fn from_verified_chain(chain: Chain, keys: KeyRing) -> Self {
+        Self { chain, keys, sync_generation: rand::random(), pending: Vec::new(), shares: Vec::new(), location: Location::default(), activity: Vec::new(), proofs: Proofs::default(), proof_history: BTreeMap::new(), names: BTreeMap::new() }
+    }
+
+    pub fn sync_generation(&self) -> [u8; 16] {
+        self.sync_generation
+    }
+
+    /// Append a locally signed roster before saving the group.
+    pub fn push_roster(&mut self, roster: Roster) -> Result<(), RosterError> {
+        self.chain.push(roster)?;
+        self.sync_generation = rand::random();
+        Ok(())
     }
 
     /// Keep the signed evidence for a change made locally, including after the recent cache rolls over.
@@ -201,6 +220,7 @@ impl GroupState {
         })?;
         let mut discarded = Proofs::default();
         if merged.adopted {
+            self.sync_generation = rand::random();
             if let Some(start) = first {
                 for (_, p) in self.proof_history.split_off(&start) {
                     discarded.append(p);
@@ -298,6 +318,15 @@ fn invalid<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
 }
 
 impl Saved {
+    pub fn set_off(&mut self, off: bool) {
+        if self.off != off {
+            self.off = off;
+            for group in &mut self.groups {
+                group.sync_generation = rand::random();
+            }
+        }
+    }
+
     /// What sharing to this group is doing at `now` (Unix seconds): off if the group is off, paused if the group or all groups are
     /// paused (the later end counts), sharing otherwise.
     pub fn share_state(&self, id: &GroupId, now: u64) -> ShareState {

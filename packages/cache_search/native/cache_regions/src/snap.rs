@@ -276,38 +276,57 @@ impl IndexStore {
 
     /// Where the build's index is, without hashing anything (for `status`): a snapshot whose manifest and files are all
     /// there with the listed sizes counts.
-    pub fn location(&self, build: &str) -> (Location, Vec<String>) {
-        let mut names = Vec::new();
+    fn location(&self, build: &str) -> (Location, Vec<String>, Option<String>) {
+        let want = self.expect.lock().unwrap_or_else(|e| e.into_inner()).get(build).cloned();
+        let mut candidates = Vec::new();
         if let Some(sd) = self.source_dir(build) {
             for name in snapshot::list(&sd) {
                 let dir = sd.join(snapshot::SNAP_DIR).join(&name);
-                let ok = std::fs::read(dir.join(snapshot::MANIFEST))
+                let manifest = std::fs::read(dir.join(snapshot::MANIFEST))
                     .ok()
                     .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok())
                     .filter(|m| m.kind == self.kind && m.source_id == build && (self.compat())(m).is_ok())
-                    .map(|m| {
+                    .filter(|m| {
                         m.files
                             .iter()
                             .all(|f| std::fs::metadata(dir.join(&f.path)).map(|md| md.len() == f.size).unwrap_or(false))
-                    })
-                    .unwrap_or(false);
-                if ok {
-                    names.push(name);
+                    });
+                if let Some(manifest) = manifest {
+                    candidates.push((name, manifest));
                 }
             }
         }
+        let preferred = candidates.iter().filter(|(_, manifest)| {
+            want.as_ref().zip(manifest.extra.get("index_sha256").and_then(Value::as_str))
+                .is_none_or(|(expected, recorded)| recorded.eq_ignore_ascii_case(expected))
+        }).min_by(|(name_a, a), (name_b, b)| (&a.created, name_a).cmp(&(&b.created, name_b)))
+            .map(|(name, _)| name.clone());
+        let names: Vec<_> = candidates.into_iter().map(|(name, _)| name).collect();
         if !names.is_empty() {
-            (Location::Snapshot, names)
+            (Location::Snapshot, names, preferred)
         } else if self.legacy_file(build).is_file() {
-            (Location::Legacy, names)
+            (Location::Legacy, names, None)
         } else {
-            (Location::None, names)
+            (Location::None, names, None)
         }
     }
 
     /// `{"kind", "source_id", "location", "snapshots": [build ids]}`.
-    pub fn status(&self, build: &str) -> Value {
-        let (loc, names) = self.location(build);
-        json!({"kind": self.kind, "source_id": build, "location": loc.as_str(), "snapshots": names})
+    pub fn status(&self, build: &str, group_packages: bool) -> Value {
+        let (loc, names, preferred) = self.location(build);
+        let mut status = json!({"kind": self.kind, "source_id": build, "location": loc.as_str(), "snapshots": names});
+        if group_packages {
+            status["package_snapshot"] = json!(preferred);
+        }
+        status
     }
+}
+
+pub fn group_index_compatible(manifest: &Manifest) -> bool {
+    let compat = match manifest.kind.as_str() {
+        KIND_REGION => compat_region,
+        KIND_PLACES => compat_places,
+        _ => return false,
+    };
+    compat(manifest).is_ok()
 }

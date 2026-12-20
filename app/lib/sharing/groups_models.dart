@@ -5,6 +5,8 @@
 /// end time: it is a [GroupSharing.state] of paused with a null [GroupSharing.pausedUntil].
 library;
 
+import 'dart:convert';
+
 /// How exactly a group sees this device's place: the real one, or one snapped to an area.
 enum GroupPrecision {
   exact,
@@ -591,4 +593,428 @@ class FixedLocation {
 
   @override
   int get hashCode => Object.hash(lat, lon, label);
+}
+
+/// The seven kinds in the engine's group catalogue.
+enum GroupSyncKind { library, maps, models, videos, notebooks, settings, apiKeys;
+  static GroupSyncKind fromWire(Object? value) =>
+      _groupEnum(values, value == 'api_keys' ? 'apiKeys' : value);
+}
+
+enum GroupPublication { unpublished, published, received, withdrawn, deleted }
+
+enum GroupSyncStatus {
+  upToDate, downloading, waitingForSpace, updateRequired, unavailable, indexRejected;
+
+  static GroupSyncStatus fromWire(Object? value) => switch (value) {
+    'up_to_date' => upToDate,
+    'waiting_for_space' => waitingForSpace,
+    'update_required' => updateRequired,
+    'index_rejected' => indexRejected,
+    'downloading' => downloading,
+    'unavailable' => unavailable,
+    String _ => throw const _UnknownGroupValue('GroupSyncStatus'),
+    _ => throw const FormatException('Invalid group sync status'),
+  };
+}
+
+typedef GroupCircle = ({String group, GroupSyncKind kind});
+typedef GroupCheckpoint = ({String epoch, int cursor});
+typedef GroupFile = ({String folder, String relativePath, String path, bool dependency});
+typedef GroupUnit = ({String folder, String name, String path});
+typedef GroupVideoKey = (String instance, String uuid);
+typedef GroupSyncCall = Future<Map<String, dynamic>> Function(String method, Map<String, Object?> args);
+
+class _UnknownGroupValue implements Exception {
+  const _UnknownGroupValue(this.type);
+  final String type;
+}
+
+T _groupEnum<T extends Enum>(List<T> values, Object? value) {
+  if (value is! String) throw FormatException('Invalid $T');
+  return values.where((entry) => entry.name == value).firstOrNull ?? (throw _UnknownGroupValue(T.toString()));
+}
+
+List<T> _groupRows<T>(Object? value, T Function(Map<String, dynamic>) parse, [void Function(String)? onUnknown]) {
+  final rows = <T>[];
+  for (final row in value as List) {
+    try {
+      rows.add(parse((row as Map).cast<String, dynamic>()));
+    } on _UnknownGroupValue catch (error) {
+      onUnknown?.call(error.type);
+    }
+  }
+  return List.unmodifiable(rows);
+}
+
+GroupCircle _groupCircle(Map<String, dynamic> row) =>
+    (group: row['group'] as String, kind: GroupSyncKind.fromWire(row['kind']));
+
+GroupFile _groupFile(Map<String, dynamic> row) => (
+  folder: row['folder'] as String, relativePath: row['relative_path'] as String,
+  path: row['path'] as String, dependency: row['dependency'] == true,
+);
+
+GroupCheckpoint _groupCheckpoint(Map<String, dynamic> row) =>
+    (epoch: row['epoch'] as String, cursor: row['cursor'] as int);
+
+class GroupItemSelection {
+  GroupItemSelection.fromJson(Map<String, dynamic> row, {void Function(String)? onUnknown})
+      : id = row['id'] as String,
+        kind = GroupSyncKind.fromWire(row['kind']),
+        title = row['title'] as String?,
+        isPrivate = row['private'] as bool,
+        selected = row['selected'] as bool,
+        publication = _groupEnum(GroupPublication.values, row['publication']),
+        status = GroupSyncStatus.fromWire(row['status']),
+        issue = row['reason'] as String?,
+        activeCircles = _groupRows(row['active_circles'], _groupCircle, onUnknown);
+
+  final String id;
+  final GroupSyncKind kind;
+  final String? title, issue;
+  final bool isPrivate, selected;
+  final GroupPublication publication;
+  final GroupSyncStatus status;
+  final List<GroupCircle> activeCircles;
+}
+
+class GroupKindState {
+  GroupKindState.fromJson(Map<String, dynamic> row, {void Function(String)? onUnknown})
+      : kind = GroupSyncKind.fromWire(row['kind']),
+        on = row['on'] as bool,
+        selections = _groupRows(row['selection'], (row) => GroupItemSelection.fromJson(row, onUnknown: onUnknown), onUnknown),
+        publication = _groupEnum(GroupPublication.values, row['publication']),
+        status = GroupSyncStatus.fromWire(row['status']);
+
+  final GroupSyncKind kind;
+  final bool on;
+  final List<GroupItemSelection> selections;
+  final GroupPublication publication;
+  final GroupSyncStatus status;
+}
+
+enum GroupMemberCompatibility { compatible, updateRequired, unknown }
+
+class GroupSyncGroup {
+  GroupSyncGroup.fromJson(Map<String, dynamic> row, {void Function(String)? onUnknown})
+      : id = row['group'] as String,
+        name = row['name'] as String,
+        on = row['on'] as bool,
+        kinds = Map.unmodifiable({
+          for (final kind in _groupRows(row['kinds'], (row) => GroupKindState.fromJson(row, onUnknown: onUnknown), onUnknown))
+            kind.kind: kind,
+        });
+
+  final String id, name;
+  final bool on;
+  final Map<GroupSyncKind, GroupKindState> kinds;
+
+  String? updateMessage(GroupMemberCompatibility? compatibility) =>
+      on && compatibility == GroupMemberCompatibility.updateRequired ? 'Update Cache to sync with $name' : null;
+}
+
+class GroupInstalledItem {
+  GroupInstalledItem.fromJson(Map<String, dynamic> row, {void Function(String)? onUnknown})
+      : id = row['id'] as String,
+        kind = GroupSyncKind.fromWire(row['kind']),
+        title = row['title'] as String?,
+        isPrivate = row['private'] as bool,
+        managed = row['managed'] as bool,
+        unit = switch (row['unit']) {
+          final Map unit => (folder: unit['folder'] as String, name: unit['name'] as String, path: unit['path'] as String),
+          null => null,
+          _ => throw FormatException('Invalid group inventory unit'),
+        },
+        files = _groupRows(row['files'], _groupFile),
+        activeCircles = _groupRows(row['active_circles'], _groupCircle, onUnknown);
+
+  final String id;
+  final GroupSyncKind kind;
+  final String? title;
+  final bool isPrivate, managed;
+  final GroupUnit? unit;
+  final List<GroupFile> files;
+  final List<GroupCircle> activeCircles;
+}
+
+class GroupSyncSnapshot {
+  GroupSyncSnapshot.fromJson(Map<String, dynamic> row, {void Function(String)? onUnknown})
+      : enabled = row['enabled'] as bool,
+        available = _available(row),
+        checkpoint = row['enabled'] == true && _available(row) ? _groupCheckpoint(row) : null,
+        groups = row['enabled'] == true && _available(row)
+            ? Map.unmodifiable({
+                for (final g in _groupRows(row['groups'], (row) => GroupSyncGroup.fromJson(row, onUnknown: onUnknown), onUnknown))
+                  g.id: g,
+              })
+            : const {},
+        inventory = row['enabled'] == true && _available(row)
+            ? Map.unmodifiable({
+                for (final i in _groupRows(row['inventory'], (row) => GroupInstalledItem.fromJson(row, onUnknown: onUnknown), onUnknown))
+                  i.id: i,
+              })
+            : const {},
+        _groupsWire = jsonEncode(row['groups']);
+
+  const GroupSyncSnapshot.unavailable()
+      : enabled = true, available = false, checkpoint = null, groups = const {}, inventory = const {}, _groupsWire = 'null';
+
+  final bool enabled, available;
+  final GroupCheckpoint? checkpoint;
+  final Map<String, GroupSyncGroup> groups;
+  final Map<String, GroupInstalledItem> inventory;
+  final String _groupsWire;
+
+  Set<String> get knownItems => {
+    ...inventory.keys,
+    for (final group in groups.values)
+      for (final kind in group.kinds.values)
+        for (final item in kind.selections)
+          if (item.publication != GroupPublication.deleted) item.id,
+  };
+
+  /// Inventory changes are journaled. Group names and switches can also
+  /// change with the roster revision alone.
+  bool sameState(GroupSyncSnapshot other) =>
+      enabled == other.enabled && available == other.available && checkpoint == other.checkpoint && _groupsWire == other._groupsWire;
+
+  static bool _available(Map<String, dynamic> row) => switch (row['state']) {
+    'ok' => true,
+    'unavailable' => false,
+    _ => throw FormatException('Invalid group catalogue state'),
+  };
+}
+
+enum GroupChangeType { install, update, hold, delete, restore, unavailable, selection, publication }
+
+class GroupSyncChange {
+  GroupSyncChange.fromJson(Map<String, dynamic> row)
+      : checkpoint = _groupCheckpoint(row),
+        kind = GroupSyncKind.fromWire(row['kind']),
+        id = row['id'] as String,
+        type = _groupEnum(GroupChangeType.values, row['type']),
+        group = row['group'] as String?,
+        files = _groupRows(row['files'], _groupFile),
+        previousFiles = _groupRows(row['previous_files'], _groupFile);
+
+  final GroupCheckpoint checkpoint;
+  final GroupSyncKind kind;
+  final String id;
+  final GroupChangeType type;
+  final String? group;
+  final List<GroupFile> files, previousFiles;
+}
+
+class GroupSyncDelta {
+  GroupSyncDelta.fromJson(Map<String, dynamic> row, {void Function(String)? onUnknown})
+      : enabled = row['enabled'] as bool,
+        available = GroupSyncSnapshot._available(row),
+        reset = row['reset'] == true,
+        checkpoint = row['enabled'] == true && GroupSyncSnapshot._available(row) ? _groupCheckpoint(row) : null,
+        changes = GroupSyncSnapshot._available(row) ? _groupRows(row['changes'], GroupSyncChange.fromJson, onUnknown) : const [];
+
+  final bool enabled, available, reset;
+  final GroupCheckpoint? checkpoint;
+  final List<GroupSyncChange> changes;
+
+  static Future<GroupSyncDelta> read(GroupSyncCall call, GroupCheckpoint checkpoint, {void Function(String)? onUnknown}) async =>
+      GroupSyncDelta.fromJson(await call('group_changes_since', {
+        'epoch': checkpoint.epoch, 'cursor': checkpoint.cursor,
+      }), onUnknown: onUnknown);
+}
+
+/// The snapshot supplies current paths even if a replay mentions superseded
+/// files. A reset requires a full metadata pass. If a snapshot raced ahead
+/// of its delta, the next pass still replays from the delta's cursor.
+class GroupSyncUpdate {
+  const GroupSyncUpdate(this.snapshot, this.changes, {required this.full, this.through, this.heldAfterReset = const []});
+
+  final GroupSyncSnapshot snapshot;
+  final List<GroupSyncChange> changes;
+  final bool full;
+  final GroupCheckpoint? through;
+  final List<GroupInstalledItem> heldAfterReset;
+  GroupCheckpoint? get appliedCheckpoint => through ?? snapshot.checkpoint;
+
+  Set<GroupSyncKind> get kinds => full ? GroupSyncKind.values.toSet() : {
+    for (final c in changes)
+      if (c.type != GroupChangeType.unavailable && (c.group == null || c.kind == GroupSyncKind.notebooks)) c.kind,
+  };
+
+  static Iterable<GroupVideoKey> _videoKeys(Iterable<GroupFile> files) sync* {
+    for (final file in files) {
+      if (file.folder != 'videos') continue;
+      if (file.relativePath.split('/') case ['downloads', final instance, final uuid, _, ...]) {
+        yield (instance, uuid);
+      }
+    }
+  }
+
+  Set<GroupVideoKey> get installedVideos => {
+    for (final item in snapshot.inventory.values)
+      if (item.kind == GroupSyncKind.videos) ...{
+        if (item.unit case (folder: 'videos', :final name, path: _))
+          if (name.split('/') case [final instance, final uuid]) (instance, uuid),
+        ..._videoKeys(item.files),
+      },
+  };
+
+  Set<GroupVideoKey> get removedVideos {
+    final removed = _videoKeys(_removedFiles(GroupSyncKind.videos)).toSet();
+    return removed.isEmpty ? removed : removed.difference(installedVideos);
+  }
+
+  Set<String> get installedLibraries => {
+    for (final item in snapshot.inventory.values)
+      if (item.kind == GroupSyncKind.library) ...{
+        if (item.unit case (folder: 'libraries', :final name, path: _)) name,
+        for (final file in item.files)
+          if (file.folder == 'libraries')
+            if (file.relativePath.split('/') case [final name, _, ...]) name,
+      },
+  };
+
+  Set<String> get removedLibraries {
+    final current = installedLibraries;
+    return {
+      for (final file in _removedFiles(GroupSyncKind.library))
+        if (file.folder == 'libraries')
+          if (file.relativePath.split('/') case [final name, _, ...])
+            if (!current.contains(name)) name,
+    };
+  }
+
+  Iterable<GroupFile> _removedFiles(GroupSyncKind kind) sync* {
+    final gone = changes.where((change) => change.kind == kind &&
+        (change.type == GroupChangeType.hold || change.type == GroupChangeType.delete));
+    if (gone.isNotEmpty) {
+      final known = snapshot.knownItems;
+      for (final change in gone) {
+        if (!known.contains(change.id)) yield* change.previousFiles;
+      }
+    }
+    for (final item in heldAfterReset) {
+      if (item.kind == kind) yield* item.files;
+    }
+  }
+
+  /// A reset loses the delete records. Only reconcile a missing unit when
+  /// recovery still identifies it as held and the new catalogue has no
+  /// live, unavailable or incoming entry for it.
+  static Future<List<GroupInstalledItem>> _heldAfterReset(
+    GroupSyncCall call,
+    GroupSyncSnapshot? previous,
+    GroupSyncSnapshot current,
+    void Function(String)? log,
+  ) async {
+    if (previous == null || !current.enabled) return const [];
+    final known = current.knownItems;
+    final missing = previous.inventory.values.where((item) =>
+        (item.kind == GroupSyncKind.library || item.kind == GroupSyncKind.videos) && !known.contains(item.id));
+    if (missing.isEmpty) return const [];
+    try {
+      final recovery = await call('group_recovery_list', {'includeExpired': true});
+      final held = {for (final row in recovery['items'] as List) (row as Map)['itemId'] as String};
+      return missing.where((item) => held.contains(item.id)).toList();
+    } catch (error) {
+      log?.call('Group recovery could not be checked (${error.runtimeType})');
+      return const [];
+    }
+  }
+
+  static Future<GroupSyncUpdate?> read(
+    GroupSyncCall call,
+    GroupCheckpoint? since, {
+    GroupSyncSnapshot? current,
+    bool refreshSnapshot = false,
+    void Function(String)? log,
+  }) async {
+    final unknownTypes = <String>{};
+    void onUnknown(String type) {
+      if (unknownTypes.add(type)) log?.call('Group sync skipped an unknown $type');
+    }
+    final delta = since == null ? null : await GroupSyncDelta.read(call, since, onUnknown: onUnknown);
+    if (delta?.available == false) return null;
+    final through = delta?.checkpoint;
+    if (current != null && !refreshSnapshot && delta?.reset == false &&
+        through == since && through == current.checkpoint) {
+      return GroupSyncUpdate(current, const [], full: false, through: through);
+    }
+    final snapshot = GroupSyncSnapshot.fromJson(await call('group_snapshot', const {}), onUnknown: onUnknown);
+    if (!snapshot.available) return null;
+    final reset = delta?.reset == true ||
+        (since != null && since.epoch != snapshot.checkpoint?.epoch) ||
+        (through != null && through.epoch != snapshot.checkpoint?.epoch);
+    return GroupSyncUpdate(snapshot, reset ? const [] : delta?.changes ?? const [],
+        full: current == null || since == null || reset,
+        heldAfterReset: reset ? await _heldAfterReset(call, current, snapshot, log) : const [],
+        through: reset ? null : through);
+  }
+}
+
+typedef GroupDeleteTarget = ({String folder, String name, String? path});
+
+/// Only a successful, current lookup can authorize the old local delete.
+class GroupDeletion {
+  GroupDeletion(this.call, {required this.enabled, this.afterHold});
+
+  final GroupSyncCall call;
+  final bool Function() enabled;
+  final Future<void> Function()? afterHold;
+  final Map<String, Future<void>> _holding = {};
+
+  Future<String?> _itemId(GroupDeleteTarget target) async {
+    final result = await call('group_item_for_path', {
+      if (target.path case final path?) 'path': path
+      else 'unit': {'folder': target.folder, 'name': target.name},
+    });
+    if (result['enabled'] != true || !result.containsKey('item')) {
+      throw const FormatException('Missing group item lookup');
+    }
+    final item = result['item'] as Map?;
+    if (item == null) return null;
+    final id = item['id'];
+    if (id is! String || id.isEmpty) throw const FormatException('Missing group item ID');
+    return id;
+  }
+
+  /// Validate a user edit inside a catalogue unit. An area, region or book has
+  /// its own deletion record, so editing it cannot hold the containing unit.
+  Future<void> checkEdit(String folder, String name, {String? path}) async {
+    if (enabled()) await _itemId((folder: folder, name: name, path: path));
+  }
+
+  /// Files within a group package must be repaired by the engine. An
+  /// unreadable lookup leaves the caller's file untouched.
+  Future<bool> protects(GroupDeleteTarget target) async => enabled() && await _itemId(target) != null;
+
+  Future<bool> hold(String folder, String name, {String? path, Future<void> Function(String id)? onHeld}) async =>
+      (await holdAll([(folder: folder, name: name, path: path)], onHeld: onHeld)).isNotEmpty;
+
+  /// Read every target before changing any of them, including operations
+  /// which also delete ordinary items. Duplicate native IDs are held once.
+  Future<Set<GroupDeleteTarget>> holdAll(List<GroupDeleteTarget> targets, {Future<void> Function(String id)? onHeld}) async {
+    if (!enabled()) return {};
+    final active = <GroupDeleteTarget, String>{};
+    for (final target in targets) {
+      if (await _itemId(target) case final id?) active[target] = id;
+    }
+    try {
+      for (final id in active.values.toSet()) {
+        await (_holding[id] ??= _hold(id).whenComplete(() {
+          _holding.remove(id);
+        }));
+        await onHeld?.call(id);
+      }
+    } finally {
+      if (active.isNotEmpty) await afterHold?.call();
+    }
+    return active.keys.toSet();
+  }
+
+  Future<void> _hold(String id) async {
+    final reply = await call('group_delete_item', {'id': id});
+    if (reply['ok'] != true) throw StateError('Group item could not be held');
+  }
 }

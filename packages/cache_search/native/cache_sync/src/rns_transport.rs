@@ -195,7 +195,7 @@ fn receipt_via(via: Option<&Via>) -> String {
 }
 
 /// The engine's class for cache_rns's.
-fn speed_of(s: cache_rns::Speed) -> Speed {
+pub(crate) fn speed_of(s: cache_rns::Speed) -> Speed {
     match s {
         cache_rns::Speed::Slow => Speed::Slow,
         cache_rns::Speed::Medium => Speed::Medium,
@@ -251,7 +251,8 @@ impl MultiTransport {
     async fn launch(&self) -> Result<()> {
         let a = self.start_args.lock().unwrap().clone().ok_or_else(|| anyhow!("Reticulum was not set up"))?;
         let ip_at_launch = self.ip_allowed.load(Ordering::Relaxed);
-        let cfg = RnsConfig {
+        let linked_sync = a.serve.linked_sync();
+        let mut cfg = RnsConfig {
             device: a.device.clone(),
             interfaces: a.interfaces.iter().filter(|i| ip_at_launch || !i.uses_ip()).cloned()
                 .chain(self.entries.lock().unwrap().iter().filter(|e| e.on && ip_at_launch).cloned().map(Iface::Entry)).collect(),
@@ -260,9 +261,13 @@ impl MultiTransport {
             paths: vec![PATH_INDEX.into(), PATH_SECRETS.into(), PATH_PAIR.into(), PATH_SUMMARY.into(), PATH_DIFF.into(), PATH_NOTICE.into(), PATH_ENTRIES.into(), PATH_GROUP_IDENTITY.into(), PATH_GROUP_ADD.into(), PATH_GROUP_NOTICE.into(), PATH_GROUP_JOIN.into(), PATH_GROUP_KEY.into(), PATH_GROUP_GONE.into(), PATH_GROUP_LEAVE.into(), PATH_GROUP_REQ.into(), PATH_GROUP_PLACE.into(), PATH_GROUP_INVITE.into(), cache_rns::GROUP_ROSTER_PATH.into()],
             open_paths: vec![PATH_PAIR.into(), PATH_GROUP_JOIN.into()],
             max_bytes: MAX_INDEX as u64,
-            blobs: Some(a.blobs.clone()),
+            blobs: linked_sync.then(|| a.blobs.clone()),
             pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed), route_dir: None, route_bluetooth: false,
         };
+        if a.serve.group_exchange() {
+            cfg.paths.extend(crate::group_serving::PATHS.iter().map(|path| (*path).to_owned()));
+            cfg.paths.extend(crate::groups::preferences::PATHS.iter().map(|path| (*path).to_owned()));
+        }
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
         let dest = node.destination();
         node.set_former(&self.former_keys());
@@ -751,6 +756,27 @@ impl Transport for MultiTransport {
         })
     }
 
+    fn group_data_request<'a>(&'a self, peer: PublicKey, path: &'a str, body: Vec<u8>, policy: cache_rns::GroupRequestPolicy<'a>) -> BoxFut<'a, Result<(Vec<u8>, cache_rns::GroupRoute)>> {
+        Box::pin(async move {
+            let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
+            let wait = if path == crate::group_serving::WINDOW { WINDOW_TIMEOUT } else { Duration::from_secs(30) };
+            let (reply, route) = node.request_group_data(&peer, path, &body, wait, policy).await?;
+            if let Some(why) = reply.strip_prefix(b"error: ") {
+                if crate::groups::preferences::PATHS.contains(&path) {
+                    return Err(crate::group_sync::Refused.into());
+                }
+                bail!("{}", String::from_utf8_lossy(why));
+            }
+            Ok((reply, route))
+        })
+    }
+
+    fn verified_group_window(&self, peer: PublicKey, bytes: u64, elapsed: Duration) {
+        if let Some(node) = self.node() {
+            node.speeds().note_transfer(&peer, bytes, elapsed);
+        }
+    }
+
     fn group_send<'a>(&'a self, rid: [u8; 64], payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
         Box::pin(async move {
             let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
@@ -762,7 +788,7 @@ impl Transport for MultiTransport {
         Box::pin(async move {
             let node = self.node().ok_or_else(|| anyhow!(crate::NO_RETICULUM))?;
             let key: PublicKey = peer.parse().map_err(|_| anyhow!("not a device id"))?;
-            let wait = Duration::from_secs(30);
+            let wait = if path == crate::group_serving::WINDOW { WINDOW_TIMEOUT } else { Duration::from_secs(30) };
             let still = &*still;
             let reply = if linked { node.request_checked(&key, path, &body, wait, still).await? } else { node.request_member_checked(&key, path, &body, wait, still).await? };
             if let Some(why) = reply.strip_prefix(b"error: ") {
@@ -998,14 +1024,21 @@ impl Transport for MultiTransport {
         })
     }
 
-    fn pairing_open(&self, name: String, kind: Option<String>) -> BoxFut<'_, Result<()>> {
+    fn pairing_open(&self, name: String, kind: Option<String>, single_link: bool, group_invites_only: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async move {
             let mut node = self.node().ok_or_else(|| anyhow!("Nearby linking needs Reticulum, which is not running on this device"))?;
             if node.nearby().pool_used_up() {
                 self.restart().await?;
                 node = self.node().ok_or_else(|| anyhow!("Reticulum did not come back"))?;
             }
-            node.pair_open(cache_rns::PairSelf { name, kind }).await
+            let mode = if group_invites_only {
+                cache_rns::PairPageMode::GroupInvites
+            } else if single_link {
+                cache_rns::PairPageMode::SingleLink
+            } else {
+                cache_rns::PairPageMode::Any
+            };
+            node.pair_open_scoped(cache_rns::PairSelf { name, kind }, mode).await
         })
     }
 
@@ -1231,6 +1264,9 @@ struct Serving {
 
 impl Handler for Serving {
     fn connector_changed(&self,observed:std::time::Instant){self.serve.clone().connector_changed(observed);}
+    fn group_reachable(&self) {
+        self.serve.group_reachable();
+    }
     fn authenticated_contact(&self,peer:PublicKey,via:Option<Via>,observed:std::time::Instant) {
         self.serve.authenticated_contact_at(&peer.to_string(),via.as_ref().map(|v|receipt_via(Some(v))).filter(|v|!v.is_empty()),observed);
     }
@@ -1238,6 +1274,11 @@ impl Handler for Serving {
         let serve = self.serve.clone();
         let path = path.to_string();
         Box::pin(async move {
+            if matches!(path.as_str(), PATH_INDEX | PATH_SUMMARY | PATH_DIFF | PATH_NOTICE | PATH_SECRETS | PATH_ENTRIES)
+                && !serve.linked_sync()
+            {
+                bail!("Linked sync is disabled for this run");
+            }
             match path.as_str() {
                 PATH_INDEX | PATH_SECRETS => {
                     let Asker::Linked(peer) = asker else { bail!("not a linked device") };
@@ -1331,8 +1372,17 @@ impl Handler for Serving {
         self.serve.clone().answered_missing(&peer.to_string(), &hash.to_string());
     }
 
-    fn blob_allowed(&self, peer: PublicKey, hash: Hash, speed: cache_rns::Speed) -> bool {
-        self.serve.blob_allowed(&peer.to_string(), &hash.to_string(), speed_of(speed))
+    fn blob_access(&self, peer: PublicKey, hash: Hash, speed: cache_rns::Speed) -> blobs::Access {
+        self.serve.blob_access(&peer.to_string(), &hash.to_string(), speed_of(speed))
+    }
+
+    fn group_data(&self, asker: Asker, route: cache_rns::GroupRoute, path: &str, body: Vec<u8>) -> RnsFut<Result<cache_rns::GroupReply>> {
+        self.serve.clone().group_data(asker, route, path.to_owned(), body)
+    }
+
+    #[cfg(feature = "test-hooks")]
+    fn test_serve_speed(&self, speed: cache_rns::Speed) -> cache_rns::Speed {
+        self.serve.test_serve_speed(speed)
     }
 
     fn lxmf_message(&self, message_id: [u8; 32], _from_rid: cache_rns::Rid, from_dev: PublicKey, payload: Vec<u8>) {

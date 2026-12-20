@@ -13,6 +13,7 @@
 
 mod def;
 mod store;
+pub use store::share_inventory::{group_places_uuid, share_inventory, ShareEntry, ShareNotebook};
 mod time;
 
 pub use def::{validate_due_every, NotebookDef};
@@ -200,6 +201,10 @@ impl Notebook {
             "search" => store::search(c, &args)?,
             "pins" => store::pins(c, &args)?,
             "saved_places" => store::saved_places(c, &args)?,
+            "group_sync_identities" => store::group_sync::identities(c)?,
+            "group_sync_save_notebook" => store::group_sync::save_notebook(c, &args)?,
+            "group_sync_save_entry" => store::group_sync::save_entry(c, &media, &args)?,
+            "group_sync_photo_owners" => store::group_sync::photo_owners(c, &args)?,
             "source_merge" => store::source_merge(c, &args)?,
             "source_add_back" => store::source_add_back(c, &args)?,
             "source_rows" => store::source_rows(c, &args)?,

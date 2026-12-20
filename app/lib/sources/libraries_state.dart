@@ -1232,6 +1232,8 @@ class LibrariesState extends ChangeNotifier {
   // ---- removing
 
   /// Removes the library and its index from the device.
+  Future<bool> Function(LibraryItem library)? holdGroupLibrary;
+
   Future<void> remove(LibraryItem l) async {
     error = null;
     if (_dev != null) return _removeOnDevice(l);
@@ -1245,6 +1247,7 @@ class LibrariesState extends ChangeNotifier {
     _closed.add(l.path);
     try {
       await sources.refresh();
+      if (await holdGroupLibrary?.call(l) ?? false) return;
       final parent = l.dir.parent.path;
       File('$parent${Platform.pathSeparator}.delete-library-${l.folderName}').writeAsStringSync('', flush: true);
       for (var i = 0;; i++) {

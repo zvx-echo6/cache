@@ -15,7 +15,7 @@ import 'widgets.dart';
 /// "Show my link code": this device's code and QR (as the old sheet gave), and Nearby, the Cache devices that have this page open
 /// too, each with a Link button. Pops with the id of the device that linked (a code entered over there, or a Nearby link), or null.
 class LinkCodePage extends StatefulWidget {
-  const LinkCodePage({super.key, required this.sharing, required this.code, this.share, this.nearby});
+  const LinkCodePage({super.key, required this.sharing, required this.code, required this.nearbyCall, required this.singleNearbyLink, this.share});
 
   final SharingState sharing;
   final String code;
@@ -23,15 +23,15 @@ class LinkCodePage extends StatefulWidget {
   /// Sends text through the phone's share sheet; the real one unless a test gives one.
   final Future<void> Function(String text)? share;
 
-  /// The Nearby side; one on the sharing engine unless a test gives its own.
-  final NearbyController? nearby;
+  final EngineCall nearbyCall;
+  final bool singleNearbyLink;
 
   @override
   State<LinkCodePage> createState() => _LinkCodePageState();
 }
 
 class _LinkCodePageState extends State<LinkCodePage> {
-  late final NearbyController _nearby = widget.nearby ?? NearbyController(widget.sharing.callQuiet);
+  late final NearbyController _nearby = NearbyController(widget.nearbyCall, singleLink: widget.singleNearbyLink);
   /// Who was linked, and since when, as the page opened.
   late final Map<Object?, Object?> _before;
   BuildContext? _dialog;
@@ -56,7 +56,7 @@ class _LinkCodePageState extends State<LinkCodePage> {
     _nearby.removeListener(_changed);
     _nearby.onDropped = null;
     _nearby.close();
-    if (widget.nearby == null) _nearby.dispose();
+    _nearby.dispose();
     super.dispose();
   }
 
@@ -68,7 +68,7 @@ class _LinkCodePageState extends State<LinkCodePage> {
 
   /// A code entered on the other device linked it: this page is done (the question about settings follows on the page behind).
   void _sharingChanged() {
-    if (_closing || _nearby.state.active) return;
+    if (_closing || _nearby.state.active || ModalRoute.of(context)?.isCurrent != true) return;
     final id = _fresh();
     if (id == null) return;
     _closing = true;
@@ -102,7 +102,8 @@ class _LinkCodePageState extends State<LinkCodePage> {
         _dialogUp = false;
       });
     } else if (!st.active && _dialog != null) {
-      Navigator.of(_dialog!).pop();
+      final dialog = ModalRoute.of(_dialog!);
+      if (dialog != null) Navigator.of(_dialog!).removeRoute(dialog);
       _dialog = null;
     }
   }

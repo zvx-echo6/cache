@@ -148,3 +148,12 @@ fn bluetooth_start_uses_engine_runtime_instead_of_unpolled_foreign_runtime() {
     }
     e.close();
 }
+
+#[test]
+fn early_expiry_calls_expose_and_mark_the_persisted_notice() {
+    let (_dir, e) = engine();
+    assert_eq!(e.call("group_early_expiry_status", &json!({})).unwrap(), json!({"count":0,"latestAt":null}));
+    assert_eq!(e.call("group_early_expiry_mark_seen", &json!({})).unwrap(), json!({"ok":true}));
+    assert_eq!(e.call("group_early_expiry_status", &json!({})).unwrap(), json!({"count":0,"latestAt":null}));
+    e.close();
+}

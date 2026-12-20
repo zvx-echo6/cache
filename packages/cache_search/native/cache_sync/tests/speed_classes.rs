@@ -5,6 +5,8 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
 use cache_sync::{Config, SyncEngine};
 use common::*;
 use serde_json::{json, Value};
@@ -14,6 +16,50 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const WAITING: &str = "Waiting for Wi-Fi or a hotspot";
+
+#[test]
+fn a_group_provider_keeps_the_files_original_kind_on_medium_and_slow() {
+    use cache_sync::circles::{Folder, Kind};
+    let tmp = tempfile::tempdir().unwrap();
+    let (provider_dir, client_dir) = (tmp.path().join("provider"), tmp.path().join("client"));
+    let (library, models) = (tmp.path().join("library"), tmp.path().join("models"));
+    let address = common::hub();
+    let a = scoped::configured_engine(&provider_dir, "Publisher", json!({
+        "bulk":["models"], "rns_interfaces":{"tcp_connect":address,"ingress_control":false}
+    }));
+    let b = scoped::configured_engine(&client_dir, "Receiver", json!({
+        "rns_interfaces":{"tcp_connect":address,"ingress_control":false}
+    }));
+    let group = scoped::group(&a, "Kinds");
+    scoped::join(&a, &b, group, false);
+    let file = random(26 * 1024, 987);
+    scoped::put(&library.join("library.zim"), &file);
+    scoped::put(&library.join("inline.zim"), b"small test file");
+    scoped::put(&models.join("model.gguf"), &random(27 * 1024, 986));
+    a.register_circle_root(Folder::Library, &library).unwrap();
+    a.register_circle_root(Folder::Models, &models).unwrap();
+    std::fs::write(provider_dir.join("serve-speed"), b"slow").unwrap();
+    for kind in [Kind::Library, Kind::Models] {
+        let request = scoped::scope(&a, group, kind);
+        scoped::enable(&a, request);
+        scoped::enable(&b, request);
+    }
+    scoped::negotiate(&a, &b, group);
+    let library_file = |file| scoped::installed(&b, Kind::Library, Folder::Library, file);
+    let model = || scoped::installed(&b, Kind::Models, Folder::Models, "model.gguf");
+    let logs = || call(&b, "status", json!({}))["log"].to_string();
+    wait_dbg("the Slow inline file", 90, || library_file("inline.zim").len() == 1, logs);
+    assert!(library_file("library.zim").is_empty());
+    assert!(model().is_empty());
+    std::fs::write(provider_dir.join("serve-speed"), b"medium").unwrap();
+    wait_dbg("a non-bulk window on Medium", 90, || library_file("library.zim").len() == 1, logs);
+    assert_eq!(library_file("library.zim").remove(0).1, file);
+    assert!(model().is_empty(), "a selected bulk model cannot be sent on Medium");
+    std::fs::write(provider_dir.join("serve-speed"), b"fast").unwrap();
+    wait_dbg("the bulk model on Fast", 90, || model().len() == 1, logs);
+    b.close();
+    a.close();
+}
 
 // --- the stand-in link ---
 

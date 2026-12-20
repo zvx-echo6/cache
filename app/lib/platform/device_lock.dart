@@ -9,7 +9,7 @@ enum DeviceLockResult {
   /// The person backed out, or could not prove it.
   cancelled,
 
-  /// No screen lock is set (or this platform has none to ask): the plain confirm is enough.
+  /// No screen lock is set, or this platform has none to ask.
   none,
 }
 
@@ -18,8 +18,23 @@ enum DeviceLockResult {
 class DeviceLock {
   static const MethodChannel _channel = MethodChannel('co.cache/device_lock');
 
+  static bool get _supported => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
+
+  /// A read-only availability check. Null leaves the actual system check to
+  /// [confirm], for example when an older platform channel lacks this query.
+  static Future<bool?> available() async {
+    if (!_supported) return false;
+    try {
+      return await _channel.invokeMethod<bool>('available');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
   static Future<DeviceLockResult> confirm({required String title, required String description}) async {
-    if (kIsWeb || (defaultTargetPlatform != TargetPlatform.android && defaultTargetPlatform != TargetPlatform.iOS)) return DeviceLockResult.none;
+    if (!_supported) return DeviceLockResult.none;
     try {
       final answer = await _channel.invokeMethod<String>('confirm', {'title': title, 'description': description});
       return switch (answer) {

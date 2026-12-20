@@ -247,6 +247,8 @@ fn a_library_index_never_travels() {
     }
     until("the library gone from B", 60, &a, &b, || !fb.join("lib1").exists());
     assert!(fb.is_dir(), "the shared folder itself stays");
+    common::restore_linked_hold(&b, "seg3.bin");
+    until("the held shard file restored on A", 90, &a, &b, || fa.join("lib1/shard/seg3.bin").exists());
     a.close();
     b.close();
 }

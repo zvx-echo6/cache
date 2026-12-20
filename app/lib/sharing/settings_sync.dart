@@ -6,6 +6,9 @@ import 'package:flutter/foundation.dart';
 
 import '../chat/ask_focus.dart';
 import '../platform/app_log.dart';
+import '../platform/owner_check.dart' show AskOwner;
+import 'group_place_references.dart';
+import 'group_settings_sync.dart';
 import 'settings_log.dart';
 import 'sharing_state.dart';
 
@@ -118,6 +121,10 @@ class SettingsSync extends ChangeNotifier {
     this.downloadModel,
     this.placesHere,
     this.onServerKeysChanged,
+    this.groupVault,
+    this.groupPlaceReferences,
+    this.groupRetentionDays,
+    this.onGroupKeyRecoveryChanged,
     DateTime Function()? now,
     this.every = const Duration(seconds: 10),
   }) : _now = now ?? DateTime.now,
@@ -141,6 +148,9 @@ class SettingsSync extends ChangeNotifier {
     final known = {for (final k in _appKeys()) k.name: k.label};
     return [for (final n in _serverNames) SyncedKey(name: n, label: known[n] ?? _plainLabel(n), read: () async => null)];
   }
+
+  String keyLabel(String name) =>
+      keys().where((key) => key.name == name).firstOrNull?.label ?? _plainLabel(name);
 
   /// A key this tab cannot name from its own sources: the web search key's own name, or a source's alias, as a phone says it.
   static String _plainLabel(String name) {
@@ -166,6 +176,86 @@ class SettingsSync extends ChangeNotifier {
 
   /// The saved places on this device, by key.
   final Future<Set<String>> Function()? placesHere;
+  final GroupKeyVault? groupVault;
+  final GroupPlaceReferencesFor? groupPlaceReferences;
+  final int Function()? groupRetentionDays;
+  final VoidCallback? onGroupKeyRecoveryChanged;
+
+  late final GroupSettingsSync? _group = !sharing.groupExchange || sharing.onServer ? null : GroupSettingsSync(
+    call: sharing.groupPreferenceCall,
+    fields: _byKey.keys.toSet(),
+    read: (name) async => _read(_byKey[name]!),
+    write: _applyGroupSetting,
+    groupSettingApplied: _keepGroupSettingForLinks,
+    statePath: () async {
+      final folder = await _folder();
+      return folder == null ? null : '${folder.parent.path}/.group-preferences/state.json';
+    },
+    retentionDays: () => groupRetentionDays?.call() ?? 30,
+    vault: groupVault,
+    placeReferences: groupPlaceReferences,
+    changed: () {
+      _tell();
+      onGroupKeyRecoveryChanged?.call();
+    },
+    log: (line) => logInfo(line),
+    now: _now,
+  );
+
+  Future<bool> _applyGroupSetting(String name, Object? value, int at, String writer) async {
+    final setting = _byKey[name];
+    if (setting == null || !_applying.add(name)) return false;
+    try {
+      final ok = await setting.write(value);
+      if (ok) _kept.markGroupApplied(name, at, writer);
+      return ok;
+    } finally {
+      _last[name] = _read(setting) ?? canonical(value);
+      _applying.remove(name);
+    }
+  }
+
+  Future<void> _keepGroupSettingForLinks(String name, String before, String value, int at, String writer) async {
+    _kept.markGroupApplied(name, at, writer);
+    if (value != before) {
+      final decoded = jsonDecode(value);
+      final prev = jsonDecode(before);
+      final stamps = _stampsOf(name, decoded, before: prev, at: at);
+      if (_sendsAny(name)) {
+        _write(SettingsEvent(at: at, dev: sharing.myId ?? '', key: name, value: decoded,
+            hasPrev: true, prev: prev, note: _noteOf(_byKey[name]!), removed: stamps?.removed, added: stamps?.added));
+        await flush();
+      }
+    }
+    await _saveState();
+  }
+
+  /// A3 uses the same names-only preview on a phone and on the Linux host.
+  Future<Map<String, dynamic>> groupSettingsPreview(Map<String, dynamic> draft) async {
+    if (!sharing.groupExchange || !sharing.running) return {'enabled': false};
+    if (sharing.onServer) return sharing.callQuiet('group_settings_preview', draft);
+    return _group!.preview(draft);
+  }
+
+  Future<List<Map<String, dynamic>>> groupKeyRecoveryRows() async {
+    if (!sharing.groupExchange || !sharing.running) return const [];
+    if (!sharing.onServer) return _group!.recoveryRows();
+    final result = await sharing.callQuiet('group_key_recovery_list');
+    return (result['items'] as List? ?? const []).cast<Map<String, dynamic>>();
+  }
+
+  Future<bool> restoreGroupKey(String id) async {
+    if (!sharing.groupExchange || !sharing.running) return false;
+    if (!sharing.onServer) return _group!.restoreKey(id);
+    return (await sharing.callQuiet('group_key_recovery_restore', {'id': id}))['ok'] == true;
+  }
+
+  Future<int> purgeGroupKeys({required bool expired}) async {
+    if (!sharing.groupExchange || !sharing.running) return 0;
+    if (!sharing.onServer) return _group!.purgeKeys(expired: expired);
+    final result = await sharing.callQuiet('group_key_recovery_purge', {'expired': expired});
+    return result['count'] as int? ?? 0;
+  }
 
   late final Map<String, SyncedSetting> _byKey;
 
@@ -278,10 +368,10 @@ class SettingsSync extends ChangeNotifier {
 
   /// The answer to the question asked right after linking: Match, Send mine or Off, chosen here as on the device's page; null
   /// when it was closed, which is Off while neither device has answered and keeps what the other device answered meanwhile.
-  Future<void> answer(String peer, SettingsLink? to) async {
+  Future<void> answer(String peer, SettingsLink? to, {AskOwner? askOwner}) async {
     // The first answer is the pair's: once either device has answered, a later one is only read (a notice), never applied.
     if (!unanswered(peer)) return;
-    await setLink(peer, to ?? SettingsLink.off);
+    await setLink(peer, to ?? SettingsLink.off, askOwner: askOwner);
   }
 
   /// The device that answered the question for the pair ([Link] `by`), null while it is open.
@@ -303,7 +393,7 @@ class SettingsSync extends ChangeNotifier {
   /// Chooses how settings go with [peer] for both devices in one step (Match, Send mine, Take theirs or Off); the other device
   /// takes the same record with the next sync. The record says which way (`from`) relative to the two ids. Switching Match or
   /// Send mine on makes this device where they come from: its included settings go as they are.
-  Future<void> setLink(String peer, SettingsLink to) async {
+  Future<void> setLink(String peer, SettingsLink to, {AskOwner? askOwner}) async {
     final was = linkWith(peer);
     if (was == to && !unanswered(peer)) return;
     final first = unanswered(peer);
@@ -320,7 +410,7 @@ class SettingsSync extends ChangeNotifier {
       l['by'] = sharing.myId;
       l['at'] = _now().millisecondsSinceEpoch;
     }
-    await sharing.setLink(peer, l);
+    if (!await sharing.setLink(peer, l, askOwner: askOwner)) return;
     if (to != SettingsLink.off && to != SettingsLink.receiving) await _seed([for (final s in settings) if (settingOn(peer, s.key)) s.key]);
     _links = _linkSignature();
     await pushKeys();
@@ -340,19 +430,19 @@ class SettingsSync extends ChangeNotifier {
   List<SyncedSetting> settingsOf(SettingsGroupId g) => [for (final s in settings) if (s.group == g) s];
 
   /// Includes or leaves out a whole group (every setting in it).
-  Future<void> setGroupOn(String peer, SettingsGroupId g, bool on) async {
+  Future<void> setGroupOn(String peer, SettingsGroupId g, bool on, {AskOwner? askOwner}) async {
     final l = _linkValue(peer);
     final groups = _list(l, 'off_groups');
     final off = _list(l, 'off_keys');
     final before = {for (final s in settingsOf(g)) if (settingOn(peer, s.key)) s.key};
     on ? groups.remove(g.name) : groups.add(g.name);
     if (on) off.removeAll(settingsOf(g).map((s) => s.key));
-    await _setLists(peer, l, groups, off);
+    if (!await _setLists(peer, l, groups, off, askOwner)) return;
     if (on) await _seedFor(peer, [for (final s in settingsOf(g)) if (!before.contains(s.key)) s.key]);
   }
 
   /// Includes or leaves out one setting. Including one of a group that is left out includes the group with that setting alone.
-  Future<void> setSettingOn(String peer, String key, bool on) async {
+  Future<void> setSettingOn(String peer, String key, bool on, {AskOwner? askOwner}) async {
     final s = _byKey[key];
     if (s == null) return;
     final l = _linkValue(peer);
@@ -363,16 +453,17 @@ class SettingsSync extends ChangeNotifier {
       off.addAll([for (final x in settingsOf(s.group)) if (x.key != key) x.key]);
     }
     on ? off.remove(key) : off.add(key);
-    await _setLists(peer, l, groups, off);
+    if (!await _setLists(peer, l, groups, off, askOwner)) return;
     if (on) await _seedFor(peer, [key]);
   }
 
-  Future<void> _setLists(String peer, Map<String, Object?> l, Set<String> groups, Set<String> off) async {
+  Future<bool> _setLists(String peer, Map<String, Object?> l, Set<String> groups, Set<String> off, AskOwner? askOwner) async {
     l['off_groups'] = groups.toList()..sort();
     l['off_keys'] = off.toList()..sort();
     l['mode'] ??= sharing.linkedSinceAsking(peer) ? 'off' : 'match';
-    await sharing.setLink(peer, l);
+    if (!await sharing.setLink(peer, l, askOwner: askOwner)) return false;
     _tell();
+    return true;
   }
 
   Future<void> _seedFor(String peer, List<String> keys) async {
@@ -398,6 +489,7 @@ class SettingsSync extends ChangeNotifier {
       _last[s.key] = v;
       any = true;
       if (_applying.contains(s.key)) continue;
+      _group?.settingEdited(s.key, before, v);
       final at = _now().millisecondsSinceEpoch;
       _localAt[s.key] = at;
       _waiting.remove(s.key);
@@ -508,6 +600,10 @@ class SettingsSync extends ChangeNotifier {
     }
     await takeKeys();
     await pull();
+    if (_group case final group?) {
+      await group.tick();
+      await pushKeys();
+    }
   }
 
   String _linkSignature() => [for (final p in sharing.peers) '${p['id']}=${canonical(p['link'])}'].join(';');
@@ -562,11 +658,14 @@ class SettingsSync extends ChangeNotifier {
       final link = linkWith(id);
       for (final e in latest.entries) {
         final s = _byKey[e.key];
-        if (s == null || !settingOn(id, e.key)) continue;
+        if (s == null || !settingOn(id, e.key) || _applying.contains(e.key)) continue;
         final (line, ev) = e.value;
         if (!log.state.isUnseen(id, e.key, line)) continue;
         log.state.markSeen(id, e.key, line);
         changed = true;
+        final writer = _kept.isGroupTie(e.key, ev.at) ? await _group?.ownGroupWriter(e.key) : null;
+        final groupOrder = _kept.compareLinkedToGroup(e.key, ev.at, writer);
+        if (groupOrder != null && groupOrder <= 0) continue;
         final current = _read(s);
         if (current == null) continue;
         var evNow = ev;
@@ -576,7 +675,7 @@ class SettingsSync extends ChangeNotifier {
             _waiting.remove(e.key);
             continue;
           }
-          final takes = applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0);
+          final takes = groupOrder != null || applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0);
           final next = mergeIdList(_kept, e.key, ev, _ids(jsonDecode(current)), takes: takes);
           if (next == null) {
             _waiting.remove(e.key);
@@ -588,7 +687,7 @@ class SettingsSync extends ChangeNotifier {
             _waiting.remove(e.key);
             continue;
           }
-          if (!applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0)) continue;
+          if (groupOrder == null && !applies(link, ev, current: current, localAt: _localAt[e.key] ?? 0)) continue;
         }
         // which setting a linked device changed here, and which device (its id's start; never the value: some hold place names)
         logInfo('Settings sync: applying ${e.key} from device ${id.length > 8 ? id.substring(0, 8) : id}');
@@ -602,6 +701,13 @@ class SettingsSync extends ChangeNotifier {
   }
 
   Future<void> _apply(SyncedSetting s, SettingsEvent ev) async {
+    final writer = _kept.isGroupTie(s.key, ev.at) ? await _group?.ownGroupWriter(s.key) : null;
+    final groupOrder = _kept.compareLinkedToGroup(s.key, ev.at, writer);
+    final before = _read(s);
+    if (groupOrder != null && groupOrder <= 0) {
+      _waiting.remove(s.key);
+      return;
+    }
     _notes[s.key] = ev.note;
     _applying.add(s.key);
     bool ok;
@@ -619,6 +725,8 @@ class SettingsSync extends ChangeNotifier {
     if (ok) {
       _waiting.remove(s.key);
       _localAt[s.key] = ev.at;
+      if (writer != null) _kept.markGroupApplied(s.key, ev.at, writer);
+      await _group?.linkedSettingApplied(s.key, before, now, ev.at);
     } else {
       _waiting[s.key] = ev;
     }
@@ -668,10 +776,11 @@ class SettingsSync extends ChangeNotifier {
 
   /// The "Include API keys" switch for [peer]: on sends every key (each can be left out below it, and keys saved later go too); off
   /// sends none.
-  Future<void> setIncludeKeys(String peer, bool on) async {
+  Future<void> setIncludeKeys(String peer, bool on, {AskOwner? askOwner}) async {
     if (sharing.onServer) {
       try {
-        _takeServerKeys(await sharing.setServerIncludeKeys(peer, on));
+        final reply = await sharing.setServerIncludeKeys(peer, on, askOwner: askOwner);
+        if (reply != null) _takeServerKeys(reply);
       } catch (e) {
         logError('Settings sync: the server did not take the Include API keys switch', error: e);
         await refreshServerKeys();
@@ -687,6 +796,7 @@ class SettingsSync extends ChangeNotifier {
       if (out != null && out.isNotEmpty) _keysHeld[peer] = out;
     }
     _keysFor.remove(peer);
+    if (on) await _group?.allowLinkedKeys(peer, keys().where((key) => keyOn(peer, key.name)).map((key) => key.name));
     await _saveState();
     await pushKeys();
     _tell();
@@ -711,8 +821,8 @@ class SettingsSync extends ChangeNotifier {
     await _saveState();
   }
 
-  Future<void> setKeyOn(String peer, String name, bool on) async {
-    if (sharing.onServer) return _setServerKeyOn(peer, name, on);
+  Future<void> setKeyOn(String peer, String name, bool on, {AskOwner? askOwner}) async {
+    if (sharing.onServer) return _setServerKeyOn(peer, name, on, askOwner);
     final all = _keysAll[peer];
     if (all == null) {
       // The switch is off: a single key can only be left out of an included set.
@@ -722,6 +832,7 @@ class SettingsSync extends ChangeNotifier {
     } else {
       on ? all.remove(name) : all.add(name);
     }
+    if (on) await _group?.allowLinkedKeys(peer, [name]);
     await _saveState();
     await pushKeys();
     _tell();
@@ -775,9 +886,10 @@ class SettingsSync extends ChangeNotifier {
     if (!same) _tell();
   }
 
-  Future<void> _setServerKeyOn(String peer, String name, bool on) async {
+  Future<void> _setServerKeyOn(String peer, String name, bool on, AskOwner? askOwner) async {
     try {
-      _takeServerKeys(await sharing.setServerKeyOn(peer, name, on));
+      final reply = await sharing.setServerKeyOn(peer, name, on, askOwner: askOwner);
+      if (reply != null) _takeServerKeys(reply);
     } catch (e) {
       logError('Settings sync: the server did not take a key tick', error: e);
       await refreshServerKeys();
@@ -801,7 +913,7 @@ class SettingsSync extends ChangeNotifier {
           if (!keyOn(id, k.name)) continue;
           try {
             final v = await k.read();
-            if (v != null && v.isNotEmpty) out[k.name] = v;
+            if (v != null && v.isNotEmpty && await _group?.mayOfferLinkedKey(id, k.name, v) != false) out[k.name] = v;
           } catch (_) {}
         }
       }
@@ -810,8 +922,8 @@ class SettingsSync extends ChangeNotifier {
       try {
         await sharing.setSecrets(id, out);
         _pushed[id] = out;
-      } catch (e) {
-        logError('Settings sync: could not give the keys for a device', error: e);
+      } catch (_) {
+        logError('Settings sync: could not give the keys for a device');
       }
     }
   }
@@ -830,9 +942,10 @@ class SettingsSync extends ChangeNotifier {
       if (!_takesFrom(e.key)) continue;
       for (final k in e.value.entries) {
         try {
-          if (await storeKey(k.key, k.value)) any = true;
-        } catch (err) {
-          logError('Settings sync: could not keep a key', error: err);
+          Future<bool> keep() => storeKey(k.key, k.value);
+          if (await (_group?.takeLinkedKey(k.key, k.value, keep) ?? keep())) any = true;
+        } catch (_) {
+          logError('Settings sync: could not keep a key', detail: k.key);
         }
       }
     }

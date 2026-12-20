@@ -26,10 +26,15 @@
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
 mod join_pages;
+mod notebooks;
+pub(crate) mod preferences;
 mod place_events;
 mod positions;
 mod requests;
+pub(crate) mod share_choices;
+pub mod sync;
 pub(crate) use requests::PATH_GROUP_REQ;
+pub(crate) use notebooks::call as notebook_call;
 
 use crate::transport::GroupInviteReady;
 use crate::{ct_eq, now_ms, rns_dest_bytes, Inner, SyncEngine, NO_RETICULUM};
@@ -38,6 +43,7 @@ use cache_groups::notices::{self, Kind as NoticeKind, New as NewNotice, Target a
 use cache_groups::{apply, Approval, ApprovalKind, Chain, JoinConsent, GroupId, GroupKey, GroupState, LeaveNote, Member, Op, PendingOp, Precision, Proofs, Roster, Saved, ShareState, NAME_MAX};
 use cache_store::keys::PublicKey;
 use serde::{Deserialize, Serialize};
+use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -273,6 +279,7 @@ pub(crate) struct Groups {
     /// Recently confirmed signed roster on a remote device. A cursorless request alone
     /// says nothing about its progress. These hints only suppress redundant recovery.
     peer_rosters: Mutex<HashMap<(GroupId, PublicKey), (RosterCursor, std::time::Instant)>>,
+    sync_capabilities: Mutex<sync::Capabilities>,
     /// The file was damaged and could not be moved aside: nothing is saved over it.
     locked: AtomicBool,
     /// The invite code being shown (one at a time: a new one ends the last).
@@ -472,6 +479,7 @@ impl Groups {
                 seen: Mutex::new(SeenIds::new(SEEN_MAX)),
                 fetching: Mutex::new(HashSet::new()),
                 peer_rosters: Default::default(),
+                sync_capabilities: Default::default(),
                 locked: AtomicBool::new(locked),
                 code: Mutex::new(None),
                 code_gen: std::sync::atomic::AtomicU64::new(0),
@@ -548,7 +556,7 @@ impl Groups {
         if s.off == off {
             return None;
         }
-        s.off = off;
+        s.set_off(off);
         self.save(&s).err().map(|e| format!("Could not save the Groups switch: {e:#}"))
     }
 
@@ -646,6 +654,20 @@ struct Rosters {
     bases: Vec<RosterCursor>,
     #[serde(default)]
     through: Option<RosterCursor>,
+    #[serde(default, deserialize_with = "sync_offer", skip_serializing_if = "Option::is_none")]
+    group_sync_versions: Option<Box<RawValue>>,
+    #[serde(default, rename = "ov", deserialize_with = "sync_offer", skip_serializing_if = "Option::is_none")]
+    offer_omitted: Option<Box<RawValue>>,
+}
+
+impl Rosters {
+    fn observed_versions(&self) -> Option<Vec<u16>> {
+        match self.group_sync_versions.as_deref() {
+            Some(value) => sync_versions(value),
+            None if self.offer_omitted.is_some() => None,
+            None => Some(Vec::new()),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -661,7 +683,30 @@ struct Query {
     /// Pin a run to the head advertised on its first page, even while the group changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     through: Option<RosterCursor>,
+    #[serde(default, deserialize_with = "sync_offer", skip_serializing_if = "Option::is_none")]
+    group_sync_versions: Option<Box<RawValue>>,
 }
+
+// Preserve explicit null (an unavailable offer) separately from a legacy omission.
+fn sync_offer<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Box<RawValue>>, D::Error> {
+    Box::<RawValue>::deserialize(d).map(Some)
+}
+
+fn sync_versions(value: &RawValue) -> Option<Vec<u16>> {
+    let versions: Vec<u16> = serde_json::from_str(value.get()).ok()?;
+    (versions.len() <= sync::MAX_VERSIONS).then_some(versions)
+}
+
+#[derive(Debug)]
+struct UnverifiedRosterHead;
+
+impl std::fmt::Display for UnverifiedRosterHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the roster reply did not reach the advertised head")
+    }
+}
+
+impl std::error::Error for UnverifiedRosterHead {}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct RosterCursor {
@@ -697,13 +742,18 @@ struct RosterPage<'a> {
     group: Option<&'a str>,
     rosters: &'a [Roster],
     proofs: Proofs,
-    removed: &'a HashMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    removed: Option<&'a HashMap<String, String>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     names: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     more: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     through: Option<&'a RosterCursor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group_sync_versions: Option<&'a RawValue>,
+    #[serde(rename = "ov", skip_serializing_if = "std::ops::Not::not")]
+    offer_omitted: bool,
 }
 
 impl Query {
@@ -756,7 +806,11 @@ impl Query {
         if let Some(have) = self.have.as_ref().filter(|_| self.page && after.is_none()) {
             let bases = self.bases(authorized, have);
             if bases.is_empty() { bail!("the devices have no overlapping roster versions"); }
-            return Ok(serde_json::to_vec(&json!({"rosters": [], "bases": bases}))?);
+            let mut reply = json!({"rosters": [], "bases": bases});
+            if let Some(versions) = self.group_sync_versions.as_ref().filter(|_| !former) {
+                reply["group_sync_versions"] = json!(versions);
+            }
+            return Ok(serde_json::to_vec(&reply)?);
         }
         let missing = after.unwrap_or_else(|| if former { removal_suffix(authorized) } else { authorized });
         // A reader with no cursor cannot continue. Give it the newest suffix in the same
@@ -768,14 +822,20 @@ impl Query {
         let no_removed = HashMap::new();
         let names = if serde_json::to_vec(names)?.len() <= ROSTER_PAGE_BYTES / 4 { names } else { &no_names };
         let removed = if serde_json::to_vec(removed)?.len() <= ROSTER_PAGE_BYTES / 4 { removed } else { &no_removed };
-        let encode = |count: usize, buffer: &mut [u8]| -> Result<Option<Vec<u8>>> {
+        let encode = |count: usize, buffer: &mut [u8], include_offer: bool| -> Result<Option<Vec<u8>>> {
             let rows = if newest { &missing[missing.len() - count..] } else { &missing[..count] };
             let proofs = proofs_for(rows);
             let more = !newest && count < missing.len();
+            let offer = self.group_sync_versions.as_deref().filter(|_| !former);
+            let offer_omitted = !include_offer && offer.is_some();
             let page = RosterPage {
                 group, rosters: rows, proofs, more, through: more.then_some(&end),
                 names: if more { &no_names } else { names },
-                removed: if more { &no_removed } else { removed },
+                // At the transfer limit, the compact omission marker takes
+                // less space than even an empty advisory removals field.
+                removed: (!offer_omitted).then_some(if more { &no_removed } else { removed }),
+                group_sync_versions: offer.filter(|_| include_offer),
+                offer_omitted,
             };
             let mut output = std::io::Cursor::new(buffer);
             match serde_json::to_writer(&mut output, &page) {
@@ -790,23 +850,26 @@ impl Query {
         // A failed size trial stops serialization at the byte budget, even if a later
         // roster on the page is much larger than the first.
         let mut buffer = vec![0; ROSTER_PAGE_BYTES];
-        if missing.is_empty() { return encode(0, &mut buffer)?.ok_or_else(|| anyhow!("roster metadata exceeds the transfer limit")); }
-        let Some(mut best) = encode(1, &mut buffer)? else {
+        if missing.is_empty() { return encode(0, &mut buffer, true)?.ok_or_else(|| anyhow!("roster metadata exceeds the transfer limit")); }
+        let Some(mut best) = encode(1, &mut buffer, true)? else {
             buffer.resize(SINGLE_ROSTER_BYTES, 0);
-            return encode(1, &mut buffer)?.ok_or_else(|| anyhow!("one signed member list exceeds the transfer limit"));
+            if let Some(reply) = encode(1, &mut buffer, true)? {
+                return Ok(reply);
+            }
+            return encode(1, &mut buffer, false)?.ok_or_else(|| anyhow!("one signed member list exceeds the transfer limit"));
         };
         let mut low: usize = 1;
         let mut high;
         loop {
             if low == missing.len() { return Ok(best); }
             high = low.saturating_mul(2).min(missing.len());
-            let Some(trial) = encode(high, &mut buffer)? else { high -= 1; break; };
+            let Some(trial) = encode(high, &mut buffer, true)? else { high -= 1; break; };
             best = trial;
             low = high;
         }
         while low < high {
             let n = low + (high - low).div_ceil(2);
-            if let Some(trial) = encode(n, &mut buffer)? {
+            if let Some(trial) = encode(n, &mut buffer, true)? {
                 best = trial;
                 low = n;
             } else {
@@ -816,7 +879,11 @@ impl Query {
         // A truncated cursorless reply must start within the sixteen versions
         // an unmodified receiver at the head kept, or even it rejects the run.
         if newest && low > LEGACY_ROSTER_WINDOW {
-            return encode(LEGACY_ROSTER_WINDOW, &mut buffer)?.ok_or_else(|| anyhow!("legacy roster suffix exceeds the transfer limit"));
+            if let Some(reply) = encode(LEGACY_ROSTER_WINDOW, &mut buffer, true)? {
+                return Ok(reply);
+            }
+            return encode(LEGACY_ROSTER_WINDOW, &mut buffer, false)?
+                .ok_or_else(|| anyhow!("legacy roster suffix exceeds the transfer limit"));
         }
         Ok(best)
     }
@@ -1124,7 +1191,8 @@ fn notice_page(q: &mut Query, bases: &[RosterCursor], legacy_tip: Option<&Roster
         let n = missing.iter().position(|r| wins(r, other)).ok_or_else(|| anyhow!("no winning roster for this notice"))?;
         let rows = &missing[..=n];
         let first = RosterPage { group: Some(&q.group), rosters: rows, proofs: proofs(rows),
-            removed: &HashMap::new(), names: &BTreeMap::new(), more: false, through: None };
+            removed: Some(&HashMap::new()), names: &BTreeMap::new(), more: false, through: None,
+            group_sync_versions: None, offer_omitted: false };
         let mut bytes = vec![0; SINGLE_ROSTER_BYTES];
         let mut output = std::io::Cursor::new(bytes.as_mut_slice());
         serde_json::to_writer(&mut output, &first).context("winning legacy roster prefix exceeds the transfer limit")?;
@@ -1161,6 +1229,16 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
     // Turning Groups off or on works without Reticulum (it is what this device may share, kept for when Reticulum runs).
     if method == "groups_set_enabled" {
         return positions::set_enabled(inner, args);
+    }
+    if method == "group_sync_status" {
+        let (head, members) = e.group_sync_status(group_arg(args)?).ok_or_else(|| anyhow!("no such group"))?;
+        return Ok(json!({"head": {"version": head.version, "hash": hex(&head.hash), "key_epoch": head.key_epoch}, "members": members}));
+    }
+    if method == "group_sync_probe" {
+        let group = group_arg(args)?;
+        let peer = args.get("peer").and_then(Value::as_str).ok_or_else(|| anyhow!("peer is required"))?;
+        let peer = peer.parse::<PublicKey>().map_err(|_| anyhow!("that is not a device id"))?;
+        return Ok(serde_json::to_value(e.probe_group_sync(group, peer))?);
     }
     // Every group call needs Reticulum.
     inner.net.group_rid().ok_or_else(|| anyhow!(NO_RETICULUM))?;
@@ -1250,7 +1328,10 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             // A request on `path` to `peer` as written by the caller (to try what a real device would not send).
             let peer = args.get("peer").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("peer is required"))?.to_string();
             let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("path is required"))?.to_string();
-            let body = serde_json::to_vec(args.get("body").unwrap_or(&Value::Null))?;
+            let body = match args.get("bytes") {
+                Some(bytes) => serde_json::from_value::<Vec<u8>>(bytes.clone())?,
+                None => serde_json::to_vec(args.get("body").unwrap_or(&Value::Null))?,
+            };
             let linked = inner.saved.lock().unwrap().peers.iter().any(|p| p.id == peer);
             let net = inner.net.clone();
             Ok(match e.rt.block_on(async move { net.group_request(&peer, linked, &path, body).await }) {
@@ -1391,7 +1472,7 @@ fn rename_now(inner: &Arc<Inner>, args: &Value, approval: Option<&Approval>) -> 
         if approval.is_some() && !inner.approvals_lax() {
             proofs_with(g, approval, None).check_in(g.chain.rosters(), &next).map_err(|_| anyhow!(NOT_FITTING))?;
         }
-        g.chain.push(next).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
+        g.push_roster(next).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
         if let Some(a) = approval {
             g.record_proofs(Proofs::of_approval(a));
         }
@@ -1459,7 +1540,7 @@ fn add_linked(e: &SyncEngine, args: &Value, admin: bool) -> Result<Value> {
         if g.chain.head().hash() != head.hash() {
             bail!("the group changed while the device was being added; try again");
         }
-        g.chain = chain;
+        g.push_roster(chain.head().clone()).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
         let version = g.chain.head().version;
         inner.groups.save(&s)?;
         version
@@ -1602,6 +1683,12 @@ impl Inner {
             }
         }
         self.net.group_set_members(rows.into_iter().map(|(dev, (rid, groups))| (dev.to_string(), rid, groups)).collect());
+        if self.group_exchange {
+            if let Err(error) = self.reconcile_group_routes() {
+                self.note(format!("Could not retire group sync routes: {error:#}"));
+            }
+            self.circles.group_wake.notify_one();
+        }
         // The position tables follow the rosters: a member that is gone loses its records at once.
         self.positions_sync();
         self.refresh_departing();
@@ -1625,16 +1712,36 @@ impl Inner {
     /// Asks `from` (a linked device or a member) for the rosters of `group`, checks them with the chain rules and adopts the winner.
     /// Whether this device's roster changed. A fetch for the group already running ends at once (`false`).
     pub(crate) async fn fetch_roster(self: &Arc<Self>, group: GroupId, from: &str) -> Result<bool> {
-        #[cfg(feature = "test-hooks")]
-        if self.dir.join("group-roster-pull-unavailable").exists() {
-            bail!("test: outbound roster request unavailable");
-        }
+        Ok(self.fetch_roster_checked(group, from, false).await?.unwrap_or(false))
+    }
+
+    /// The capability probe distinguishes a busy group from a completed fetch.
+    async fn fetch_roster_checked(self: &Arc<Self>, group: GroupId, from: &str, explicit_probe: bool) -> Result<Option<bool>> {
         if !self.groups.fetching.lock().unwrap().insert(group) {
-            return Ok(false);
+            return Ok(None);
         }
         let _guard = FetchGuard(&self.groups, group);
         let linked = self.saved.lock().unwrap().peers.iter().any(|p| p.id == from);
-        let (got, earlier_adopted) = self.fetch_roster_pages(group, from, linked).await?;
+        let started = std::time::Instant::now();
+        let probe = self.net.group_rid().and_then(|_| from.parse::<PublicKey>().ok())
+            .and_then(|peer| self.sync_scope(group, peer).map(|scope| (peer, scope)));
+        let fetched = self.reconcile_roster(group, from, linked).await;
+        if let Some((peer, scope)) = probe {
+            match &fetched {
+                Ok((_, observed, versions)) if scope.matches(observed) => {
+                    self.observe_sync(group, peer, scope, started, versions.as_deref());
+                }
+                Err(err) if explicit_probe && cache_rns::is_no_response(err) => {
+                    self.observe_sync(group, peer, scope, started, None);
+                }
+                _ => {}
+            }
+        }
+        fetched.map(|(changed, _, _)| Some(changed))
+    }
+
+    async fn reconcile_roster(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(bool, RosterCursor, Option<Vec<u16>>)> {
+        let (got, earlier_adopted, observed) = self.fetch_roster_pages(group, from, linked).await?;
         // What the member says about who removed whom (advisory, for the log): only from a member this device lists.
         let from_member = from.parse::<PublicKey>().ok().is_some_and(|f| self.groups.saved.lock().unwrap().get(&group).is_some_and(|g| g.chain.head().member(&f).is_some()));
         if from_member {
@@ -1650,15 +1757,21 @@ impl Inner {
         if from_member {
             self.learn_names(group, from.parse::<PublicKey>().ok().as_ref(), &got.names);
         }
-        Ok(earlier_adopted || adopted)
+        Ok((earlier_adopted || adopted, observed, got.observed_versions()))
     }
 
-    async fn fetch_roster_pages(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(Rosters, bool)> {
+    async fn fetch_roster_pages(self: &Arc<Self>, group: GroupId, from: &str, linked: bool) -> Result<(Rosters, bool, RosterCursor)> {
+        #[cfg(feature = "test-hooks")]
+        if self.dir.join("group-roster-pull-unavailable").exists() {
+            bail!("test: outbound roster request unavailable");
+        }
         let mut query = {
             let saved = self.groups.saved.lock().unwrap();
             let g = saved.get(&group).ok_or_else(|| anyhow!("no such group"))?;
+            let offer = from.parse::<PublicKey>().ok().and_then(|peer| sync::current_group(&saved, &group, self.device.public(), peer));
             Query { group: hex(&group), have: Some(RosterCursor::of(g.chain.head())), page: true,
-                oldest: Some(g.chain.rosters()[0].version), through: None }
+                oldest: Some(g.chain.rosters()[0].version), through: None,
+                group_sync_versions: offer.map(|_| to_raw_value(sync::VERSIONS)).transpose()? }
         };
         let mut negotiated = false;
         let mut pages: Option<RosterPages> = None;
@@ -1680,23 +1793,31 @@ impl Inner {
                 negotiated = true;
                 continue;
             }
-            if query.through.is_none() && !got.more { return Ok((got, earlier_adopted)); }
+            if query.through.is_none() && !got.more {
+                let observed = got.rosters.last().map(RosterCursor::of).or(query.have).expect("fetch has a cursor");
+                if got.through.as_ref().is_some_and(|through| through != &observed) {
+                    return Err(UnverifiedRosterHead.into());
+                }
+                return Ok((got, earlier_adopted, observed));
+            }
             let first = got.rosters.first().ok_or_else(|| anyhow!("empty roster page"))?;
             if !query.have.as_ref().is_some_and(|c| c.version.checked_add(1) == Some(first.version) && c.hash == hex(&first.parent)) {
                 bail!("the roster page did not continue the requested cursor");
             }
             let last = RosterCursor::of(got.rosters.last().expect("nonempty"));
             if got.more {
-                let end = got.through.as_ref().ok_or_else(|| anyhow!("missing roster page endpoint"))?;
+                let end = got.through.as_ref().ok_or(UnverifiedRosterHead)?;
                 if last.version >= end.version || query.through.as_ref().is_some_and(|pinned| pinned != end) {
-                    bail!("inconsistent roster page endpoint");
+                    return Err(UnverifiedRosterHead.into());
                 }
                 query.through = Some(end.clone());
-            } else if query.through.as_ref() != Some(&last) {
-                bail!("roster pages did not reach the advertised head");
+            } else if query.through.as_ref() != Some(&last)
+                || got.through.as_ref().is_some_and(|through| through != &last)
+            {
+                return Err(UnverifiedRosterHead.into());
             }
             if pages.is_none() {
-                if !got.more { return Ok((got, earlier_adopted)); }
+                if !got.more { return Ok((got, earlier_adopted, last)); }
                 // A LoRa link may disappear between pages. Save a verified extension now if
                 // it retains our membership, so the next fetch resumes at that durable head.
                 if self.adopt_roster_run(group, &got.rosters, &got.proofs, true)? {
@@ -1716,7 +1837,7 @@ impl Inner {
             if !got.more {
                 got.rosters = staged.history.split_off(staged.start);
                 got.proofs = std::mem::take(&mut staged.proofs);
-                return Ok((got, earlier_adopted));
+                return Ok((got, earlier_adopted, last));
             }
             query.have = Some(last);
         }
@@ -1947,7 +2068,10 @@ impl Inner {
                 self.linked_invite_serve(peer, body)
             }
             PATH_GROUP_ROSTER => {
-                let q: Query = serde_json::from_slice(body).map_err(|_| anyhow!("not a roster request"))?;
+                if body.len() > ROSTER_PAGE_BYTES { bail!("the roster request exceeds the transfer limit"); }
+                let mut q: Query = serde_json::from_slice(body).map_err(|_| anyhow!("not a roster request"))?;
+                let offer = q.group_sync_versions.take();
+                let versions = offer.as_deref().and_then(sync_versions);
                 let gid = unhex::<16>(&q.group).map_err(|_| anyhow!("not a group id"))?;
                 let my_name = self.saved.lock().unwrap().name.clone();
                 let s = self.groups.saved.lock().unwrap();
@@ -1971,6 +2095,22 @@ impl Inner {
                     }
                     bail!("not a member of that group");
                 }
+                let capability = if offer.is_some() {
+                    q.group_sync_versions = Some(to_raw_value(&())?);
+                    let head = RosterCursor::of(g.chain.head());
+                    if let Some(group) = sync::current_group(&s, &gid, self.device.public(), asker)
+                        .filter(|_| q.through.as_ref().is_none_or(|through| through == &head))
+                    {
+                        if versions.is_some() {
+                            q.group_sync_versions = Some(to_raw_value(sync::VERSIONS)?);
+                        }
+                        (q.have.as_ref() == Some(&head)).then_some(sync::RosterScope::from(group))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 // Who removed the devices that were in this group and are not listed any more, as far as this device knows (advisory,
                 // for the other's log): never a device removed from another group.
                 let prefix = removal_key(&gid, "");
@@ -1990,6 +2130,11 @@ impl Inner {
                     }).unwrap_or(rows)
                 } else { rows };
                 let reply = q.reply(g, requested, false, &removed, &names_to_give(g, &self.device.public(), &my_name))?;
+                if let Some(scope) = capability {
+                    if self.groups.sync_capabilities.lock().unwrap().observe(gid, asker, scope, versions.as_deref()) {
+                        self.groups.bump();
+                    }
+                }
                 if q.needs_reverse_delivery(rows, confirmed.as_ref(), &reply)? {
                     let member = g.chain.head().member(&asker).expect("current member");
                     let target = NoticeTarget { dev: asker, rid: member.rid };
@@ -2175,7 +2320,7 @@ impl Inner {
                         }
                     }
                     let keys = cache_groups::KeyRing::from_keys(group, vec![add.key]);
-                    let mut g = GroupState { chain, keys, pending: Vec::new(), shares: Vec::new(), location: Default::default(), activity: Vec::new(), proofs: Proofs::default(), proof_history: BTreeMap::new(), names: BTreeMap::new() };
+                    let mut g = GroupState::from_verified_chain(chain, keys);
                     g.index_proofs(&add.proofs);
                     g.proofs.extend(&add.proofs);
                     s.groups.push(g);
@@ -2444,6 +2589,22 @@ impl Inner {
 }
 
 impl Inner {
+    pub(crate) fn group_delete_actor(&self, group: GroupId, author: &str) -> crate::circles::DeleteActor {
+        let member = self.name_of(author).unwrap_or_else(|| author.chars().take(12).collect());
+        let saved = self.groups.saved.lock().unwrap();
+        let name = saved.get(&group).map(|g| g.chain.head().name.clone()).unwrap_or_else(|| hex(&group));
+        crate::circles::DeleteActor { member, group: name }
+    }
+
+    pub(crate) fn group_delete_activity(&self, group: GroupId, id: &str, at: u64, data: Value) -> Result<()> {
+        let mut saved = self.groups.saved.lock().unwrap();
+        if let Some(group) = saved.get_mut(&group) {
+            group.record_or_replace(at, "item_deleted", id, data);
+            self.groups.save(&saved)?;
+        }
+        Ok(())
+    }
+
     /// The name of a device as far as this one knows it: a name a member gave when it joined, or a linked device's name.
     fn name_of(&self, dev: &str) -> Option<String> {
         self.groups.hints.lock().unwrap().get(dev).cloned().or_else(|| self.saved.lock().unwrap().peers.iter().find(|p| p.id == dev).map(|p| p.name.clone()))
@@ -2803,7 +2964,7 @@ impl Inner {
             // device that cannot receive its proof can retry with a fresh invitation.
             let reply = join_pages::reply(g, &dev, range, key, by, names_to_give(g, &me, &my_name), addition.as_ref())?;
             if let Some((roster, proofs)) = addition {
-                g.chain.push(roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
+                g.push_roster(roster).map_err(|err| anyhow!("the new member list does not check out: {err}"))?;
                 g.record_proofs(proofs);
             }
             let version = g.chain.head().version;
@@ -3085,12 +3246,11 @@ impl Inner {
         // any evidence that remote readers can use for this new transition.
         let witnesses = replay_proofs.and_then(|p| p.witnesses_in(g.chain.rosters(), &applied.roster).ok()).unwrap_or_default();
         let gone: Vec<Member> = head.members.iter().filter(|m| applied.roster.member(&m.dev).is_none()).cloned().collect();
-        let (mut chain, mut keys) = (g.chain.clone(), g.keys.clone());
-        chain.push(applied.roster).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
+        let mut keys = g.keys.clone();
         if applied.rotate {
-            keys.rotate(chain.head()).map_err(|e| anyhow!("could not make the new group key: {e}"))?;
+            keys.rotate(&applied.roster).map_err(|e| anyhow!("could not make the new group key: {e}"))?;
         }
-        g.chain = chain;
+        g.push_roster(applied.roster).map_err(|e| anyhow!("the new member list does not check out: {e}"))?;
         g.keys = keys;
         g.record_proofs(witnesses);
         Ok(Some((gone, applied.rotate)))
@@ -3323,7 +3483,7 @@ impl Inner {
     /// return their last sixteen rosters. New ones return small version/hash hints.
     async fn push_notice_suffix(&self, n: &notices::Notice, target: &NoticeTarget, peer: &str, linked: bool) -> Result<()> {
         let mut q = Query { group: hex(&n.group), have: Some(RosterCursor { version: u64::MAX, hash: String::new() }),
-            page: true, oldest: None, through: None };
+            page: true, oldest: None, through: None, group_sync_versions: None };
         let reply = self.net.group_request(peer, linked, PATH_GROUP_ROSTER, serde_json::to_vec(&q)?).await?;
         if reply.len() > SINGLE_ROSTER_BYTES { bail!("the notice cursor reply exceeds the transfer limit"); }
         let known: Rosters = serde_json::from_slice(&reply)?;

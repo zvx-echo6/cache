@@ -45,7 +45,7 @@ class FakeSources extends SourcesState {
   ZimPhase phaseOf(ZimFile z) => ready.contains(z.path) ? ZimPhase.ready : ZimPhase.waiting;
 
   @override
-  Future<void> remove(ZimFile z) async {
+  Future<void> remove(ZimFile z, {bool groupDelete = true}) async {
     removed.add(z.path);
     final f = File(z.path);
     if (f.existsSync()) f.deleteSync();

@@ -13,7 +13,7 @@ use std::{
 use bao_tree::{
     io::{
         outboard::PreOrderOutboard,
-        sync::{decode_ranges, encode_ranges_validated, outboard as build_outboard, OutboardMut, ReadAt, WriteAt},
+        sync::{decode_ranges, encode_ranges_validated, outboard as build_outboard, DecodeResponseIter, OutboardMut, ReadAt, WriteAt},
     },
     BaoTree, BlockSize, ChunkNum, ChunkRanges,
 };
@@ -909,6 +909,28 @@ impl Store {
         let mut v = Vec::new();
         self.encode_ranges(hash, ranges, &mut v)?;
         Ok(v)
+    }
+
+    /// Verify an encoded response and its expected size without accepting it into the store.
+    pub fn verify_ranges(hash: &Hash, size: u64, ranges: &ChunkRanges, mut piece: &[u8]) -> Result<()> {
+        let mut header = [0; 8];
+        piece.read_exact(&mut header)?;
+        if u64::from_le_bytes(header) != size || (size == 0 && *hash != Hash::EMPTY) {
+            return Err(Error::Verify("the piece has the wrong size".into()));
+        }
+        if size != 0 {
+            if ranges.is_empty() || !all_chunks(size).is_superset(ranges) {
+                return Err(Error::Verify("the window is outside the file".into()));
+            }
+            let tree = BaoTree::new(size, BLOCK);
+            for item in DecodeResponseIter::new((*hash).into(), tree, &mut piece, ranges) {
+                item.map_err(|e| Error::Verify(e.to_string()))?;
+            }
+        }
+        if !piece.is_empty() {
+            return Err(Error::Verify("trailing bytes in the piece".into()));
+        }
+        Ok(())
     }
 
     fn open_outboard(&self, hash: &Hash, size: u64, ext: &str) -> Result<Data> {

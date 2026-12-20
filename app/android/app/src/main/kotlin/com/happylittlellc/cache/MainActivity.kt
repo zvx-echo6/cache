@@ -265,6 +265,7 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "confirm" -> confirmDeviceLock(call.argument<String>("title"), call.argument<String>("description"), result)
+                    "available" -> result.success((getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isDeviceSecure)
                     else -> result.notImplemented()
                 }
             }

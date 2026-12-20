@@ -24,6 +24,19 @@ void main() {
   });
   tearDown(() => tmp.deleteSync(recursive: true));
 
+  test('generic file writes leave notebook privacy state with the notebook APIs', () {
+    final guarded = FsOps(support: support, docs: docs, protectNotebookSharing: true);
+    final notebook = Directory('${support.path}/notebook')..createSync();
+    File('${notebook.path}/notebook.sqlite').createSync();
+    Link('${support.path}/notebook-alias').createSync(notebook.path);
+    for (final path in ['notebook/notebook.sqlite', 'notebook/notebook.sqlite-wal', 'notebook-alias/notebook.sqlite',
+        'notebook-sync/targets.json', 'notebook-share/example.json']) {
+      expect(() => guarded.handle('fs.write', {'root': 'support', 'path': path, 'string': ''}), throwsA(isA<Exception>()));
+    }
+    expect(() => guarded.handle('fs.rename', {'root': 'support', 'from': 'notebook', 'to': 'other'}), throwsA(isA<Exception>()));
+    expect(guarded.handle('fs.write', {'root': 'support', 'path': 'notebook/photos/photo.jpg', 'string': 'fixture'}), isNull);
+  });
+
   test('cleanup helper measures the same unleased PDF scratch it removes and preserves active readers', () async {
     final root = Directory('${support.path}/tmp/pdf-text')..createSync(recursive: true);
     final active = await TemporaryDirectory.create(root, 'pdf-text-');

@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import '../app_fs.dart';
+import '../app_fs_base.dart';
+import '../sharing/groups_models.dart';
 
 /// What the player remembers on this device (never synced; kept beside the app's other files, not in the shared videos folder):
 /// where each video was left, and the last captions choice.
@@ -25,6 +26,33 @@ class VideoPrefs {
 
   /// A place this close to the start is not worth resuming.
   static const Duration minResume = Duration(seconds: 5);
+
+  Future<Set<GroupVideoKey>> applyGroupDeletes(
+    GroupSyncUpdate update, {
+    Set<GroupVideoKey> locallySaved = const {},
+    Directory? videosRoot,
+  }) async {
+    if (!update.snapshot.enabled || !update.snapshot.available) return const {};
+    final removed = {
+      for (final video in update.removedVideos.difference(locallySaved))
+        if (!_hasLocalVideo(videosRoot, video.$1, video.$2)) video,
+    };
+    if (removed.isEmpty) return removed;
+    await load();
+    for (final (instance, uuid) in removed) {
+      clearPosition(keyOf(instance: instance, uuid: uuid));
+    }
+    await _writing;
+    return removed;
+  }
+
+  static bool _hasLocalVideo(Directory? root, String instance, String uuid) {
+    if (root == null) return false;
+    if (!root.existsSync()) return true;
+    bool isSegment(String value) => value.isNotEmpty && value != '.' && value != '..' && !value.contains(r'\') && !value.contains('/');
+    return isSegment(instance) && isSegment(uuid) &&
+        File('${root.path}/downloads/$instance/$uuid/manifest.json').existsSync();
+  }
 
   final Map<String, ({int ms, String at})> _positions = {};
   String? _captions;
@@ -67,7 +95,7 @@ class VideoPrefs {
   /// Keeps [position] for [key]; within [endMargin] of [duration] (or under [minResume]) the place is cleared instead.
   void setPosition(String key, Duration position, Duration duration) {
     if (position < minResume || (duration > Duration.zero && position >= duration - endMargin)) {
-      if (_positions.remove(key) != null) _save();
+      clearPosition(key);
       return;
     }
     final had = _positions.remove(key);

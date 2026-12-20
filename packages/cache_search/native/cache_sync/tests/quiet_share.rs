@@ -67,6 +67,20 @@ fn a_quiet_share_lists_no_file_lines_and_another_share_still_does() {
     assert!(!text.contains("R9 Renamed"), "no notebook file name in the Activity:\n{text}");
     // the sender never had a line for the file either
     assert!(!log_text(&a).contains("R9 Renamed"));
+
+    std::fs::remove_file(fa.join("R9 Renamed.md")).unwrap();
+    let mut row = Value::Null;
+    until("the private deletion in Recently deleted", 90, &[&a, &b], || {
+        row = call(&b, "group_recovery_list", json!({}))["items"][0].clone();
+        !row.is_null() && log_text(&b).contains("Restore it from Recently deleted")
+    });
+    assert_eq!(row["private"], true);
+    assert!(row["title"].is_null());
+    let text = log_text(&b);
+    assert!(text.contains("Desk deleted a private notebook file"));
+    assert!(!text.contains("R9 Renamed"));
+    assert_eq!(call(&b, "group_recovery_restore", json!({"id":row["id"]}))["ok"], true);
+    until("the private file restored on A", 90, &[&a, &b], || fa.join("R9 Renamed.md").exists());
     a.close();
     b.close();
 }

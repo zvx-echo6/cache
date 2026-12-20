@@ -66,7 +66,7 @@ class _MapsPageState extends State<MapsPage> {
     void openLayers() => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => CatalogueScreen(maps: maps)));
     void openRegions({int tab = 0}) => regions == null
         ? openLayers()
-        : Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: regions, initialTab: tab)));
+        : Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: regions, initialTab: tab, sharing: widget.deps.hub.sharing)));
     return ListenableBuilder(
       listenable: Listenable.merge([maps, ?regions, ?widget.deps.carVoice, if (widget.deps.hub.weather.roads != null) widget.deps.hub.weather]),
       builder: (context, _) {

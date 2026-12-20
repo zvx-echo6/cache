@@ -20,6 +20,8 @@ import '../layout/adaptive.dart';
 import '../platform.dart' as plat;
 
 import '../guide/guide_book.dart';
+import '../groups/group_sync_status_lines.dart';
+import '../sharing/groups_models.dart';
 import '../library/add_pdf/add_pdf_pages.dart' show addPdfLibraryDeps;
 import '../library/cds_shelf_source.dart';
 import '../library/library_pages.dart';
@@ -773,9 +775,12 @@ class _BrowseScreenState extends State<BrowseScreen> {
       ].join(' · '),
       badge: badge,
       // the search line, read-only: it opens that entry in Catalog
-      below: f == null || note == null
-          ? null
-          : InkWell(
+      below: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (f != null && note != null)
+            InkWell(
               key: ValueKey('zim-index-line-${z.fileName}'),
               onTap: () => LibraryNav.of(f).goTo(f, [catalogSpec(_deps, focus: _catalogKeyOf(z))]),
               child: Padding(
@@ -783,6 +788,16 @@ class _BrowseScreenState extends State<BrowseScreen> {
                 child: Text(note, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 12, color: k.accent)),
               ),
             ),
+          if (widget.sharing case final sharing?)
+            GroupSyncStatusLine(
+              sharing: sharing,
+              kind: GroupSyncKind.library,
+              folder: 'library',
+              name: z.fileName,
+              higherPriorityStatus: b.transfers.values.any((transfer) => transfer.replaces?.path == z.path),
+            ),
+        ],
+      ),
       selected: f != null && LibraryNav.of(f).isOpen('zim:${z.path}'),
       onTap: canOpen ? () => _openZim(z, from: f) : null,
       onHold: () => showLibraryMenu(f ?? context, _zimActions(z, parts: f == null)),
@@ -840,6 +855,9 @@ class _BrowseScreenState extends State<BrowseScreen> {
       // The guide ships inside the app; every other library is one the person added.
       detail: [s.isGuide(l) ? 'Built in' : 'Your own', if (n > 0) '$n ${n == 1 ? 'entry' : 'entries'}', formatBytes(l.size)].join(' · '),
       badge: badge,
+      below: widget.sharing == null ? null : GroupSyncStatusLine(
+        sharing: widget.sharing!, kind: GroupSyncKind.library, folder: 'libraries', name: l.folderName,
+      ),
       onTap: () => s.isGuide(l) ? _openGuideBook(l) : _openLibrary(l),
       onHold: () => showLibraryMenu(context, _libraryActions(l)),
     );

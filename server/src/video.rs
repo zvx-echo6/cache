@@ -626,6 +626,27 @@ mod tests {
         assert_eq!(media_reply(&root, "../x", None, false).status, 404);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_normal_media_route_serves_a_rooted_group_download() {
+        let d = TempDir::new("video-group");
+        let root = d.0.join("docs/videos");
+        let path = "downloads/site/video/video.mp4";
+        let fixture_data = d.0.clone();
+        let fixture_root = root.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::test_group_inventory::migrate_group_fixture(
+                &fixture_data, &fixture_root, cache_sync::circles::Folder::Videos,
+                &[(path, b"group video"), ("downloads/site/video/captions.vtt", b"WEBVTT")],
+            );
+        }).await.unwrap();
+        set_root(root);
+        let reply = serve(None, "GET", &format!("/api/video/media/{path}"), "", Some("bytes=6-10")).await;
+        *ROOT.lock().unwrap() = None;
+        assert_eq!(reply.status, 206);
+        assert_eq!(collect(reply).await, b"video");
+    }
+
     #[tokio::test]
     async fn a_held_entry_is_cut_by_range() {
         let bytes = Arc::new((0..100u8).collect::<Vec<u8>>());

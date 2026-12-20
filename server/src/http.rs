@@ -13,8 +13,7 @@
 //!   POST /auth/logout                       -> 204
 //!   GET  /auth/check                        -> 204 signed in, 401 not
 //!   POST /auth/confirm  {"password"}        -> {"ok":true,"result":{"fresh","ttl"}} (signed in): the password given again, for one
-//!                                              change that needs it within 120 s (a `sharing.call` of `group_remove` or `unlink` with
-//!                                              `args.fresh`); one use, tied to this session; 401 wrong (held back after repeated
+//!                                              protected change within 120 s; one use, tied to this session; 401 wrong (held back after repeated
 //!                                              failures) or not signed in; 403 `password_not_used` when the setting takes no password
 //!   POST /api/core      {"op","args"}       -> the core helper's {"ok":true,"result"} or {"ok":false,"error"} (200 either way);
 //!                                              "open", "close" and "setSources" are answered here, not forwarded: the server owns the
@@ -324,6 +323,39 @@ where
     }
 }
 
+async fn hold_build_library(helper: &Arc<Helper>, id: &str) -> Result<bool, ApiErr> {
+    async fn request(helper: &Arc<Helper>, op: &str, args: Value) -> Result<Value, ApiErr> {
+        let reply = helper.call(op, args).await.map_err(|message| ApiErr {
+            status: 503, code: "core_unavailable", message,
+        })?;
+        if reply["ok"] == true {
+            Ok(reply["result"].clone())
+        } else {
+            Err(ApiErr {
+                status: 409, code: "group_delete_refused",
+                message: reply["error"]["message"].as_str().unwrap_or("Group sharing could not be checked.").to_owned(),
+            })
+        }
+    }
+    let state = request(helper, "sharing.state", json!({})).await?;
+    if state["group_exchange"] == false || state["sharing_configured"] == false {
+        return Ok(false);
+    }
+    let bad_reply = || ApiErr {
+        status: 503, code: "core_unavailable", message: "Group sharing could not be checked.".into(),
+    };
+    let reply = request(helper, "sharing.call", json!({
+        "method": "group_item_for_path", "args": {"unit": {"folder": "libraries", "name": id}},
+    })).await?;
+    if reply["enabled"] != true { return Err(bad_reply()); }
+    let item = reply.get("item").ok_or_else(bad_reply)?;
+    if item.is_null() { return Ok(false); }
+    let item_id = item["id"].as_str().filter(|id| !id.is_empty()).ok_or_else(bad_reply)?;
+    let held = request(helper, "sharing.call", json!({"method": "group_delete_item", "args": {"id": item_id}})).await?;
+    if held["ok"] != true { return Err(bad_reply()); }
+    Ok(true)
+}
+
 /// `/api/build/...` (the caller has checked the session). `None` when the path is not one of these.
 async fn build_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]) -> Option<Reply> {
     let rest = path.strip_prefix("/api/build/")?;
@@ -339,7 +371,20 @@ async fn build_api(app: &App, method: &str, path: &str, query: &str, body: &[u8]
         }
         ("DELETE", ["libraries", id]) => {
             let id = id.to_string();
-            blocking(move || b.delete_library(&id)).await
+            if crate::fetch::query_param(query, "group").as_deref() == Some("1") {
+                let helper = app.helper.clone();
+                let runtime = tokio::runtime::Handle::current();
+                blocking(move || b.delete_library_with_hold(&id, || {
+                    let helper = helper.as_ref().ok_or_else(|| ApiErr {
+                        status: 503, code: "core_unavailable", message: "Group sharing could not be checked.".into(),
+                    })?;
+                    runtime.block_on(hold_build_library(helper, &id))
+                })).await
+            } else if crate::fetch::query_param(query, "held").as_deref() == Some("1") {
+                blocking(move || b.cleanup_held_library(&id)).await
+            } else {
+                blocking(move || b.delete_library(&id)).await
+            }
         }
         ("GET", ["libraries", id, "books"]) => library_reply(b.books_q(id, query)),
         ("GET", ["libraries", id, "books", doc, "suggestions"]) => {
@@ -879,7 +924,7 @@ async fn login(app: &App, body: &[u8]) -> Reply {
     }
 }
 
-/// `POST /auth/confirm {"password"}` (signed in): the password given again just now, for a change that needs it (see [`FRESH_METHODS`]).
+/// `POST /auth/confirm {"password"}` (signed in): the password given again just now, for a protected change.
 async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
     let Some(password) = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["password"].as_str().map(str::to_string)) else {
         return Reply::error(400, "bad_json", "\"password\" (string) is required");
@@ -893,32 +938,61 @@ async fn confirm(app: &App, session: &str, body: &[u8]) -> Reply {
     }
 }
 
-/// The engine methods a browser may call through `sharing.call` only with fresh authentication: the password given again just now
-/// (`POST /auth/confirm`), as the phones ask for the screen lock. Being signed in is not enough to take a device out of a group or to
-/// unlink one.
-pub(crate) const FRESH_METHODS: &[&str] = &["group_remove", "unlink"];
+fn strip_browser_assertions(args: &mut serde_json::Map<String, Value>) {
+    for field in ["fresh_ok", "owner_checked", "browser_session"] {
+        args.remove(field);
+    }
+}
 
-/// A browser's `/api/core` body as the helper is given it: for `sharing.call` of a [`FRESH_METHODS`] method, the `fresh` token (in
-/// `args` or in the method's own `args`) is used up here and, when it is this session's and still good, replaced by `fresh_ok: true`,
-/// which the helper requires. A `fresh_ok` the browser sent is always taken out; the token never reaches the helper. Any other body is
-/// passed on as it came.
-fn fresh_auth_args(app: &App, session: &str, body: &[u8]) -> Vec<u8> {
+/// The helper decides whether an operation widens the current policy. Only this authenticated route can attest that a proof
+/// was consumed, and the password token itself never leaves the HTTP server.
+fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
     let Ok(mut req) = serde_json::from_slice::<Value>(body) else { return body.to_vec() };
-    if req["op"] != "sharing.call" {
-        return body.to_vec();
+    let op = req["op"].as_str().unwrap_or("");
+    let notebook_op = op == "notebook";
+    let wrapped_op = notebook_op || op == "sharing.call";
+    let mut needs_scope = false;
+    let accepts_proof = match op {
+        "sharing.call" => {
+            let method = req["args"]["method"].as_str().unwrap_or("");
+            needs_scope = matches!(method, "link_code" | "pairing_open" | "pairing_close" | "nearby_list" | "nearby_state" | "nearby_link" | "nearby_answer" | "group_invite_nearby");
+            match method {
+                "group_remove" | "unlink" | "group_share_commit" | "link_code" | "set_link" => true,
+                "set_key_on" | "set_include_keys" => req["args"]["args"]["on"] == true,
+                _ => false,
+            }
+        }
+        "sharing.link_start" => true,
+        "sharing.set_kind" | "sharing.set_item" | "sharing.set_private" => req["args"]["on"] == true,
+        "notebook" => match req["args"]["op"].as_str() {
+            Some("notebook_save") => req["args"]["args"]["private"] == false,
+            Some("source_merge") => req["args"]["args"]["notebook"]["private"] == false,
+            Some("entry_save") => req["args"]["args"]["id"].is_string(),
+            _ => false,
+        },
+        _ => false,
+    };
+    if let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) {
+        strip_browser_assertions(args);
+        let mut fresh = args.remove("fresh");
+        if let Some(inner) = args.get_mut("args").filter(|_| wrapped_op).and_then(Value::as_object_mut) {
+            strip_browser_assertions(inner);
+            fresh = inner.remove("fresh").or(fresh);
+            if notebook_op {
+                if let Some(notebook) = inner.get_mut("notebook").and_then(Value::as_object_mut) {
+                    strip_browser_assertions(notebook);
+                    fresh = notebook.remove("fresh").or(fresh);
+                }
+            }
+        }
+        if accepts_proof && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh_at(f, session, at)) {
+            args.insert("fresh_ok".into(), json!(true));
+        }
+        if needs_scope {
+            args.insert("browser_session".into(), json!(crate::auth::token_hash(session)));
+        }
     }
-    let Some(args) = req.get_mut("args").and_then(Value::as_object_mut) else { return body.to_vec() };
-    args.remove("fresh_ok");
-    let mut fresh = args.remove("fresh");
-    if let Some(inner) = args.get_mut("args").and_then(Value::as_object_mut) {
-        inner.remove("fresh_ok");
-        fresh = inner.remove("fresh").or(fresh);
-    }
-    let method = args.get("method").and_then(Value::as_str).unwrap_or("");
-    if FRESH_METHODS.contains(&method) && fresh.as_ref().and_then(Value::as_str).is_some_and(|f| app.auth.take_fresh(f, session)) {
-        args.insert("fresh_ok".into(), json!(true));
-    }
-    serde_json::to_vec(&req).unwrap_or_else(|_| body.to_vec())
+    req.to_string().into_bytes()
 }
 
 async fn keyfile(app: &App, half: Option<&str>, body: &[u8]) -> Reply {
@@ -1115,7 +1189,7 @@ async fn route_for_peer(app: &App, method: &str, target: &str, cookie: Option<&s
                 };
             }
             if let (Some(t), "POST", "/api/core") = (token, method, path) {
-                let body = fresh_auth_args(app, t, body);
+                let body = fresh_auth_args(app, t, body, crate::auth::now());
                 return api(app, method, path, query, &body, local_desktop).await;
             }
             api(app, method, path, query, body, local_desktop).await
@@ -2176,6 +2250,147 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn held_libbuild_cleanup_refuses_live_settings() {
+        let d = TempDir::new("route-held-live");
+        let app = file_app(&d);
+        let session = sign_in(&app).await;
+        let (_, created) = json_call(&app, "POST", "/api/build/libraries", &session, r#"{"title":"Live"}"#).await;
+        let id = created["result"]["id"].as_str().unwrap();
+        let live = app.build.live_dir(id);
+        std::fs::create_dir_all(&live).unwrap();
+        let settings = live.join("cache-library.json");
+        std::fs::write(&settings, b"{}").unwrap();
+        let (status, _) = json_call(&app, "DELETE", &format!("/api/build/libraries/{id}?held=1"), &session, "").await;
+        assert_eq!(status, 409);
+        assert!(settings.is_file());
+        assert!(!live.parent().unwrap().join(format!(".delete-library-{id}")).exists());
+        assert_eq!(app.build.libraries()[0]["id"], id);
+    }
+
+    #[test]
+    fn guarded_libbuild_delete_holds_only_after_the_builder_can_delete() {
+        use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
+        use crate::libbuild::{BuildConfig, Run, testpdf::book, tests::rig_with};
+        let d = TempDir::new("route-busy-build-hold");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (build, embed) = rig_with(&d, BuildConfig::default());
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let release = Arc::new(Barrier::new(2));
+        let release_worker = release.clone();
+        let first = AtomicBool::new(true);
+        *embed.hook.lock().unwrap() = Some(Box::new(move || {
+            if first.swap(false, Ordering::Relaxed) {
+                entered.send(()).unwrap();
+                release_worker.wait();
+            }
+        }));
+        let (app, session, id) = runtime.block_on(async {
+            let mut app = file_app(&d);
+            app.build = build.clone();
+            let session = sign_in(&app).await;
+            let (_, created) = json_call(&app, "POST", "/api/build/libraries", &session, r#"{"title":"Building"}"#).await;
+            let id = created["result"]["id"].as_str().unwrap().to_owned();
+            let upload = format!("/api/build/upload?library_id={id}&name=book.pdf");
+            assert_eq!(route(&app, "POST", &upload, Some(&session), &book("trail", 3, None)).await.status, 200);
+            (app, session, id)
+        });
+        let live = build.live_dir(&id);
+        let held = d.0.join("held-library");
+        let marker = live.parent().unwrap().join(format!(".delete-library-{id}"));
+        let worker = std::thread::spawn({
+            let build = build.clone();
+            move || build.run_one()
+        });
+        wait_entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let request = format!("/api/build/libraries/{id}?group=1");
+        let (busy_status, busy) = runtime.block_on(json_call(&app, "DELETE", &request, &session, ""));
+        let mut attempted = false;
+        let refuse_before_hold = build.delete_library_with_hold(&id, || {
+            attempted = true;
+            Ok(true)
+        });
+        let busy_marker = marker.exists();
+        release.wait();
+        assert!(matches!(worker.join().unwrap(), Run::Ran));
+        assert_eq!(busy_status, 409);
+        assert_eq!(busy["error"]["code"], "busy");
+        assert_eq!(refuse_before_hold.unwrap_err().code, "busy");
+        assert!(!attempted);
+        assert!(!busy_marker);
+        assert!(!held.exists());
+
+        let pending = live.parent().unwrap().join(format!(".{id}.publish-pending.json"));
+        std::fs::write(&pending, b"pending").unwrap();
+        let (status, pending_reply) = runtime.block_on(json_call(&app, "DELETE", &request, &session, ""));
+        assert_eq!((status, pending_reply["error"]["code"].as_str()), (503, Some("publish_pending")));
+        assert!(!marker.exists());
+        std::fs::remove_file(pending).unwrap();
+        assert!(live.join("cache-library.json").is_file());
+
+        build.delete_library_with_hold(&id, || {
+            std::fs::rename(&live, &held).unwrap();
+            Ok(true)
+        }).unwrap();
+        assert!(held.join("cache-library.json").is_file());
+        assert!(!marker.exists());
+        assert_eq!(build.queue()["items"], json!([]));
+    }
+
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    #[test]
+    fn held_libbuild_cleanup_preserves_the_linked_library() {
+        use cache_sync::index::{merge, Action, Index};
+        use crate::libbuild::testpdf::book;
+        let d = TempDir::new("route-held-build");
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (app, session, id) = runtime.block_on(async {
+            let app = file_app(&d);
+            let session = sign_in(&app).await;
+            let (_, created) = json_call(&app, "POST", "/api/build/libraries", &session, r#"{"title":"Held"}"#).await;
+            let id = created["result"]["id"].as_str().unwrap().to_owned();
+            let upload = format!("/api/build/upload?library_id={id}&name=trail.pdf");
+            assert_eq!(route(&app, "POST", &upload, Some(&session), &book("trail", 3, None)).await.status, 200);
+            (app, session, id)
+        });
+        assert!(matches!(app.build.run_one(), crate::libbuild::Run::Ran));
+        let live = app.build.live_dir(&id);
+        let root = live.parent().unwrap();
+        let sync = cache_sync::SyncEngine::open(serde_json::from_value(json!({
+            "dir": d.0.join("sync"), "reticulum": false,
+        })).unwrap()).unwrap();
+        let document_list = format!("{id}/documents.tsv");
+        let settings = live.join("documents.tsv");
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10));
+        std::fs::File::open(&settings).unwrap().set_times(times).unwrap();
+        let offered = sync.test_scan_share("libraries", root).unwrap();
+        let original = &offered["files"][&document_list];
+        assert!(original["hash"].is_string(), "{offered}");
+
+        // The hold has already moved the package before the browser request.
+        let held = d.0.join("recently-deleted");
+        std::fs::rename(&live, &held).unwrap();
+        // A restore or publication can be writing the live path already.
+        std::fs::create_dir_all(live.join(".local")).unwrap();
+        std::fs::write(live.join(".local/publish-unavailable"), b"pending").unwrap();
+        let (status, _) = runtime.block_on(json_call(&app, "DELETE", &format!("/api/build/libraries/{id}?held=1"), &session, ""));
+        assert_eq!(status, 200);
+        assert!(!root.join(format!(".delete-library-{id}")).exists());
+        // A peer already at the published version must receive no deletion.
+        let after = sync.test_scan_share("libraries", root).unwrap();
+        let peer: Index = serde_json::from_value(offered.clone()).unwrap();
+        let host: Index = serde_json::from_value(after.clone()).unwrap();
+        assert!(!merge(&peer, &host).iter().any(|action| matches!(action, Action::Delete { .. })));
+        assert_eq!(&after["files"][&document_list], original);
+        assert!(live.join(".local/publish-unavailable").is_file());
+        assert!(held.join("documents.tsv").is_file());
+        let (_, queue) = runtime.block_on(json_call(&app, "GET", "/api/build/queue", &session, ""));
+        assert_eq!(queue["result"]["items"], json!([]));
+        assert!(!d.0.join("app/docs/sources").join(&id).exists());
+        assert!(!d.0.join("build/work").join(&id).exists());
+        sync.close();
+    }
+
+    #[tokio::test]
     async fn the_build_api_makes_libraries_queues_books_and_runs_the_drop_folder() {
         use crate::libbuild::testpdf::book;
         let d = TempDir::new("route-build");
@@ -2287,14 +2502,16 @@ mod tests {
         let (status, v) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
         assert_eq!((status, v["result"]["ttl"].as_u64()), (200, Some(crate::auth::FRESH_SECS)), "{v}");
         let fresh = v["result"]["fresh"].as_str().unwrap().to_string();
-        let gated = |body: Value| -> Value { serde_json::from_slice(&fresh_auth_args(&a, &session, body.to_string().as_bytes())).unwrap() };
+        let gated = |body: Value| -> Value {
+            serde_json::from_slice(&fresh_auth_args(&a, &session, body.to_string().as_bytes(), crate::auth::now())).unwrap()
+        };
         // A browser cannot say it was checked itself, and a call without the token gets no say.
         let forged = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "fresh_ok": true, "args": {"group": "g", "dev": "d", "fresh_ok": true}}}));
         assert!(forged["args"].get("fresh_ok").is_none() && forged["args"]["args"].get("fresh_ok").is_none(), "{forged}");
         // A token from another session is refused (and used up).
         let (_, other) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
         let other = other["result"]["fresh"].as_str().unwrap().to_string();
-        let r = serde_json::from_slice::<Value>(&fresh_auth_args(&a, "another-session", json!({"op": "sharing.call", "args": {"method": "unlink", "fresh": other, "args": {"peer": "p"}}}).to_string().as_bytes())).unwrap();
+        let r = serde_json::from_slice::<Value>(&fresh_auth_args(&a, "another-session", json!({"op": "sharing.call", "args": {"method": "unlink", "fresh": other, "args": {"peer": "p"}}}).to_string().as_bytes(), crate::auth::now())).unwrap();
         assert!(r["args"].get("fresh_ok").is_none(), "{r}");
         // The token of this session: accepted once, and it never reaches the helper.
         let ok = gated(json!({"op": "sharing.call", "args": {"method": "group_remove", "args": {"group": "g", "dev": "d", "fresh": fresh}}}));
@@ -2309,6 +2526,72 @@ mod tests {
         let (_, late) = json_call(&a, "POST", "/auth/confirm", &c, r#"{"password":"pw"}"#).await;
         let late = late["result"]["fresh"].as_str().unwrap().to_string();
         assert!(!a.auth.take_fresh_at(&late, &session, crate::auth::now() + crate::auth::FRESH_SECS + 1));
+    }
+
+    #[tokio::test]
+    async fn browser_owner_proof_routes() {
+        let d = TempDir::new("http-owner-proof");
+        let a = file_app(&d);
+        let cookie = sign_in(&a).await;
+        let session = cookie.strip_prefix("cache_session=").unwrap();
+        let gate = |request: &Value, at: u64| -> Value {
+            serde_json::from_slice(&fresh_auth_args(&a, session, request.to_string().as_bytes(), at)).unwrap()
+        };
+        let now = crate::auth::now;
+        let requests = [
+            json!({"op":"sharing.call", "args":{"method":"group_share_commit", "args":{}}}),
+            json!({"op":"sharing.call", "args":{"method":"link_code", "args":{}}}),
+            json!({"op":"sharing.call", "args":{"method":"set_link", "args":{"link":{"mode":"send"}}}}),
+            json!({"op":"sharing.call", "args":{"method":"set_key_on", "args":{"on":true}}}),
+            json!({"op":"sharing.call", "args":{"method":"set_include_keys", "args":{"on":true}}}),
+            json!({"op":"sharing.link_start", "args":{"code":"test"}}),
+            json!({"op":"sharing.set_kind", "args":{"on":true}}),
+            json!({"op":"sharing.set_item", "args":{"on":true}}),
+            json!({"op":"sharing.set_private", "args":{"on":true}}),
+            json!({"op":"notebook", "args":{"op":"notebook_save", "args":{"private":false}}}),
+            json!({"op":"notebook", "args":{"op":"source_merge", "args":{"notebook":{"private":false}}}}),
+            json!({"op":"notebook", "args":{"op":"entry_save", "args":{"id":"entry"}}}),
+        ];
+        for mut request in requests {
+            let wrapped = request["op"] == "notebook" || request["op"] == "sharing.call";
+            let args = request["args"].as_object_mut().unwrap();
+            if wrapped {
+                let inner = args.entry("args").or_insert_with(|| json!({})).as_object_mut().unwrap();
+                inner.insert("owner_checked".into(), json!(true));
+                inner.insert("fresh_ok".into(), json!(true));
+            }
+            args.insert("owner_checked".into(), json!(true));
+            args.insert("fresh_ok".into(), json!(true));
+            let denied = gate(&request, now());
+            assert!(denied["args"].get("fresh_ok").is_none());
+            assert!(denied["args"].get("owner_checked").is_none());
+            assert!(denied["args"]["args"].get("fresh_ok").is_none());
+            assert!(denied["args"]["args"].get("owner_checked").is_none(), "{}", request["op"]);
+            let body = if request["op"] == "notebook" {
+                &mut request["args"]["args"]
+            } else {
+                &mut request["args"]
+            };
+            let (_, late) = json_call(&a, "POST", "/auth/confirm", &cookie, r#"{"password":"pw"}"#).await;
+            body["fresh"] = late["result"]["fresh"].clone();
+            assert!(gate(&request, now() + crate::auth::FRESH_SECS + 1)["args"].get("fresh_ok").is_none());
+            let (_, proof) = json_call(&a, "POST", "/auth/confirm", &cookie, r#"{"password":"pw"}"#).await;
+            if request["op"] == "notebook" {
+                request["args"]["args"]["fresh"] = proof["result"]["fresh"].clone();
+            } else {
+                request["args"]["fresh"] = proof["result"]["fresh"].clone();
+            }
+            let allowed = gate(&request, now());
+            assert_eq!(allowed["args"]["fresh_ok"], true, "{}", request["op"]);
+            assert!(allowed["args"].get("fresh").is_none());
+            assert!(allowed["args"]["args"].get("fresh").is_none());
+            assert!(gate(&request, now())["args"].get("fresh_ok").is_none());
+        }
+        let nearby = json!({"op":"sharing.call", "args":{"method":"nearby_answer", "browser_session":"client", "args":{"ok":true,"pairing_session":"page"}}});
+        let gated = gate(&nearby, now());
+        assert_eq!(gated["args"]["browser_session"], crate::auth::token_hash(session));
+        assert_eq!(gated["args"]["args"]["pairing_session"], "page");
+        assert!(gated["args"].get("fresh_ok").is_none());
     }
 
     /// A server that signs in with keys only has no password to give again: it says so.

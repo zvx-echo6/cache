@@ -329,6 +329,10 @@ pub trait Transport: Send + Sync + 'static {
     fn group_request<'a>(&'a self, _peer: &'a str, _linked: bool, _path: &'a str, _body: Vec<u8>) -> BoxFut<'a, Result<Vec<u8>>> {
         Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
     }
+    fn group_data_request<'a>(&'a self, _peer: cache_store::keys::PublicKey, _path: &'a str, _body: Vec<u8>, _policy: cache_rns::GroupRequestPolicy<'a>) -> BoxFut<'a, Result<(Vec<u8>, cache_rns::GroupRoute)>> {
+        Box::pin(async { Err(anyhow!(crate::NO_RETICULUM)) })
+    }
+    fn verified_group_window(&self, _peer: cache_store::keys::PublicKey, _bytes: u64, _elapsed: std::time::Duration) {}
     /// Sends a Cache message (a position bundle, at most 271 bytes) to a group member as one opportunistic LXMF packet; done when its
     /// delivery receipt comes. Best effort: an error is the member being out of reach for now.
     fn group_send<'a>(&'a self, _rid: [u8; 64], _payload: Vec<u8>) -> BoxFut<'a, Result<()>> {
@@ -393,7 +397,7 @@ pub trait Transport: Send + Sync + 'static {
     /// Stops the network and closes its links.
     fn shutdown(&self) -> BoxFut<'_, ()>;
     /// Nearby linking: the link-code page opened (this device's name and kind, as it tells a device that asks).
-    fn pairing_open(&self, _name: String, _kind: Option<String>) -> BoxFut<'_, Result<()>> {
+    fn pairing_open(&self, _name: String, _kind: Option<String>, _single_link: bool, _group_invites_only: bool) -> BoxFut<'_, Result<()>> {
         Box::pin(async { Err(anyhow!("Nearby linking needs Reticulum, which is not running on this device")) })
     }
     /// Nearby linking: the page closed.
@@ -426,6 +430,7 @@ pub const NO_REACH: &str = "Could not reach the other device. Check both are on 
 /// What the network asks of the engine.
 pub trait Serve: Send + Sync + 'static {
     fn connector_changed(self:Arc<Self>,_observed:std::time::Instant) {}
+    fn group_reachable(&self) {}
     /// Already authenticated by the transport, never an announcement.
     fn contact_allowed(&self,_peer:&str)->bool{false}
     fn authenticated_contact(&self,_peer:&str,_via:Option<String>) {}
@@ -444,10 +449,21 @@ pub trait Serve: Send + Sync + 'static {
             Speed::Slow => SLOW_PAGE_BYTES,
         }
     }
-    /// A window of the file `hash` is about to be served to `peer` over a link of class `speed`: false when this file's kind may
-    /// not go over it (the big kinds on a Medium link).
-    fn blob_allowed(&self, _peer: &str, _hash: &str, _speed: Speed) -> bool {
+    fn blob_access(&self, _peer: &str, _hash: &str, _speed: Speed) -> cache_rns::blobs::Access {
+        cache_rns::blobs::Access::Missing
+    }
+    fn linked_sync(&self) -> bool {
         true
+    }
+    fn group_exchange(&self) -> bool {
+        false
+    }
+    fn group_data(self: Arc<Self>, _asker: cache_rns::Asker, _route: cache_rns::GroupRoute, _path: String, _body: Vec<u8>) -> BoxFut<'static, Result<cache_rns::GroupReply>> {
+        Box::pin(async { Err(anyhow!("unknown path")) })
+    }
+    #[cfg(feature = "test-hooks")]
+    fn test_serve_speed(&self, speed: cache_rns::Speed) -> cache_rns::Speed {
+        speed
     }
     /// A window of the file `hash` was refused to `peer`: the file is bigger than the cap of the entry point its route comes in through.
     fn refused_over_cap(&self, _peer: &str, _hash: &str) {}

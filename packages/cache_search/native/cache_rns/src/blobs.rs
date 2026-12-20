@@ -24,7 +24,25 @@ use crate::RnsNode;
 pub const BLOB_PATH: &str = "/cache/blob/window";
 /// 16 MiB of 1 KiB chunks.
 pub const WINDOW_CHUNKS: u64 = 16 * 1024;
-pub(crate) const CHUNK: u64 = 1024;
+pub const CHUNK: u64 = 1024;
+
+/// The linked export policy for this hash and this connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Offered,
+    Missing,
+    TooSlow,
+}
+
+impl Access {
+    pub(crate) fn refusal(self) -> Option<u8> {
+        match self {
+            Self::Offered => None,
+            Self::Missing => Some(MISSING),
+            Self::TooSlow => Some(TOO_SLOW),
+        }
+    }
+}
 
 pub(crate) const OK: u8 = 0;
 pub(crate) const MISSING: u8 = 1;
@@ -483,7 +501,7 @@ pub async fn fetch_diagnosed(
 
 /// Plan within the original class grid and the next verified-range boundary. A
 /// resumed prefix is skipped at its actual extent, not in bootstrap-sized steps.
-fn planned_window(have: &ChunkRanges, at: u64, class_len: u64, bootstrap: bool) -> (u64, bool) {
+pub fn planned_window(have: &ChunkRanges, at: u64, class_len: u64, bootstrap: bool) -> (u64, bool) {
     let boundaries = have.boundaries();
     let next = boundaries.partition_point(|chunk| chunk.0 <= at);
     let already_held = next % 2 == 1;

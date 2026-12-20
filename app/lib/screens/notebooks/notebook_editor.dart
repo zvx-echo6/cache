@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../notebook/map_icons.dart';
@@ -6,6 +8,11 @@ import '../../notebook/place_style.dart';
 import '../../notebook/notebook_state.dart';
 import '../../notebook/notebook_text.dart';
 import '../../notebook/templates.dart';
+import '../../platform/device_lock.dart';
+import '../../platform/fresh_auth.dart';
+import '../../platform/owner_check.dart';
+import '../../sharing/groups_models.dart' show Group;
+import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import '../../layout/adaptive.dart' show showFittedSheet;
 import 'icon_picker.dart';
@@ -16,11 +23,15 @@ import 'icon_picker.dart';
 /// A notebook keeps the fields it was made with (1.1, 2026-11-13: the field editor is gone, so a shared notebook's fields can no
 /// longer drift apart between devices). Fields taken out by an earlier build stay hidden, with their values.
 class NotebookEditor extends StatefulWidget {
-  const NotebookEditor({super.key, required this.notebook, this.existing, this.template, this.icons}) : assert(existing != null || template != null);
+  const NotebookEditor({super.key, required this.notebook, this.existing, this.template, this.icons, this.sharing, this.confirmLock, this.serverPassword})
+    : assert(existing != null || template != null);
 
   final NotebookState notebook;
   final Notebook? existing;
   final NotebookTemplate? template;
+  final SharingState? sharing;
+  final Future<DeviceLockResult> Function(String, String)? confirmLock;
+  final Future<FreshAuthAnswer> Function(String)? serverPassword;
 
   /// Map icons: the "Map icon" row under the name. Null leaves it out.
   final MapIconSetup? icons;
@@ -40,6 +51,106 @@ class _NotebookEditorState extends State<NotebookEditor> {
   late bool _shared = widget.existing == null ? false : widget.notebook.privateSharing?.included(widget.existing!.id) ?? false;
   bool _saving = false;
   String? _error;
+  List<Group>? _recipients;
+  bool _checkingRecipients = true;
+
+  bool get _checkRecipients => widget.existing != null && widget.sharing?.notebookPrivacyMayAffectGroups == true;
+
+  @override
+  void initState() {
+    super.initState();
+    if (_checkRecipients) unawaited(_loadRecipients());
+  }
+
+  Future<List<Group>?> _readRecipients() {
+    final book = widget.existing!;
+    final sharing = widget.sharing!;
+    return sharing.publicNotebookRecipients(
+      savedPlaces: book.savedPlaces,
+      origin: book.groupOrigin,
+      linkedOrigin: book.linkedOrigin,
+      portableId: () => sharing.onServer ? sharing.serverNotebookShareIdentity(book.id) : widget.notebook.groupShareIdentity(book.id),
+    ).timeout(const Duration(seconds: 2), onTimeout: () => null);
+  }
+
+  Future<void> _loadRecipients() async {
+    final recipients = await _readRecipients();
+    if (!mounted || _saving || !_checkingRecipients) return;
+    _showRecipients(recipients);
+    if (recipients?.isNotEmpty == true && widget.confirmLock == null) {
+      await widget.sharing!.refreshGroupWideningAvailability();
+      if (mounted) setState(() {});
+    }
+  }
+
+  void _showRecipients(List<Group>? recipients) {
+    setState(() {
+      _recipients = recipients;
+      _checkingRecipients = false;
+    });
+  }
+
+  static Set<(String, String)> _recipientNames(List<Group> groups) => {for (final group in groups) (group.id, group.name)};
+
+  String _groupNames(List<Group> groups) => groups.map((group) => group.name).toSet().join(', ');
+
+  String get _privacySubtitle {
+    const description = 'Left out of sharing and sync unless you choose to include it.';
+    if (!_checkRecipients) return description;
+    final recipients = _recipients;
+    if (_checkingRecipients) return 'Checking group sharing…';
+    if (recipients == null) return 'This notebook may be shared with your groups when Groups is on.';
+    if (recipients.isEmpty) return description;
+    final withGroups = 'Shared with ${_groupNames(recipients)} when not private.';
+    final reason = widget.existing?.private == true ? widget.sharing!.groupWideningBlockedReason : null;
+    return reason == null ? withGroups : '$withGroups $reason';
+  }
+
+  void _keepPrivate({String? error}) {
+    if (!mounted) return;
+    setState(() {
+      _private = true;
+      _error = error;
+    });
+  }
+
+  Future<({bool proceed, String? fresh})> _checkPrivacyWidening() async {
+    if (!_checkRecipients || widget.existing?.private != true || _private) return (proceed: true, fresh: null);
+    final sharing = widget.sharing!;
+    try {
+      final current = await _readRecipients();
+      if (!mounted) return (proceed: false, fresh: null);
+      _showRecipients(current);
+      if (current?.isEmpty == true) return (proceed: true, fresh: null);
+      final proof = await confirmSharingOwner(
+        context,
+        browser: sharing.onServer,
+        title: 'Share this notebook',
+        action: 'share this notebook with ${current == null ? 'your groups' : _groupNames(current)}',
+        lock: widget.confirmLock,
+        serverPassword: widget.serverPassword,
+        onNoLock: sharing.groupWideningScreenLockAbsent,
+      );
+      if (!mounted) return (proceed: false, fresh: null);
+      if (proof == null || (sharing.onServer && (proof.fresh?.isEmpty ?? true))) {
+        _keepPrivate();
+        return (proceed: false, fresh: null);
+      }
+      if (current != null) {
+        final after = await _readRecipients();
+        if (!mounted) return (proceed: false, fresh: null);
+        if (after != null && !_recipientNames(current).containsAll(_recipientNames(after))) {
+          _showRecipients(after);
+          _keepPrivate(error: 'Group sharing changed. Check the groups listed under Private and try again.');
+          return (proceed: false, fresh: null);
+        }
+      }
+      return (proceed: true, fresh: sharing.onServer ? proof.fresh : null);
+    } catch (_) {
+      _keepPrivate(error: 'The owner check could not finish.');
+      return (proceed: false, fresh: null);
+    }
+  }
 
   /// "Journal", or "Journal 2" when that name is taken.
   String _freeName(String base) {
@@ -70,26 +181,43 @@ class _NotebookEditorState extends State<NotebookEditor> {
   }
 
   Future<void> _save() async {
-    final own = await _ownColored();
-    if (!mounted) return;
-    // Asked once, before anything is saved: Change all lets those places follow the notebook again; anything else leaves them.
-    final changeAll = own.isNotEmpty && await askChangeAllPlaces(context, color: markerColor(_color).spoken, notebook: _name.text.trim(), places: own.length) == true;
-    if (!mounted) return;
+    if (_saving) return;
+    var savedSuccessfully = false;
     setState(() {
       _saving = true;
       _error = null;
     });
-    // The fields go back as they are, hidden ones included (the store also keeps an existing notebook's fields).
-    final def = _start.copyWith(name: _name.text.trim(), dueEvery: _due, clearDue: _due == null, icon: widget.icons == null ? null : _icon, clearIcon: widget.icons != null && _icon == null, color: widget.icons == null ? null : _color);
     try {
+      final own = await _ownColored();
+      if (!mounted) return;
+      // Change all lets these places follow the notebook's color again.
+      final changeAll = own.isNotEmpty && await askChangeAllPlaces(context, color: markerColor(_color).spoken, notebook: _name.text.trim(), places: own.length) == true;
+      if (!mounted) return;
+      final privacy = await _checkPrivacyWidening();
+      if (!mounted || !privacy.proceed) return;
+      final ps = widget.notebook.privateSharing;
+      final sharing = widget.sharing;
+      String? includeProof;
+      if (_private && _shared && ps != null && sharing?.onServer == true && sharing?.groupExchange == true &&
+          (widget.existing == null || !ps.included(widget.existing!.id))) {
+        final proof = await confirmSharingOwner(context, browser: true, title: 'Share this notebook',
+          action: 'share this private notebook with linked devices', serverPassword: widget.serverPassword);
+        if (!mounted || proof?.fresh == null) return;
+        includeProof = proof!.fresh;
+      }
+      // The store preserves the existing fields, including hidden ones.
+      final def = _start.copyWith(name: _name.text.trim(), dueEvery: _due, clearDue: _due == null, icon: widget.icons == null ? null : _icon, clearIcon: widget.icons != null && _icon == null, color: widget.icons == null ? null : _color);
       final e = widget.existing;
+      // An ordinary edit must not republish a notebook another tab made private.
+      final private = widget.sharing?.notebookPrivacyMayAffectGroups == true && e?.private == _private ? null : _private;
       final saved = await widget.notebook.saveNotebook(
         id: e?.id,
         template: e == null ? widget.template!.template : null,
         def: def,
-        private: _private,
+        private: private,
         map: _map,
         templateRef: e == null ? widget.template!.ref : null,
+        fresh: privacy.fresh,
       );
       if (changeAll) {
         for (final x in own) {
@@ -108,16 +236,24 @@ class _NotebookEditorState extends State<NotebookEditor> {
           );
         }
       }
-      final ps = widget.notebook.privateSharing;
-      if (ps != null && ps.included(saved.id) != (_private && _shared)) await ps.setIncluded(saved.id, _private && _shared);
-      if (mounted) Navigator.of(context).maybePop(true);
+      final include = saved.private && _shared;
+      if (ps != null && ps.included(saved.id) != include) {
+        if (includeProof != null) {
+          await sharing!.setPrivateIncluded(saved.id, include, fresh: includeProof);
+        } else {
+          await ps.setIncluded(saved.id, include);
+        }
+      }
+      savedSuccessfully = true;
+      if (mounted) await Navigator.of(context).maybePop(true);
     } catch (e) {
       if (mounted) {
         setState(() {
-          _saving = false;
           _error = '$e'.replaceFirst(RegExp(r'^[a-z_]+: '), '');
         });
       }
+    } finally {
+      if (mounted && !savedSuccessfully) setState(() => _saving = false);
     }
   }
 
@@ -251,9 +387,12 @@ class _NotebookEditorState extends State<NotebookEditor> {
             key: const ValueKey('notebook-private'),
             contentPadding: EdgeInsets.zero,
             title: const Text('Private'),
-            subtitle: Text('Left out of sharing and sync unless you choose to include it.', style: TextStyle(fontSize: 14, color: k.secondary)),
+            subtitle: Text(_privacySubtitle, style: TextStyle(fontSize: 14, color: k.secondary)),
             value: _private,
-            onChanged: (v) => setState(() => _private = v),
+            onChanged: _saving || (_private && _checkRecipients && (_recipients?.isNotEmpty ?? false) &&
+                    widget.sharing!.groupWideningBlockedReason != null)
+                ? null
+                : (v) => setState(() => _private = v),
           ),
           if (_private && widget.notebook.privateSharing != null)
             SwitchListTile(

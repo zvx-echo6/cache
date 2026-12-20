@@ -543,6 +543,12 @@ fn apart_and_together(whole: bool) -> (Files, Files) {
         t.check("together again");
     }
     let out = (tree(&fa), tree(&fb));
+    restore_linked_hold(t.b(), "del_a.txt");
+    wait("the held file restored with this metadata mode", 90, || {
+        round(t.a());
+        round(t.b());
+        fa.join("del_a.txt").is_file()
+    });
     t.a.take().unwrap().close();
     t.b.take().unwrap().close();
     out
@@ -658,4 +664,148 @@ fn three_devices_one_away_through_several_changes_and_back_comes_back_by_differe
     a.close();
     b.close();
     c.close();
+}
+
+#[test]
+fn linked_list_summary_and_delta_ignore_group_paths_and_group_mirrors() {
+    use cache_sync::{
+        circles::{Circle, Folder, GroupPublication, Kind, Manifest, ManifestFile, Selection},
+        delta::Mirror,
+        index::{Entry, Ver},
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sync");
+    let library = tmp.path().join("library");
+    let indexes = tmp.path().join("shared-indexes");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::create_dir_all(&indexes).unwrap();
+    std::fs::write(library.join("Visible.zim"), b"ordinary").unwrap();
+    std::fs::File::open(library.join("Visible.zim"))
+        .unwrap()
+        .set_times(
+            std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10)),
+        )
+        .unwrap();
+    let config: Config = serde_json::from_value(json!({"dir":dir, "reticulum":false})).unwrap();
+    let e = SyncEngine::open(config).unwrap();
+    call(&e, "share_add", json!({"id":"library","path":library}));
+    call(&e, "share_add", json!({"id":"indexes","path":indexes}));
+    call(&e, "test_round", json!({}));
+    let peer = json!({"peer":"the-peer"});
+    let list = call(&e, "test_view", peer.clone());
+    let summary = call(&e, "test_summary", peer.clone());
+    let share = &summary["shares"][0];
+    let ask = json!({"peer":"the-peer","ask":{
+        "share": "library", "epoch": share["index"]["epoch"], "fp": share["fp"], "c":0, "inl":true
+    }});
+    let delta = call(&e, "test_diff", ask.clone());
+    assert_eq!(delta["changes"][0]["p"], "Visible.zim");
+
+    let a = Circle::group([1; 16], Kind::Library);
+    let b = Circle::group([2; 16], Kind::Library);
+    for circle in [a, b] {
+        e.circles()
+            .set_selection(
+                circle,
+                Selection {
+                    enabled: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let b_counter = e.circles().view(b).counter;
+    let stage = e.circles().begin_import().unwrap();
+    let files = [
+        (Folder::Library, "Hidden.zim"),
+        (Folder::Indexes, "zims/hidden/snap/1/manifest.json"),
+    ]
+    .into_iter()
+    .map(|(folder, path)| {
+        let target = stage.path().join(folder.name()).join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"group only").unwrap();
+        ManifestFile {
+            folder,
+            path: path.into(),
+            entry: Entry {
+                hash: blake3::hash(b"group only").to_hex().to_string(),
+                size: 10,
+                deleted: false,
+                ver: Ver {
+                    at: 4,
+                    by: "the-peer".into(),
+                },
+                hist: vec![],
+                ctr: 0,
+            },
+        }
+    })
+    .collect::<Vec<_>>();
+    let entry = files[0].entry.clone();
+    let a_mirror = Mirror {
+        epoch: "scope-a".into(),
+        fp: "a".into(),
+        ctr: 7,
+        after: None,
+        files: [("Hidden.zim".into(), entry.clone())].into(),
+    };
+    let b_mirror = Mirror {
+        epoch: "scope-b".into(),
+        fp: "b".into(),
+        ctr: 2,
+        after: None,
+        files: Default::default(),
+    };
+    e.circles()
+        .save_group_mirror(a, "the-peer", Folder::Library, a_mirror.clone())
+        .unwrap();
+    e.circles()
+        .save_group_mirror(b, "the-peer", Folder::Library, b_mirror.clone())
+        .unwrap();
+    e.circles()
+        .save_group_mirror(a, "the-peer", Folder::Libraries, Mirror::default())
+        .unwrap();
+    e.circles()
+        .admit_group_item(
+            stage,
+            GroupPublication {
+                circle: a,
+                publisher: "the-peer".into(),
+                item: "one".into(),
+            },
+            Manifest {
+                files,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    call(&e, "test_round", json!({}));
+    assert_eq!(call(&e, "test_view", peer.clone())["shares"], list["shares"]);
+    assert_eq!(call(&e, "test_summary", peer.clone())["shares"], summary["shares"]);
+    assert_eq!(call(&e, "test_diff", ask), delta);
+    assert!(call(&e, "test_mirror", json!({"peer":"the-peer","share":"library"})).is_null());
+    assert_eq!(e.circles().view(b).counter, b_counter);
+    assert_eq!(
+        e.circles().group_providers(a, Folder::Library, &entry.hash),
+        ["the-peer"]
+    );
+    assert!(e
+        .circles()
+        .group_providers(a, Folder::Libraries, &entry.hash)
+        .is_empty());
+    assert!(e.circles().group_providers(b, Folder::Library, &entry.hash).is_empty());
+    assert!(std::fs::read_dir(&indexes).unwrap().next().is_none());
+    e.close();
+
+    let config: Config = serde_json::from_value(json!({"dir":dir, "reticulum":false})).unwrap();
+    let e = SyncEngine::open(config).unwrap();
+    assert_eq!(e.circles().group_mirror(a, "the-peer", Folder::Library), Some(a_mirror));
+    assert_eq!(e.circles().group_mirror(b, "the-peer", Folder::Library), Some(b_mirror));
+    assert_eq!(
+        e.circles().group_mirror(a, "the-peer", Folder::Libraries),
+        Some(Mirror::default())
+    );
+    e.close();
 }

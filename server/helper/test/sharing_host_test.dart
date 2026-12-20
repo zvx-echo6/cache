@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../app/lib/sharing/groups_models.dart';
 import '../../../app/lib/sharing/share_rules.dart' show kLibraryNotShared;
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
@@ -37,6 +38,9 @@ class FakeCore implements SyncCoreLike {
   bool bluetoothReadyOnStart = false;
   Completer<void>? bluetoothStatusGate;
   Map<String, dynamic> syncReply = const {'ok': true};
+  bool? groupsOff;
+  String? groupNotebookRevision;
+  Map<String, dynamic> Function(String, Map<String, Object?>)? catalogueReply;
 
   /// `groups` rows: {group, location: {state, precision}}.
   List<Map<String, dynamic>> groupRows = [];
@@ -53,7 +57,11 @@ class FakeCore implements SyncCoreLike {
       case 'sync_now':
         return syncReply;
       case 'status':
-        return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})], 'offers': <Object>[]};
+        return {'id': 'me', 'name': 'Fake', 'peers': peers, 'shares': [for (final s in disk.shares) ({...s})],
+          'offers': <Object>[], 'groups_off': ?groupsOff, 'group_notebooks_rev': ?groupNotebookRevision};
+      case 'group_snapshot':
+      case 'group_changes_since':
+        return catalogueReply?.call(method, args) ?? {'ok': true};
       case 'share_add':
         disk.shares.add({'id': args['id'], 'name': args['name'], 'path': args['path'], 'files': 0, 'bytes': 0, 'pending_files': 0});
         return {'ok': true, 'id': args['id']};
@@ -131,6 +139,7 @@ void main() {
 
   SharingHost host({
     Duration poll = const Duration(milliseconds: 20),
+    Map<String, Object?> engineConfig = const {},
     Future<SyncCoreLike> Function(Map<String, Object?>)? opener,
     void Function(String)? log,
     List<String> Function()? drainLog,
@@ -143,6 +152,7 @@ void main() {
       supportDir: support,
       docsDir: docs,
       deviceName: 'Test box',
+      engineConfig: engineConfig,
       pollEvery: poll,
       bluetoothNow: bluetoothNow,
       opener: opener ??
@@ -716,7 +726,7 @@ void main() {
     final h = host();
     await h.setUp();
     final c = opened.single;
-    for (final m in ['set_secrets', 'take_secrets', 'link', 'share_add', 'share_join', 'share_remove', 'set_off', 'set_only', 'set_never_fetch', 'set_share_with', 'set_policy', 'network_changed', 'set_keep_copies', 'nope']) {
+    for (final m in ['set_secrets', 'take_secrets', 'link', 'share_add', 'share_join', 'share_remove', 'set_off', 'set_only', 'set_never_fetch', 'set_share_with', 'set_policy', 'network_changed', 'set_keep_copies', 'group_notebook_exclude_import', 'nope']) {
       await expectLater(
         h.invoke('sharing.call', {'method': m, 'args': {'peer': 'p', 'secrets': {'k': 'v'}, 'path': '/etc'}}),
         throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')),
@@ -818,6 +828,108 @@ void main() {
     }
   });
 
+  test('a Bookshelves identity by itself does not mean Sharing was configured', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    File('${data.path}/sync/identity.key').createSync(recursive: true);
+    await h.init();
+    expect(h.snapshot()['sharing_configured'], isFalse);
+    expect(opened, isEmpty);
+    File('${data.path}/sync/sync.json').writeAsStringSync('{}');
+    expect(h.snapshot()['sharing_configured'], isTrue);
+  });
+
+  test('the notebook editor can resolve one portable group ID only with exchange enabled', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    final resolved = <String>[];
+    h.notebookShareIdentity = (id) async {
+      resolved.add(id);
+      return id == 'local-notebook' ? 'portable-notebook' : null;
+    };
+    await h.setUp();
+    expect(await h.invoke('sharing.notebook_identity', {'notebook': 'local-notebook'}), {'sync_id': 'portable-notebook'});
+    expect(await h.invoke('sharing.notebook_identity', {'notebook': 'unknown'}), {'sync_id': null});
+    expect(resolved, ['local-notebook', 'unknown']);
+
+    final disabled = host()..notebookShareIdentity = (_) async => fail('exchange is disabled');
+    await expectLater(disabled.invoke('sharing.notebook_identity', {'notebook': 'local-notebook'}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'unavailable')));
+  });
+
+  test('a stopped sharing host reports whether it has stored groups', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': false});
+    final saved = File('${h.syncDir.path}/groups.json')..createSync(recursive: true);
+    saved.writeAsStringSync('{"groups":[{}],"off":true}');
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': true});
+    saved.writeAsStringSync('{"groups":[]}');
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': false});
+    saved.writeAsStringSync('{unreadable');
+    expect(await h.invoke('sharing.group_presence', {}), {'has_groups': null});
+  });
+
+  test('exchange off reports host config and preserves legacy notebook signals', () async {
+    final h = host(engineConfig: {'group_exchange': false}, poll: const Duration(milliseconds: 20));
+    final signals = <String>[];
+    h.onShareChanged = signals.addAll;
+    await h.setUp();
+    final core = opened.single
+      ..groupsOff = true
+      ..groupNotebookRevision = '1:1';
+    await until(() => signals.length == 1);
+    expect(h.snapshot()['group_exchange'], isFalse);
+    core.groupNotebookRevision = null;
+    await until(() => signals.length == 2);
+    expect(signals, ['group-notebooks', 'group-notebooks']);
+    expect(core.names('group_snapshot'), isEmpty);
+    expect(core.names('group_changes_since'), isEmpty);
+  });
+
+  test('the helper applies committed group changes without a browser or linked peer', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(milliseconds: 20));
+    final applied = <GroupSyncUpdate>[];
+    h.onGroupSyncApplied = (update) async {
+      // Notebook apply uses this host operation. The group observer cannot
+      // hold the sharing call lock while the metadata pass runs.
+      await h.refreshGate();
+      applied.add(update);
+    };
+    await h.setUp();
+    final core = opened.single;
+    expect(h.snapshot()['group_exchange'], isTrue);
+    var cursor = 1;
+    var unavailable = false;
+    core.catalogueReply = (method, args) {
+      if (unavailable) return {'enabled': true, 'state': 'unavailable', 'epoch': null, 'cursor': null};
+      final status = {'enabled': true, 'state': 'ok', 'epoch': 'opaque-epoch', 'cursor': cursor};
+      if (method == 'group_snapshot') return {...status, 'groups': [], 'inventory': []};
+      return {
+        ...status, 'reset': false,
+        'changes': [
+          if (args['cursor'] != cursor)
+            {'epoch': 'opaque-epoch', 'cursor': cursor, 'kind': 'models', 'id': 'model',
+             'type': 'install', 'group': null, 'files': [], 'previous_files': []},
+        ],
+      };
+    };
+    await until(() => applied.length == 1);
+    expect(applied.single.full, isTrue);
+    expect(h.peers, isEmpty);
+    unavailable = true;
+    cursor++;
+    final before = core.names('group_changes_since').length;
+    await until(() => core.names('group_changes_since').length > before);
+    expect(applied, hasLength(1));
+    unavailable = false;
+    await until(() => applied.length == 2);
+    expect(applied.last.kinds, {GroupSyncKind.models});
+    expect(applied.last.changes.single.type, GroupChangeType.install);
+    core.groupsOff = true;
+    await until(() => h.status['groups_off'] == true);
+    final off = core.names('group_changes_since').length;
+    await Future<void>.delayed(const Duration(milliseconds: 70));
+    expect(core.names('group_changes_since'), hasLength(off));
+  });
+
   test('a browser may make and run groups, send them nothing it should not, and still cannot reach the keys or the engine\'s test hooks', () async {
     final h = host();
     await h.setUp();
@@ -850,6 +962,79 @@ void main() {
     for (final m in ['set_secrets', 'take_secrets', 'group_make_admin', 'group_report_position', 'test_group_beat', 'test_group_remove_now', 'test_group_add_plain']) {
       await expectLater(h.invoke('sharing.call', {'method': m, 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')), reason: m);
       expect(c.names(m), isEmpty, reason: '$m never reaches the engine');
+    }
+  });
+
+  test('group inventory is registered by the host and browser calls can only read or delete it', () async {
+    final disabled = host(poll: const Duration(hours: 1));
+    await disabled.setUp();
+    expect(opened.single.argsOf('register_circle_root'), isEmpty);
+    expect(opened.single.config.containsKey('group_only'), isFalse);
+    await disabled.stop();
+
+    final h = host(engineConfig: {'group_exchange': true, 'group_only': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.last;
+    expect(core.config['group_only'], isTrue);
+    final roots = {for (final args in core.argsOf('register_circle_root')) args['folder']: args['path']};
+    expect(roots, {
+      'library': '${docs.path}/zims',
+      'libraries': '${docs.path}/libraries',
+      'maps': '${support.path}/layers',
+      'regions': '${support.path}/regions',
+      'models': '${data.path}/models',
+      'videos': '${docs.path}/videos',
+    });
+    expect(core.config['group_inventory_roots'], {...roots, 'indexes': '${support.path}/shared-indexes'});
+    expect(core.config['group_notebook_db'], '${support.path}/notebook/notebook.sqlite');
+    expect(disk.shares.map((share) => share['id']).toSet().intersection(roots.keys.toSet()), isEmpty);
+    final zim = File('${docs.path}/zims/test.zim')..writeAsStringSync('test');
+
+    final calls = <String, Map<String, Object?>>{
+      'group_snapshot': {},
+      'group_changes_since': {'epoch': 'published-epoch', 'cursor': 42},
+      'group_item_for_path': {'path': zim.path},
+      'group_item_status': {},
+      'group_sync_status': {'group': 'group-1'},
+      'group_delete_item': {'id': 'item-1'},
+    };
+    for (final entry in calls.entries) {
+      final result = await h.invoke('sharing.call', {'method': entry.key, 'args': entry.value});
+      expect(result, {'ok': true}, reason: entry.key);
+      expect(core.argsOf(entry.key), [entry.value], reason: entry.key);
+    }
+
+    final outside = File('${tmp.path}/outside')..writeAsStringSync('outside');
+    final sibling = File('${docs.path}/zimsX/test.zim')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('outside');
+    final escape = Link('${docs.path}/zims/escape.zim')..createSync(outside.path);
+    for (final path in [outside.path, sibling.path, '${docs.path}/zims/../zimsX/test.zim', escape.path]) {
+      await expectLater(
+        h.invoke('sharing.call', {'method': 'group_item_for_path', 'args': {'path': path}}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')),
+        reason: path,
+      );
+    }
+    expect(core.argsOf('group_item_for_path'), hasLength(1));
+    core.failures['group_item_for_path'] =
+        const CacheSearchException('contains_group_items', 'contains_group_items', itemIds: ['zim-1', 'zim-2']);
+    final error = await handleLine(
+      jsonEncode({'id': 1, 'op': 'sharing.call', 'args': {'method': 'group_item_for_path', 'args': {'path': zim.parent.path}}}),
+      CoreDispatcher(() => FakeNative()), handlers: [SharingOps(h)],
+    );
+    expect(jsonDecode(error), {
+      'id': 1, 'ok': false,
+      'error': {'code': 'contains_group_items', 'message': 'contains_group_items', 'items': ['zim-1', 'zim-2']},
+    });
+    for (final method in ['register_circle_root', 'group_notebook_select', 'group_select', 'share_add']) {
+      final before = core.names(method).length;
+      await expectLater(
+        h.invoke('sharing.call', {'method': method, 'args': {}, 'fresh_ok': true}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'forbidden')),
+        reason: method,
+      );
+      expect(core.names(method), hasLength(before), reason: method);
     }
   });
 
@@ -1035,6 +1220,60 @@ void main() {
     await h.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': 'peer-1', 'link': {'mode': 'off'}}}, trusted: true);
     expect(heard, hasLength(1), reason: 'only a browser\'s change is seeded: the host\'s own calls are not');
   });
+
+  test('Linked settings need proof for a broader direction or included settings', () async {
+    final h = host(engineConfig: {'group_exchange': true});
+    await h.setUp();
+    final c = opened.single;
+    const peer = 'peer-1';
+    final ourId = h.myId!;
+    Future<Object?> change(Map<String, Object?> link, {bool fresh = false}) => h.invoke(
+      'sharing.call', {'method': 'set_link', 'args': {'peer': peer, 'link': link}, if (fresh) 'fresh_ok': true},
+    );
+    final refused = throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required'));
+    for (final (before, after) in [
+      ({'mode': 'off'}, {'mode': 'match'}),
+      ({'mode': 'send', 'from': peer}, {'mode': 'match'}),
+      ({'mode': 'off'}, {'mode': 'send', 'from': ourId}),
+      ({'mode': 'send', 'from': ourId}, {'mode': 'send', 'from': peer}),
+      ({'mode': 'match', 'off_keys': ['ask.model']}, {'mode': 'match'}),
+    ]) {
+      c.peers = [{'id': peer, 'linked': 1, 'link': before}];
+      await h.invoke('sharing.call', {'method': 'sync_now', 'args': {}});
+      final count = c.argsOf('set_link').length;
+      await expectLater(change(after), refused);
+      expect(c.argsOf('set_link'), hasLength(count));
+      await change(after, fresh: true);
+      expect(c.argsOf('set_link'), hasLength(count + 1));
+    }
+    c.peers = [{'id': peer, 'linked': 1, 'link': {'mode': 'match'}}];
+    await h.invoke('sharing.call', {'method': 'sync_now', 'args': {}});
+    await change({'mode': 'match', 'off_groups': ['appearance']});
+    await change({'mode': 'send', 'from': peer});
+    await change({'mode': 'off'});
+  });
+
+  for (final method in ['set_key_on', 'set_include_keys']) {
+    test('$method needs proof to turn on and no proof to turn off', () async {
+      final h = host(engineConfig: {'group_exchange': true});
+      await h.setUp();
+      final writes = <bool>[];
+      h.keyNames = () => [];
+      h.setIncludeKeys = (_, on) async => writes.add(on);
+      h.setKeyOn = (_, _, on) async {
+        writes.add(on);
+        return [];
+      };
+      Future<Object?> change(bool on, {bool fresh = false}) => h.invoke(
+        'sharing.call', {'method': method, 'args': {'peer': 'peer-1', 'name': 'live.key.owm', 'on': on}, if (fresh) 'fresh_ok': true},
+      );
+      await expectLater(change(true), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')));
+      expect(writes, isEmpty);
+      await change(true, fresh: true);
+      await change(false);
+      expect(writes, [true, false]);
+    });
+  }
 
   test('the key ops of a host with no keys behind it say so and never fall through to the engine', () async {
     final h = host();

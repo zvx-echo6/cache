@@ -75,7 +75,7 @@ Future<void> _redownload(BuildContext context, VideoState state, DownloadedVideo
   final nav = Navigator.of(context);
   final messenger = ScaffoldMessenger.maybeOf(context);
   try {
-    await state.deleteSaved(d);
+    await state.deleteSaved(d, groupDelete: false);
     final details = await state.details(d.instance, d.uuid);
     final same = details.options.where((o) => (o.isAudio && d.isAudio) || (!o.isAudio && !d.isAudio && o.label == d.resolutionLabel));
     if (same.isNotEmpty) {

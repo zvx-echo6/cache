@@ -514,14 +514,16 @@ class AppState extends ChangeNotifier {
   }
 
   /// Deletes a model file from the models folder. The model in use (or one being loaded) is kept: false.
+  Future<bool> Function(ModelEntry entry)? holdGroupModel;
+
   Future<bool> deleteModel(ModelEntry entry) async {
     if (loading != null || active?.path == entry.path) return false;
     if (_server != null) {
       try {
-        await _server.deleteFile(entry.fileName);
-      } on ServerModelsException catch (e) {
+        if (!(await holdGroupModel?.call(entry) ?? false)) await _server.deleteFile(entry.fileName);
+      } catch (e) {
         // the server also keeps the model it has loaded, which another tab may have chosen
-        loadError = 'Could not delete the file: ${e.message}';
+        loadError = 'Could not delete the file: ${e is ServerModelsException ? e.message : e}';
         notifyListeners();
         return false;
       }
@@ -530,7 +532,7 @@ class AppState extends ChangeNotifier {
     }
     try {
       final f = File(entry.path);
-      if (f.existsSync()) f.deleteSync();
+      if (!(await holdGroupModel?.call(entry) ?? false) && f.existsSync()) f.deleteSync();
     } catch (e) {
       loadError = 'Could not delete the file: $e';
       notifyListeners();

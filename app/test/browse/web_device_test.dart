@@ -40,6 +40,24 @@ void main() {
   });
 
   group('reading the device', () {
+    test('browser ZIM and library holds skip the HTTP file delete and refresh the installed list', () async {
+      api.itemList = [item('group.zim'), item('group-lib', kind: 'library')];
+      final d = make();
+      addTearDown(d.dispose);
+      await d.start();
+      final holds = <String>[];
+      d.holdGroupItem = (kind, name) async {
+        holds.add('$kind/$name');
+        api.itemList = api.itemList.where((i) => i.name != name).toList();
+        return true;
+      };
+      await d.remove('zim', 'group.zim');
+      await d.remove('library', 'group-lib');
+      expect(holds, ['zim/group.zim', 'library/group-lib']);
+      expect(api.removed, isEmpty);
+      expect(d.items, isEmpty);
+    });
+
     test('a built library that changes (a book removed, a library published) makes the sizes and the app\'s books read again at once', () async {
       api.itemList = [item('proof', kind: 'library', bytes: 66 << 20)];
       final buildApi = FakeBuildApi()..libs = [const BuildLibrary(id: 'proof', title: 'Proof', books: 4, passages: 4, published: true)];

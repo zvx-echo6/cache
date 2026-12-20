@@ -63,8 +63,8 @@ pub struct Notice {
     pub v: Option<String>,
 }
 
-/// One path that changed: its entry in the asking device's view, or `None` when it is not in that view now (it left the view
-/// without leaving the index, for instance a delete that stays on this device), and the counter of the change.
+/// One admitted path that changed and the counter of the change. Older peers can send a missing entry to remove a path from
+/// the mirror. A change to the current filter requires a fresh list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Change {
     pub p: String,
@@ -143,16 +143,15 @@ pub fn diff_page_with(
     let mut items: Vec<(&String, &Entry)> = idx
         .files
         .iter()
-        .filter(|(path, e)| e.ctr > c || (e.ctr == c && p.is_some_and(|cp| path.as_str() > cp)))
+        .filter(|(path, e)| after_cursor(path, e.ctr, c, p) && admits(path, e))
         .collect();
     // The files are in path order and the sort is stable: ordered by (counter, path).
     items.sort_by_key(|(_, e)| e.ctr);
     let mut page = Page { counter: idx.counter, ..Page::default() };
     let mut bytes = 0;
     for (n, (path, e)) in items.iter().enumerate() {
-        let admitted = admits(path, e);
-        let i = if admitted && !e.deleted && e.size <= INLINE_MAX { inline(path, e).map(|b| data_encoding::BASE64.encode(&b)) } else { None };
-        let ch = Change { p: (*path).clone(), c: e.ctr, e: admitted.then(|| (*e).clone()), i };
+        let i = if !e.deleted && e.size <= INLINE_MAX { inline(path, e).map(|b| data_encoding::BASE64.encode(&b)) } else { None };
+        let ch = Change { p: (*path).clone(), c: e.ctr, e: Some((*e).clone()), i };
         let len = serde_json::to_vec(&ch).map(|v| v.len()).unwrap_or(0);
         if n > 0 && bytes + len > cap {
             page.more = true;
@@ -162,6 +161,10 @@ pub fn diff_page_with(
         page.changes.push(ch);
     }
     page
+}
+
+pub(crate) fn after_cursor(path: &str, counter: u64, c: u64, p: Option<&str>) -> bool {
+    counter > c || (counter == c && p.is_some_and(|after| path > after))
 }
 
 /// A linked device's view of one folder as received, and how far it has been followed. Saved in one write.

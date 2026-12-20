@@ -23,7 +23,7 @@ use std::sync::{atomic::Ordering, Mutex};
 /// The ops that change notebooks or entries (after them the map layers are brought in step).
 const CHANGES: &[&str] = &[
     "notebook_save", "notebook_delete", "entry_save", "entry_delete", "import",
-    "entry_delete_permanent", "notebook_delete_permanent", "recovery_restore",
+    "entry_delete_permanent", "notebook_delete_permanent", "recovery_restore", "group_sync_save_notebook",
 ];
 
 // The map, background work and notebook sync can have separate core handles in
@@ -129,7 +129,12 @@ impl Ext {
             }
             _ => nb.call(op, args_json).map_err(nb_err)?,
         };
-        if CHANGES.contains(&op) {
+        if op == "group_sync_save_entry" {
+            if let Err(e) = self.sync_places() {
+                self.places_synced.store(false, Ordering::SeqCst);
+                eprintln!("cache_search: group notebook places will retry: {}", e.message);
+            }
+        } else if CHANGES.contains(&op) {
             if let Err(e) = self.sync_layers() {
                 eprintln!("cache_search: notebook map layers not in step: {}", e.message);
             }

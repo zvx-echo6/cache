@@ -3,21 +3,32 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache_search/diagnostics.dart';
-import 'package:cache_search/cache_search.dart' show CacheSearchException;
+import 'package:cache_search/cache_search.dart' show CacheSearchException, SearchCore;
 
+import '../app_fs.dart';
 import '../files.dart' show writeStringAtomic;
+import '../layout/layout_state.dart';
+import '../library/group_library_metadata.dart';
+import '../notebook/media.dart' show storePhoto;
+import '../notebook/notebook_state.dart';
+import '../notebook/sync/group_notebook_sync.dart';
 import '../platform/app_log.dart';
 import '../platform/battery.dart';
 import '../search/index_throttle.dart' show kHeatPause;
+import '../search/core_config.dart' show notebookConfig;
 import '../settings/app_settings.dart';
 import '../settings/data_policy.dart';
 import '../sharing/sharing_state.dart' show SyncCoreLike, SyncOpener, drainSyncLogToLog, openSyncCore, reticulumMetered;
+import '../sharing/groups_models.dart';
+import '../sharing/share_rules.dart' show kNotebookShareDir;
+import '../video/video_prefs.dart';
+import '../weather/place_alerts.dart';
 import '../platform.dart' as plat;
 import '../weather/background.dart' show backgroundReady, runBackgroundUpdate;
 import 'background_lock.dart';
 import 'background_tasks.dart';
 
-// Background sync (minimal, 1.1): one bounded round with the linked devices, with the app closed. Design: DESIGN-background-sync.
+// Background sync (minimal, 1.1): a bounded sync window with the app closed. Design: DESIGN-background-sync.
 // - Android: a periodic WorkManager job (about hourly, a network, not on a low battery). iPhone: a BGAppRefreshTask and, while
 //   charging, a BGProcessingTask, whenever iOS chooses to run them.
 // - The run opens the same sync engine the app opens, from the settings the app last gave it (sync-config.json), runs ONE round
@@ -43,6 +54,20 @@ String syncBackgroundDir(String support) => '$support${Platform.pathSeparator}ba
 
 /// What the app last opened its engine with (the open call's settings, `only` and `off` as last given), kept for the background run.
 File syncConfigFile(String support) => File('${syncBackgroundDir(support)}${Platform.pathSeparator}sync-config.json');
+
+File groupAppCheckpointFile(String support) => File('$support/sync/group-app-checkpoint.json');
+
+Future<GroupCheckpoint?> readGroupAppCheckpoint(String support, Object? device) async {
+  try {
+    final data = jsonDecode(await groupAppCheckpointFile(support).readAsString()) as Map;
+    if (device is String && data['device'] == device) {
+      return (epoch: data['epoch'] as String, cursor: data['cursor'] as int);
+    }
+  } catch (_) {
+    // A lost or unreadable checkpoint requires a full snapshot.
+  }
+  return null;
+}
 
 /// Writes the settings the background run opens the engine with.
 Future<void> writeSyncConfig(String support, Map<String, Object?> config, {DiagnosticRecorderGetter? diagnostics}) async {
@@ -88,6 +113,7 @@ class SyncFacts {
     this.configured = true,
     this.enabled = true,
     this.linked = true,
+    this.group = false,
     this.readable = true,
     this.appOpen = false,
     this.engineRuns = false,
@@ -103,6 +129,7 @@ class SyncFacts {
 
   /// At least one device is linked.
   final bool linked;
+  final bool group;
 
   /// The shared folders and the links file can be read (an iPhone woken before its first unlock cannot: reading nothing there
   /// must never look like every file deleted).
@@ -125,7 +152,7 @@ String? syncSkipReason(SyncFacts f,
     return words;
   }
   if (!f.configured || !f.enabled) return skip('skipped: sharing is not set up', DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
-  if (!f.linked) return skip('skipped: no linked devices', DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+  if (!f.linked && !f.group) return skip('skipped: no linked devices', DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
   if (!f.readable) return skip('skipped: the shared folders cannot be read yet (the phone has not been unlocked since it started)', DiagnosticOutcome.skipped, DiagnosticReason.io);
   if (f.appOpen) return skip('skipped: Cache is open', DiagnosticOutcome.skipped, DiagnosticReason.lifecycle);
   if (f.engineRuns) return skip("skipped: the app's own sync is running", DiagnosticOutcome.held, DiagnosticReason.policyHeld);
@@ -146,7 +173,7 @@ String? syncHeld(BatteryReading? b) {
   return null;
 }
 
-/// How a bounded round ended: [why] is `done`, `alone` (nobody in reach), `time`, `asked`, `held` or `paused`.
+/// How a bounded round ended. [why] can be `done`, `alone`, `group`, `time`, `asked`, `held` or `paused`.
 class RoundResult {
   const RoundResult(this.why, this.words, {this.arrived = 0, this.left = 0});
 
@@ -167,13 +194,16 @@ int _sum(Map<String, dynamic> st, String key) {
 
 /// Waits for the engine's first round (the engine starts one at once; callers set a long interval so there is no second) and
 /// returns when it has finished fetching, when [budget] is used, when [stopAsked] says so, or when [held] gives a reason (looked
-/// at every [heldEvery]). The engine is left running: the caller closes it.
+/// at every [heldEvery]). In [groupOnly] mode, the group step decides whether to keep waiting for group transfers.
+/// The caller closes the engine.
 Future<RoundResult> runBoundedRound({
   required SyncCoreLike core,
   required Duration budget,
   bool Function()? stopAsked,
   Future<String?> Function()? held,
   void Function()? alive,
+  Future<bool> Function(Map<String, dynamic> status)? groupActive,
+  bool groupOnly = false,
   Duration look = const Duration(seconds: 1),
   Duration heldEvery = const Duration(seconds: 10),
   DateTime Function()? clock,
@@ -212,6 +242,8 @@ Future<RoundResult> runBoundedRound({
       await nap(look);
       st = await core.call('status');
       alive?.call();
+      if (await groupActive?.call(st) == true) continue;
+      if (groupOnly) return finish('group', 'group sync window closed');
       final rounds = (st['rounds'] as num?)?.toInt() ?? 0;
       if (rounds < 1) continue;
       final pending = _sum(st, 'pending_files');
@@ -294,9 +326,8 @@ Future<bool> _mobileDataAllowed() async {
   }
 }
 
-/// Background sync is off for now: it ran over iroh only, which is gone; every Cache connection is Reticulum. It comes back with the
-/// board step "Background sync over Reticulum". Until then a run does nothing (the scheduling stays, so nothing else changes). Tests
-/// of the round itself switch this on.
+/// Linked background sync is off until the board step "Background sync over Reticulum".
+/// Groups can run independently through the same scheduled job.
 bool backgroundSyncAvailable = false;
 bool _loggedBackgroundOff = false;
 
@@ -316,21 +347,26 @@ Future<String> syncBackgroundJob({
   DateTime Function()? clock,
   Future<void> Function(Duration)? sleep,
   DiagnosticRecorderGetter? diagnostics,
+  Future<void> Function(SyncCoreLike core, GroupSyncUpdate update)? applyGroups,
 }) async {
   final recorder = diagnosticRecorder(diagnostics);
   final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
-  if (!backgroundSyncAvailable) {
-    // TODO(board step "Background sync over Reticulum"): open the engine and run a round over Reticulum here.
+  final config = readSyncConfig(support, diagnostics: () => recorder);
+  final groupEnabled = config?['group_exchange'] == true && config?['groups_off'] != true;
+  final groupOnly = !backgroundSyncAvailable;
+  if (groupOnly && !groupEnabled) {
     if (!_loggedBackgroundOff) {
       _loggedBackgroundOff = true;
-      logInfo('Background sync: not available until background sync over Reticulum is built; runs do nothing');
+      logInfo('Background sync: Linked sync over Reticulum is not available yet');
     }
     _syncEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
     return 'skipped: background sync is not available yet';
   }
   final l = lock ?? BackgroundLock(Directory(syncBackgroundDir(support)));
-  final config = readSyncConfig(support, diagnostics: () => recorder);
-  final files = readSyncFiles(support, diagnostics: () => recorder);
+  // The group worker uses its own inventory roots. Linked folders can be absent.
+  final files = groupOnly
+      ? (linked: false, readable: true)
+      : readSyncFiles(support, diagnostics: () => recorder);
   final admission = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
   BatteryReading? b;
   try {
@@ -349,6 +385,7 @@ Future<String> syncBackgroundJob({
     configured: config != null,
     enabled: _sharingOn(support),
     linked: files.linked,
+    group: groupEnabled,
     readable: files.readable,
     appOpen: l.appOpen,
     engineRuns: l.engineRuns(kSyncWork),
@@ -386,6 +423,7 @@ Future<String> syncBackgroundJob({
       openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
       final opening = opener({
         ...config!,
+        if (groupOnly) ...{'group_exchange': true, 'group_only': true},
         // The stored entry points only: no Wi-Fi discovery, as the Wi-Fi multicast lock is held by the app and a round has none, so no
         // multicast runs without it. Bluetooth is not started here either.
         'reticulum': 'entries',
@@ -427,6 +465,42 @@ Future<String> syncBackgroundJob({
       logInfo('Background sync: the engine could not be opened ($e)');
       return 'skipped: the engine could not be opened';
     }
+    GroupCheckpoint? observed;
+    GroupSyncSnapshot? current;
+    Object? groupRevision;
+    var readCheckpoint = false;
+    Future<bool> groupActive(Map<String, dynamic> status) async {
+      if (status['groups_off'] == true || l.stopAsked(kSyncWork)) return false;
+      try {
+        if (!readCheckpoint) {
+          observed = await readGroupAppCheckpoint(support, status['id']);
+          readCheckpoint = true;
+        }
+        final revision = status['groups_rev'];
+        final update = await GroupSyncUpdate.read(
+          core!.call, observed, current: current, refreshSnapshot: revision != groupRevision,
+          log: logInfo,
+        );
+        if (update == null || !update.snapshot.enabled) return false;
+        if (update.kinds.isNotEmpty) {
+          final apply = applyGroups;
+          if (apply != null) {
+            await apply(core, update);
+          } else {
+            await _applyBackgroundGroupChanges(support, core, update);
+          }
+        }
+        observed = update.appliedCheckpoint;
+        current = update.snapshot;
+        groupRevision = revision;
+        // A Linked round finishing says nothing about the independent group
+        // loop. Keep its already bounded window open for offers and transfers.
+        return update.snapshot.groups.values.any((g) => g.on && g.kinds.values.any((k) => k.on));
+      } catch (error) {
+        logInfo('Background group sync step failed (${error.runtimeType})');
+        return false;
+      }
+    }
     final r = await runBoundedRound(
       core: core,
       budget: budget,
@@ -437,6 +511,8 @@ Future<String> syncBackgroundJob({
       stopAsked: () => l.stopAsked(kSyncWork) || l.runs(kAddPdfWork),
       held: () async => syncHeld(await battery()),
       alive: () => l.refresh(kSyncWork),
+      groupActive: groupEnabled ? groupActive : null,
+      groupOnly: groupOnly,
     );
     logInfo('Background sync: ${r.words}');
     return r.words;
@@ -458,6 +534,74 @@ Future<String> syncBackgroundJob({
     }
     l.release(kSyncWork);
     _syncEnd(span, finalOutcome, finalReason);
+  }
+}
+
+/// The sync engine has already installed the file packages in their app
+/// folders. The app's readers reopen them from the durable journal; only
+/// persistent notebook rows and preferences need a headless pass here.
+Future<void> _applyBackgroundGroupChanges(String support, SyncCoreLike sync, GroupSyncUpdate update) async {
+  if (update.kinds.contains(GroupSyncKind.library)) {
+    cleanHeldLibraryMetadata(update, Directory('${await appFilesPath()}/libraries'));
+  }
+  if (update.kinds.contains(GroupSyncKind.videos)) {
+    final prefs = VideoPrefs(file: File('$support/${VideoPrefs.fileName}'));
+    await prefs.applyGroupDeletes(update, videosRoot: Directory('${await appFilesPath()}/videos'));
+  }
+  if (!update.kinds.contains(GroupSyncKind.notebooks) ||
+      !update.snapshot.groups.values.any((g) => g.kinds[GroupSyncKind.notebooks]?.on == true)) {
+    return;
+  }
+
+  final root = Directory(support);
+  final layout = LayoutState(settingsDirOverride: root);
+  final settings = AppSettings(settingsDirOverride: root);
+  final alerts = PlaceAlerts.appFs(createAppFs(supportOverride: root));
+  SearchCore? core;
+  NotebookState? notebooks;
+  try {
+    await Future.wait([layout.init(), settings.init(), alerts.reload()]);
+    final search = core = await SearchCore.open(const [], extra: {'notebook': notebookConfig(root)});
+    final nb = NotebookState(
+      backend: CoreNotebookBackend(() async => search),
+      mediaDir: () async => Directory('$support/notebook'),
+      retention: () => settings.deletedItemRetention,
+      captureRecoveryEffects: (op, id) async {
+        if (op == 'notebook_delete') return layout.recoveryShortcuts(id);
+        final entry = await notebooks?.entry(id);
+        final key = entry?.place?.key;
+        if (key == null || entry!.draft || (await notebooks?.storedNotebook(entry.notebookId))?.savedPlaces != true) {
+          return null;
+        }
+        return {'place_key': key, 'watched': settings.recoveryWatch(key), 'alert_rule': await alerts.recoveryRule(key)};
+      },
+      capturePendingRecoveryEffect: (id) async => layout.capturePendingRecoveryShortcuts(id),
+      applyRecoveryEffect: (payload, restore) async {
+        if (payload['notebook_id'] is String) layout.applyRecoveryShortcuts(payload, restore: restore);
+        if (payload['place_key'] case final String key) {
+          settings.applyRecoveryWatch(key, watched: restore && payload['watched'] == true);
+          await alerts.applyRecoveryRule(key, restore ? PlaceAlertRule.fromJson(payload['alert_rule']) : PlaceAlertRule.same);
+        }
+      },
+    );
+    notebooks = nb;
+    await nb.replayRecoveryEffects();
+    await GroupNotebookSync(
+      notebooks: nb,
+      core: nb.groupSyncCall,
+      exchange: sync.call,
+      directory: Directory('$support/notebook-sync'),
+      linkedFolder: Directory('$support/$kNotebookShareDir'),
+      storePhoto: (id, bytes) async { await storePhoto(nb, bytes, id: id); },
+      holdDelete: nb.holdIncomingDelete,
+      log: logInfo,
+    ).run();
+  } finally {
+    notebooks?.dispose();
+    alerts.dispose();
+    settings.dispose();
+    layout.dispose();
+    await core?.close();
   }
 }
 

@@ -101,14 +101,20 @@ fn a_rename_of_a_file_that_just_arrived_arrives_too() {
     std::fs::write(fa.join("ren.bin"), &big).unwrap();
     std::fs::create_dir_all(&fb).unwrap();
     let (a, b) = devices(tmp.path(), "2");
+    let receiver = tmp.path().join("dev-2-b");
+    let hold = receiver.join("hold-linked-finalize");
+    std::fs::write(&hold, "ren.bin").unwrap();
     link(&a, &b);
     let share = call(&a, "share_add", json!({"path": fa, "name": "Shared"}))["id"].as_str().unwrap().to_string();
     join(&b, &share, &fb, &[&a, &b]);
-    until("the file on B", 90, &[&a, &b], || is(&fb.join("ren.bin"), &big));
-    // Renamed on B at once (the file keeps the time it was written there, moments ago); A made it, and its store reads it
-    // from A's own ren.bin.
+    until("the completed file on B before the index write", 90, &[&a, &b], || {
+        receiver.join("hold-linked-finalize.held").exists() && is(&fb.join("ren.bin"), &big)
+    });
+    // Rename before B records the received version. A's store still reads from its own ren.bin.
     std::fs::rename(fb.join("ren.bin"), fb.join("renamed.bin")).unwrap();
+    std::fs::remove_file(hold).unwrap();
     until("the rename on A", 120, &[&a, &b], || is(&fa.join("renamed.bin"), &big) && !fa.join("ren.bin").exists());
+    assert!(!fb.join("ren.bin").exists());
     a.close();
     b.close();
 }

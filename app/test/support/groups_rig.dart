@@ -17,10 +17,13 @@ import 'sync_fake.dart';
 
 /// The engine's group calls, answered from lists a test sets: a fake SharingState's engine for the Groups screens.
 class GroupsFake extends FakeSync {
-  int rev = 1, positionsRev = 1;
+  int rev = 1, positionsRev = 1, syncCursor = 1;
 
   /// The engine's durable Groups off (`status.groups_off`); null: an engine that does not say.
   bool? groupsOff;
+  final Map<String, String> memberCompatibility = {};
+  final Map<String, Map<String, String>> groupItemsByPath = {};
+  final List<Map<String, Object?>> groupItemLookupArgs = [];
 
   /// The pause over every group (`group_pause_all`), in Unix seconds; null: none.
   int? pausedAll;
@@ -107,6 +110,7 @@ class GroupsFake extends FakeSync {
     groups.add(g);
     members[id] = who ?? [{'dev': 'me', 'name': 'Test phone', 'admin': admin, 'added_at': 1700000000000, 'this_device': true}];
     bump();
+    syncCursor++;
     return g;
   }
 
@@ -114,6 +118,7 @@ class GroupsFake extends FakeSync {
 
   @override
   Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    if (method == 'group_item_for_path') groupItemLookupArgs.add(Map.of(args));
     await before?.call(method, args);
     final why = refuse.remove(method);
     if (why != null) throw CacheSearchException('refused', why);
@@ -123,6 +128,47 @@ class GroupsFake extends FakeSync {
       case 'groups':
         calls.add(method);
         return {'groups': [for (final g in groups) {...g, 'location': _shown(g['location']! as Map<String, Object?>)}]};
+      case 'group_snapshot':
+        return {
+          'enabled': true, 'state': 'ok', 'epoch': 'groups-test', 'cursor': syncCursor,
+          'groups': [
+            for (final g in groups)
+              {
+                'group': g['group'], 'name': g['name'], 'on': true,
+                'kinds': [
+                  for (final kind in ['library', 'maps', 'models', 'videos', 'notebooks', 'settings', 'api_keys'])
+                    {
+                      'kind': kind, 'on': true, 'publication': 'published', 'status': 'up_to_date',
+                      'selection': [
+                        for (final item in groupItemsByPath.values.where((item) => item['kind'] == kind))
+                          {
+                            'id': item['id'], 'kind': kind, 'title': 'Fixture item', 'private': false,
+                            'selected': true, 'publication': 'received', 'status': item['status'] ?? 'up_to_date',
+                            'active_circles': [{'group': g['group'], 'kind': kind}],
+                          },
+                      ],
+                    },
+                ],
+              },
+          ],
+          'inventory': [],
+        };
+      case 'group_changes_since':
+        return {'enabled': true, 'state': 'ok', 'epoch': 'groups-test', 'cursor': syncCursor, 'changes': []};
+      case 'group_sync_status':
+        return {
+          'members': [
+            for (final row in members[args['group']] ?? const [])
+              {'device': row['dev'], 'compatibility': {'state': memberCompatibility[row['dev']] ?? 'compatible'}},
+          ],
+        };
+      case 'group_item_for_path':
+        final unit = args['unit'] as Map?;
+        final item = groupItemsByPath[args['path'] as String?] ??
+            (unit == null
+                ? null
+                : groupItemsByPath.values.where((item) => item['folder'] == unit['folder'] && item['unit_name'] == unit['name']).firstOrNull);
+        return {'enabled': true, 'item': item == null ? null : {'id': item['id']}};
       case 'group_members':
         calls.add(method);
         return {'group': args['group'], 'members': members[args['group']] ?? []};
@@ -328,21 +374,21 @@ Map<String, Object?> position(String dev, String name, {String state = 'live', S
 
 /// A SharingState on [GroupsFake], with the groups controller, the screens' environment and the map state over it.
 class GroupsRig {
-  GroupsRig._(this.r);
+  GroupsRig._(this.r, this.fake);
 
   final SettingsRig r;
-  final GroupsFake fake = GroupsFake();
+  final GroupsFake fake;
   late final SharingState sharing;
   late final GroupsController groups;
   late final GroupsEnv env;
   late final GroupsMapState map;
   DateTime clock = DateTime.now();
 
-  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv}) async {
+  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, GroupsFake? fake, bool groupExchange = false}) async {
     final r = await SettingsRig.create(tester);
-    final g = GroupsRig._(r);
+    final g = GroupsRig._(r, fake ?? GroupsFake());
     g.fake.clock = () => g.clock;
-    g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake);
+    g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake, groupExchange: groupExchange);
     await tester.runAsync(g.sharing.setUp);
     return g;
   }

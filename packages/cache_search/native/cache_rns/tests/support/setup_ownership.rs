@@ -116,6 +116,43 @@ async fn last_waiter_cancelled_during_hello_closes_without_publishing(){
  server.release.add_permits(1);a.stop();b.stop();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_a_group_hello_closes_each_unpublished_member_link() {
+    for scoped in [false, true] {
+        let (a, b, peer, server) = pair().await;
+        b.set_members(&[(peer, rid_for(&a.device), vec![[1; 16]])]);
+        // Member requests can spend 15 seconds refreshing the existing path
+        // before they establish the link and send the hello.
+        let timeout = Duration::from_secs(30);
+        let mut request = Box::pin(async {
+            if scoped {
+                let policy = GroupRequestPolicy { current: &|| true, carries: &|_| true, pace: false };
+                b.request_group_data(&peer, GROUP_SYNC_PATH_PREFIX, b"", timeout, policy)
+                    .await.map(|(reply, _)| reply)
+            } else {
+                b.request_member(&peer, GROUP_ROSTER_PATH, b"", timeout).await
+            }
+        });
+        tokio::select! {
+            _ = server.entered.notified() => {}
+            result = &mut request => panic!("member hello gate missed (scoped={scoped}): {result:?}"),
+        }
+        let link = server.links.lock().unwrap()[0];
+        drop(request);
+        server.release.add_permits(1);
+
+        assert_eq!(b.setup_closes.load(Ordering::SeqCst), 1);
+        assert!(b.handle.identify(link, b.my_identity).await.is_err());
+        {
+            let state = b.state.lock().unwrap();
+            assert!(!state.group_links.contains_key(peer.as_bytes()));
+            assert!(!state.link_via.contains_key(&link));
+        }
+        a.stop();
+        b.stop();
+    }
+}
+
 #[test]
 fn in_flight_setup_wake_cannot_keep_retired_setup_owned() {
  struct BlockedWake {

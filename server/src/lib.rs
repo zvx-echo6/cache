@@ -60,6 +60,9 @@ pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 pub(crate) struct TempDir(pub std::path::PathBuf);
 
+#[cfg(all(test, target_os = "linux"))]
+mod test_group_inventory;
+
 #[cfg(test)]
 impl TempDir {
     pub fn new(tag: &str) -> TempDir {

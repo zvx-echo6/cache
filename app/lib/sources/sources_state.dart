@@ -82,7 +82,8 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   List<ZimFile> zims = [];
 
   /// In a browser: removes a ZIM on the device (its files and index). Set by the app at start; null on a phone.
-  Future<void> Function(ZimFile z)? removeOnDevice;
+  Future<void> Function(ZimFile z, {required bool groupDelete})? removeOnDevice;
+  Future<bool> Function(ZimFile z)? holdGroupZim;
 
   /// In a browser: the size of each ZIM on the device, by file name (the core's status does not carry it).
   Map<String, int> _deviceSizes = const {};
@@ -1053,11 +1054,11 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   }
 
   /// Removes a ZIM and its index from the phone.
-  Future<void> remove(ZimFile z) async {
+  Future<void> remove(ZimFile z, {bool groupDelete = true}) async {
     final onDevice = removeOnDevice;
     if (onDevice != null) {
       try {
-        await onDevice(z);
+        await onDevice(z, groupDelete: groupDelete);
       } catch (e) {
         error = 'Could not remove the file.';
       }
@@ -1079,11 +1080,13 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     _progress.remove(z.path);
     _failed.remove(z.path);
     try {
+      final held = groupDelete && (await holdGroupZim?.call(z) ?? false);
       final f = File(z.path);
-      if (f.existsSync()) f.deleteSync();
       _illustrationAsked.remove(z.path);
-      for (final side in [_originFile(z.path), _iconFile(z.path), _illustrationFile(z.path)]) {
-        if (side.existsSync()) side.deleteSync();
+      if (!held) {
+        for (final file in [f, _originFile(z.path), _iconFile(z.path), _illustrationFile(z.path)]) {
+          if (file.existsSync()) file.deleteSync();
+        }
       }
       final idx = Directory(_indexDir(z));
       if (idx.existsSync()) idx.deleteSync(recursive: true);

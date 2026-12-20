@@ -6,6 +6,8 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
 use cache_sync::{Config, SyncEngine};
 use common::*;
 use serde_json::json;
@@ -21,6 +23,51 @@ const MB: usize = 1024 * 1024;
 /// One of these at a time: each moves tens of MB through a stand-in rnsd, and the class of a link follows the rate its windows were
 /// measured at (Fast needs over 1 MB/s), so tests run side by side on a busy machine would make each other's links Medium.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn group_windows_wait_for_both_entry_caps() {
+    use cache_sync::circles::{Folder, Kind};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _entry = rnsd::server(port, None);
+    let (low, high) = (16 * 1024, 64 * 1024);
+    let root = tmp.path().join("models");
+    let a = scoped::entry_engine(&tmp.path().join("a"), "Group sender", port, low, false, &[]);
+    let b = scoped::entry_engine(&tmp.path().join("b"), "Group receiver", port, high, false, &[]);
+    let group = scoped::group(&a, "Group entry cap");
+    scoped::join(&a, &b, group, false);
+    let request = scoped::scope(&a, group, Kind::Models);
+    scoped::put(&root.join("small.gguf"), &random(10 * 1024, 81));
+    scoped::put(&root.join("large.gguf"), &random(36 * 1024, 82));
+    a.register_circle_root(Folder::Models, &root).unwrap();
+    scoped::enable(&a, request);
+    scoped::enable(&b, request);
+    scoped::negotiate(&a, &b, group);
+    let peer = scoped::key(&a);
+    wait("the entry route exposes the scoped list", 60, || {
+        scoped::list(&b, peer, request, None, false).is_ok_and(|(_, rows)| rows.len() == 2)
+    });
+    let installed = |name| scoped::installed(&b, Kind::Models, Folder::Models, name);
+    let logs = || call(&b, "status", json!({}))["log"].to_string();
+    wait_dbg("one small window and the provider cap", 90, || {
+        installed("small.gguf").len() == 1 && logs().contains("held by the provider's entry cap")
+    }, logs);
+    assert!(installed("large.gguf").is_empty());
+    let (view, rows) = scoped::list(&b, peer, request, None, false).unwrap();
+    let large = rows.iter().find(|row| row.file.as_ref().is_some_and(|file| file.relative_path == "large.gguf")).unwrap();
+    let denied = scoped::raw_window(&b, peer, request, view, &scoped::window(large));
+    assert_eq!(denied["error"], "group sync refused");
+
+    call(&b, "entry_point_set", json!({"id":scoped::ENTRY_ID,"cap_bytes":low}));
+    call(&a, "entry_point_set", json!({"id":scoped::ENTRY_ID,"cap_bytes":high}));
+    wait_dbg("the receiver cap", 60, || logs().contains("held by its entry cap"), logs);
+    assert!(installed("large.gguf").is_empty());
+    call(&b, "entry_point_set", json!({"id":scoped::ENTRY_ID,"cap_bytes":high}));
+    wait_dbg("the new offer under both caps", 90, || installed("large.gguf").len() == 1, logs);
+    b.close();
+    a.close();
+}
 
 fn engine_entries(dir: &Path, name: &str) -> SyncEngine {
     let cfg: Config = serde_json::from_value(json!({

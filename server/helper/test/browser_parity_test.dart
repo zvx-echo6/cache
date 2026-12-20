@@ -7,7 +7,7 @@ import '../bin/sharing_host.dart';
 /// The parity guard. The app reaches the sharing engine through `sharing.call`; in a browser (the Linux server's web layout) the
 /// host refuses every method that is not in [SharingHost.browserMethods]. That list is kept by hand, so a method added for the
 /// phones (Groups was the first big case) silently did not work on Linux. This test reads the app's own call sites and fails
-/// unless every engine method the app calls is either allowed for a browser or named below as server-only, with the reason.
+/// unless every engine method the app calls is allowed for a browser or scoped to the host or phone.
 ///
 /// A new method that fails this test needs a deliberate decision: allow it in `browserMethods` (the device's own say), or add it to
 /// [serverOnly] with the reason a browser cannot or must not use it.
@@ -29,12 +29,14 @@ const Map<String, String> serverOnly = {
   'group_report_position': 'a browser sends no position; the host reports the server\'s fixed place (device_location_set) itself, trusted',
 };
 
-/// The engine method names the app's sharing code asks for: `_call('x'`, `_driver.call('x'` / `callQuiet('x'` and any
+const shareChoices = {'group_share_state', 'group_share_preview', 'group_share_commit', 'group_share_narrow'};
+
+/// The engine method names the app's sharing code asks for: `_call('x'`, `_driver.call('x'` / `callQuiet('x'` / `callFresh('x'` and any
 /// `callQuiet('x'` anywhere in the app. Calls on the native engine (`c.call`, `core.call`) are phone-side and not read.
 Map<String, Set<String>> appCalls(Directory lib) {
   final out = <String, Set<String>>{};
   // `_call` is the sharing code's own name for it (sharing/ only: other files have unrelated `_call`s of their own).
-  final sharingRe = RegExp(r"""(?:\b_call|_driver\.call(?:Quiet)?)\(\s*'([a-z][a-z_0-9]*)'""");
+  final sharingRe = RegExp(r"""(?:\b_call|_driver\.call(?:Quiet|Fresh)?)\(\s*'([a-z][a-z_0-9]*)'""");
   final anywhereRe = RegExp(r"""\bcallQuiet\(\s*'([a-z][a-z_0-9]*)'""");
   for (final f in lib.listSync(recursive: true).whereType<File>().where((f) => f.path.endsWith('.dart'))) {
     final text = f.readAsStringSync();
@@ -59,6 +61,11 @@ void main() {
     final calls = appCalls(lib);
     final gap = [for (final e in calls.entries) if (!SharingHost.browserMethods.contains(e.key) && !serverOnly.containsKey(e.key)) '${e.key} (${e.value.join(', ')})']..sort();
     expect(gap, isEmpty, reason: 'These methods are called by the app but a browser is refused them ("Not available from a browser"), so the feature fails on Linux. Allow them in SharingHost.browserMethods or add them to serverOnly with a reason:\n${gap.join('\n')}');
+  });
+
+  test('all four group share choice calls are available to a browser', () {
+    expect(appCalls(lib).keys, containsAll(shareChoices));
+    expect(SharingHost.browserMethods, containsAll(shareChoices));
   });
 
   test('the fixed-location methods are allowed for a browser on purpose, and the app calls each of them', () {

@@ -1211,6 +1211,29 @@ mod tests {
         assert_eq!(v["models"][0], json!({"id": "chat-a.gguf", "size": 4, "loaded": false}));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_normal_model_list_and_loader_open_a_rooted_group_model() {
+        let d = TempDir::new("llm-group");
+        let root = d.0.join("models");
+        let id = "group-chat.gguf";
+        crate::test_group_inventory::migrate_group_fixture(
+            &d.0, &root, cache_sync::circles::Folder::Models, &[(id, b"group weights")],
+        );
+        let expected = root.join(id);
+        let service = LlmService::with_loader(
+            d.0.clone(), "embed.gguf".into(),
+            Box::new(move |path, _| {
+                assert_eq!(path, expected);
+                assert_eq!(std::fs::read(path).unwrap(), b"group weights");
+                Ok((Fake::new(1) as Arc<dyn ChatBackend>, r#"{"description":"fixture","n_ctx":8192}"#.into()))
+            }),
+        );
+        assert_eq!(service.list_models(), vec![(id.into(), 13)]);
+        service.load(id, 512).unwrap();
+        assert_eq!(service.models_json()["models"][0]["loaded"], true);
+    }
+
     #[test]
     fn a_model_is_deleted_by_name_and_the_loaded_one_is_kept() {
         let d = TempDir::new("llm-delete");

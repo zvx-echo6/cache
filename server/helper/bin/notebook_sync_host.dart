@@ -2,10 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../../../app/lib/notebook/notebook_model.dart' show Notebook;
 import '../../../app/lib/files.dart' show writeStringAtomic, writeStringAtomicSync;
 import '../../../app/lib/notebook/notebook_store.dart';
 import '../../../app/lib/notebook/recovery_preferences.dart';
 import '../../../app/lib/notebook/sync/folder.dart';
+import '../../../app/lib/notebook/sync/group_notebook_sync.dart';
 import '../../../app/lib/notebook/sync/photo_gate.dart';
 import '../../../app/lib/notebook/sync/sync_engine_core.dart';
 import '../../../app/lib/notebook/templates_model.dart';
@@ -49,6 +51,8 @@ class NotebookSyncHost {
     this.every = const Duration(minutes: 2),
     this.lock,
     this.log,
+    this.groupExchange,
+    this.holdGroupDelete,
   }) {
     // The switches are read at once (a file of a few ids): the sharing host asks for them as soon as it starts, before any pass.
     _readTargets();
@@ -79,6 +83,8 @@ class NotebookSyncHost {
   /// Shared with the notes folders' sync ([FolderConnections]): one pass at a time across both, as on the phone.
   final PassLock? lock;
   final void Function(String message)? log;
+  final GroupNotebookCall? groupExchange;
+  final HoldGroupNotebookDelete? holdGroupDelete;
 
   Directory get _dir => Directory('${support.path}/notebook-sync');
   File get _targets => File('${_dir.path}/targets.json');
@@ -187,7 +193,7 @@ class NotebookSyncHost {
 
   /// A linked device's change settled in the shares [ids]: for `notebooks`, a pass (import).
   Future<void> shareChanged(Set<String> ids) async {
-    if (ids.contains('notebooks')) await run();
+    if (ids.contains('notebooks') || ids.contains('group-notebooks')) await run();
   }
 
   /// The core's notebooks were written (by a browser): a pass in [debounce] (export).
@@ -218,6 +224,19 @@ class NotebookSyncHost {
   }
 
   Future<void> _pass() async {
+    final exchange = groupExchange;
+    final coreStore = store;
+    if (exchange != null && coreStore is CoreNotebookStore) {
+      try {
+        await GroupNotebookSync(
+          notebooks: coreStore, core: coreStore.groupSyncCall, exchange: exchange,
+          directory: _dir, linkedFolder: shareDir, storePhoto: coreStore.storePhoto,
+          holdDelete: holdGroupDelete, activity: onHeldDelete, log: log, clock: clock,
+        ).run();
+      } catch (error) {
+        log?.call('Group notebook sync deferred (${error.runtimeType})');
+      }
+    }
     if (!shareOn()) return;
     passes++;
     try {
@@ -415,6 +434,23 @@ class NotebookRecoveryHost implements OpHandler {
     return out;
   }
 
+  /// The import writes locally. Any new Group exposure becomes an exclusion.
+  Future<Map<String, dynamic>> syncWrite(SharingHost? sharing, String op, Map<String, dynamic> args) async {
+    if (sharing?.groupExchange != true || !notebookPrivacyWrites.contains(op)) return call(op, args);
+    NotebookExposureChange? exposure() {
+      try {
+        return _notebookExposure(op, args, dispatch);
+      } catch (_) {
+        // These reads use the same local store as the write. A read failure
+        // must not turn into an owner proof request during background sync.
+        log?.call('notebook import: could not read prior privacy');
+        return null;
+      }
+    }
+    if (exposure() == null) return call(op, args);
+    return sharing!.saveImportedNotebook(exposure, () => call(op, args));
+  }
+
   @override
   bool handles(String op) => op == 'deleteSavedPlace' || op == 'placeDelete';
 
@@ -424,6 +460,79 @@ class NotebookRecoveryHost implements OpHandler {
     changed?.call();
     return op == 'placeDelete' ? {'deleted': out['deleted']} : null;
   }
+}
+
+/// Checks whether an edit makes existing private content available through sharing.
+Future<Object?> saveNotebookFromBrowser(
+  Map<String, dynamic> request,
+  Object? Function(Map<String, dynamic>) save, {
+  required Map<String, dynamic> Function(String, Map<String, dynamic>) read,
+  required bool groupExchange,
+  required SharingHost? sharing,
+}) async {
+  final raw = request['args'];
+  if (raw is! Map) return save(request);
+  Map<String, dynamic> withoutProof(Map source) => {...source.cast<String, dynamic>()}
+    ..remove('fresh')
+    ..remove('fresh_ok')
+    ..remove('owner_checked');
+  final clean = withoutProof(raw);
+  final op = request['op'];
+  Object? write() => save({'op': op, 'args': clean});
+  if (op == 'source_merge' && clean['notebook'] is Map) clean['notebook'] = withoutProof(clean['notebook'] as Map);
+  if (!groupExchange || request['fresh_ok'] == true || op is! String) return write();
+  NotebookExposureChange? exposure() => _notebookExposure(op, clean, read);
+  bool touchesPrivacy;
+  try {
+    // Both the ordinary read and write are synchronous. Only an exposure
+    // candidate needs to wait for the sharing queue and recheck its choices.
+    touchesPrivacy = exposure() != null;
+  } catch (_) {
+    touchesPrivacy = true;
+  }
+  if (!touchesPrivacy) return write();
+  if (sharing == null) throw const CacheSearchException('proof_required', 'Enter your password again to do that');
+  return sharing.saveNotebookContent(exposure, write);
+}
+
+NotebookExposureChange? _notebookExposure(
+  String op, Map<String, dynamic> args, Map<String, dynamic> Function(String, Map<String, dynamic>) read,
+) {
+  Map<String, dynamic>? existing(String op, String id) {
+    try {
+      return read(op, {'id': id});
+    } on CacheSearchException catch (error) {
+      if (error.code == 'not_found') return null;
+      rethrow;
+    }
+  }
+  final edit = op == 'source_merge' ? args['notebook'] : args;
+  if (edit is! Map || edit['id'] is! String) return null;
+  final id = edit['id'] as String;
+  if (op != 'entry_save') {
+    if (edit['private'] != false) return null;
+    final row = existing('notebook', id);
+    if (row?['private'] != true) return null;
+    final book = Notebook.fromJson(row!);
+    return (before: (book: book, restricted: true, draft: false, entryOrigin: null),
+      after: (book: book, restricted: false, draft: false, entryOrigin: null));
+  }
+  final target = args['notebook_id'];
+  if (target is! String || args['draft'] == true) return null;
+  final prior = existing('entry', id);
+  if (prior?['private'] != true) return null;
+  final source = prior!['notebook_id'] as String;
+  if (source == target && args['private'] == true) return null;
+  final row = existing('notebook', target);
+  if (row == null) return null;
+  final book = Notebook.fromJson(row);
+  final restricted = book.private || args['private'] == true;
+  if (source == target && restricted) return null;
+  final home = source == target ? row : existing('notebook', source);
+  if (home == null) return null;
+  final origin = prior['group_origin'] as String?;
+  return (before: (book: Notebook.fromJson(home), restricted: true, draft: prior['draft'] == true, entryOrigin: origin),
+    after: (book: book, restricted: restricted, draft: false, entryOrigin: origin));
 }
 
 /// A look at the core's ops that tells the host when the notebooks were written (a browser's `notebook` op that is not a read), so
@@ -448,6 +557,10 @@ class NotebookWriteHook implements CoreHook {
   @override
   void after(String op, Map<String, dynamic> args) {
     then?.after(op, args);
+    if (op == 'savePlace' || op == 'deleteSavedPlace' || op == 'placeSave' || op == 'placeDelete') {
+      _changed();
+      return;
+    }
     if (op != 'notebook') return;
     final inner = args['op'];
     if (inner is String && inner.startsWith('recovery_purge')) recoveryPurged?.call();
@@ -465,6 +578,13 @@ void attachNotebookSync(SharingHost sharing, NotebookSyncHost nb) {
   sharing.photosAllowed = (id, off) => nb.photosToSend(off);
   sharing.privateIncluded = () => nb.includedIds;
   sharing.setPrivateIncluded = nb.setIncluded;
+  sharing.setPrivateNotebookItem = (key, on) async {
+    await nb.store.reload();
+    final book = nb.store.notebooks.where((book) =>
+        book.private && book.groupOrigin == null && 'notebooks/${NotebookSyncCore.folderNameOf(book)}' == key).firstOrNull;
+    if (book == null) throw const CacheSearchException('not_found', 'The private notebook is unavailable');
+    await nb.setIncluded(book.id, on);
+  };
   sharing.beforeKindOn = (kind) => kind == 'notebooks' ? nb.readPrivate().then((_) {}) : Future<void>.value();
   sharing.kindSet = (kind, on) => kind == 'notebooks' && on ? nb.run() : Future<void>.value();
 }

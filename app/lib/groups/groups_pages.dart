@@ -25,6 +25,7 @@ import 'device_location_page.dart';
 import 'group_place_notices.dart' show ArrivalNoticesRow;
 import 'groups_controller.dart';
 import 'group_requests.dart';
+import 'group_sync_rows.dart';
 import 'groups_env.dart';
 import 'groups_sheets.dart';
 import 'groups_text.dart';
@@ -131,7 +132,7 @@ class JoinNearbyPage extends StatefulWidget {
 }
 
 class _JoinNearbyPageState extends State<JoinNearbyPage> {
-  late final NearbyController _nearby = widget.env.nearby?.call() ?? NearbyController(widget.env.groups.sharing.callQuiet);
+  late final NearbyController _nearby = widget.env.nearby?.call() ?? NearbyController(widget.env.groups.sharing.groupNearby);
 
   @override
   void initState() {
@@ -794,7 +795,10 @@ class _GroupPageState extends State<GroupPage> {
         ),
         SettingsGroup(rows: [SettingsRow(key: const ValueKey('group-activity'), icon: Icons.history, title: 'Activity', onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ActivityPage(groups: _g, groupId: widget.groupId, groupName: g.name, openPlace: widget.env.openPlace))))]),
         ArrivalNoticesRow(key: const ValueKey('arrival-notices-row'), sharing: _s, group: widget.groupId),
-        const NoteText('Notebooks, places, library and more are coming.'),
+        if (_s.groupChoicesEnabled)
+          GroupSyncRows(key: ValueKey('group-choices-${g.id}'), env: widget.env, group: g)
+        else
+          const NoteText('Notebooks, places, library and more are coming.'),
         SettingsGroup(
           rows: [
             SettingsRow(key: const ValueKey('rename-group'), icon: Icons.edit_outlined, title: 'Rename group', onTap: _busy ? null : () => _rename(g)),
@@ -863,11 +867,23 @@ class _GroupPageState extends State<GroupPage> {
         _ => Tone.normal,
       };
     }
+    final update = m.thisDevice ? null : _g.syncUpdateFor(widget.groupId, m.dev);
     return SettingsRow(
       key: ValueKey('member-${m.dev}'),
       icon: Icons.smartphone,
       title: m.thisDevice ? '$label (you)' : label,
-      status: [Part(line, tone)],
+      // Location remains the first line. Compatibility is independent of the location route and only appears
+      // when the engine positively reports that this member needs an update.
+      statusWidget: update == null
+          ? statusText(context, [Part(line, tone)])
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                statusText(context, [Part(line, tone)]),
+                statusText(context, [Part(update, Tone.warn)]),
+              ],
+            ),
       statusLines: 2,
       chevron: !m.thisDevice,
       trailing: m.thisDevice ? Text('Change', key: const ValueKey('own-name-change'), style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w500)) : null,
@@ -1167,7 +1183,7 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
     super.initState();
     _s.addListener(_rebuild);
     if (!widget.linked) {
-      final n = _nearby = widget.env.nearby?.call() ?? NearbyController(_s.callQuiet);
+      final n = _nearby = widget.env.nearby?.call() ?? NearbyController(_s.groupNearby);
       n.addListener(_rebuild);
       n.open();
     }

@@ -8,7 +8,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:cache_search/cache_search.dart' show CoreCallTimes, GeoPoint, HttpTransport, MapPlace, SearchCore;
+import 'package:cache_search/cache_search.dart' show CacheSearchException, CoreCallTimes, GeoPoint, HttpTransport, MapPlace, SearchCore;
 import 'package:flutter/foundation.dart' show LicenseEntryWithLineBreaks, LicenseRegistry, debugPrint;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -55,6 +55,7 @@ import 'background/fgs_add.dart';
 import 'background/fgs_refused_note.dart';
 import 'background/sync_background.dart';
 import 'library/cds_shelf_source.dart' show libraryDeviceIdShared;
+import 'library/group_library_metadata.dart';
 import 'library/library_device.dart';
 import 'layout/modules.dart' show OptionalModule;
 import 'layout/layout_state.dart';
@@ -87,7 +88,9 @@ import 'notebook/notebook_publisher.dart';
 import 'notebook/notebook_model.dart';
 import 'notebook/pin_image.dart' show PinStyle;
 import 'screens/notebooks/map_spot_picker.dart' show MapSpotPicker;
-import 'sharing/groups_models.dart' show FixedLocation;
+import 'sharing/groups_models.dart' show FixedLocation, GroupSyncKind, GroupSyncUpdate;
+import 'sharing/group_inventory_roots.dart';
+import 'sources/zim_sidecar_recovery.dart';
 import 'notebook/notebook_state.dart';
 import 'notebook/places.dart';
 import 'maps/ui/place_map.dart';
@@ -137,8 +140,11 @@ import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
 import 'sharing/link_inbox.dart';
+import 'sharing/group_place_references.dart';
 import 'nav/open_maps.dart';
 import 'sharing/share_items.dart';
+import 'sharing/share_rules.dart' show groupPackageIndexArgs;
+import 'regions/regions_share.dart' show groupRegionIndexes;
 import 'sharing/server_private_sharing.dart';
 import 'sharing/settings_sync.dart';
 import 'sharing/sharing_state.dart';
@@ -265,7 +271,7 @@ class _CacheAppState extends State<CacheApp> {
       onItemsChanged: () => sources.refresh(),
       build: BuildController(api: HttpBuildApi(), uploader: createRawUploader(), fs: fs, linkedFolders: linkedFolders),
     );
-    sources.removeOnDevice = (z) => d.remove('zim', z.fileName);
+    sources.removeOnDevice = (z, {required groupDelete}) => d.remove('zim', z.fileName, groupDelete: groupDelete);
     d.addListener(() => sources.setDeviceSizes({for (final i in d.items) if (i.kind == 'zim') i.name: i.bytes}));
     return d;
   }
@@ -334,10 +340,14 @@ class _CacheAppState extends State<CacheApp> {
     captionSearch: CoreCaptionSearch(() => sources.core),
     indexesDir: () async => Directory('${await appSupportPath()}/$kIndexesDirName'),
   );
+  late final GroupTrackedTokenStore? _groupKeyTokens =
+      !plat.isWeb && sharing.groupExchange
+          ? GroupTrackedTokenStore(platformTokenStore())
+          : null;
   late final WebSearchSetup webSearch = WebSearchSetup(
     diagnostics: _diagnostics,
     settings: settings,
-    secrets: platformTokenStore(),
+    secrets: _groupKeyTokens ?? platformTokenStore(),
     setWeb: (provider, key, online) async =>
         (await sources.whenCoreReady())?.setWeb(provider: provider, key: key, online: online),
     // Checking a key is one real search through the core's own web_search tool, the request the assistant will make.
@@ -365,7 +375,7 @@ class _CacheAppState extends State<CacheApp> {
       return (result['keys'] as List).cast<String>();
     },
     deleteSavedPlace: (key) async { await notebooks.deleteSavedPlaceToBatch(key); },
-    secrets: platformTokenStore(),
+    secrets: _groupKeyTokens ?? platformTokenStore(),
     // A browser keeps these on Cache Server: the catalogues in the support folder, and the core's source folder (the server opens its
     // core with `<docs>/live-defs`) in the documents folder.
     catalogueDir: plat.isWeb ? null : () async => Directory('${await appSupportPath()}/live-catalogues'),
@@ -445,7 +455,7 @@ class _CacheAppState extends State<CacheApp> {
       icon: Icons.memory,
       shared: () => {'models': app.modelsDir},
       count: () => app.models.length + (app.searchModel == null ? 0 : 1),
-      list: () => ModelsScreen(app: app),
+      list: () => ModelsScreen(app: app, sharing: sharing),
       items: () => modelItems(app),
       remoteItem: modelRemoteItem,
     ),
@@ -461,7 +471,7 @@ class _CacheAppState extends State<CacheApp> {
       // What each device makes for itself in those folders (fetched indexes, the viewed-tile cache, SQLite's -shm) never syncs.
       notShared: const {'maps': kMapLayersNotShared, 'regions': kRegionsNotShared},
       count: () => regions.local.length,
-      list: () => RegionsScreen(regions: regions, initialTab: 1),
+      list: () => RegionsScreen(regions: regions, initialTab: 1, sharing: sharing),
       shareLabel: 'Maps',
       items: () => mapItems(maps.engine, regions),
       itemDepth: const {'maps': 2},
@@ -474,7 +484,7 @@ class _CacheAppState extends State<CacheApp> {
       shared: () => {'videos': video.dir},
       // Weather is fetched by each device.
       local: () => [_support('live-catalogues'), weather.liveFolder],
-      list: () => videos.LibraryScreen(video: video),
+      list: () => videos.LibraryScreen(video: video, sharing: sharing),
       shareLabel: 'Videos',
       items: () => videoItems(video),
       itemDepth: const {'videos': 3},
@@ -519,6 +529,8 @@ class _CacheAppState extends State<CacheApp> {
     supportDir: () async => Directory(await appSupportPath()),
     // Ignored in a browser: Cache Server names itself.
     deviceName: plat.isAndroid ? kDefaultAndroidName : (plat.isIOS ? kDefaultIPhoneName : plat.hostName),
+    groupExchange: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
+    groupInventoryRoots: () => phoneGroupInventoryRoots(sources: sources, libraries: libraries, app: app, video: video),
     // In a browser the engine runs on Cache Server and this asks its sharing host; nothing else of the phone's driver applies there
     // (the network rule, the folders, background rounds).
     remote: plat.isWeb ? HttpTransport() : null,
@@ -548,6 +560,114 @@ class _CacheAppState extends State<CacheApp> {
     ],
   );
 
+  late final ZimSidecarRecovery _zimSidecarRecovery = ZimSidecarRecovery(
+    stateFile: () async => File('${await appSupportPath()}/group-zim-sidecars.json'),
+    root: () => sources.zimsDir,
+    heldItems: () async {
+      if (!sharing.groupExchange || !sharing.running) return null;
+      // Recovery is local. It can still finish with Groups switched off,
+      // when the app has no active group checkpoint to replay.
+      return ZimSidecarRecovery.readHeld(sharing.callQuiet, sharing.groupSync?.checkpoint);
+    },
+    log: logInfo,
+  );
+
+  void _sweepZimSidecars() {
+    if (!plat.isWeb && sharing.running && sharing.groupExchange) {
+      unawaited(_zimSidecarRecovery.sweep());
+    }
+  }
+
+  void _wireGroupDeletes() {
+    final group = sharing.groupDeletion;
+    sources.holdGroupZim = (z) => group.hold(
+      'library', z.fileName, path: z.path,
+      onHeld: (id) => _zimSidecarRecovery.remember(z.fileName, id),
+    );
+    libraries.holdGroupLibrary = (l) => group.hold('libraries', l.folderName, path: l.path);
+    app.holdGroupModel = (m) async {
+      if (plat.isWeb && group.enabled()) {
+        await app.syncServerModel();
+        if (app.active?.path == m.path || app.loading != null) {
+          throw const CacheSearchException('in_use', 'That model is loaded. Unload it first.');
+        }
+      }
+      return group.hold('models', m.fileName, path: plat.isWeb ? null : m.path);
+    };
+    video.groupDeletion = group;
+    (maps.engine as CoreLayerEngine).beforeAreaDelete = (area) {
+      final root = sources.layersSection['dir'];
+      final writer = area.sharedFrom;
+      final path = root is! String ? null : writer == null
+          ? '$root/store/${area.layerId}.sqlite'
+          : '$root/store-share/${area.layerId}/$writer.sqlite';
+      return group.checkEdit('maps', area.layerId, path: path);
+    };
+    regions.beforeRegionDelete = (id) async {
+      if (!group.enabled()) return;
+      final path = await regions.groupEditPath(id);
+      await group.checkEdit('regions', 'regions', path: path);
+    };
+    final d = device;
+    if (d != null) {
+      d.holdGroupItem = (kind, name) => _buildGroupOperation(
+        () => group.hold(kind == 'zim' ? 'library' : 'libraries', name),
+      );
+      d.build?.guardLibraryDelete = group.enabled;
+      d.build?.beforeBookRemove = (id) => _buildGroupOperation(() => group.checkEdit('libraries', id));
+    }
+  }
+
+  Future<T> _buildGroupOperation<T>(Future<T> Function() action) async {
+    try {
+      return await action();
+    } on CacheSearchException catch (e) {
+      throw DeviceException(e.code, e.message);
+    } catch (e) {
+      throw DeviceException('sync', 'Could not check group sharing: $e');
+    }
+  }
+
+  Future<void> _groupFilesApplied(GroupSyncUpdate update) async {
+    final kinds = update.kinds;
+    if (kinds.contains(GroupSyncKind.library)) {
+      await _librariesRead;
+      if (device case final d?) {
+        await d.rescan();
+        await d.refresh();
+      } else if (libraries.dir case final root?) {
+        cleanHeldLibraryMetadata(update, root);
+      }
+      if (!plat.isWeb) await _zimSidecarRecovery.rememberUpdate(update);
+      await libraries.rescan();
+    }
+    if (kinds.contains(GroupSyncKind.maps)) {
+      await Future.wait([_mapsRead, _regionsRead]);
+      await maps.engine.refreshInstalled();
+      await regions.refresh();
+    }
+    if (kinds.contains(GroupSyncKind.models)) {
+      await _appRead;
+      await app.refreshModels();
+    }
+    if (kinds.contains(GroupSyncKind.videos)) {
+      await _videoRead;
+      await video.applyGroupChanges(update);
+    }
+    if (kinds.contains(GroupSyncKind.notebooks)) {
+      if (plat.isWeb) {
+        await notebooks.refreshFromSync();
+      } else if (await sources.whenCoreReady() != null) {
+        await connections.syncAllAndWait();
+      }
+    }
+    if (kinds.any((k) => k == GroupSyncKind.library || k == GroupSyncKind.maps || k == GroupSyncKind.videos)) {
+      await sources.refresh();
+      await indexing.kick();
+    }
+    _recoveryChanged();
+  }
+
 
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
@@ -556,6 +676,7 @@ class _CacheAppState extends State<CacheApp> {
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
   late final GroupsEnv groupsEnv = GroupsEnv(
     groups: groupsController,
+    settingsSync: settingsSync,
     // A browser is not a phone: this server has no position of its own to give a group, and no background location service.
     location: plat.isWeb ? null : location,
     background: plat.isWeb ? null : groupsBackground,
@@ -649,6 +770,15 @@ class _CacheAppState extends State<CacheApp> {
     keys: () => appSyncedKeys(weather: weather, webSearch: webSearch, secrets: plat.isWeb ? const NoTokenStore() : const SecureTokenStore()),
     onServerKeysChanged: () => unawaited(hub.apiKeys.rescan()),
     storeKey: (name, value) => keepSyncedKey(name, value, weather: weather, webSearch: webSearch),
+    groupVault: _groupKeyTokens != null
+        ? appGroupKeyVault(weather: weather, webSearch: webSearch, secrets: _groupKeyTokens)
+        : null,
+    groupRetentionDays: () => settings.deletedItemRetention.days,
+    groupPlaceReferences: (group) async => GroupPlaceReferences.read(
+      directory: Directory('${await appSupportPath()}/notebook-sync'),
+      group: group, entries: notebooks.entries, exchange: sharing.groupNotebookCall,
+    ),
+    onGroupKeyRecoveryChanged: _recoveryChanged,
     dir: () async => _support(kSettingsShareDir),
     // Only when the person taps Download: a model a linked device uses is never downloaded on its own.
     downloadModel: (d) => modelDownloads.start(HfFile(
@@ -952,11 +1082,28 @@ class _CacheAppState extends State<CacheApp> {
       indexesFetchOnly(sources.statuses, savedVideos: [for (final v in video.saved) v.captionsIndex?.sourceId ?? '${v.instance}/${v.uuid}']),
     ));
     unawaited(sharing.setNeverFetch(kIndexesShareId, indexesNeverFetch(sources.rejected)));
+    _syncGroupPackageIndexes();
+  }
+
+  void _syncGroupPackageIndexes() {
+    if (plat.isWeb || !sharing.groupExchange) return;
+    final root = _support(kIndexesDirName);
+    if (root == null || !root.existsSync()) return;
+    final regionIndexes = groupRegionIndexes(regions.status);
+    final plan = groupPackageIndexArgs(root.absolute.path, [
+      ...groupLibraryIndexSources(sources, libraries),
+      ...groupVideoIndexSources(video),
+      ...regionIndexes.sources,
+    ], [...indexesNeverFetch(sources.rejected), ...regionIndexes.excluded]);
+    unawaited(sharing.setGroupPackageIndexes(plan).catchError((Object error) {
+      logInfo('Group package index selection could not be updated (${error.runtimeType})');
+    }));
   }
   // Regions and downloads: the region catalogue (kept in the support folder so it works offline once seen), the core's road routing
   // tiles and the map layers' area downloads. When the ready regions change, the routing the search core opens with is built again.
   // When a region's places are merged or removed, the search core reads the places again and an open map search runs again.
   late final RegionsState regions = RegionsState(
+    groupPackages: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
     voice: _navVoice.manager,
     diagnostics: _diagnostics,
     policy: policy,
@@ -1025,6 +1172,7 @@ class _CacheAppState extends State<CacheApp> {
       keep: () => browse.resumableParts,
       // Damaged downloads: the files whose published size and SHA-256 are kept (the off-road packs).
       manifests: () => regions.offroadManifests,
+      groupDeletion: sharing.groupDeletion,
       busy: () =>
           browse.transfers.values.any((t) => t.phase != TransferPhase.failed && t.phase != TransferPhase.blockedByMobileData) ||
           modelDownloads.current != null ||
@@ -1132,6 +1280,9 @@ class _CacheAppState extends State<CacheApp> {
       if (item.kind == 'Saved place') unawaited(placeNotebookDeps.placesChanged?.call());
     },
     hosted: plat.isWeb,
+    keyHolds: sharing.groupExchange ? settingsSync.groupKeyRecoveryRows : null,
+    restoreKey: sharing.groupExchange ? settingsSync.restoreGroupKey : null,
+    purgeKeys: sharing.groupExchange ? ({required expired}) => settingsSync.purgeGroupKeys(expired: expired) : null,
     beforeExpiry: plat.isWeb ? null : connections.syncAllAndWait,
     onPurged: () {
       if (!plat.isWeb) connections.changed();
@@ -1209,7 +1360,7 @@ class _CacheAppState extends State<CacheApp> {
   );
   late final NotebookDeps notebookDeps = NotebookDeps(
       notebook: notebooks, places: notebookPlaces, layout: layout, placesDeps: placeNotebookDeps, userLayers: userLayers, connections: connections, deviceConnections: deviceConnections, pin: kAppLockEnabled ? appPin : null,
-      shareAvailable: () => sharing.enabled, icons: MapIconSetup.of(maps));
+      shareAvailable: () => sharing.enabled, sharing: sharing, icons: MapIconSetup.of(maps));
   // In a browser, Obsidian and Logseq are folders of the computer Cache runs on, which Cache there keeps in step with the notebooks
   // (Notebooks > Connections); the phone's connections below are folders of the phone.
   late final ServerConnections? deviceConnections = plat.isWeb ? ServerConnections(HttpTransport()) : null;
@@ -1220,6 +1371,8 @@ class _CacheAppState extends State<CacheApp> {
     shareFolder: () => _supportPath == null ? null : Directory('$_supportPath/$kNotebookShareDir'),
     shareOn: () => sharing.running && sharing.shareOf('notebooks') != null,
     onActivity: (line) => sharing.addActivity(line),
+    groupExchange: plat.isWeb ? null : sharing.groupNotebookCall,
+    holdGroupDelete: plat.isWeb ? null : notebooks.holdIncomingDelete,
     onHeldDelete: (line, key) => sharing.addActivity(line, recentlyDeletedKey: key),
     // Before notebook sync writes photos out, the engine is told which may go (nothing leaves for an entry not shared).
     prepareShare: () => sharing.refreshGate(),
@@ -1382,7 +1535,7 @@ class _CacheAppState extends State<CacheApp> {
         _foregroundUpdates.front();
         if (!plat.isWeb) unawaited(connections.syncAll());
         // Reticulum is not stopped in the back; where the system took its sockets (iOS), its links are looked at now.
-        if (!plat.isWeb) unawaited(sharing.onFront());
+        unawaited(sharing.onFront());
         groupInviteNotices?.onFront();
         groupChangeNotices?.onFront();
         if (!plat.isWeb) unawaited(_backToFront());
@@ -1609,7 +1762,9 @@ class _CacheAppState extends State<CacheApp> {
       if (!plat.isWeb) {
         unawaited(connections.syncAll());
         _shareSync = Timer.periodic(const Duration(minutes: 2), (_) {
-          if (sharing.running && sharing.shareOf('notebooks') != null) unawaited(connections.syncAll());
+          if (sharing.running && (sharing.shareOf('notebooks') != null || sharing.groupNotebookRevision != null)) {
+            unawaited(connections.syncAll());
+          }
         });
       }
     });
@@ -1618,6 +1773,7 @@ class _CacheAppState extends State<CacheApp> {
       if (e is PlaceSaved) {
         appActions.publishWatch();
         unawaited(notebooks.reload());
+        if (!plat.isWeb) connections.changed();
       }
       // A place removed from its card is no longer watched; the core deleted its entry in the Places notebook.
       if (e is PlaceRemoved) {
@@ -1627,6 +1783,7 @@ class _CacheAppState extends State<CacheApp> {
         }
         appActions.publishWatch();
         unawaited(notebooks.reload());
+        if (!plat.isWeb) connections.changed();
       }
     });
     // A notebook that came in (Notebooks sharing switched on) may hold a saved place a linked device watches: its weather appears.
@@ -1636,7 +1793,11 @@ class _CacheAppState extends State<CacheApp> {
     location.addListener(weather.positionChanged);
     nav.addListener(_onNav);
     // What a device-to-device sync brings into the Library's folders shows in the Library list at once.
+    _wireGroupDeletes();
+    sharing.onGroupSyncApplied = _groupFilesApplied;
     sharing.onShareChanged = (ids) {
+      if (!plat.isWeb && ids.contains('group-notebooks')) unawaited(connections.syncAll());
+      if (plat.isWeb && ids.contains('group-notebooks-applied')) unawaited(notebooks.refreshFromSync());
       if (ids.contains('library') || ids.contains('libraries')) unawaited(libraries.rescan());
       // A video a sync brought shows in the Videos list at once.
       if (ids.contains('videos')) unawaited(video.shareChanged(ids));
@@ -1663,6 +1824,7 @@ class _CacheAppState extends State<CacheApp> {
     sources.addListener(_kickIndexing);
     // Saved videos came or went: their captions' indexes are fetched and built too.
     video.addListener(_syncIndexesOnly);
+    if (sharing.groupExchange) regions.addListener(_syncGroupPackageIndexes);
     video.addListener(_kickIndexing);
     if (plat.isWeb) {
       // A browser tells about group changes, invites and arrivals through its own notifications (weather/browser_notification.dart) while
@@ -1679,6 +1841,7 @@ class _CacheAppState extends State<CacheApp> {
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
+      sharing.addListener(_sweepZimSidecars);
       groupsController.addListener(groupsFeed.onSharingChanged);
       groupsController.addListener(groupsBackground.apply);
       groupInviteNotices?.check();
@@ -1689,6 +1852,7 @@ class _CacheAppState extends State<CacheApp> {
       groupsBackground.attach();
       sharing.addListener(_onSharingForRecording);
       sharing.addListener(_onSharingForConnection);
+      if (sharing.groupExchange) sharing.addListener(_syncGroupPackageIndexes);
       groupsController.addListener(_onSharingForConnection);
       sharing.addListener(_groupsModuleToEngine);
       layout.addListener(_groupsModuleToEngine);
@@ -1703,13 +1867,13 @@ class _CacheAppState extends State<CacheApp> {
       unawaited(sharing.init());
     }
     // Regions are the server's in a browser (its engine downloads with no tab open), so they start on both.
-    settingsRead.then((_) => regions.init());
+    _regionsRead = settingsRead.then((_) => regions.init());
     final librarySourcesRead = sources.init();
     if (!plat.isWeb) unawaited(pdfIndex.init());
     if (device != null) unawaited(device!.start());
-    libraries.init();
+    _librariesRead = libraries.init();
     unawaited(Future.wait([settingsRead, librarySourcesRead, browse.init()]).then((_) => browse.startInstalledUpdates()));
-    video.init();
+    _videoRead = video.init();
     location.init();
     _mapsRead = maps.init();
     if (plat.isAndroid) {
@@ -1812,6 +1976,9 @@ class _CacheAppState extends State<CacheApp> {
   Future<void> _appRead = Future.value();
   Future<void> _layoutRead = Future.value();
   Future<void> _mapsRead = Future.value();
+  Future<void> _regionsRead = Future.value();
+  Future<void> _librariesRead = Future.value();
+  Future<void> _videoRead = Future.value();
 
   ConversationStore? _store;
   late final AppLifecycleListener _lifecycle;
@@ -1986,12 +2153,17 @@ class _CacheAppState extends State<CacheApp> {
     sources.removeListener(_syncIndexesOnly);
     sources.removeListener(_kickIndexing);
     video.removeListener(_syncIndexesOnly);
+    if (sharing.groupExchange) {
+      regions.removeListener(_syncGroupPackageIndexes);
+      sharing.removeListener(_syncGroupPackageIndexes);
+    }
     video.removeListener(_kickIndexing);
     chat.removeListener(_onChatForIndexing);
     app.removeListener(_onChatForIndexing);
     settings.removeListener(_onSettingsForIndexing);
     settings.removeListener(_onSharingForBackground);
     sharing.removeListener(_onSharingForBackground);
+    sharing.removeListener(_sweepZimSidecars);
     indexing.dispose();
     _bgOpenTimer?.cancel();
     watchFolders.removeListener(_onWatchFolders);

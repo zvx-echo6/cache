@@ -36,7 +36,7 @@ const kSharingPageLinkWait = Duration(seconds: 75);
 class SharingPage extends StatefulWidget {
   const SharingPage({super.key, required this.sharing, this.settingsSync, this.inbox, this.share, this.onAndroid, this.onIos, this.onOpenItem, this.scanner, this.groups, this.confirmLock, this.serverPassword, this.linkTimeout = kSharingPageLinkWait});
 
-  /// The owner check before an unlink (see [SharingDevicePage]); null: the groups' own, else the phone's screen lock or, in a browser,
+  /// The owner check before linking or unlinking. Null uses the groups' own, else the phone's screen lock or, in a browser,
   /// the server's sign-in password. Tests give theirs.
   final Future<DeviceLockResult> Function(String title, String description)? confirmLock;
   final Future<FreshAuthAnswer> Function(String password)? serverPassword;
@@ -254,7 +254,7 @@ class _SharingPageState extends State<SharingPage> {
       sync,
       peer,
       s.peerOf(peer)?['name'] as String? ?? 'the other device',
-      openDevice: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: peer, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword))),
+      openDevice: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: peer, settingsSync: widget.settingsSync, groups: widget.groups, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword))),
     );
   }
 
@@ -263,15 +263,29 @@ class _SharingPageState extends State<SharingPage> {
   Future<void> _showCode() async {
     String? linked;
     await _run(() async {
-      final code = await s.linkCode();
+      final proof = await _checkLinkOwner();
+      if (proof == null || !mounted) return;
+      final flow = await s.openLinkCode(proof: proof);
       if (!mounted) return;
-      linked = await Navigator.of(context).push<String>(MaterialPageRoute<String>(builder: (_) => LinkCodePage(sharing: s, code: code, share: widget.share)));
+      linked = await Navigator.of(context).push<String>(MaterialPageRoute<String>(builder: (_) => LinkCodePage(
+        sharing: s,
+        code: flow.code,
+        nearbyCall: flow.nearby,
+        singleNearbyLink: flow.singleLink,
+        share: widget.share,
+      )));
     });
     if (linked != null) {
       if (mounted) say(context, 'Linked with ${s.peerOf(linked!)?['name'] ?? 'the other device'}');
       await _ask(linked!);
     }
   }
+
+  Future<OwnerProof?> _checkLinkOwner() => checkDeviceLinkOwner(
+    context, s,
+    lock: widget.confirmLock ?? widget.groups?.confirmLock,
+    serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
+  );
 
   /// "Enter a link code". [initial] fills the box (a code that came in as a link). The clipboard is read only when Paste is tapped.
   Future<void> _enterCode({String? initial}) async {
@@ -356,7 +370,7 @@ class _SharingPageState extends State<SharingPage> {
     _activeLinkAttempt = attempt;
     setState(() {
       _busy = true;
-      _linking = true;
+      _linking = !s.groupExchange;
       _linkError = null;
       _linkNewer = false;
       _linkCode = code;
@@ -423,7 +437,16 @@ class _SharingPageState extends State<SharingPage> {
     }
     try {
       // A pasted or typed link works as well as a code; a code that is not one, or is already linked, is said before connecting.
-      final linkFuture = s.link(_checked(linkCodeFrom(code)));
+      final checked = _checked(linkCodeFrom(code));
+      if (!mounted) return;
+      final proof = await _checkLinkOwner();
+      if (!mounted || _activeLinkAttempt != attempt) return;
+      if (proof == null) {
+        _cancelLink();
+        return;
+      }
+      if (!_linking) setState(() => _linking = true);
+      final linkFuture = s.link(checked, proof: proof);
       // Observe the source future too: Future.timeout stops waiting but cannot cancel the engine's link.
       linkFuture.then<void>(
         (result) {
@@ -543,11 +566,14 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   Future<void> _peer(Map<String, dynamic> p) =>
-      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword)));
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingDevicePage(sharing: s, peer: p['id'] as String, settingsSync: widget.settingsSync, groups: widget.groups, confirmLock: widget.confirmLock ?? widget.groups?.confirmLock, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword)));
 
-  Future<void> _kind(DataKind k) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingKindPage(sharing: s, kind: k, onOpenItem: widget.onOpenItem)));
+  Future<void> _kind(DataKind k) => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => SharingKindPage(
+    sharing: s, kind: k, onOpenItem: widget.onOpenItem, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword,
+  )));
 
-  Future<void> _toggle(DataKind k, bool on) => toggleKind(context, s, k, on, _run);
+  Future<void> _toggle(DataKind k, bool on) =>
+      toggleKind(context, s, k, on, _run, serverPassword: widget.serverPassword ?? widget.groups?.serverPassword);
 
   ({int done, int? size})? _internalProgress() {
     final transfer = s.transfer;
@@ -683,6 +709,8 @@ class _SharingPageState extends State<SharingPage> {
                   ),
               ],
             ),
+            if (s.groupChoicesEnabled && widget.groups != null)
+              SharedGroupsSection(env: widget.groups!),
             Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
@@ -850,7 +878,9 @@ List<Part> kindSummary(SharingState s, DataKind k) {
 }
 
 /// Turns a whole kind on or off; switching it on says first when what the other devices hold of it is more than fits.
-Future<void> toggleKind(BuildContext context, SharingState s, DataKind k, bool on, Future<void> Function(Future<void> Function()) run) async {
+Future<void> toggleKind(BuildContext context, SharingState s, DataKind k, bool on, Future<void> Function(Future<void> Function()) run, {
+  Future<FreshAuthAnswer> Function(String)? serverPassword,
+}) async {
   if (on) {
     final offered = s.offersOfKind(k).fold<int>(0, (n, o) => n + ((o['bytes'] as num?)?.toInt() ?? 0));
     final free = s.status['free_bytes'] as int?;
@@ -859,15 +889,25 @@ Future<void> toggleKind(BuildContext context, SharingState s, DataKind k, bool o
       say(context, '${k.sharingLabel} from the other device is ${formatBytes(offered)}; ${formatBytes(free)} is free. It will fetch what fits and pause.');
     }
   }
-  await run(() => s.setShared(k, on));
+  await run(() => _changeLinkedSharing(context, s, on, k.sharingLabel, (fresh) => s.setShared(k, on, fresh: fresh), serverPassword));
+}
+
+Future<void> _changeLinkedSharing(BuildContext context, SharingState sharing, bool on, String name,
+    Future<void> Function(String? fresh) change, Future<FreshAuthAnswer> Function(String)? serverPassword) async {
+  if (!on || !sharing.onServer || !sharing.groupExchange) return change(null);
+  final proof = await confirmSharingOwner(
+    context, browser: true, title: 'Share $name', action: 'share $name with linked devices', serverPassword: serverPassword,
+  );
+  if (context.mounted && proof?.fresh != null) await change(proof!.fresh);
 }
 
 /// Settings > Sharing and sync > a kind (Library, Maps, ...): the kind's switch, Sync all, and every item with its own switch
 /// and Sync now. New items follow the kind's switch; a private notebook starts off.
 class SharingKindPage extends StatefulWidget {
-  const SharingKindPage({super.key, required this.sharing, required this.kind, this.onOpenItem});
+  const SharingKindPage({super.key, required this.sharing, required this.kind, this.onOpenItem, this.serverPassword});
 
   final ShareItemOpener? onOpenItem;
+  final Future<FreshAuthAnswer> Function(String)? serverPassword;
 
   final SharingState sharing;
   final DataKind kind;
@@ -943,8 +983,8 @@ class _SharingKindPageState extends State<SharingKindPage> {
                   key: const ValueKey('kind-switch'),
                   title: 'Share ${k.sharingLabel}',
                   status: kindSummary(s, k),
-                  trailing: Switch(value: on, onChanged: _busy || !s.running ? null : (v) => toggleKind(context, s, k, v, _run)),
-                  onTap: _busy || !s.running ? null : () => toggleKind(context, s, k, !on, _run),
+                  trailing: Switch(value: on, onChanged: _busy || !s.running ? null : (v) => toggleKind(context, s, k, v, _run, serverPassword: widget.serverPassword)),
+                  onTap: _busy || !s.running ? null : () => toggleKind(context, s, k, !on, _run, serverPassword: widget.serverPassword),
                 ),
               ],
             ),
@@ -973,7 +1013,8 @@ class _SharingKindPageState extends State<SharingKindPage> {
                           item: i,
                           on: s.itemOn(k, i.item),
                           busy: _busy,
-                          onChanged: (v) => _run(() => s.setItem(k, i.item, v)),
+                          onChanged: (v) => _run(() => _changeLinkedSharing(context, s, v, i.item.name,
+                            (fresh) => s.setItem(k, i.item, v, fresh: fresh), widget.serverPassword)),
                           onSync: () => _sync(() => s.syncItem(i.item), [i.item.share]),
                           onOpen: widget.onOpenItem?.call(context, k, i.item),
                         ),
@@ -1029,12 +1070,13 @@ class _ItemRow extends StatelessWidget {
 /// how settings go between the two (Settings), Sync now with it alone, Rename (what
 /// this device calls it) and Unlink.
 class SharingDevicePage extends StatefulWidget {
-  const SharingDevicePage({super.key, required this.sharing, required this.peer, this.settingsSync, this.confirmLock, this.serverPassword});
+  const SharingDevicePage({super.key, required this.sharing, required this.peer, this.settingsSync, this.groups, this.confirmLock, this.serverPassword});
 
   final SharingState sharing;
 
   /// Settings between linked devices; null where the app has none (tests).
   final SettingsSync? settingsSync;
+  final GroupsEnv? groups;
 
   /// The device's key.
   final String peer;
@@ -1170,6 +1212,8 @@ class _SharingDevicePageState extends State<SharingDevicePage> {
                 busy: _busy,
                 label: 'This link',
               ),
+            if (s.groupChoicesEnabled && widget.groups != null)
+              SharedGroupsSection(key: ValueKey(widget.peer), env: widget.groups!, peer: widget.peer),
             SettingsGroup(
               rows: [
                 SettingsRow(

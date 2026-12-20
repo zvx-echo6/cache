@@ -1,10 +1,14 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../packages/cache_search/lib/src/core_dispatch.dart';
+import '../../../packages/cache_search/lib/src/errors.dart';
 import '../../../packages/cache_search/lib/src/sync_core_io.dart';
 import '../../../app/lib/sharing/settings_log.dart';
 import '../bin/keystore.dart';
+import '../bin/line_protocol.dart';
 import '../bin/server_settings_sync.dart';
 import '../bin/sharing_host.dart';
 
@@ -17,13 +21,13 @@ const _noNetwork = <String, Object?>{'relay': false, 'dht': false, 'mdns': false
 
 /// Sync runs over Reticulum only, so each engine starts it, joined over loopback TCP as cache_sync's own tests do (tests/common/mod.rs): the
 /// host listens on a free port and the second engine connects to it. No rnsd, no Wi-Fi discovery and no network are needed.
-Future<({Map<String, Object?> host, Map<String, Object?> peer})> _loopback() async {
+Future<({Map<String, Object?> host, Map<String, Object?> peer})> _loopback({bool nearby = false}) async {
   final probe = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
   final addr = '127.0.0.1:${probe.port}';
   await probe.close();
   return (
-    host: {..._noNetwork, 'reticulum': true, 'rns_interfaces': {'tcp_listen': addr}},
-    peer: {..._noNetwork, 'reticulum': true, 'rns_interfaces': {'tcp_connect': addr}},
+    host: {..._noNetwork, 'reticulum': true, 'rns_interfaces': {'tcp_listen': addr, if (nearby) 'pair_local_tcp': true}},
+    peer: {..._noNetwork, 'reticulum': true, 'rns_interfaces': {'tcp_connect': addr, if (nearby) 'pair_local_tcp': true}},
   );
 }
 
@@ -39,6 +43,357 @@ void main() {
   final lib = Platform.environment['CACHE_CORE_LIB'];
   final required = Platform.environment['CACHE_REQUIRE_CORE'] == '1';
   final skip = (lib == null || lib.isEmpty) && !required ? 'CACHE_CORE_LIB is not set' : null;
+
+  test('the real helper grants one Nearby attempt to the authenticated code page', () async {
+    final tmp = Directory.systemTemp.createTempSync('browser_nearby');
+    final net = await _loopback(nearby: true);
+    var elapsed = Duration.zero;
+    final host = SharingHost(
+      dataDir: Directory('${tmp.path}/data')..createSync(),
+      supportDir: Directory('${tmp.path}/support')..createSync(),
+      docsDir: Directory('${tmp.path}/docs')..createSync(),
+      libraryPath: lib,
+      engineConfig: {...net.host, 'group_exchange': true},
+      pairingElapsed: () => elapsed,
+    );
+    final peer = await SyncCore.open({'dir': '${tmp.path}/peer', 'name': 'Phone', ...net.peer}, libraryPath: lib);
+    addTearDown(() async {
+      await host.stop();
+      await peer.close();
+      tmp.deleteSync(recursive: true);
+    });
+    await host.setUp();
+    final dispatcher = CoreDispatcher(() => throw StateError('sharing requests run through the host'));
+    Future<Map> browser(String method, {String? page, String browser = 'signed-in-session',
+        bool checked = false, Map<String, Object?> args = const {}}) async {
+      final line = await handleLine(jsonEncode({
+        'id': 1,
+        'op': 'sharing.call',
+        'args': {'method': method, 'browser_session': browser, if (checked) 'fresh_ok': true,
+          'args': {...args, if (page != null) 'pairing_session': page}},
+      }), dispatcher, handlers: [SharingOps(host)]);
+      final reply = jsonDecode(line) as Map;
+      if (reply['ok'] != true) {
+        final error = reply['error'] as Map;
+        throw CacheSearchException(error['code'] as String, error['message'] as String);
+      }
+      return reply['result'] as Map;
+    }
+    final refused = throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required'));
+    await expectLater(browser('link_code'), refused);
+    await expectLater(browser('nearby_link', args: {'id': 'not-listed'}), refused);
+    await expectLater(browser('nearby_answer', args: {'ok': true}), refused);
+    final first = (await browser('link_code', checked: true))['pairing_session'] as String;
+    await expectLater(browser('pairing_open', page: first, browser: 'another-session'), refused);
+    await browser('pairing_open', page: first);
+    final page = (await browser('link_code', checked: true))['pairing_session'] as String;
+    await expectLater(browser('nearby_state', page: first), refused);
+    await browser('pairing_open', page: page);
+    await peer.call('pairing_open');
+    Future<T> poll<T>(Future<T?> Function() read) async {
+      final deadline = DateTime.now().add(const Duration(seconds: 45));
+      while (DateTime.now().isBefore(deadline)) {
+        final found = await read();
+        if (found != null) return found;
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+      }
+      fail('Nearby did not reach the expected state');
+    }
+    final device = await poll(() async {
+      final devices = (await browser('nearby_list', page: page))['devices'] as List;
+      return devices.cast<Map>().where((row) => row['name'] == 'Phone').firstOrNull?['id'] as String?;
+    });
+    await browser('nearby_link', page: page, args: {'id': device});
+    await expectLater(browser('nearby_link', page: page, args: {'id': device}), refused);
+    final state = await poll(() async {
+      final now = await browser('nearby_state', page: page);
+      return now['state'] == 'words' ? now : null;
+    });
+    final peerWords = await poll(() async {
+      final now = await peer.call('nearby_state');
+      return now['state'] == 'words' ? now['words'] as List : null;
+    });
+    expect((state['words'] as List).join(' ') == peerWords.join(' '), isTrue);
+    await browser('nearby_answer', page: page, args: {'ok': true});
+    await expectLater(browser('nearby_answer', page: page, args: {'ok': true}), refused);
+    await peer.call('nearby_answer', {'ok': true});
+    await poll(() async => (await browser('nearby_state', page: page))['state'] == 'linked' ? true : null);
+    await expectLater(browser('nearby_state', page: page), refused);
+    await expectLater(browser('nearby_link', page: page, args: {'id': device}), refused);
+    final expiring = (await browser('link_code', checked: true))['pairing_session'] as String;
+    await browser('pairing_open', page: expiring);
+    elapsed += const Duration(minutes: 3);
+    await expectLater(browser('nearby_list', page: expiring), refused);
+
+    const groupDiscovery = {'group_invites_only': true};
+    await browser('pairing_open', args: groupDiscovery);
+    expect((await browser('nearby_list', args: groupDiscovery))['devices'], isA<List>());
+    await expectLater(browser('nearby_link', args: {...groupDiscovery, 'id': device}), refused);
+    await expectLater(browser('nearby_answer', args: {...groupDiscovery, 'ok': true}), refused);
+    await expectLater(browser('pairing_close', browser: 'another-session', args: groupDiscovery), refused);
+    await browser('pairing_close', args: groupDiscovery);
+
+    Future<Map> direct(String op, Map<String, Object?> args) async => jsonDecode(await handleLine(
+      jsonEncode({'id': 2, 'op': op, 'args': args}), dispatcher, handlers: [SharingOps(host)],
+    )) as Map;
+    final code = (await peer.call('link_code'))['code'] as String;
+    final denied = await direct('sharing.link_start', {'code': code});
+    expect((denied['error'] as Map)['code'], 'proof_required');
+    expect((await direct('sharing.link_start', {'code': code, 'fresh_ok': true}))['ok'], true);
+    await until(() => (host.snapshot()['link'] as Map)['state'] == 'done', 'direct link to complete');
+    for (final (op, args) in [
+      ('sharing.set_kind', {'kind': 'models'}),
+      ('sharing.set_item', {'kind': 'models', 'key': 'models/selected.gguf', 'all': ['models/selected.gguf']}),
+      ('sharing.set_private', {'notebook': 'private-book'}),
+    ]) {
+      host.setPrivateIncluded = (_, _) async {};
+      final denied = await direct(op, {...args, 'on': true});
+      expect((denied['error'] as Map)['code'], 'proof_required', reason: op);
+      expect((await direct(op, {...args, 'on': true, 'fresh_ok': true}))['ok'], true, reason: op);
+      expect((await direct(op, {...args, 'on': false}))['ok'], true, reason: op);
+    }
+  }, timeout: const Timeout(Duration(minutes: 2)), skip: skip);
+
+  test('the native FFI refuses inventory roots outside the app startup allowlist', () async {
+    final tmp = Directory.systemTemp.createTempSync('group_inventory_allowlist');
+    final models = Directory('${tmp.path}/models')..createSync();
+    final videos = Directory('${tmp.path}/videos')..createSync();
+    final home = Directory('${tmp.path}/home')..createSync();
+    final engine = await SyncCore.open({
+      ..._noNetwork,
+      'dir': '${tmp.path}/sync',
+      'reticulum': false,
+      'group_exchange': true,
+      'group_inventory_roots': {'models': models.path, 'videos': videos.path},
+    }, libraryPath: lib);
+    addTearDown(() async {
+      await engine.close();
+      tmp.deleteSync(recursive: true);
+    });
+    for (final (folder, denied) in [('models', '/etc'), ('videos', home.path), ('videos', models.path)]) {
+      await expectLater(
+        engine.call('register_circle_root', {'folder': folder, 'path': denied}),
+        throwsA(isA<CacheSearchException>()),
+        reason: denied,
+      );
+    }
+    expect(await engine.call('register_circle_root', {'folder': 'models', 'path': models.path}), containsPair('ok', true));
+  }, skip: skip);
+
+  test('the browser reads native group inventory on a host with no linked peers', () async {
+    expect(lib, isNotNull, reason: 'CACHE_CORE_LIB must name libcache_search.so');
+    final tmp = Directory.systemTemp.createTempSync('group_inventory_bridge');
+    final data = Directory('${tmp.path}/data')..createSync();
+    final support = Directory('${data.path}/app/support')..createSync(recursive: true);
+    final docs = Directory('${data.path}/app/docs')..createSync(recursive: true);
+    const keyName = 'live.key.owm';
+    final keyValue = '${DateTime.now().microsecondsSinceEpoch}-${Object().hashCode}';
+    final logs = <String>[];
+    final store = KeyStore(File('${data.path}/keystore.json'), log: logs.add)..set(keyName, keyValue);
+    late ServerSettingsSync settings;
+    SharingHost makeHost() {
+      final host = SharingHost(
+        dataDir: data, supportDir: support, docsDir: docs, libraryPath: lib, log: logs.add,
+        engineConfig: {..._noNetwork, 'reticulum': true, 'rns_interfaces': <String, Object?>{}, 'group_exchange': true},
+      );
+      settings = ServerSettingsSync(
+        support: support, running: () => host.running, myId: () => host.myId,
+        peers: () => host.peers, askSince: () => host.askSince, keys: store, log: logs.add,
+        groupCall: host.groupPreferenceCall,
+      );
+      host.keyNames = settings.keyNames;
+      host.groupPreferenceBrowserCall = settings.groupBrowserCall;
+      return host;
+    }
+    var host = makeHost();
+    addTearDown(() async {
+      settings.stop();
+      await host.stop();
+      tmp.deleteSync(recursive: true);
+    });
+    await host.setUp();
+    await settings.start();
+    Future<Map> call(String method, [Map<String, Object?> args = const {}, bool checked = false]) async {
+      final line = await handleLine(
+        jsonEncode({'id': 1, 'op': 'sharing.call', 'args': {'method': method, 'args': args, if (checked) 'fresh_ok': true}}),
+        CoreDispatcher(() => throw StateError('sharing requests run through the host')),
+        handlers: [SharingOps(host)],
+        log: logs.add,
+      );
+      expect(line.contains(keyValue), isFalse, reason: 'browser replies must exclude key material');
+      final reply = jsonDecode(line) as Map;
+      if (reply['ok'] != true) {
+        final error = reply['error'] as Map;
+        throw CacheSearchException(error['code'] as String, error['message'] as String);
+      }
+      return reply['result'] as Map;
+    }
+    final group = (await call('group_create', {'name': 'Local test group'}))['group'];
+    final otherGroup = (await call('group_create', {'name': 'Other test group'}))['group'];
+    expect(
+      ((await call('groups'))['groups'] as List).cast<Map>().singleWhere((row) => row['group'] == group)['location']['state'],
+      'off',
+      reason: 'choosing group items must not enable location sharing',
+    );
+    final preferences = await call('group_settings_preview', {
+      'group': group, 'mode': 'SendMine', 'fields': ['appearance.theme'],
+      'key_names': [keyName, 'live.key.not-installed'],
+    });
+    expect(preferences['enabled'], true);
+    expect(preferences['preview_mode'], 'SendMine');
+    expect(preferences['fields'], ['appearance.theme']);
+    expect(preferences['key_names'], [keyName]);
+    expect(preferences['available_key_names'], [keyName]);
+    expect((await call('key_names'))['keys'], [{'name': keyName, 'on': <String>[]}]);
+    final kinds = (await call('group_share_state', {'group': group}))['kinds'] as List;
+    expect(kinds.map((row) => (row as Map)['kind']), unorderedEquals(['library', 'maps', 'models', 'videos', 'notebooks', 'settings', 'api_keys']));
+    Map kindRow(Map state, String kind) => (state['kinds'] as List).cast<Map>().singleWhere((row) => row['kind'] == kind);
+    for (final kind in ['library', 'maps', 'videos']) {
+      final draft = {'group': group, 'kind': kind, 'draft': {'enabled': true}};
+      final preview = await call('group_share_preview', draft);
+      expect(preview['widening'], true, reason: '$kind preview describes an Add');
+      final added = await call('group_share_commit', {...draft, 'preview': preview['preview']}, true);
+      expect(kindRow(added, kind)['enabled'], true, reason: '$kind Add commits on the browser path');
+      final narrowed = await call('group_share_narrow', {
+        'group': group, 'kind': kind, 'draft': {'enabled': false},
+      });
+      expect(kindRow(narrowed, kind)['enabled'], false, reason: '$kind narrow takes effect on the browser path');
+    }
+    final settingsDraft = {
+      'group': group,
+      'kind': 'settings',
+      'draft': {'enabled': true, 'settings_mode': 'SendMine', 'settings': ['appearance.theme']},
+    };
+    final settingsPreview = await call('group_share_preview', settingsDraft);
+    expect(settingsPreview['widening'], true, reason: 'browser Settings preview describes an Add');
+    final settingsAdded = await call(
+      'group_share_commit',
+      {...settingsDraft, 'preview': settingsPreview['preview']},
+      true,
+    );
+    expect(kindRow(settingsAdded, 'settings')['settings_mode'], 'SendMine');
+    expect(kindRow(settingsAdded, 'settings')['settings'], ['appearance.theme']);
+    final settingsNarrowed = await call('group_share_narrow', {
+      'group': group,
+      'kind': 'settings',
+      'draft': {'enabled': false},
+    });
+    expect(kindRow(settingsNarrowed, 'settings')['enabled'], false, reason: 'Settings narrow takes effect on the browser path');
+    final before = await call('group_snapshot');
+    expect(before['state'], 'ok');
+    expect(before['groups'], contains(containsPair('group', group)));
+    final path = '${data.path}/models/model.gguf';
+    File(path)
+      ..writeAsStringSync('test model bytes')
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 10)));
+    await call('sync_now');
+    final inventory = (await call('group_snapshot'))['inventory'] as List;
+    final item = inventory.single as Map;
+    expect(item, containsPair('kind', 'models'));
+    expect(item, containsPair('active_circles', []));
+    expect((await call('group_item_for_path', {'path': path}))['item'], {
+      'id': item['id'], 'kind': 'models', 'active_circles': [],
+    });
+    final changes = await call('group_changes_since', {'epoch': before['epoch'], 'cursor': before['cursor']});
+    expect((changes['changes'] as List).single, allOf(containsPair('id', item['id']), containsPair('type', 'install')));
+    expect((await call('group_sync_status', {'group': group}))['members'], isEmpty);
+    final status = host.snapshot()['status'] as Map;
+    expect(status['peers'], isEmpty);
+    expect((status['shares'] as List).map((share) => (share as Map)['id']), isNot(contains('models')));
+
+    final other = File('${data.path}/models/not-selected.gguf')
+      ..writeAsStringSync('model outside the group')
+      ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 10)));
+    await call('sync_now');
+    final otherId = ((await call('group_item_for_path', {'path': other.path}))['item'] as Map)['id'];
+    final choices = <String, dynamic>{
+      'group': group,
+      'kind': 'models',
+      'draft': {'enabled': true, 'items': {otherId: false}},
+    };
+    final preview = await call('group_share_preview', choices);
+    expect(preview['total_bytes'], 'test model bytes'.length);
+    expect(preview['widening'], isTrue);
+    final commit = {...choices, 'preview': preview['preview']};
+    Future<void> rejects(Future<Map> result, String code) => expectLater(
+      result, throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', code)),
+    );
+    await rejects(call('group_share_state', {'group': ''.padLeft(32, '0')}), 'not_member');
+    await rejects(call('group_share_commit', {...commit, 'group': otherGroup}, true), 'stale');
+    await expectLater(
+      call('group_share_commit', commit),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
+    );
+    await expectLater(
+      call('group_share_commit', {...commit, 'owner_checked': true}),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
+    );
+    await call('group_share_commit', commit, true);
+    await expectLater(call('group_share_commit', commit), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'stale')));
+    final keyDraft = {
+      'group': group, 'kind': 'api_keys', 'draft': {'enabled': true, 'key_names': [keyName]},
+    };
+    final keys = await call('group_share_preview', keyDraft);
+    expect(keys['key_names'], [keyName]);
+    await call('group_share_commit', {...keyDraft, 'preview': keys['preview']}, true);
+    Map keyRow(Map state) => kindRow(state, 'api_keys');
+    expect(keyRow(await call('group_share_state', {'group': group}))['key_names'], [keyName]);
+    expect(keyRow(await call('group_share_state', {'group': otherGroup}))['key_names'], isEmpty);
+    final off = {'group': group, 'kind': 'api_keys', 'draft': {'enabled': false}};
+    final disabled = keyRow(await call('group_share_narrow', off));
+    expect(disabled['enabled'], false);
+    expect(disabled['key_names'], [keyName]);
+    final offPreview = await call('group_share_preview', off);
+    expect(offPreview['widening'], false);
+    await call('group_share_commit', {...off, 'preview': offPreview['preview']});
+    // Re-selecting an excluded file is widening even though this kind is on.
+    final more = {...choices, 'draft': {'enabled': true}};
+    final morePreview = await call('group_share_preview', more);
+    expect(morePreview['widening'], true);
+    await expectLater(
+      call('group_share_commit', {...more, 'preview': morePreview['preview']}),
+      throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'proof_required')),
+    );
+    settings.stop();
+    await host.stop();
+    host = makeHost();
+    await host.init();
+    expect(
+      ((await call('groups'))['groups'] as List).cast<Map>().singleWhere((row) => row['group'] == group)['location']['state'],
+      'off',
+      reason: 'the server restart keeps location off',
+    );
+    expect((await call('group_item_for_path', {'path': path}))['item'], containsPair('active_circles', [
+      {'group': group, 'kind': 'models'},
+    ]));
+    expect((await call('group_item_for_path', {'path': other.path}))['item'], containsPair('active_circles', []));
+    final persistedChoices = await call('group_share_state', {'group': group});
+    expect(kindRow(persistedChoices, 'models')['enabled'], true);
+    expect(kindRow(persistedChoices, 'api_keys')['key_names'], [keyName]);
+    final response = await handleLine(
+      jsonEncode({
+        'id': 4, 'op': 'sharing.call',
+        'args': {'method': 'group_item_for_path', 'args': {'path': other.parent.path}},
+      }),
+      CoreDispatcher(() => throw StateError('sharing requests run through the host')),
+      handlers: [SharingOps(host)],
+    );
+    expect(jsonDecode(response), {
+      'id': 4, 'ok': false,
+      'error': {'code': 'contains_group_items', 'message': 'contains_group_items', 'items': [item['id']]},
+    });
+    final current = (await call('group_share_state', {'group': group}))['kinds'] as List;
+    final modelBasis = current.cast<Map>().singleWhere((row) => row['kind'] == 'models');
+    final narrowed = await call('group_share_narrow', {
+      ...choices,
+      'selection_generation': modelBasis['selection_generation'],
+      'draft': {'enabled': true, 'items': {item['id']: false, otherId: false}},
+    });
+    final modelChoices = (narrowed['kinds'] as List).cast<Map>().singleWhere((row) => row['kind'] == 'models');
+    expect(modelChoices['enabled'], true);
+    expect(modelChoices['item_choices'], containsPair(item['id'], false));
+    expect(logs.any((line) => line.contains(keyValue)), isFalse, reason: 'helper logs must exclude key material');
+  }, timeout: const Timeout(Duration(minutes: 1)), skip: skip);
 
   test('the host links with a second engine and the two keep a shared kind the same; a download in progress is never offered', () async {
     expect(lib, isNotNull, reason: 'CACHE_CORE_LIB (and CACHE_REQUIRE_CORE=1) must name libcache_search.so');

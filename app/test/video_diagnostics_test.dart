@@ -73,12 +73,12 @@ class _RepairRefreshFailure extends VideoState {
   _RepairRefreshFailure({required super.dirOverride,required super.diagnostics}) : super(nativeFactory: _repairDoneNative);
   int refreshes=0;final tailEntered=Completer<void>();Completer<void>? tailGate;
   @override
-  Future<void> refresh({DiagnosticRecorderGetter? diagnostics}) async {
+  Future<void> refresh({DiagnosticRecorderGetter? diagnostics, bool requireReadable = false}) async {
     if(refreshes++>0) {
       tailEntered.complete();await tailGate?.future;
       throw const CacheSearchException('io','PRIVATE_AFTER_REPAIR');
     }
-    await super.refresh(diagnostics:diagnostics);
+    await super.refresh(diagnostics:diagnostics, requireReadable:requireReadable);
   }
 }
 class _RepairDoneNative extends VideoFakeNative {

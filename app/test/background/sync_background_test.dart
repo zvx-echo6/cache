@@ -252,7 +252,7 @@ void main() {
     setUp(() => backgroundSyncAvailable = true);
     tearDown(() => backgroundSyncAvailable = false);
 
-    test('with background sync not yet built over Reticulum, a run opens nothing and does nothing', () async {
+    test('with Linked background unavailable and no Groups config, a run opens nothing', () async {
       backgroundSyncAvailable = false;
       var opened = false;
       final words = await syncBackgroundJob(support: support.path, lock: lock, opener: (_) async { opened = true; throw StateError('no'); });
@@ -291,6 +291,7 @@ void main() {
       expect(opened!['lifetime_secs'], 240 + 90, reason: 'the engine ends itself if the run is cut off');
       expect(opened!['reticulum'], 'entries', reason: 'the stored entry points, and no Wi-Fi discovery: no multicast runs without the lock, which only the app holds');
       expect(opened!['only'], {'indexes': <String>[]});
+      expect(opened!.containsKey('group_only'), isFalse);
       expect(core.calls, contains('set_policy'));
       expect(opened!['metered'], isFalse, reason: 'on Wi-Fi the engine starts unmetered');
       expect(core.closed, isTrue);

@@ -47,8 +47,14 @@ class GroupsController extends ChangeNotifier {
   /// dismissed twice (a second dismiss would drop the withdrawal the engine still sends).
   final Set<String> _cancelled = {};
   bool _busy = false, _again = false, _disposed = false;
+  GroupSyncSnapshot? _seenSync;
 
   Group? byId(String id) => groups.where((g) => g.id == id).firstOrNull;
+
+  GroupSyncGroup? syncOf(String id) => sharing.groupSync?.groups[id];
+
+  String? syncUpdateFor(String group, String member) =>
+      syncOf(group)?.updateMessage(sharing.groupMemberCompatibility(group, member));
 
   /// The name each group had while this device was in it (the page of a group it was removed from still names it).
   final Map<String, String> _names = {};
@@ -134,6 +140,11 @@ class GroupsController extends ChangeNotifier {
 
   void _onSharing() {
     if (_disposed) return;
+    final sync = sharing.groupSync;
+    if (!identical(sync, _seenSync)) {
+      _seenSync = sync;
+      notifyListeners();
+    }
     if (!sharing.running) {
       if (groups.isNotEmpty || invites.isNotEmpty || requests.isNotEmpty || loaded) {
         groups = const [];

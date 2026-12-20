@@ -214,10 +214,13 @@ void main() {
 
     testWidgets('deleting a region shared by another device deletes it everywhere: a record in this device\'s folder, and a later download stays', (tester) async {
       final r = await bootShared(tester);
+      final groupEdits = <String>[];
+      r.regions.beforeRegionDelete = (id) async => groupEdits.add(id);
       peerFile(r, 'peerdev', {'us-ut': {'name': 'Utah', 'added': 1000, 'routing': true, 'routingPart': {'state': 'ready'}}});
       await tester.runAsync(r.regions.refresh);
       expect(r.regions.regionOf('us-ut'), isNotNull);
       await tester.runAsync(() => r.regions.remove('us-ut'));
+      expect(groupEdits, ['us-ut']);
       final deletes = (readJson('${r.s.dir.path}/regions/regions-share/phone1.deletes.json')['deletes'] as List).cast<Map>();
       expect(deletes.single['id'], 'us-ut');
       expect(r.regions.regionOf('us-ut'), isNull, reason: 'gone at once, though the other device still lists it');
@@ -228,6 +231,8 @@ void main() {
       peerFile(r, 'peerdev', {'us-ut': {'name': 'Utah', 'added': at + 60000, 'routing': true, 'routingPart': {'state': 'ready'}}});
       await tester.runAsync(r.regions.refresh);
       expect(r.regions.regionOf('us-ut'), isNotNull);
+      await tester.runAsync(() => r.regions.remove('us-ut', everywhere: false));
+      expect(groupEdits, ['us-ut'], reason: 'repair does not enter the group delete path');
       await r.dispose(tester);
     });
 

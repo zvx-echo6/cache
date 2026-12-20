@@ -201,6 +201,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
     let embed_lib = a.get("embed-lib").map(PathBuf::from).unwrap_or_else(|| install_dir.join("lib").join(embed_lib_name));
     let core_lib = a.get("core-lib").map(PathBuf::from).unwrap_or_else(|| install_dir.join("lib").join(lib_name));
     let mut helper_cfg = HelperConfig::new(helper_exe, core_lib, data.join("sources.json"));
+    helper_cfg.group_exchange = config::group_exchange(&data)?;
     if let Some(shim) = a.get("valhalla-shim") {
         helper_cfg.shim = PathBuf::from(shim);
     }

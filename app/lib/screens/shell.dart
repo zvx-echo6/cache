@@ -619,7 +619,7 @@ class _ShellState extends State<Shell> {
   /// Where Discover's links go.
   DiscoverLinks get _discoverLinks => DiscoverLinks(
     allLibraries: (c) => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => AddToLibraryScreen(browse: widget.browse))),
-    allMaps: widget.hub.regions == null ? null : (c) => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: widget.hub.regions!))),
+    allMaps: widget.hub.regions == null ? null : (c) => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: widget.hub.regions!, sharing: widget.hub.sharing))),
     ownSource: (c) => Navigator.of(c).push(MaterialPageRoute<void>(builder: (_) => OwnSourceFormPage(deps: _settingsDeps))),
     linkDevice: widget.hub.sharing == null
         ? null
@@ -1066,7 +1066,7 @@ class _ShellState extends State<Shell> {
               ),
             ),
       AppPlace.maps => _moduleScreen(ModuleId.maps),
-      AppPlace.regions => regions == null ? null : RegionsScreen(regions: regions),
+      AppPlace.regions => regions == null ? null : RegionsScreen(regions: regions, sharing: widget.hub.sharing),
       AppPlace.library => _moduleScreen(ModuleId.library),
       AppPlace.addToLibrary => AddToLibraryScreen(browse: widget.browse),
       AppPlace.notebooks => nb == null ? null : NotebooksScreen(deps: nb),
@@ -1083,7 +1083,7 @@ class _ShellState extends State<Shell> {
       AppPlace.sharing => widget.hub.sharing == null ? null : SharingPage(sharing: widget.hub.sharing!, settingsSync: widget.hub.settingsSync, onOpenItem: widget.hub.openShareItem, groups: widget.hub.groups),
       AppPlace.appearance => AppearancePage(app: widget.app),
       AppPlace.credits => const AboutPage(),
-      AppPlace.models => ModelsScreen(app: widget.app),
+      AppPlace.models => ModelsScreen(app: widget.app, sharing: widget.hub.sharing),
       AppPlace.drawArea => null,
     };
   }
@@ -1154,7 +1154,7 @@ class _ShellState extends State<Shell> {
     if (here != null) {
       showRegionsSheet(context, regions, lat: here.lat, lon: here.lon);
     } else {
-      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: regions, initialTab: 0)));
+      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => RegionsScreen(regions: regions, initialTab: 0, sharing: widget.hub.sharing)));
     }
   }
 
@@ -1562,7 +1562,7 @@ class _ShellState extends State<Shell> {
           ),
         ModuleId.library => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub),
         ModuleId.maps => MapsScreen(offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
-        ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos),
+        ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
         ModuleId.groups => GroupsScreen(env: widget.hub.groups),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).
         ModuleId.weather => WeatherScreen(weather: widget.hub.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),

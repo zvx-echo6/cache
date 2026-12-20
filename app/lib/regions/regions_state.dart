@@ -608,6 +608,7 @@ class RegionsState extends ChangeNotifier {
     this.focus,
     this.spaceOf,
     this.syncedWithOtherDevice,
+    this.groupPackages = false,
     DateTime Function()? clock,
     RegionsShareStore? shareStore,
   }) : _ownsPackDownloader = packDownloader == null,
@@ -634,6 +635,7 @@ class RegionsState extends ChangeNotifier {
   /// Whether a region deleted here is deleted on other devices too: the Maps share is on and at least one device is linked. It
   /// decides whether the delete asks with the line "Deleting this will delete this from all synced devices." (null: not synced).
   final bool Function()? syncedWithOtherDevice;
+  final bool groupPackages;
 
   /// While Ask answers, the core starts no new region tile (set_policy hold); the tile in flight finishes and the downloads go on
   /// when the answer is done. Not the person's pause ([held]): that one stays as it is. Null: not observed.
@@ -960,7 +962,7 @@ class RegionsState extends ChangeNotifier {
       return;
     }
     try {
-      final next = await c.call('status');
+      final next = groupPackages ? await c.call('status', {'group_packages': true}) : await c.call('status');
       if (_disposed) return;
       if (read < _appliedRefresh) {
         await _saving;
@@ -2226,9 +2228,24 @@ class RegionsState extends ChangeNotifier {
   /// A delete is a delete on every linked device that shares Maps: it is noted in this device's shared folder, each device removes the
   /// region from its own copy, and a region downloaded after it stays (regions_share.dart). [everywhere] false is for the repair that
   /// deletes and downloads again ("Delete and start again"), which is not meant to take other devices' copies away.
+  Future<void> Function(String id)? beforeRegionDelete;
+
+  /// Find the writer's region record in preference to looking up the
+  /// aggregate Regions unit, which can contain several writers.
+  Future<String?> groupEditPath(String id) async {
+    final fs = createAppFs();
+    final peer = _peerFor(id);
+    final writer = peer?.device ?? (await fs.readString(AppRoot.support, 'regions/$kShareIdFile'))?.trim();
+    if (writer == null || !safeDevice(writer)) return null;
+    final path = 'regions/$kRegionsShareDir/$writer.json';
+    if (peer == null && !await fs.exists(AppRoot.support, path)) return null;
+    return '${await appSupportPath()}/$path';
+  }
+
   Future<void> remove(String id, {bool everywhere = true}) async {
     if (!_removing.add(id)) return;
     try {
+      if (everywhere) await beforeRegionDelete?.call(id);
       await _removeRegion(id, everywhere: everywhere);
     } finally {
       _removing.remove(id);

@@ -7,7 +7,7 @@ import 'package:cache_search/cache_search.dart';
 import 'package:flutter/foundation.dart';
 
 import '../background/background_lock.dart';
-import '../background/sync_background.dart' show syncBackgroundDir, writeSyncConfig;
+import '../background/sync_background.dart' show groupAppCheckpointFile, readGroupAppCheckpoint, syncBackgroundDir, syncConfigFile, writeSyncConfig;
 import '../files.dart';
 import '../location/position_source.dart' show Fix;
 import '../settings/data_kinds.dart';
@@ -16,13 +16,19 @@ import '../settings/space.dart' show reserveFor, totalBytesOnDisk;
 import '../platform/app_log.dart';
 import '../platform/multicast_lock.dart';
 import '../platform/bluetooth.dart';
+import '../platform/device_lock.dart';
+import '../platform/owner_check.dart';
+import '../notebook/sync/group_notebook_state.dart' show groupDerivedUuid;
 import 'bluetooth_session.dart';
 import '../groups/group_place_events.dart';
 import 'groups_models.dart';
+import 'group_share_choices.dart';
+import 'stored_group_presence.dart';
 import 'identity_keep.dart';
+import 'nearby.dart' show EngineCall;
 import 'sync_diagnostics.dart';
 import 'install_marker.dart';
-import 'share_rules.dart' show kLibraryHidden, kLibraryLast, kSettingsShareId;
+import 'share_rules.dart' show kGroupPackageFolders, kLibraryHidden, kLibraryLast, kSetGroupPackageIndexes, kSettingsShareId;
 
 /// Whether sync and Reticulum may use IP on this connection: any connection but none. The mobile data setting for downloads
 /// ([AppSettings.mobileForDownloads]) gates the large downloads only.
@@ -70,7 +76,10 @@ class SharingState extends ChangeNotifier {
     this.beforeSync,
     this.announceLocation,
     this.groupsOffAtStart,
-  }) : _log = log ?? ((l) => logInfo(l)),
+    bool groupExchange = false,
+    this.groupInventoryRoots,
+  }) : _phoneGroupExchange = groupExchange,
+       _log = log ?? ((l) => logInfo(l)),
        _timer = timer ?? Timer.new,
        _drainLog = drainLog ?? drainSyncLog,
        _every = every ?? ((d, run) => Timer.periodic(d, (_) => run())),
@@ -103,6 +112,198 @@ class SharingState extends ChangeNotifier {
   /// known yet. Given to the engine when it opens (`groups_off`, here and in the background round), which applies it before anything
   /// goes out.
   final bool? Function()? groupsOffAtStart;
+
+  final bool _phoneGroupExchange;
+  bool? _hostGroupExchange;
+  bool? _hostSharingConfigured;
+  bool get groupExchange => _remote == null ? _phoneGroupExchange : _hostGroupExchange == true;
+  bool get groupChoicesEnabled => _groupSyncAllowed;
+
+  /// Until the browser has its first host snapshot, group exchange may be on.
+  bool get notebookPrivacyMayAffectGroups => onServer ? _hostGroupExchange != false : groupExchange;
+
+  String? _groupWideningBlockedReason;
+  String? get groupWideningBlockedReason => _groupWideningBlockedReason;
+
+  Future<void> refreshGroupWideningAvailability() async {
+    if (onServer || !groupChoicesEnabled) return;
+    final available = await DeviceLock.available();
+    if (_disposed || available == null) return;
+    if (available) {
+      if (_groupWideningBlockedReason == null) return;
+      _groupWideningBlockedReason = null;
+      _changed();
+    } else {
+      groupWideningScreenLockAbsent();
+    }
+  }
+
+  void groupWideningScreenLockAbsent() {
+    if (_groupWideningBlockedReason == kSharingScreenLockRequired) return;
+    _groupWideningBlockedReason = kSharingScreenLockRequired;
+    _changed();
+  }
+  final Future<Map<String, String>> Function()? groupInventoryRoots;
+  Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
+  GroupSyncSnapshot _groupSync = const GroupSyncSnapshot.unavailable();
+  GroupSyncSnapshot? get groupSync => !_groupSyncAllowed
+      ? null
+      : status['id'] == _groupDevice ? _groupSync : const GroupSyncSnapshot.unavailable();
+  Map<String, Map<String, GroupMemberCompatibility>> _groupCompatibility = const {};
+  bool _disposed = false;
+  GroupMemberCompatibility? groupMemberCompatibility(String group, String member) =>
+      _groupSyncAllowed && status['id'] == _groupDevice ? (_groupCompatibility[group]?[member]) : null;
+
+  bool get _groupSyncAllowed => !_disposed && groupExchange && groupsOff != true && groupsOffAtStart?.call() != true;
+
+  Future<void>? _readingGroupSync;
+  bool _groupSyncReadAgain = false;
+  GroupCheckpoint? _groupApplied;
+  String? _groupDevice;
+  int? _groupListRevision;
+
+  Future<void> refreshGroupSync() async {
+    if (!running || !_groupSyncAllowed) return;
+    final pending = _readingGroupSync;
+    if (pending != null) {
+      _groupSyncReadAgain = true;
+      return pending;
+    }
+    return _readingGroupSync = Future<void>.microtask(() async {
+      try {
+        do {
+          _groupSyncReadAgain = false;
+          await _refreshGroupSync();
+        } while (_groupSyncReadAgain && running && _groupSyncAllowed);
+      } finally {
+        _readingGroupSync = null;
+      }
+    });
+  }
+
+  Future<void> _refreshGroupSync() async {
+    final device = status['id'];
+    final groupRevision = groupsRev;
+    bool stillCurrent() => running && _groupSyncAllowed && status['id'] == device;
+    try {
+      if (device != _groupDevice) {
+        _groupDevice = device as String?;
+        _groupApplied = null;
+        _groupListRevision = null;
+        _groupCompatibility = const {};
+        const unavailable = GroupSyncSnapshot.unavailable();
+        if (!_groupSync.sameState(unavailable)) {
+          _groupSync = unavailable;
+          _changed();
+        }
+        if (!onServer) _groupApplied = await readGroupAppCheckpoint((await supportDir()).path, device);
+      }
+      if (!stillCurrent()) return;
+      final revisionChanged = groupRevision != _groupListRevision;
+      final update = await GroupSyncUpdate.read(
+        callQuiet, _groupApplied,
+        current: _groupSync.available ? _groupSync : null,
+        refreshSnapshot: revisionChanged,
+        log: _log,
+      );
+      if (update == null || !stillCurrent() || !update.snapshot.enabled) return;
+      final snapshot = update.snapshot;
+      final stateChanged = !_groupSync.sameState(snapshot);
+      final checkpoint = update.appliedCheckpoint;
+      if (!stateChanged && !revisionChanged && checkpoint == _groupApplied && !update.full && update.changes.isEmpty) return;
+      if (update.kinds.isNotEmpty || update.changes.isNotEmpty) await onGroupSyncApplied?.call(update);
+      if (!stillCurrent()) return;
+      final groups = snapshot.groups;
+      final previousGroups = _groupSync.groups;
+      // The engine bumps the group list revision for roster and compatibility
+      // changes too, which need not alter an inventory or the group name.
+      final listChanged = revisionChanged || groups.length != previousGroups.length || groups.values.any((g) {
+        final previous = previousGroups[g.id];
+        return previous?.on != g.on || previous?.name != g.name;
+      });
+      final compat = listChanged || snapshot.checkpoint != _groupSync.checkpoint
+          ? await _readGroupCompatibility(groups)
+          : _groupCompatibility;
+      final compatibilityChanged = compat.length != _groupCompatibility.length ||
+          compat.entries.any((e) => !mapEquals(e.value, _groupCompatibility[e.key]));
+      if (!stillCurrent()) return;
+      if (!onServer && checkpoint != null && checkpoint != _groupApplied) {
+        final file = groupAppCheckpointFile((await supportDir()).path);
+        await file.parent.create(recursive: true);
+        if (!stillCurrent()) return;
+        await writeStringAtomic(file, jsonEncode({
+          'device': device, 'epoch': checkpoint.epoch, 'cursor': checkpoint.cursor,
+        }));
+      }
+      if (!stillCurrent()) return;
+      if (stateChanged || compatibilityChanged) _groupSync = snapshot;
+      _groupCompatibility = compat;
+      _groupApplied = checkpoint;
+      _groupListRevision = groupRevision;
+      if (stateChanged || compatibilityChanged) _changed();
+    } catch (error) {
+      _log('Group sync state could not be refreshed (${error.runtimeType})');
+    }
+  }
+
+  Future<Map<String, Map<String, GroupMemberCompatibility>>> _readGroupCompatibility(Map<String, GroupSyncGroup> groups) async {
+    final compat = <String, Map<String, GroupMemberCompatibility>>{};
+    for (final g in groups.values.where((g) => g.on)) {
+      try {
+        final response = await callQuiet('group_sync_status', {'group': g.id});
+        compat[g.id] = {
+          for (final member in response['members'] as List)
+            member['device'] as String: switch (member['compatibility']['state']) {
+              'compatible' => GroupMemberCompatibility.compatible,
+              'update_required' => GroupMemberCompatibility.updateRequired,
+              'unknown' => GroupMemberCompatibility.unknown,
+              _ => throw const FormatException('Invalid group compatibility'),
+            },
+        };
+      } catch (_) {
+        // A failed status lookup carries no compatibility answer; do not keep a stale older-build warning on screen.
+      }
+    }
+    return compat;
+  }
+
+  /// Resolve a confirmed deletion at the file host. False leaves the
+  /// existing local operation responsible. A thrown lookup always stops it.
+  late final GroupDeletion groupDeletion = GroupDeletion(
+    (method, args) async {
+      if (!_disposed && groupExchange && method == 'group_item_for_path' && !running && await _sharingNeverSetUp()) {
+        if (!_disposed && !enabled && !starting && !running) return {'enabled': true, 'item': null};
+      }
+      if (_disposed || !groupExchange || !running ||
+          (method == 'group_delete_item' && !_groupSyncAllowed)) {
+        throw const CacheSearchException('sync', 'Group sharing could not be checked.');
+      }
+      return callQuiet(method, args);
+    },
+    enabled: () => groupExchange || (onServer && _hostGroupExchange == null),
+    afterHold: refreshGroupSync,
+  );
+
+  Future<bool> _sharingNeverSetUp() async {
+    if (enabled || starting) return false;
+    if (onServer) return _hostSharingConfigured == false;
+    final support = (await supportDir()).path;
+    for (final path in [
+      '$support/sharing.json', syncConfigFile(support).path, '$support/sync/sync.json', '$support/sync/.circle-items',
+    ]) {
+      if (await FileSystemEntity.type(path, followLinks: false) != FileSystemEntityType.notFound) return false;
+    }
+    return true;
+  }
+  Map<String, Object?>? _groupPackageIndexes;
+
+  /// Replace the local plan after changes to sources or their snapshots.
+  Future<void> setGroupPackageIndexes(Map<String, Object?> plan) async {
+    if (!groupExchange || _remote != null) return;
+    _groupPackageIndexes = plan;
+    final driver = _driver;
+    if (driver is _PhoneDriver) await driver._sendGroupPackageIndexes();
+  }
 
   /// The Groups switch moved: the background round's settings are written again, so its engine starts with the same choice.
   void groupsSwitchChanged() {
@@ -249,13 +450,18 @@ class SharingState extends ChangeNotifier {
   /// Cache came back to the front: the engine is told to look at its links now (the same call a change of network makes). Nothing
   /// is stopped when Cache goes to the back; where the system takes the sockets away meanwhile (iOS), this brings them back at once.
   Future<void> onFront() async {
-    if (!running || onServer) return;
-    try {
-      await _driver.callQuiet('network_changed');
-    } catch (_) {}
+    if (!running) return;
+    if (!onServer) {
+      try {
+        await _driver.callQuiet('network_changed');
+      } catch (_) {}
+    }
+    if (groupExchange) await refreshGroupSync();
   }
 
-  void _changed() => notifyListeners();
+  void _changed() {
+    if (!_disposed) notifyListeners();
+  }
 
   /// The items switched off, by kind id ([ShareItem.key]s), kept in sharing.json beside "enabled" (the server's, in a browser). A
   /// kind with none listed has every item on: what a kind ticked before items existed shares as it did.
@@ -278,7 +484,7 @@ class SharingState extends ChangeNotifier {
   Set<String> get privateIncluded => Set.unmodifiable(_privateIncluded);
 
   /// Cache Server only: switches a private notebook's "Include in sync and sharing" on the server.
-  Future<void> setPrivateIncluded(String notebookId, bool on) => _driver.setPrivateIncluded(notebookId, on);
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh}) => _driver.setPrivateIncluded(notebookId, on, fresh: fresh);
 
   /// Starts sharing if it was set up before.
   Future<void> init() => _driver.init();
@@ -293,7 +499,8 @@ class SharingState extends ChangeNotifier {
   Map<String, dynamic>? linkOf(String peer) => (peerOf(peer)?['link'] as Map?)?.cast<String, dynamic>();
 
   /// Sets what this device and [peer] keep about their link; [peer] takes it with the next sync.
-  Future<void> setLink(String peer, Map<String, Object?> link) => _call('set_link', {'peer': peer, 'link': link});
+  Future<bool> setLink(String peer, Map<String, Object?> link, {AskOwner? askOwner}) async =>
+      await _changeLinkedSettings('set_link', {'peer': peer, 'link': link}, askOwner) != null;
 
   /// The keys for [peer] ({secure-storage name: key}): held by the sync engine in memory only and sent only to [peer], over its
   /// own encrypted connection, when it asks. Empty: none.
@@ -304,11 +511,26 @@ class SharingState extends ChangeNotifier {
   Future<ServerKeys> serverKeys() async => _serverKeys(await _call('key_names'));
 
   /// Cache Server only: ticks or unticks the key [name] for [peer]; answers like [serverKeys].
-  Future<ServerKeys> setServerKeyOn(String peer, String name, bool on) async =>
-      _serverKeys(await _call('set_key_on', {'peer': peer, 'name': name, 'on': on}));
+  Future<ServerKeys?> setServerKeyOn(String peer, String name, bool on, {AskOwner? askOwner}) async {
+    final reply = await _changeLinkedSettings('set_key_on', {'peer': peer, 'name': name, 'on': on}, askOwner);
+    return reply == null ? null : _serverKeys(reply);
+  }
 
   /// Cache Server only: the "Include API keys" switch for [peer]; answers like [serverKeys].
-  Future<ServerKeys> setServerIncludeKeys(String peer, bool on) async => _serverKeys(await _call('set_include_keys', {'peer': peer, 'on': on}));
+  Future<ServerKeys?> setServerIncludeKeys(String peer, bool on, {AskOwner? askOwner}) async {
+    final reply = await _changeLinkedSettings('set_include_keys', {'peer': peer, 'on': on}, askOwner);
+    return reply == null ? null : _serverKeys(reply);
+  }
+
+  Future<Map<String, dynamic>?> _changeLinkedSettings(String method, Map<String, Object?> args, AskOwner? askOwner) async {
+    try {
+      return await _call(method, args);
+    } on CacheSearchException catch (error) {
+      if (!onServer || askOwner == null || error.code != 'proof_required') rethrow;
+      final proof = await _ownerProof(askOwner);
+      return proof == null ? null : _driver.callFresh(method, args, proof.fresh);
+    }
+  }
 
   ServerKeys _serverKeys(Map<String, dynamic> r) => (
     keys: [
@@ -406,7 +628,7 @@ class SharingState extends ChangeNotifier {
   }
 
   /// Switches one item on or off. Switching one on in a kind that is off shares the kind with that item alone.
-  Future<void> setItem(DataKind k, ShareItem it, bool on) => _driver.setItem(k, it, on);
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh}) => _driver.setItem(k, it, on, fresh: fresh);
 
   /// Called with the ids of the shared folders whose files a sync added, changed or removed, once the folder has nothing more to
   /// fetch (a library is never read half-way through). The app reads those folders again (Library's list, for one), so what a
@@ -428,9 +650,16 @@ class SharingState extends ChangeNotifier {
   /// The last settled totals and index revision. The revision catches edits
   /// whose size stays the same; totals keep older native cores compatible.
   final Map<String, (int, int, String?)> _settled = {};
+  String? _groupNotebookRevision;
+  String? get groupNotebookRevision => groupExchange && groupsOff == true ? null : status['group_notebooks_rev'] as String?;
 
   void _noteShareChanges() {
     final changed = <String>{};
+    final groupRev = groupNotebookRevision;
+    if (groupRev != _groupNotebookRevision) {
+      _groupNotebookRevision = groupRev;
+      if (!groupExchange || groupRev != null) changed.add('group-notebooks');
+    }
     for (final sh in shares) {
       final id = sh['id'];
       if (id is! String) continue;
@@ -451,6 +680,17 @@ class SharingState extends ChangeNotifier {
   }
 
   Future<Map<String, dynamic>> _call(String m, [Map<String, Object?> a = const {}]) => _driver.call(m, a);
+
+  Future<Map<String, dynamic>> groupNotebookCall(String method, Map<String, dynamic> args) async {
+    if (!running || groupNotebookRevision == null) return {'circles': const []};
+    return _driver.callQuiet(method, args);
+  }
+
+  /// Group preferences with values run on the device that owns the stores.
+  Future<Map<String, dynamic>> groupPreferenceCall(String method, Map<String, dynamic> args) async {
+    if (!groupExchange || !running || onServer) return {'enabled': false};
+    return _driver.callQuiet(method, args);
+  }
 
   String get name => (status['name'] as String?) ?? deviceName;
 
@@ -532,7 +772,12 @@ class SharingState extends ChangeNotifier {
 
   /// The Activity: the engine's log and this app's own lines, newest first.
   List<Map<String, dynamic>> get activity => [
-        for (final e in (status['log'] as List? ?? const [])) (e as Map).cast<String, dynamic>(),
+        for (final e in (status['log'] as List? ?? const []).whereType<Map>())
+          {
+            ...e.cast<String, dynamic>(),
+            if (groupExchange && e['recoveryKey'] is String && (e['recoveryKey'] as String).startsWith('api_key:'))
+              'recently_deleted_key': e['recoveryKey'],
+          },
         ..._extraLog,
       ]..sort((a, b) => ((b['at'] as int?) ?? 0).compareTo((a['at'] as int?) ?? 0));
 
@@ -555,10 +800,49 @@ class SharingState extends ChangeNotifier {
   /// An engine call that does not refresh the status after it: what the Nearby page asks every half second (see nearby.dart).
   Future<Map<String, dynamic>> callQuiet(String method, [Map<String, Object?> args = const {}]) => _driver.callQuiet(method, args);
 
-  Future<String> linkCode() async => (await _call('link_code'))['code'] as String;
+  Future<Map<String, dynamic>> groupNearby(String method, [Map<String, Object?> args = const {}]) =>
+      callQuiet(method, {...args, if (onServer && groupExchange) 'group_invites_only': true});
+
+  /// The installing flag also gates the new pairing policy, so existing Linked
+  /// behavior is preserved while exchange is disabled.
+  Future<OwnerProof?> checkLinkOwner(AskOwner ask) => groupExchange ? _ownerProof(ask) : Future.value(const OwnerProof());
+
+  Future<OwnerProof?> _ownerProof(AskOwner ask) async {
+    final proof = await ask();
+    if (_disposed || proof == null || (onServer && (proof.fresh?.isEmpty ?? true))) return null;
+    return proof;
+  }
+
+  void _requireLinkOwner(OwnerProof? proof) {
+    if (groupExchange && (proof == null || (onServer && (proof.fresh?.isEmpty ?? true)))) {
+      throw const CacheSearchException('proof_required', 'Confirm the owner check to link a device');
+    }
+  }
+
+  Future<String> linkCode({OwnerProof? proof}) async => (await openLinkCode(proof: proof)).code;
+
+  /// The password proof is used by link_code. E9 can return a separate
+  /// page-scoped pairing session for the browser's Nearby calls.
+  Future<({String code, EngineCall nearby, bool singleLink})> openLinkCode({OwnerProof? proof}) async {
+    _requireLinkOwner(proof);
+    final singleLink = groupExchange;
+    final result = await _driver.callFresh('link_code', const {}, singleLink ? proof?.fresh : null);
+    final session = result['pairing_session'];
+    Future<Map<String, dynamic>> nearby(String method, [Map<String, Object?> args = const {}]) {
+      if (!singleLink || !onServer) return callQuiet(method, args);
+      if (session is! String || session.isEmpty) {
+        throw const CacheSearchException('unavailable', 'Nearby linking is unavailable on this server');
+      }
+      return callQuiet(method, {...args, 'pairing_session': session});
+    }
+    return (code: result['code'] as String, nearby: nearby, singleLink: singleLink);
+  }
 
   /// Links with the device that showed [code]: its key and its name.
-  Future<({String peer, String name})> link(String code) => _driver.link(code);
+  Future<({String peer, String name})> link(String code, {OwnerProof? proof}) {
+    _requireLinkOwner(proof);
+    return _driver.link(code, fresh: groupExchange ? proof?.fresh : null);
+  }
 
   /// Unlinks [peer]. [fresh]: a browser's one-use proof that the sign-in password was just typed (see [SharingDriver.callFresh]).
   Future<void> unlink(String peer, {String? fresh}) => _driver.callFresh('unlink', {'peer': peer}, fresh);
@@ -589,6 +873,190 @@ class SharingState extends ChangeNotifier {
 
   /// The groups this device is in.
   Future<List<Group>> groups() async => Group.listFrom(await _driver.callQuiet('groups'));
+
+  Future<GroupShareChoices> groupShareChoices(String group) async {
+    _requireGroupChoices();
+    final choices = GroupShareChoices.fromJson(await _driver.callQuiet('group_share_state', {'group': group}));
+    if (choices.group != group) throw const FormatException('Invalid group share state');
+    return choices;
+  }
+
+  Future<String> serverNotebookShareIdentity(String notebookId) async {
+    _requireGroupChoices();
+    final remote = _remote;
+    if (remote == null) throw StateError('Cache Server is required');
+    final reply = await remote.call('sharing.notebook_identity', {'notebook': notebookId});
+    final id = reply is Map ? reply['sync_id'] : null;
+    if (id is! String || id.isEmpty) throw const CacheSearchException('unavailable', 'The notebook’s group identity is unavailable');
+    return id;
+  }
+
+  /// Where an existing notebook would travel if its whole-book privacy flag
+  /// were removed. Compare portable IDs and origin policy, never titles.
+  Future<List<Group>?> publicNotebookRecipients({
+    required bool savedPlaces,
+    required String? origin,
+    bool linkedOrigin = false,
+    required Future<String> Function() portableId,
+  }) async {
+    if (!notebookPrivacyMayAffectGroups) return const [];
+    if (_disposed) return null;
+    try {
+      if (!running || starting) {
+        final remote = _remote;
+        if (remote == null) {
+          final dir = Directory('${(await supportDir()).path}/sync');
+          return await storedGroupPresence(dir) == false ? const [] : null;
+        }
+        final reply = await remote.call('sharing.group_presence', const {});
+        return reply is Map && reply['has_groups'] == false ? const [] : null;
+      }
+      final reply = await _driver.callQuiet('groups');
+      if (reply['groups'] is! List) return null;
+      final memberships = Group.listFrom(reply);
+      if (memberships.isEmpty) return const [];
+      if (!groupChoicesEnabled) return null;
+      return await _notebookRecipients(memberships, savedPlaces: savedPlaces, origin: origin, linkedOrigin: linkedOrigin, portableId: portableId);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<Group>> _notebookRecipients(
+    List<Group> memberships, {
+    required bool savedPlaces,
+    required String? origin,
+    required bool linkedOrigin,
+    required Future<String> Function() portableId,
+  }) async {
+    final choices = await Future.wait(memberships.map((group) => groupShareChoices(group.id)));
+    final enabled = <(Group, GroupShareKindChoices)>[];
+    for (var i = 0; i < memberships.length; i++) {
+      final notebooks = choices[i].kinds[GroupSyncKind.notebooks];
+      if (notebooks == null) throw const FormatException('Missing group notebook choices');
+      if (notebooks.draft.enabled) {
+        if (!notebooks.inventoryAvailable) throw const CacheSearchException('unavailable', 'Group notebook choices are unavailable');
+        enabled.add((memberships[i], notebooks));
+      }
+    }
+    if (enabled.isEmpty) return const [];
+    final id = savedPlaces ? null : await portableId();
+    return [
+      for (final (group, choices) in enabled)
+        if (choices.draft.allowsPublicNotebook(
+          group.id, id ?? groupDerivedUuid('cache-saved-places-v1', [group.id]), origin, linkedOrigin: linkedOrigin,
+        )) group,
+    ];
+  }
+
+  /// Bind the edit to the choices displayed when it started.
+  Future<GroupSharePreview> previewGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {required GroupShareKindChoices basis}) async {
+    _requireGroupChoices();
+    return GroupSharePreview.fromJson(group, kind, draft, await _driver.callQuiet('group_share_preview', {
+      'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson(),
+    }), basis: basis);
+  }
+
+  GroupShareKindChoices _kindChoices(GroupShareChoices choices, GroupSyncKind kind) =>
+      choices.kinds[kind] ?? (throw const FormatException('Missing group sharing choices'));
+
+  void _requireGroupChoices() {
+    if (!groupChoicesEnabled || !running) throw const CacheSearchException('unavailable', 'Group sharing choices are unavailable');
+  }
+
+  (GroupSharePreview, Future<GroupShareResult>)? _groupShareInFlight;
+  final _completedGroupShare = Expando<GroupShareResult>();
+
+  /// Apply precisely the preview shown by the caller. A stale response replaces
+  /// that preview for display. Only a later explicit action may accept it.
+  Future<GroupShareResult> commitGroupShare(GroupSharePreview preview, {required AskOwner askOwner}) {
+    if (!preview.widening) return _applyGroupShare(preview.group, preview.kind, preview.draft, basis: preview.basis, preview: preview);
+    final complete = _completedGroupShare[preview];
+    if (complete != null) return Future.value(complete);
+    final pending = _groupShareInFlight;
+    if (pending != null) {
+      return identical(pending.$1, preview) ? pending.$2 : Future.value(const GroupShareResult(GroupShareOutcome.busy));
+    }
+    final work = Future<GroupShareResult>.microtask(() async {
+      try {
+        if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
+        if (preview.generation != preview.basis.generation) {
+          return _retryGroupShare(preview.group, preview.kind, preview.draft, preview.basis, GroupShareOutcome.stale);
+        }
+        if (_groupWideningBlockedReason != null) return const GroupShareResult(GroupShareOutcome.noProof);
+        final proof = await _ownerProof(askOwner);
+        if (proof == null) return const GroupShareResult(GroupShareOutcome.noProof);
+        final result = await _applyGroupShare(preview.group, preview.kind, preview.draft, basis: preview.basis, preview: preview, proof: proof);
+        if (result.outcome == GroupShareOutcome.applied || result.preview != null) _completedGroupShare[preview] = result;
+        return result;
+      } finally {
+        _groupShareInFlight = null;
+      }
+    });
+    _groupShareInFlight = (preview, work);
+    return work;
+  }
+
+  /// Removal and Off are immediate. The engine refuses any draft that would
+  /// widen current sharing, including if the choices changed since display.
+  Future<GroupShareResult> narrowGroupShare(String group, GroupSyncKind kind, GroupShareDraft draft, {required GroupShareKindChoices basis}) =>
+      _applyGroupShare(group, kind, draft, basis: basis);
+
+  Future<GroupShareResult> _applyGroupShare(
+    String group, GroupSyncKind kind, GroupShareDraft draft, {required GroupShareKindChoices basis, GroupSharePreview? preview, OwnerProof? proof}
+  ) async {
+    if (!groupChoicesEnabled || !running) return const GroupShareResult(GroupShareOutcome.unavailable);
+    final args = {'group': group, 'kind': kind.shareWireName, 'draft': draft.toJson()};
+    try {
+      if (proof == null && draft.enabled) {
+        final current = _kindChoices(await groupShareChoices(group), kind);
+        if (current.generation != basis.generation) {
+          return _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale);
+        }
+      }
+      final reply = proof == null
+          ? await _driver.callQuiet('group_share_narrow', {
+              ...args,
+              if (draft.enabled) 'selection_generation': basis.generation,
+            })
+          : await _driver.callFresh('group_share_commit', {
+              ...args,
+              'preview': preview!.token,
+              if (!onServer) 'owner_checked': true,
+            }, proof.fresh, refresh: false);
+      final choices = GroupShareChoices.fromJson(reply);
+      if (choices.group != group) throw const FormatException('Invalid group share state');
+      _changed();
+      return GroupShareResult(GroupShareOutcome.applied, choices: choices);
+    } on CacheSearchException catch (error) {
+      return switch (error.code) {
+        'stale' || 'widening' => _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.stale),
+        'proof_required' || 'fresh_auth_required' => _retryGroupShare(group, kind, draft, basis, GroupShareOutcome.noProof),
+        'not_member' || 'unknown_item' => const GroupShareResult(GroupShareOutcome.refreshRequired),
+        _ => const GroupShareResult(GroupShareOutcome.unavailable),
+      };
+    }
+  }
+
+  Future<GroupShareResult> _retryGroupShare(
+    String group, GroupSyncKind kind, GroupShareDraft draft, GroupShareKindChoices basis, GroupShareOutcome outcome,
+  ) async {
+    GroupShareChoices? choices;
+    try {
+      choices = await groupShareChoices(group);
+      final current = _kindChoices(choices, kind);
+      final updated = draft.rebase(basis.draft, current.draft);
+      final preview = await previewGroupShare(group, kind, updated, basis: current);
+      return GroupShareResult(outcome, choices: choices, preview: preview);
+    } on CacheSearchException catch (error) {
+      if (error.code == 'not_member' || error.code == 'unknown_item') {
+        return const GroupShareResult(GroupShareOutcome.refreshRequired);
+      }
+      return GroupShareResult(outcome, choices: choices);
+    } catch (_) {
+      return GroupShareResult(outcome, choices: choices);
+    }
+  }
 
   /// A new group with this device as its only member; its id.
   Future<String> createGroup(String name) async => (await _call('group_create', {'name': name}))['group'] as String;
@@ -825,10 +1293,11 @@ class SharingState extends ChangeNotifier {
 
   /// Switches one kind on or off: every folder of it. Switching it on shares every item (a private one stays as it is); off
   /// stops sharing it, and the files stay.
-  Future<void> setShared(DataKind k, bool on) => _driver.setShared(k, on);
+  Future<void> setShared(DataKind k, bool on, {String? fresh}) => _driver.setShared(k, on, fresh: fresh);
 
   @override
   void dispose() {
+    _disposed = true;
     _driver.dispose();
     super.dispose();
   }
@@ -861,13 +1330,13 @@ abstract class SharingDriver {
 
   /// [call] with Cache Server's one-use proof that the owner just typed the sign-in password ([fresh]; a browser's removal or unlink).
   /// The phone's engine needs none (its screen lock was asked): there it is [call].
-  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh);
-  Future<({String peer, String name})> link(String code);
-  Future<void> setShared(DataKind k, bool on);
-  Future<void> setItem(DataKind k, ShareItem it, bool on);
+  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh, {bool refresh = true});
+  Future<({String peer, String name})> link(String code, {String? fresh});
+  Future<void> setShared(DataKind k, bool on, {String? fresh});
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh});
 
   /// A private notebook's "Include in sync and sharing" (Cache Server's: the phone keeps it with its notebook sync).
-  Future<void> setPrivateIncluded(String notebookId, bool on);
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh});
   Future<void> setOnly(String id, List<String> patterns);
 
   /// Brings what the engine may send from the gated folders (the notebooks' photos) up to date now.
@@ -987,6 +1456,59 @@ class _PhoneDriver implements SharingDriver {
     await _start();
   }
 
+  String? _sentGroupPackageIndexes;
+  final Map<String, String> _groupRoots = {};
+  Map<String, String> _configuredGroupRoots = const {};
+  Future<void>? _sendingGroupIndexes;
+
+  Future<void> _sendGroupPackageIndexes() => _sendingGroupIndexes ??= _sendLatestGroupIndexes()
+      .whenComplete(() { _sendingGroupIndexes = null; });
+
+  Future<void> _sendLatestGroupIndexes() async {
+    final core = _core;
+    if (core == null || !s._groupSyncAllowed) return;
+    await _registerGroupRoots(core);
+    while (identical(_core, core) && s._groupSyncAllowed) {
+      final plan = s._groupPackageIndexes;
+      if (plan == null) return;
+      final encoded = jsonEncode(plan);
+      if (_sentGroupPackageIndexes == encoded) return;
+      await core.call(kSetGroupPackageIndexes, plan);
+      if (identical(_core, core)) _sentGroupPackageIndexes = encoded;
+    }
+  }
+
+  Future<void> _registerGroupRoots(SyncCoreLike core) async {
+    if (!s._groupSyncAllowed) return;
+    for (final kind in kinds) {
+      for (final entry in kind.shared().entries) {
+        final dir = entry.value;
+        if (!kGroupPackageFolders.contains(entry.key) || dir == null || !await dir.exists()) continue;
+        final path = dir.absolute.path;
+        if (_configuredGroupRoots[entry.key] != path) continue;
+        if (_groupRoots[entry.key] == path) continue;
+        try {
+          await core.call('register_circle_root', {'folder': entry.key, 'path': path});
+          _groupRoots[entry.key] = path;
+        } catch (error) {
+          s._log('Group package root could not be registered for ${entry.key} (${error.runtimeType})');
+        }
+      }
+    }
+  }
+
+  Future<void> _prepareGroupPackages(SyncCoreLike core) async {
+    if (!s.groupExchange) return;
+    _sentGroupPackageIndexes = null;
+    _groupRoots.clear();
+    await _registerGroupRoots(core);
+    try {
+      await _sendGroupPackageIndexes();
+    } catch (error) {
+      s._log('Group package index selection could not be sent (${error.runtimeType})');
+    }
+  }
+
   Future<void> _start() async {
     if (_core != null || _starting) return;
     _starting = true;
@@ -1028,6 +1550,17 @@ class _PhoneDriver implements SharingDriver {
         if (!await lock.takeOver(kSyncWork)) logInfo('Sync: the background round is still stopping; opening anyway');
       }
       // What each device builds for itself inside a shared folder never syncs (a library's search index).
+      _configuredGroupRoots = s.groupExchange
+          ? await s.groupInventoryRoots?.call() ?? {
+              for (final kind in kinds)
+                for (final entry in kind.shared().entries)
+                  if (kGroupPackageFolders.contains(entry.key) && entry.value != null)
+                    entry.key: entry.value!.absolute.path,
+              for (final share in always)
+                if (share.id == 'indexes')
+                  if (share.dir() case final dir?) share.id: dir.absolute.path,
+            }
+          : const {};
       final config = <String, Object?>{
         'dir': dir.path,
         'name': s.deviceName,
@@ -1037,6 +1570,9 @@ class _PhoneDriver implements SharingDriver {
         'metered': reticulumMetered(await policy.probe.current(), policy.settings.mobileForDownloads),
         // The Groups switch, applied by the engine before anything is shared (an Off made while it was not running included).
         'groups_off': ?s.groupsOffAtStart?.call(),
+        if (s.groupExchange) 'group_exchange': true,
+        if (s.groupExchange) 'group_inventory_roots': _configuredGroupRoots,
+        if (s.groupExchange) 'group_notebook_db': '${dir.parent.path}/notebook/notebook.sqlite',
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
         'device_kind': ?s._deviceKind(),
@@ -1068,6 +1604,7 @@ class _PhoneDriver implements SharingDriver {
         if (!await s._multicast!.acquire()) logInfo('Sharing: the multicast lock was not held; Wi-Fi discovery will be quiet');
       }
       _core = await s._opener(config);
+      await _prepareGroupPackages(_core!);
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
       lock.engineStarted(kSyncWork);
       // A key the engine has just made (every copy was gone) is kept now; a copy that cannot be written is tried at the next start.
@@ -1307,6 +1844,7 @@ class _PhoneDriver implements SharingDriver {
       if (!_disposed && dir is String) _diagnostics.observe(s.status, storePath: dir);
       s._drainNow();
       s._noteShareChanges();
+      await s.refreshGroupSync();
       s._changed();
     } catch (e) {
       _diagnostics.endStatus(trace, error: e);
@@ -1423,10 +1961,10 @@ class _PhoneDriver implements SharingDriver {
 
   // The phone keeps this with its notebook sync (NotebookConnections), not here.
   @override
-  Future<void> setPrivateIncluded(String notebookId, bool on) async {}
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh}) async {}
 
   @override
-  Future<void> setItem(DataKind k, ShareItem it, bool on) async {
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh}) async {
     if (on && !s.kindOn(k)) {
       _off[k.id] = {for (final x in s.itemsOf(k)) if (!x.item.private && x.item.key != it.key) x.item.key};
       await _save();
@@ -1541,7 +2079,8 @@ class _PhoneDriver implements SharingDriver {
   }
 
   @override
-  Future<Map<String, dynamic>> callFresh(String m, Map<String, Object?> a, String? fresh) => call(m, a);
+  Future<Map<String, dynamic>> callFresh(String m, Map<String, Object?> a, String? fresh, {bool refresh = true}) =>
+      refresh ? call(m, a) : callQuiet(m, a);
 
   @override
   Future<Map<String, dynamic>> callQuiet(String m, [Map<String, Object?> a = const {}]) async {
@@ -1551,13 +2090,13 @@ class _PhoneDriver implements SharingDriver {
   }
 
   @override
-  Future<({String peer, String name})> link(String code) async {
+  Future<({String peer, String name})> link(String code, {String? fresh}) async {
     final r = await call('link', {'code': code});
     return (peer: r['peer'] as String? ?? '', name: r['name'] as String? ?? 'the other device');
   }
 
   @override
-  Future<void> setShared(DataKind k, bool on) async {
+  Future<void> setShared(DataKind k, bool on, {String? fresh}) async {
     final folders = k.shared();
     if (!on) {
       for (final id in folders.keys) {
@@ -1613,6 +2152,7 @@ class _PhoneDriver implements SharingDriver {
 /// person's choices as `sharing.*` ops; nothing here opens an engine, reads a folder or keeps `sharing.json`. Only the kinds the
 /// host can share fully so far are listed (Library and Models); the others come with later slices.
 class _WebDriver implements SharingDriver {
+  int? _hostGroupNotebooksApplied;
   _WebDriver(this.s, this.t);
 
   final SharingState s;
@@ -1646,6 +2186,13 @@ class _WebDriver implements SharingDriver {
   /// Takes what the host says as the state: whether sharing is set up and running, the engine's status, the items switched off.
   void _apply(Map<String, dynamic> snap) {
     if (_disposed) return;
+    final exchange = snap['group_exchange'];
+    if (exchange is bool) {
+      s._hostGroupExchange = exchange;
+    } else if (snap['running'] is bool) {
+      s._hostGroupExchange = false;
+    }
+    s._hostSharingConfigured = snap['sharing_configured'] as bool?;
     _enabled = snap['enabled'] == true;
     _running = snap['running'] == true;
     _starting = snap['starting'] == true;
@@ -1678,12 +2225,19 @@ class _WebDriver implements SharingDriver {
     s._drainNow();
     s._noteShareChanges();
     s._noteSettingsApplied(snap['settings_applied']);
+    final changed = snap['changed'];
+    final applied = changed is Map ? changed['group-notebooks-applied'] : null;
+    if (s._groupSyncAllowed && applied is int && applied != _hostGroupNotebooksApplied) {
+      _hostGroupNotebooksApplied = applied;
+      s.onShareChanged?.call({'group-notebooks-applied'});
+    }
     s._changed();
   }
 
   Future<Map<String, dynamic>> _state() async {
     final snap = await _op('sharing.state');
     _apply(snap);
+    await s.refreshGroupSync();
     return snap;
   }
 
@@ -1771,10 +2325,10 @@ class _WebDriver implements SharingDriver {
   }
 
   @override
-  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh) async {
+  Future<Map<String, dynamic>> callFresh(String method, Map<String, Object?> args, String? fresh, {bool refresh = true}) async {
     if (!_running) throw const CacheSearchException('sync', 'Sharing is not set up');
     final r = await _op('sharing.call', {'method': method, 'args': args, 'fresh': ?fresh});
-    await refresh();
+    if (refresh) await this.refresh();
     return r;
   }
 
@@ -1786,9 +2340,9 @@ class _WebDriver implements SharingDriver {
 
   /// Starts the link on the server (which returns at once) and reads its progress until it is done or has failed.
   @override
-  Future<({String peer, String name})> link(String code) async {
+  Future<({String peer, String name})> link(String code, {String? fresh}) async {
     if (!_running) throw const CacheSearchException('sync', 'Sharing is not set up');
-    await _op('sharing.link_start', {'code': code});
+    await _op('sharing.link_start', {'code': code, 'fresh': ?fresh});
     final waited = Stopwatch()..start();
     while (waited.elapsed < kLinkWait && !_disposed) {
       await Future<void>.delayed(const Duration(milliseconds: 500));
@@ -1803,25 +2357,29 @@ class _WebDriver implements SharingDriver {
   }
 
   @override
-  Future<void> setShared(DataKind k, bool on) async {
-    _apply(await _op('sharing.set_kind', {'kind': k.id, 'on': on}));
+  Future<void> setShared(DataKind k, bool on, {String? fresh}) async {
+    _apply(await _op('sharing.set_kind', {'kind': k.id, 'on': on, 'fresh': ?fresh}));
     if (on) await refreshItems();
   }
 
   @override
-  Future<void> setPrivateIncluded(String notebookId, bool on) async => _apply(await _op('sharing.set_private', {'notebook': notebookId, 'on': on}));
+  Future<void> setPrivateIncluded(String notebookId, bool on, {String? fresh}) async =>
+      _apply(await _op('sharing.set_private', {'notebook': notebookId, 'on': on, 'fresh': ?fresh}));
 
   @override
-  Future<void> setItem(DataKind k, ShareItem it, bool on) async {
+  Future<void> setItem(DataKind k, ShareItem it, bool on, {String? fresh}) async {
     // Switching one on in a kind that is off shares the kind with that item alone, which needs every item of the kind.
     final all = on && !s.kindOn(k) ? [for (final x in s.itemsOf(k)) if (!x.item.private) x.item.key] : null;
     // A private item has its own switch (the server's notebook sync keeps it); the host's off list follows from it. Only a kind
     // that is off needs the kind switched on as well, with every other item as it is.
-    if (it.private) {
+    final privateNotebook = s.groupExchange && it.private && k.id == 'notebooks';
+    if (it.private && !privateNotebook) {
       await k.setPrivate?.call(it, on);
       if (all == null) return;
     }
-    _apply(await _op('sharing.set_item', {'kind': k.id, 'key': it.key, 'on': on, 'all': ?all}));
+    _apply(await _op('sharing.set_item', {
+      'kind': k.id, 'key': it.key, 'on': on, 'all': ?all, 'fresh': ?fresh, if (privateNotebook) 'private_notebook': true,
+    }));
     if (all != null) await refreshItems();
   }
 

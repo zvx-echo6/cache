@@ -1,9 +1,117 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 
+import '../../groups/group_sync_rows.dart';
+import '../../groups/group_sync_status_lines.dart';
+import '../../groups/groups_env.dart';
+import '../../platform/device_lock.dart';
+import '../../platform/fresh_auth.dart';
+import '../../platform/owner_check.dart';
 import '../../sharing/settings_sync.dart';
+import '../../sharing/groups_models.dart';
+import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import 'widgets.dart';
 import '../../guide/place_link.dart' show LinkText;
+
+Future<OwnerProof?> checkDeviceLinkOwner(
+  BuildContext context,
+  SharingState sharing, {
+  Future<DeviceLockResult> Function(String, String)? lock,
+  Future<FreshAuthAnswer> Function(String)? serverPassword,
+}) => sharing.checkLinkOwner(() => confirmSharingOwner(
+  context,
+  browser: sharing.onServer,
+  title: 'Link a device',
+  action: 'link a device',
+  lock: lock,
+  serverPassword: serverPassword,
+));
+
+/// Group choices stay under the named group on Sharing and on a member's
+/// link page. A link never grants access to a group's sharing.
+class SharedGroupsSection extends StatefulWidget {
+  const SharedGroupsSection({super.key, required this.env, this.peer});
+
+  final GroupsEnv env;
+  final String? peer;
+
+  @override
+  State<SharedGroupsSection> createState() => _SharedGroupsSectionState();
+}
+
+class _SharedGroupsSectionState extends State<SharedGroupsSection> {
+  Map<String, int> _rosters = const {};
+  Set<String> _common = const {};
+  String? _open;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.env.groups.addListener(_changed);
+    _changed();
+  }
+
+  @override
+  void dispose() {
+    widget.env.groups.removeListener(_changed);
+    super.dispose();
+  }
+
+  void _changed() {
+    final rosters = {for (final group in widget.env.groups.groups) group.id: group.version};
+    if (mapEquals(rosters, _rosters)) {
+      setState(() {});
+      return;
+    }
+    setState(() => _rosters = rosters);
+    final peer = widget.peer;
+    if (peer != null) unawaited(_findCommon(rosters, peer));
+  }
+
+  Future<void> _findCommon(Map<String, int> rosters, String peer) async {
+    final previous = _common;
+    final common = await Future.wait(rosters.keys.map((id) async {
+      try {
+        final members = await widget.env.groups.members(id);
+        return members.any((member) => member.dev == peer) ? id : null;
+      } catch (_) {
+        return previous.contains(id) ? id : null;
+      }
+    }));
+    if (mounted && identical(rosters, _rosters)) {
+      setState(() => _common = common.nonNulls.toSet());
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final groups = widget.env.groups.groups.where((group) => widget.peer == null || _common.contains(group.id));
+    if (groups.isEmpty) return const SizedBox.shrink();
+    return SettingsGroup(
+      label: widget.peer == null ? 'Shared with groups' : 'Groups with this device',
+      rows: [
+        for (final group in groups) ...[
+          SettingsRow(
+            key: ValueKey('share-group-${group.id}'),
+            title: group.name,
+            icon: Icons.group_outlined,
+            trailing: Icon(_open == group.id ? Icons.expand_less : Icons.expand_more),
+            onTap: () => setState(() => _open = _open == group.id ? null : group.id),
+          ),
+          if (_open == group.id) GroupSyncRows(key: ValueKey(group.id), env: widget.env, group: group),
+        ],
+      ],
+    );
+  }
+}
+
+AskOwner linkedSharingOwner(BuildContext context) => () {
+  if (!context.mounted) return Future.value(null);
+  return confirmSharingOwner(context, browser: true, title: 'Change linked sharing', action: 'change what this device syncs');
+};
 
 /// A linked device's page, its Settings section: how settings go between the two (Match both ways, Send mine, Take theirs, Off), then What's included
 /// and API keys while they go. The device it is chosen on is where settings come from. On the device that follows the other's
@@ -24,7 +132,7 @@ class DeviceSettingsSection extends StatelessWidget {
 
   Future<void> _pick(BuildContext context, SettingsLink to) async {
     try {
-      await sync.setLink(peer, to);
+      await sync.setLink(peer, to, askOwner: linkedSharingOwner(context));
     } catch (e) {
       if (context.mounted) say(context, '$e');
     }
@@ -117,6 +225,7 @@ String settingsLinkNotice(SettingsLink link, String name) => switch (link) {
 ///
 /// [openDevice] opens [name]'s page in Sharing and sync: the notice's words point there and link to it.
 Future<void> askSettingsLink(BuildContext context, SettingsSync sync, String peer, String name, {VoidCallback? openDevice}) async {
+  final askOwner = linkedSharingOwner(context);
   final to = await showDialog<SettingsLink>(
     context: context,
     builder: (ctx) {
@@ -168,7 +277,7 @@ Future<void> askSettingsLink(BuildContext context, SettingsSync sync, String pee
     },
   );
   try {
-    await sync.answer(peer, to);
+    await sync.answer(peer, to, askOwner: askOwner);
   } catch (e) {
     if (context.mounted) say(context, '$e');
   }
@@ -216,7 +325,7 @@ class WhatsIncludedPage extends StatelessWidget {
                         const SizedBox(width: 10),
                         Switch(
                           value: sync.groupOn(peer, g) && sync.settingsOf(g).any((s) => sync.settingOn(peer, s.key)),
-                          onChanged: (v) => sync.setGroupOn(peer, g, v),
+                          onChanged: (v) => sync.setGroupOn(peer, g, v, askOwner: linkedSharingOwner(context)),
                         ),
                       ],
                     ),
@@ -307,8 +416,8 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                   key: const ValueKey('group-switch'),
                   title: 'Include ${g.label}',
                   status: groupSummary(sync, widget.peer, g),
-                  trailing: Switch(value: on, onChanged: (v) => sync.setGroupOn(widget.peer, g, v)),
-                  onTap: () => sync.setGroupOn(widget.peer, g, !on),
+                  trailing: Switch(value: on, onChanged: (v) => sync.setGroupOn(widget.peer, g, v, askOwner: linkedSharingOwner(context))),
+                  onTap: () => sync.setGroupOn(widget.peer, g, !on, askOwner: linkedSharingOwner(context)),
                 ),
               ],
             ),
@@ -319,9 +428,21 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                   SettingsRow(
                     key: ValueKey('setting-${s.key}'),
                     title: s.label,
-                    status: _status(s),
+                    statusWidget: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        statusText(context, _status(s), maxLines: null),
+                        GroupSyncStatusLine(
+                          sharing: sync.sharing,
+                          kind: GroupSyncKind.settings,
+                          itemTitle: s.label,
+                          higherPriorityStatus: s.key == kModelSettingKey && sync.waiting(s.key) != null,
+                        ),
+                      ],
+                    ),
                     statusLines: null,
-                    onTap: () => sync.setSettingOn(widget.peer, s.key, !sync.settingOn(widget.peer, s.key)),
+                    onTap: () => sync.setSettingOn(widget.peer, s.key, !sync.settingOn(widget.peer, s.key), askOwner: linkedSharingOwner(context)),
                     trailing: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
@@ -343,7 +464,7 @@ class _SettingsGroupPageState extends State<SettingsGroupPage> {
                                     },
                             ),
                           ),
-                        Switch(value: sync.settingOn(widget.peer, s.key), onChanged: (v) => sync.setSettingOn(widget.peer, s.key, v)),
+                        Switch(value: sync.settingOn(widget.peer, s.key), onChanged: (v) => sync.setSettingOn(widget.peer, s.key, v, askOwner: linkedSharingOwner(context))),
                       ],
                     ),
                   ),
@@ -385,7 +506,7 @@ class ApiKeysPage extends StatelessWidget {
                   title: 'Include API keys',
                   status: [Part(on ? _sharedLine(keys.length, sync.keysOn(peer)) : 'No keys go to $name')],
                   value: on,
-                  onChanged: (v) => sync.setIncludeKeys(peer, v),
+                  onChanged: (v) => sync.setIncludeKeys(peer, v, askOwner: linkedSharingOwner(context)),
                 ),
               ],
             ),
@@ -399,7 +520,7 @@ class ApiKeysPage extends StatelessWidget {
                       key: ValueKey('key-${key.name}'),
                       title: key.label,
                       value: sync.keyOn(peer, key.name),
-                      onChanged: (v) => sync.setKeyOn(peer, key.name, v),
+                      onChanged: (v) => sync.setKeyOn(peer, key.name, v, askOwner: linkedSharingOwner(context)),
                     ),
                 ],
               ),

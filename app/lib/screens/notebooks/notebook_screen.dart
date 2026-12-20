@@ -10,6 +10,7 @@ import '../../maps/user_layers.dart';
 import '../../nav/units.dart';
 import '../../notebook/sync/connections.dart';
 import '../../settings/app_pin.dart';
+import '../../sharing/sharing_state.dart';
 import '../../notebook/notebook_model.dart';
 import '../../notebook/notebook_state.dart';
 import '../../notebook/notebook_text.dart';
@@ -35,6 +36,7 @@ class NotebookDeps {
     this.deviceConnections,
     this.pin,
     this.shareAvailable,
+    this.sharing,
     this.now = DateTime.now,
     this.onShowRepeater,
     this.onRepeaterDirections,
@@ -54,6 +56,7 @@ class NotebookDeps {
     deviceConnections: deviceConnections,
     pin: pin,
     shareAvailable: shareAvailable,
+    sharing: sharing,
     now: now,
     onShowRepeater: onShow,
     onRepeaterDirections: onDirections,
@@ -102,6 +105,7 @@ class NotebookDeps {
 
   /// Sharing and sync is set up (notebook sync can run).
   final bool Function()? shareAvailable;
+  final SharingState? sharing;
 
   final DateTime Function() now;
 
@@ -129,6 +133,7 @@ void openNotebookEntry(BuildContext context, NotebookDeps deps, Notebook book, N
         book: book,
         places: deps.places,
         entry: e,
+        sharing: deps.sharing,
         now: deps.now,
         connections: deps.connections,
         deviceImportSource: deps.deviceConnections?.importedFrom,
@@ -226,6 +231,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
         book: book,
         places: widget.deps.places,
         entry: e,
+        sharing: widget.deps.sharing,
         now: widget.deps.now,
         connections: widget.deps.connections,
         deviceImportSource: widget.deps.deviceConnections?.importedFrom,
@@ -237,7 +243,7 @@ class _NotebookScreenState extends State<NotebookScreen> {
   Future<void> _menu(Notebook book, String choice) async {
     switch (choice) {
       case 'edit':
-        await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookEditor(notebook: nb, existing: book, icons: widget.deps.icons)));
+        await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookEditor(notebook: nb, existing: book, icons: widget.deps.icons, sharing: widget.deps.sharing)));
       case 'map':
         await nb.setOnMap(book, !book.map);
       case 'update':

@@ -2187,10 +2187,23 @@ impl BuildService {
 
     /// `DELETE /api/build/libraries/{id}`: the books, the packs, the PDF copies and the search data.
     pub fn delete_library(&self, id: &str) -> Result<Value, ApiErr> {
+        self.delete_library_with_hold(id, || Ok(false))
+    }
+
+    /// The group engine already moved the package into Recently deleted.
+    pub(crate) fn cleanup_held_library(&self, id: &str) -> Result<Value, ApiErr> {
+        self.delete_library_with_hold(id, || Ok(true))
+    }
+
+    /// Keep the publication lock and the queue admission lock across the
+    /// hold, so a builder cannot start after the delete checks.
+    pub(crate) fn delete_library_with_hold(
+        &self, id: &str, hold: impl FnOnce() -> Result<bool, ApiErr>,
+    ) -> Result<Value, ApiErr> {
         let _g = lock(&self.ops);
         self.require_no_pending_publication(id).map_err(|e| err(503, "publish_pending", e))?;
         let live = self.live_dir(id);
-        let removed = {
+        let (removed, held) = {
             let mut st = lock(&self.st);
             if !st.libs.iter().any(|l| l.id == id) {
                 return Err(err(404, "not_found", "no such library"));
@@ -2198,7 +2211,16 @@ impl BuildService {
             if st.items.iter().any(|i| i.library_id == id && i.state.working()) {
                 return Err(err(409, "busy", "A book of this library is being built right now. Stop building first."));
             }
-            cache_sync::mark_library_removed(&live).map_err(|e| err(500, "server_error", format!("could not record the library removal: {e}")))?;
+            let held = hold()?;
+            if held {
+                let settings = live.join("cache-library.json").try_exists()
+                    .map_err(|e| err(500, "server_error", format!("could not check the live library: {e}")))?;
+                if settings {
+                    return Err(err(409, "library_live", "The library is still installed."));
+                }
+            } else {
+                cache_sync::mark_library_removed(&live).map_err(|e| err(500, "server_error", format!("could not record the library removal: {e}")))?;
+            }
             let mut gone = vec![];
             st.items.retain(|i| {
                 if i.library_id == id {
@@ -2212,18 +2234,22 @@ impl BuildService {
             st.last_publish.remove(id);
             st.retry_after.remove(id);
             self.save_queue_locked(&st);
-            gone
+            (gone, held)
         };
         for it in removed.iter().filter(|i| i.origin == Origin::Upload) {
             let _ = std::fs::remove_file(&it.path);
         }
         let _ = std::fs::remove_file(self.meta_path(id));
         self.forget_drop_library(id);
-        // Out of the core's sight first (a rename), then deleted.
-        let gone = self.libs_dir().join(format!(".{id}.deleted"));
-        if std::fs::rename(&live, &gone).is_ok() {
+        if held {
             self.rescan();
-            let _ = std::fs::remove_dir_all(&gone);
+        } else {
+            // Out of the core's sight first (a rename), then deleted.
+            let gone = self.libs_dir().join(format!(".{id}.deleted"));
+            if std::fs::rename(&live, &gone).is_ok() {
+                self.rescan();
+                let _ = std::fs::remove_dir_all(&gone);
+            }
         }
         let _ = std::fs::remove_dir_all(self.data.join("build/work").join(id));
         let _ = std::fs::remove_dir_all(self.sources_root(id));

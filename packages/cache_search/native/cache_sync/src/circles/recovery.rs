@@ -1,0 +1,2096 @@
+//! Device-local recovery for files deleted by an authenticated sync peer.
+
+use super::*;
+use crate::group_serving::{ChangeStamp, Deletion, Publication, Record};
+use crate::group_sync::ScopeGeneration;
+use crate::read_json;
+use cache_store::Hash;
+use data_encoding::HEXLOWER;
+use serde_json::{json, Value};
+use std::io::Read;
+
+const DAY_MS: u64 = 86_400_000;
+pub(super) const RESTORE_DIRECTORY: &str = "restore-";
+const FIRST_RETRY_MS: u64 = 60_000;
+const MAX_RETRY_MS: u64 = 7_200_000;
+
+fn utc_stamp(ms: u64) -> String {
+    let seconds = (ms / 1000) as i64;
+    let (days, rem) = (seconds.div_euclid(86400), seconds.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 { year += 1; }
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60,
+        ms % 1000
+    )
+}
+
+pub(crate) fn early_expiry_log(key: &str) -> String {
+    format!("held expired early: key={key} reason=space")
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DeleteActor {
+    pub member: String,
+    pub group: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct HeldItem {
+    pub(super) item_id: ItemId,
+    item: Item,
+    publication: Publication,
+    change: ChangeStamp,
+    deletion: Deletion,
+    actor: DeleteActor,
+    root: Option<PathBuf>,
+    /// Root packages also reference sealed or generated files outside their
+    /// primary folder. Keep their bytes without moving a linked source's copy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    dependencies: BTreeMap<Folder, BTreeMap<String, PathBuf>>,
+    #[serde(default)]
+    linked_share: Option<String>,
+    #[serde(default)]
+    linked_delete: Option<Entry>,
+    pending_move: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_delete: bool,
+    #[serde(default)]
+    binding: Option<ScopeGeneration>,
+    #[serde(default)]
+    member_since: Option<MemberStamp>,
+    #[serde(default)]
+    storage: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    other_roots: BTreeMap<Folder, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    other_storage: BTreeMap<Folder, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    borrowed: BTreeSet<(Folder, String)>,
+    #[serde(default)]
+    hold: Option<HoldPeriod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interrupted: Option<BTreeSet<(Folder, String)>>,
+    #[serde(default)]
+    announced: bool,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    ties: LocalTies,
+    #[serde(default)]
+    retry_at: u64,
+    #[serde(default)]
+    retry_delay: u64,
+    #[serde(default)]
+    move_failures: u8,
+    #[serde(default)]
+    restoring: Option<RestoreTarget>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+struct HoldPeriod {
+    at: u64,
+    expires_at: u64,
+}
+
+/// E4 recovery metadata for a key. The vault slot with this ID is owned by
+/// the app or helper keystore, so the catalogue never reads its contents.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct HeldKey {
+    name: String,
+    hold: HoldPeriod,
+    ready: bool,
+}
+
+const KEY_HOLDS: &str = "key-recovery.json";
+const KEY_HOLD_IMPORTS: &str = "key-recovery-imports.json";
+
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct KeyHolds {
+    entries: BTreeMap<String, HeldKey>,
+    // The old catalogue can be recovered from its backup after an import.
+    // Keep consumed IDs from recreating a hold already restored or purged.
+    imported: BTreeSet<String>,
+}
+
+fn read_key_recovery<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "API key recovery is not a regular file");
+            Ok(serde_json::from_slice(&fs::read(path)?)?)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(super) fn load_key_holds(private: &Path, legacy: &BTreeMap<String, HeldKey>) -> Result<KeyHolds> {
+    let path = private.join(KEY_HOLDS);
+    let imports = private.join(KEY_HOLD_IMPORTS);
+    let mut holds = KeyHolds {
+        entries: read_key_recovery(&path)?,
+        imported: read_key_recovery(&imports)?,
+    };
+    let mut changed = false;
+    for (id, entry) in legacy {
+        if holds.imported.insert(id.clone()) {
+            holds.entries.entry(id.clone()).or_insert_with(|| entry.clone());
+            changed = true;
+        }
+    }
+    if changed {
+        // Save the hold first. Retrying after a stop between these saves
+        // preserves the same row and records its import before use.
+        super::replace_catalogue(&path, &serde_json::to_vec(&holds.entries)?)?;
+        super::replace_catalogue(&imports, &serde_json::to_vec(&holds.imported)?)?;
+    }
+    Ok(holds)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+struct LocalTies {
+    pinned_module: Option<String>,
+    home_shortcuts: Vec<Value>,
+    indexes: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RestoreTarget {
+    directory: ItemId,
+    root: Option<PathBuf>,
+    #[serde(default)]
+    in_place: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unit: Option<String>,
+}
+
+impl HeldItem {
+    pub(super) fn group_hold_committed(&self) -> bool {
+        self.deletion.circle.is_group() && !self.pending_move
+    }
+
+    pub(super) fn group_restore_id(&self) -> Option<&ItemId> {
+        let target = self.restoring.as_ref().filter(|_| self.group_hold_committed())?;
+        Some(if self.interrupted.is_some() && !target.in_place { &target.directory } else { &self.item_id })
+    }
+
+    pub(super) fn private_restore_directory(&self) -> Option<&str> {
+        self.restoring.as_ref().filter(|target| target.root.is_none()).map(|target| target.directory.0.as_str())
+    }
+
+    pub(super) fn locks_item(&self, id: &ItemId) -> bool {
+        &self.item_id == id && (self.pending_move || self.restoring.is_some())
+    }
+
+    pub(super) fn locks_root(&self, folder: Folder, root: &Path) -> bool {
+        (self.pending_move || self.restoring.is_some()) && self.root_for(folder) == Some(root)
+    }
+
+    fn root_for(&self, folder: Folder) -> Option<&Path> {
+        if matches!(self.item.location, Location::Root { folder: primary, .. } if primary == folder) {
+            self.root.as_deref()
+        } else {
+            self.other_roots.get(&folder).map(PathBuf::as_path)
+        }
+    }
+
+    fn storage_for(&self, folder: Folder) -> Option<&PathBuf> {
+        self.other_storage.get(&folder).or(self.storage.as_ref())
+    }
+
+    pub(super) fn restoring_group_root(&self) -> bool {
+        self.deletion.circle.is_group() && self.restoring.as_ref().is_some_and(|target| target.root.is_some())
+    }
+
+    fn live_path(&self, file: &ManifestFile) -> String {
+        if let (Some(to), Location::Root { folder, unit }) = (
+            self.restoring.as_ref().and_then(|target| target.unit.as_deref()), &self.item.location,
+        ) {
+            if let Some(remainder) = file.path.strip_prefix(unit).filter(|_| *folder == file.folder) {
+                return format!("{to}{remainder}");
+            }
+        }
+        file.path.clone()
+    }
+
+    pub(super) fn live_manifest_paths(&self, folder: Folder) -> impl Iterator<Item = String> + '_ {
+        self.item.manifest.files.iter().filter(move |file| file.folder == folder).map(|file| self.live_path(file))
+    }
+
+    pub(super) fn restoring_paths(&self) -> impl Iterator<Item = (Folder, String)> + '_ {
+        self.item.manifest.files.iter().filter(|file| !self.borrowed.contains(&(file.folder, file.path.clone())))
+            .map(|file| (file.folder, self.live_path(file)))
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.linked_share.is_some() && self.item.manifest.files.first().is_some_and(|file| file.folder.kind().is_none()) {
+            return "File";
+        }
+        match self.item.kind {
+            Kind::Library => "Book",
+            Kind::Maps => "Map area",
+            Kind::Models => "Model",
+            Kind::Videos => "Video",
+            Kind::Notebooks if self.linked_share.is_some() => "Notebook file",
+            _ => "Item",
+        }
+    }
+
+    fn title(&self) -> &str {
+        if self.linked_share.is_some() {
+            return self.item.manifest.files.first().and_then(|file| file.path.rsplit('/').next()).unwrap_or(self.kind());
+        }
+        self.item.manifest.files.iter().find_map(|file| file.folder.unit(&file.path)).unwrap_or(self.kind())
+    }
+
+    fn bytes(&self) -> u64 {
+        self.files().filter(|file| self.was_held(file))
+            .fold(0u64, |total, file| total.saturating_add(file.entry.size))
+    }
+
+    fn extra_path(&self, file: &ManifestFile) -> Option<&Path> {
+        self.dependencies.get(&file.folder)?.get(&file.path).map(PathBuf::as_path)
+    }
+
+    pub(super) fn pending_dependency_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.dependencies.values().filter(|_| self.pending_move || self.restoring.is_some()).flat_map(|paths| paths.values())
+    }
+
+    fn extra_files(&self) -> impl Iterator<Item = &ManifestFile> {
+        self.item.group_files().iter().filter(|file| self.extra_path(file).is_some())
+    }
+
+    fn primary_files(&self) -> impl Iterator<Item = &ManifestFile> {
+        self.item.group_files().iter().filter(|file| self.extra_path(file).is_none())
+    }
+
+    fn files(&self) -> impl Iterator<Item = &ManifestFile> {
+        self.item.group_files().iter()
+    }
+
+    fn was_held(&self, file: &ManifestFile) -> bool {
+        let key = (file.folder, file.path.clone());
+        !self.borrowed.contains(&key) && self.interrupted.as_ref().is_none_or(|moved| moved.contains(&key))
+    }
+
+    fn purge_due(&self, now: u64) -> bool {
+        let deadline = if self.retry_at == 0 { self.expires_at() } else { self.retry_at };
+        self.announced && deadline <= now
+    }
+
+    fn expires_at(&self) -> u64 {
+        self.hold.map_or(self.deletion.expires_at, |hold| hold.expires_at)
+    }
+
+    fn held_at(&self) -> u64 {
+        self.hold.map_or(self.change.at, |hold| hold.at)
+    }
+
+    fn key(&self) -> String {
+        format!("{}:{}", self.key_prefix(), self.deletion.id)
+    }
+
+    fn key_prefix(&self) -> &'static str {
+        if self.deletion.circle.is_group() { "group" } else { "linked" }
+    }
+
+    fn matches_key(&self, key: &str) -> bool {
+        match key.split_once(':') {
+            Some((prefix, id)) => prefix == self.key_prefix() && id == self.deletion.id,
+            None => key == self.deletion.id,
+        }
+    }
+
+    fn row(&self) -> Value {
+        // E4 only holds files admitted to a shared circle. Private items
+        // excluded by selection never enter this store.
+        let parent = if self.deletion.circle.is_group() {
+            format!("Deleted by {} · {}", self.actor.member, self.actor.group)
+        } else {
+            format!("Deleted by {}", self.actor.member)
+        };
+        json!({"id":self.deletion.id, "key":self.key(), "kind":self.kind(),
+            "title":(!self.private).then(|| self.title()), "private":self.private, "parent":parent,
+            "entryCount":null, "deletedAt":self.change.at, "heldAt":self.hold.map(|hold| hold.at),
+            "expiresAt":self.expires_at(), "bytes":self.bytes(),
+            "device":self.change.author, "member":self.actor.member, "circle":self.deletion.circle, "itemId":self.item_id})
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct AppliedDeletion(HeldItem);
+
+pub(crate) struct VerifiedHold {
+    row: HeldItem,
+    pieces: Vec<VerifiedPiece>,
+}
+
+pub(crate) struct LocalGroupDelete {
+    row: HeldItem,
+    records: Vec<Record>,
+}
+
+impl LocalGroupDelete {
+    pub(crate) fn id(&self) -> &str { &self.row.deletion.id }
+}
+
+pub(crate) struct VerifiedLocalDelete {
+    delete: LocalGroupDelete,
+    pieces: Vec<VerifiedPiece>,
+    absent: BTreeSet<PathBuf>,
+}
+
+struct VerifiedPiece {
+    original: PathBuf,
+    held: PathBuf,
+    key: RecoveryFileKey,
+    already_held: bool,
+    keep_original: bool,
+    folder: Folder,
+}
+
+impl AppliedDeletion {
+    pub(crate) fn circle(&self) -> Circle { self.0.deletion.circle }
+    pub(crate) fn id(&self) -> &str { &self.0.deletion.id }
+    pub(crate) fn at(&self) -> u64 { self.0.change.at }
+    pub(crate) fn author(&self) -> &str { &self.0.change.author }
+    pub(crate) fn name(&self) -> &str { &self.0.actor.member }
+    pub(crate) fn key(&self) -> String { self.0.key() }
+    pub(crate) fn item(&self) -> String {
+        if self.0.private {
+            format!("a private {}", self.0.kind().to_ascii_lowercase())
+        } else {
+            self.0.title().to_owned()
+        }
+    }
+
+    pub(crate) fn notice(&self) -> String {
+        let group = if self.circle().is_group() { format!(" in {}", self.0.actor.group) } else { String::new() };
+        format!("{} deleted {}{group} · Restore it from Recently deleted", self.name(), self.item())
+    }
+
+    pub(crate) fn log_line(&self) -> String {
+        let (member, group) = match self.circle().audience {
+            Audience::Group(group) => (self.author(), HEXLOWER.encode(&group)),
+            Audience::Linked => ("-", "-".to_owned()),
+        };
+        format!("delete held: key={} kind={} by={} member={member} group={group} deleted_at={} expires_at={}",
+            self.key(), self.0.kind(), self.author(), self.at(), self.0.expires_at())
+    }
+
+    pub(crate) fn linked_target(&self) -> Option<(&str, &Path, &str, &Entry)> {
+        Some((self.0.linked_share.as_deref()?, self.0.root.as_deref()?,
+            &self.0.item.manifest.files.first()?.path, self.0.linked_delete.as_ref()?))
+    }
+}
+
+impl Catalogue {
+    pub(super) fn held_root(&self) -> PathBuf {
+        self.private.with_file_name(HELD_ITEMS)
+    }
+
+    pub(super) fn held_overlaps(&self, path: &Path) -> bool {
+        self.state.lock().unwrap().held.values().any(|row| {
+            row.storage.iter().chain(row.other_storage.values()).any(|storage| storage.starts_with(path) || path.starts_with(storage))
+        })
+    }
+
+    fn recovery_components(state: &State, id: &ItemId, item: &Item) -> (BTreeMap<Folder, PathBuf>, BTreeSet<(Folder, String)>) {
+        let Location::Root { folder, .. } = item.location else { return (BTreeMap::new(), BTreeSet::new()) };
+        let mut roots = BTreeMap::new();
+        let mut borrowed = state.group_borrowed_files.get(id).cloned().unwrap_or_default();
+        for file in &item.manifest.files {
+            if file.folder != folder {
+                if let Some(root) = state.roots.get(&file.folder) {
+                    roots.insert(file.folder, root.path.clone());
+                }
+            }
+            if state.rooted_group_items.contains(id) && state.items.iter().any(|(other_id, other)| {
+                other_id != id && other.available && !other.deleted && matches!(other.location, Location::Root { .. })
+                    && other.manifest.files.iter().any(|other| other.folder == file.folder && other.path == file.path)
+            }) {
+                borrowed.insert((file.folder, file.path.clone()));
+            }
+        }
+        (roots, borrowed)
+    }
+
+    fn assign_held_storage(&self, row: &mut HeldItem, roots: &[PathBuf]) -> Result<()> {
+        row.storage = Some(self.storage_for(row.root.as_deref(), roots.iter().cloned())?);
+        for (&folder, path) in &row.other_roots {
+            row.other_storage.insert(folder, self.storage_for(Some(path), roots.iter().cloned())?);
+        }
+        Ok(())
+    }
+
+    /// Read the receiving device's setting when its file enters recovery.
+    /// E5 can add a separate capacity signal when its reserve policy is decided.
+    fn delete_deadline(&self, at: u64) -> u64 {
+        let prefs = read_json::<Value>(&self.device_support_dir().join("preferences.json"));
+        fixed_deadline(at, prefs.as_ref().and_then(|prefs| prefs["deletedItemRetentionDays"].as_u64()))
+    }
+
+    fn hold_period(&self) -> HoldPeriod {
+        let at = now_ms();
+        HoldPeriod { at, expires_at: self.delete_deadline(at) }
+    }
+
+    fn device_support_dir(&self) -> &Path {
+        let dir = self.private.parent().expect("device sync directory");
+        if dir.file_name().is_some_and(|name| name == "sync") { dir.parent().unwrap_or(dir) } else { dir }
+    }
+
+    pub(super) fn queue_recovery(
+        &self, state: &mut State, id: &ItemId, record: &Record, actor: DeleteActor, binding: ScopeGeneration, member_since: MemberStamp,
+    ) {
+        let Some(item) = state.items.get(id).filter(|item| item.available && !item.deleted) else { return };
+        let (Some(change), Some(deletion)) = (&record.change, &record.deletion) else { return };
+        let root = match item.location {
+            Location::Root { folder, .. } => state.roots.get(&folder).map(|root| root.path.clone()),
+            Location::Private => None,
+        };
+        let dependencies = self.hold_dependencies(state, item);
+        let (other_roots, borrowed) = Self::recovery_components(state, id, item);
+        let held = state.held.entry(deletion.id.clone()).or_insert_with(|| HeldItem {
+            item_id: id.clone(), item: item.clone(), publication: deletion.target.clone(), change: change.clone(), deletion: deletion.clone(), actor,
+            root, dependencies, linked_share: None, linked_delete: None, pending_move: true, local_delete: false, binding: Some(binding), member_since: Some(member_since), storage: None, hold: None,
+            other_roots, other_storage: BTreeMap::new(), borrowed,
+            interrupted: None, announced: false, private: false,
+            ties: LocalTies::default(), retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
+        });
+        if held.pending_move && held.change == *change && held.deletion == *deletion && held.member_since == Some(member_since) {
+            held.binding = Some(binding);
+        }
+    }
+
+    pub(super) fn abandon_revoked_deletes(&self, state: &mut State, members: &CurrentMembers) {
+        let revoked: Vec<_> = state.held.iter().filter(|(_, row)| {
+            let Audience::Group(group) = row.deletion.circle.audience else { return false };
+            row.pending_move && !row.local_delete
+                && members.get(&group).and_then(|roster| roster.get(&row.change.author)).copied() != row.member_since
+        }).map(|(id, _)| id.clone()).collect();
+        for id in revoked {
+            if let Some(row) = state.held.get(&id).cloned() {
+                self.settle_interrupted_hold(state, &row);
+                let scope = state.get_or_insert(row.deletion.circle);
+                let key = row.publication.key();
+                if scope.deletes.get(&key) == Some(&row.change) { scope.deletes.remove(&key); }
+            }
+        }
+    }
+
+    fn hold_dependencies(&self, state: &State, item: &Item) -> BTreeMap<Folder, BTreeMap<String, PathBuf>> {
+        let mut out = BTreeMap::<_, BTreeMap<_, _>>::new();
+        if item.location != Location::Private && item.projection.is_some() {
+            for file in item.group_files().iter().filter(|file| packages::detached_dependency(file.folder, &file.path)) {
+                if let Some(path) = self.projection_location(state, item, file) {
+                    out.entry(file.folder).or_default().insert(file.path.clone(), path);
+                }
+            }
+        }
+        out
+    }
+
+    fn settle_interrupted_hold(&self, state: &mut State, row: &HeldItem) {
+        let mut moved: BTreeSet<_> = row.primary_files().filter(|file| {
+            self.held_file(row, file).is_ok_and(|path| {
+                check_file_parents(self.held_anchor(row, file.folder), &path).is_ok() && file_key(&path).is_ok()
+            })
+        }).map(|file| (file.folder, file.path.clone())).collect();
+        if moved.is_empty() {
+            state.held.remove(&row.deletion.id);
+            if !row.dependencies.is_empty() {
+                let _ = fs::remove_dir_all(self.held_directory(row));
+            }
+            return;
+        }
+        moved.extend(row.extra_files().filter(|file| {
+            self.held_file(row, file).is_ok_and(|path| {
+                check_file_parents(self.held_anchor(row, file.folder), &path).is_ok() && file_key(&path).is_ok()
+            })
+        }).map(|file| (file.folder, file.path.clone())));
+        let saved = state.held.get_mut(&row.deletion.id).expect("queued hold");
+        saved.pending_move = false;
+        saved.binding = None;
+        saved.hold.get_or_insert_with(|| self.hold_period());
+        saved.interrupted = Some(moved);
+        if let Some(item) = state.items.get_mut(&row.item_id).filter(|item| Self::same_installation(item, row)) {
+            item.available = false;
+            item.linked.clear();
+        }
+        state.refresh(None);
+    }
+
+    fn same_installation(item: &Item, row: &HeldItem) -> bool {
+        !item.deleted && item.location == row.item.location && item.directory == row.item.directory
+            && same_content(&item.manifest, &row.item.manifest)
+            && same_files(item.group_files(), row.item.group_files())
+    }
+
+    fn same_interrupted_installation(item: &Item, row: &HeldItem) -> bool {
+        row.interrupted.is_some() && item.location == row.item.location && item.directory == row.item.directory
+            && item.manifest.files.iter().all(|live| row.item.manifest.files.iter().any(|saved| {
+                live.folder == saved.folder && live.path == saved.path
+                    && (!row.was_held(saved) || live.entry.hash == saved.entry.hash && live.entry.size == saved.entry.size)
+            }))
+    }
+
+    fn admits_pending_hold(&self, state: &State, row: &HeldItem, attached: &BTreeMap<Folder, PathBuf>) -> bool {
+        let circle = row.deletion.circle;
+        let allowed = state.get(circle).is_some_and(|scope| {
+            scope.selection.enabled && !scope.retired && scope.selection.items.get(&row.item_id) != Some(&false)
+                && scope.deletes.get(&row.publication.key()) == Some(&row.change)
+                && scope.newest_offer(&row.publication).is_none_or(|offer| offer <= row.change)
+        });
+        let attached_root = match (&row.root, &row.item.location) {
+            (Some(path), Location::Root { folder, .. }) => attached.get(folder) == Some(path)
+                || state.rooted_group_items.contains(&row.item_id) && self.approved_root(state, *folder).as_ref() == Some(path)
+                || row.publication.publisher == self.me
+                    && state.roots.get(folder).is_some_and(|root| root.path == *path && root.standalone && !root.inventory_disabled),
+            (None, Location::Private) => true,
+            _ => false,
+        };
+        let components_attached = row.other_roots.iter().all(|(folder, root)| {
+            attached.get(folder) == Some(root) || self.approved_root(state, *folder).as_ref() == Some(root)
+        });
+        allowed && attached_root && components_attached && !state.installing.contains_key(&row.item_id)
+            && state.items.get(&row.item_id).is_some_and(|item| item.available && Self::same_installation(item, row))
+    }
+
+    pub(crate) fn settle_disallowed_hold(
+        &self, id: &str, binding: ScopeGeneration, attached: &BTreeMap<Folder, PathBuf>, stale: bool,
+    ) -> Result<()> {
+        self.change(|state| {
+            if let Some(row) = state.held.get(id).filter(|row| {
+                row.pending_move && row.binding == Some(binding) && (stale || !self.admits_pending_hold(state, row, attached))
+            }).cloned() {
+                self.settle_interrupted_hold(state, &row);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn settle_failed_group_hold(&self, id: &str, binding: ScopeGeneration, error: &anyhow::Error) -> Result<()> {
+        let transient = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()).is_some_and(|io| {
+            matches!(io.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                | ErrorKind::ResourceBusy | ErrorKind::StorageFull)
+        });
+        self.change(|state| {
+            let Some(row) = state.held.get(id).filter(|row| row.pending_move && row.binding == Some(binding)
+                && self.recovery_in_progress(row)) else { return Ok(()) };
+            if transient && row.move_failures < 2 {
+                state.held.get_mut(id).expect("pending hold").move_failures += 1;
+            } else {
+                let row = row.clone();
+                self.settle_interrupted_hold(state, &row);
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn pending_recovery(&self) -> Vec<(String, String, ScopeGeneration)> {
+        self.state.lock().unwrap().held.iter().filter(|(_, row)| row.pending_move)
+            .filter_map(|(id, row)| Some((id.clone(), row.change.author.clone(), row.binding?))).collect()
+    }
+
+    pub(crate) fn recovered_deletions_to_announce(&self, group: bool) -> Vec<AppliedDeletion> {
+        self.state.lock().unwrap().held.values().filter(|row| !row.pending_move && !row.announced && row.deletion.circle.is_group() == group)
+            .cloned().map(AppliedDeletion).collect()
+    }
+
+    pub(crate) fn recovery_announced(&self, id: &str) -> Result<()> {
+        self.change(|state| {
+            if let Some(row) = state.held.get_mut(id) { row.announced = true; }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn has_recovery(&self) -> bool {
+        !self.state.lock().unwrap().held.is_empty()
+    }
+
+    pub(crate) fn pending_linked_paths(&self, folder: Folder, root: &Path) -> BTreeSet<String> {
+        let Ok(root) = fs::canonicalize(root) else { return BTreeSet::new() };
+        self.state.lock().unwrap().held.values().filter(|row| row.locks_root(folder, &root) && self.recovery_in_progress(row))
+            .flat_map(|row| row.live_manifest_paths(folder)).collect()
+    }
+
+    pub(super) fn recovery_in_progress(&self, row: &HeldItem) -> bool {
+        row.restoring.is_some() || row.pending_move && (row.local_delete || row.primary_files().any(|file| {
+            self.held_file(row, file).is_ok_and(|path| path.is_file())
+        }))
+    }
+
+    pub(crate) fn prepare_local_group_delete(
+        &self, id: &ItemId, current_groups: &BTreeMap<GroupId, String>, member: String, shares: &BTreeMap<String, PathBuf>,
+    ) -> Result<LocalGroupDelete> {
+        let at = now_ms();
+        let expires_at = fixed_deadline(at, None);
+        self.change(|state| {
+            ensure!(!state.installing.contains_key(id), Refused);
+            let records = state.group_delete_records(id, &self.me, at, expires_at, Some(current_groups), |_| token());
+            let record = records.first().ok_or(Refused)?;
+            let item = state.items.get(id).ok_or(Refused)?;
+            ensure!(!state.held.values().any(|row| row.locks_item(id)), Refused);
+            let deletion = record.deletion.as_ref().expect("planned deletion").clone();
+            let Audience::Group(group) = deletion.circle.audience else { return Err(Refused.into()) };
+            let root = match item.location {
+                Location::Root { folder, .. } => Some(state.roots.get(&folder).ok_or(Refused)?.path.clone()),
+                Location::Private => None,
+            };
+            let (other_roots, borrowed) = Self::recovery_components(state, id, item);
+            let mut row = HeldItem {
+                item_id: id.clone(), item: item.clone(), publication: deletion.target.clone(),
+                change: record.change.clone().expect("planned deletion stamp"), deletion,
+                actor: DeleteActor { member, group: current_groups[&group].clone() },
+                root, dependencies: self.hold_dependencies(state, item), linked_share: None, linked_delete: None, pending_move: true, local_delete: true,
+                binding: None, member_since: None, storage: None, hold: None, interrupted: None, announced: false, private: false,
+                other_roots, other_storage: BTreeMap::new(), borrowed,
+                ties: LocalTies::default(), retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
+            };
+            ensure!(Self::local_delete_root_attached(state, &row, shares), Refused);
+            let mut has_files = false;
+            for file in row.files().filter(|file| row.was_held(file)) {
+                if path_exists(&self.original_path(&row, file)?)? {
+                    has_files = true;
+                    break;
+                }
+            }
+            if has_files {
+                let roots: Vec<_> = state.roots.values().map(|root| root.path.clone()).chain(shares.values().cloned()).collect();
+                self.assign_held_storage(&mut row, &roots)?;
+            }
+            row.ties = self.capture_local_ties(&row, shares.get("indexes").map(PathBuf::as_path));
+            state.held.insert(row.deletion.id.clone(), row.clone());
+            Ok(LocalGroupDelete { row, records })
+        })
+    }
+
+    fn local_delete_root_attached(state: &State, row: &HeldItem, shares: &BTreeMap<String, PathBuf>) -> bool {
+        match (&row.item.location, &row.root) {
+            (Location::Root { folder, .. }, Some(path)) => state.roots.get(folder).is_some_and(|root| {
+                root.path == *path && (root.standalone && !root.inventory_disabled || shares.get(folder.name()) == Some(path))
+            }) && row.other_roots.iter().all(|(folder, path)| state.roots.get(folder).is_some_and(|root| {
+                root.path == *path && (root.standalone && !root.inventory_disabled || shares.get(folder.name()) == Some(path))
+            })),
+            (Location::Private, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn verify_local_group_delete(&self, delete: LocalGroupDelete) -> Result<VerifiedLocalDelete> {
+        let mut absent = BTreeSet::new();
+        let pieces = self.verify_hold_files(&delete.row, &mut absent)?;
+        Ok(VerifiedLocalDelete { delete, pieces, absent })
+    }
+
+    pub(crate) fn commit_local_group_delete(
+        &self, verified: VerifiedLocalDelete, current_groups: &BTreeMap<GroupId, String>, shares: &BTreeMap<String, PathBuf>,
+    ) -> Result<Option<AppliedDeletion>> {
+        let VerifiedLocalDelete { delete: LocalGroupDelete { mut row, records }, pieces, absent } = verified;
+        let operation = row.deletion.id.clone();
+        // Keep the actual hold time if interrupted after a rename and before the catalogue commit.
+        let hold = self.hold_period();
+        self.change(|state| {
+            let saved = state.held.get_mut(&operation).ok_or(Refused)?;
+            ensure!(saved == &row, Refused);
+            saved.hold = Some(hold);
+            row.hold = Some(hold);
+            Ok(())
+        })?;
+        self.change(|state| {
+            ensure!(state.held.get(&operation) == Some(&row)
+                && state.items.get(&row.item_id).is_some_and(|item| Self::same_installation(item, &row))
+                && Self::local_delete_root_attached(state, &row, shares), Refused);
+            let current = state.group_delete_records(&row.item_id, &self.me, row.change.at, row.deletion.expires_at,
+                Some(current_groups), |circle| {
+                    records.iter().filter_map(|record| record.deletion.as_ref()).find(|delete| delete.circle == circle)
+                        .map_or_else(String::new, |delete| delete.id.clone())
+                });
+            ensure!(current == records, Refused);
+            for path in &absent {
+                ensure!(!path_exists(path)?, "a recovery source appeared during the delete");
+            }
+            ensure!(pieces.is_empty() || row.storage.is_some(), "a recovery source appeared during the delete");
+            self.move_verified_hold(&row, &pieces)?;
+            let held = if pieces.is_empty() {
+                state.held.remove(&operation);
+                None
+            } else {
+                row.pending_move = false;
+                if !absent.is_empty() {
+                    row.interrupted = Some(row.files().filter(|file| {
+                        self.original_path(&row, file).is_ok_and(|path| !absent.contains(&path))
+                    }).map(|file| (file.folder, file.path.clone())).collect());
+                }
+                state.held.insert(operation, row.clone());
+                Some(AppliedDeletion(row.clone()))
+            };
+            state.record_group_deletes(&row.item_id, records);
+            state.mark_item_deleted(&row.item_id);
+            Ok(held)
+        })
+    }
+
+    pub(crate) fn cancel_local_group_delete(&self, id: &str) -> Result<()> {
+        self.change(|state| {
+            if let Some(row) = state.held.get(id).filter(|row| row.pending_move && row.local_delete).cloned() {
+                self.settle_interrupted_hold(state, &row);
+            }
+            Ok(())
+        })
+    }
+
+    fn original_path(&self, row: &HeldItem, file: &ManifestFile) -> Result<PathBuf> {
+        if let Some(path) = row.extra_path(file) {
+            return Ok(path.to_owned());
+        }
+        if row.root.is_some() {
+            let root = row.root_for(file.folder).context("the component has no recovery root")?;
+            return recovery_location(row, root, file.folder, &file.path).context("invalid recovery source");
+        }
+        let root = self.item_directory(&row.item_id, &row.item).join(file.folder.name());
+        recovery_location(row, &root, file.folder, &file.path).context("invalid recovery source")
+    }
+
+    fn device_dir(&self) -> &Path {
+        self.private.parent().expect("device directory")
+    }
+
+    fn original_anchor<'a>(&'a self, row: &'a HeldItem, folder: Folder) -> &'a Path {
+        row.root_for(folder).unwrap_or_else(|| self.device_dir())
+    }
+
+    fn held_anchor<'a>(&'a self, row: &'a HeldItem, folder: Folder) -> &'a Path {
+        if let Some(storage) = row.storage_for(folder).filter(|storage| **storage != self.held_root()) {
+            // The same-volume fallback is <shared root's parent>/.group-recently-deleted/<device>.
+            return storage.parent().and_then(Path::parent).unwrap_or_else(|| self.device_dir());
+        }
+        self.device_dir()
+    }
+
+    fn held_file(&self, row: &HeldItem, file: &ManifestFile) -> Result<PathBuf> {
+        let base = row.storage_for(file.folder).cloned().unwrap_or_else(|| self.held_root());
+        let root = base.join(&row.deletion.id).join(file.folder.name());
+        recovery_location(row, &root, file.folder, &file.path).context("invalid held path")
+    }
+
+    fn restore_destination(&self, row: &HeldItem, file: &ManifestFile, target: &RestoreTarget) -> Option<PathBuf> {
+        let root = if target.root.is_some() {
+            row.root_for(file.folder)?.to_owned()
+        } else {
+            self.private.join("items").join(&target.directory.0).join(file.folder.name())
+        };
+        if let (Some(to), Location::Root { folder, unit }) = (&target.unit, &row.item.location) {
+            if *folder == file.folder {
+                return recovery_location(row, &root, file.folder, &format!("{to}{}", file.path.strip_prefix(unit)?));
+            }
+        }
+        recovery_location(row, &root, file.folder, &file.path)
+    }
+
+    fn held_directory(&self, row: &HeldItem) -> PathBuf {
+        row.storage.clone().unwrap_or_else(|| self.held_root()).join(&row.deletion.id)
+    }
+
+    fn held_directories(&self, row: &HeldItem) -> BTreeSet<PathBuf> {
+        std::iter::once(self.held_directory(row)).chain(row.other_storage.values().map(|base| base.join(&row.deletion.id))).collect()
+    }
+
+    fn storage_for(&self, root: Option<&Path>, mut roots: impl Iterator<Item = PathBuf>) -> Result<PathBuf> {
+        let default = self.held_root();
+        let Some(root) = root else { return Ok(default) };
+        if same_volume(root, default.parent().expect("device directory"))? { return Ok(default); }
+        let parent = root.parent().context("shared root is the whole volume")?;
+        ensure!(same_volume(root, parent)?, "no same-volume holding area outside this shared root");
+        let storage = parent.join(HELD_ITEMS).join(&self.me);
+        ensure!(!roots.any(|root| storage.starts_with(&root) || root.starts_with(&storage)),
+            "no same-volume holding area outside the configured shares");
+        Ok(storage)
+    }
+
+    pub(crate) fn verify_group_hold(&self, id: &str, bound: ScopeGeneration, attached: &BTreeMap<Folder, PathBuf>, shares: &[PathBuf]) -> Result<Option<VerifiedHold>> {
+        let row = self.change(|state| {
+            let Some(mut row) = state.held.get(id).filter(|row| row.pending_move && row.binding == Some(bound)).cloned() else { return Ok(None) };
+            if !self.admits_pending_hold(state, &row, attached) {
+                self.settle_interrupted_hold(state, &row);
+                return Ok(None);
+            }
+            if row.storage.is_none() {
+                let roots: Vec<_> = state.roots.values().map(|root| root.path.clone()).chain(shares.iter().cloned()).collect();
+                self.assign_held_storage(&mut row, &roots)?;
+                row.ties = self.capture_local_ties(&row, attached.get(&Folder::Indexes).map(PathBuf::as_path));
+                state.held.insert(id.to_owned(), row.clone());
+            }
+            Ok(Some(row))
+        })?;
+        let Some(row) = row else { return Ok(None) };
+        let pieces = self.verify_hold(&row)?;
+        Ok(Some(VerifiedHold { row, pieces }))
+    }
+
+    pub(crate) fn commit_group_hold(&self, verified: VerifiedHold, attached: &BTreeMap<Folder, PathBuf>) -> Result<()> {
+        let VerifiedHold { row, pieces } = verified;
+        let id = &row.deletion.id;
+        let hold = self.hold_period();
+        // Keep the first hold timestamp across a restart after a rename.
+        let ready = self.change(|state| {
+            if state.held.get(id) != Some(&row) { return Ok(false); }
+            if !self.admits_pending_hold(state, &row, attached) {
+                self.settle_interrupted_hold(state, &row);
+                return Ok(false);
+            }
+            self.check_verified_pieces(&row, &pieces)?;
+            let saved = state.held.get_mut(id).expect("queued hold");
+            saved.hold = Some(if pieces.iter().any(|piece| piece.already_held) { row.hold.unwrap_or(hold) } else { hold });
+            Ok(true)
+        })?;
+        if !ready { return Ok(()); }
+        self.change(|state| {
+            let Some(current) = state.held.get(id).filter(|current| current.binding == row.binding && current.pending_move).cloned() else { return Ok(()) };
+            if !self.admits_pending_hold(state, &current, attached) {
+                self.settle_interrupted_hold(state, &current);
+                return Ok(());
+            }
+            self.move_verified_hold(&current, &pieces)?;
+            let saved = state.held.get_mut(id).expect("queued delete");
+            saved.pending_move = false;
+            let item = state.items.get_mut(&row.item_id).expect("admitted item");
+            item.available = false;
+            item.deleted = true;
+            item.linked.clear();
+            let latest = state.item_deletes.entry(row.item_id.clone()).or_insert_with(|| row.change.clone());
+            if row.change > *latest { *latest = row.change.clone(); }
+            state.refresh(None);
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_held_delete(&self, id: &str, bound: ScopeGeneration, attached: &BTreeMap<Folder, PathBuf>, shares: &[PathBuf]) -> Result<()> {
+        if let Some(verified) = self.verify_group_hold(id, bound, attached, shares)? {
+            self.commit_group_hold(verified, attached)?;
+        }
+        Ok(())
+    }
+
+    fn verify_hold(&self, row: &HeldItem) -> Result<Vec<VerifiedPiece>> {
+        self.verify_hold_files(row, &mut BTreeSet::new())
+    }
+
+    fn verify_hold_files(&self, row: &HeldItem, absent: &mut BTreeSet<PathBuf>) -> Result<Vec<VerifiedPiece>> {
+        #[cfg(feature = "test-hooks")]
+        if row.deletion.circle.is_group() {
+            let marker = self.device_dir().join("hold-group-recovery-hash");
+            if marker.exists() {
+                fs::write(self.device_dir().join("group-recovery-hash-waiting"), b"")?;
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while marker.exists() {
+                    ensure!(std::time::Instant::now() < until, "test recovery hash was not released");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        let mut pieces = Vec::new();
+        let mut files: Vec<_> = row.files().filter(|file| row.was_held(file)).collect();
+        if row.deletion.circle.is_group() {
+            files.sort_by_key(|file| root_install::hold_order(row.item.group_manifest(), file));
+        }
+        for file in files {
+            let keep_original = row.extra_path(file).is_some();
+            let original = self.original_path(row, file)?;
+            let held = self.held_file(row, file)?;
+            let already_held = path_exists(&held)?;
+            let key = if already_held {
+                ensure!(keep_original || !path_exists(&original)?, "both the original and held file exist");
+                verify_file(self.held_anchor(row, file.folder), &held, file)?
+            } else if row.local_delete && !keep_original && !path_exists(&original)? {
+                absent.insert(original);
+                continue;
+            } else {
+                verify_file(self.piece_anchor(row, file.folder, &original, keep_original), &original, file)?
+            };
+            pieces.push(VerifiedPiece { original, held, key, already_held, keep_original, folder: file.folder });
+        }
+        Ok(pieces)
+    }
+
+    fn check_verified_pieces(&self, row: &HeldItem, pieces: &[VerifiedPiece]) -> Result<()> {
+        for piece in pieces {
+            let (anchor, path, unchanged) = if piece.already_held {
+                (self.held_anchor(row, piece.folder), &piece.held, piece.keep_original || !path_exists(&piece.original)?)
+            } else {
+                (self.piece_anchor(row, piece.folder, &piece.original, piece.keep_original), &piece.original, !path_exists(&piece.held)?)
+            };
+            ensure!(recovery_file_key(anchor, path)? == piece.key && unchanged,
+                "recovery file changed during the delete");
+        }
+        Ok(())
+    }
+
+    fn piece_anchor<'a>(&'a self, row: &'a HeldItem, folder: Folder, source: &'a Path, extra: bool) -> &'a Path {
+        if extra { source.ancestors().last().expect("absolute dependency path") } else { self.original_anchor(row, folder) }
+    }
+
+    fn move_verified_hold(&self, row: &HeldItem, pieces: &[VerifiedPiece]) -> Result<()> {
+        self.check_verified_pieces(row, pieces)?;
+        for piece in pieces.iter().filter(|piece| !piece.already_held && piece.keep_original)
+            .chain(pieces.iter().filter(|piece| !piece.already_held && !piece.keep_original))
+        {
+            create_path(self.held_anchor(row, piece.folder), piece.held.parent().expect("held parent"))?;
+            let anchor = self.piece_anchor(row, piece.folder, &piece.original, piece.keep_original);
+            ensure!(recovery_file_key(anchor, &piece.original)? == piece.key && !path_exists(&piece.held)?,
+                "recovery file changed during the delete");
+            if piece.keep_original {
+                retain_dependency(&piece.original, &piece.held)?;
+            } else {
+                move_durable(&piece.original, &piece.held).context("could not move synced deletion into held storage on this volume")?;
+                #[cfg(feature = "test-hooks")]
+                if row.deletion.circle.is_group() && self.device_dir().join("fail-group-hold-after-file").exists() {
+                    bail!("test: group hold stopped after moving a file");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn recovery_list(&self, include_expired: bool, now: u64, key: Option<&str>) -> Value {
+        let state = self.state.lock().unwrap();
+        let mut rows: Vec<_> = state.held.values().filter(|row| {
+            !row.pending_move && (include_expired || row.expires_at() > now) && key.is_none_or(|key| row.matches_key(key))
+        }).map(|row| (row.change.at, row.row())).collect();
+        let key_holds = self.held_keys.lock().unwrap();
+        rows.extend(key_holds.iter().flat_map(|holds| &holds.entries).filter_map(|(id, row)| {
+            let recovery_key = format!("api_key:{id}");
+            (row.ready && (include_expired || row.hold.expires_at > now)
+                && key.is_none_or(|key| key == recovery_key || key == id)).then(|| (row.hold.at, json!({
+                    "id": id, "key": recovery_key, "kind": "API key", "title": row.name, "private": false,
+                    "parent": null, "entryCount": null, "deletedAt": row.hold.at, "heldAt": row.hold.at,
+                    "expiresAt": row.hold.expires_at, "bytes": 0,
+                })))
+        }));
+        rows.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let held_bytes = state.held.values().map(|row| self.reclaimable_bytes(row, None)).fold(0u64, u64::saturating_add);
+        json!({"items":rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(), "held_bytes":held_bytes,
+            "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)})
+    }
+
+    pub(crate) fn prepare_key_hold(&self, id: &str, name: &str, at: u64, days: u64) -> Result<()> {
+        ensure!([7, 30, 90].contains(&days), "invalid recovery retention");
+        self.change_key_holds(|keys| {
+            keys.entry(id.to_owned()).or_insert_with(|| HeldKey {
+                name: name.to_owned(), hold: HoldPeriod { at, expires_at: at + days * DAY_MS }, ready: false,
+            });
+        })
+    }
+
+    pub(crate) fn commit_key_hold(&self, id: &str) -> Result<Option<(String, bool)>> {
+        self.change_key_holds(|keys| keys.get_mut(id).map(|row| {
+            let announce = !row.ready;
+            row.ready = true;
+            (row.name.clone(), announce)
+        }))
+    }
+
+    pub(crate) fn remove_key_hold(&self, id: &str) -> Result<bool> {
+        self.change_key_holds(|keys| keys.remove(id).is_some())
+    }
+
+    pub(crate) fn key_hold_ids(&self) -> Result<Vec<String>> {
+        let keys = self.held_keys.lock().unwrap();
+        Ok(keys.as_ref().context("API key recovery unavailable")?.entries.keys().cloned().collect())
+    }
+
+    fn change_key_holds<T>(&self, change: impl FnOnce(&mut BTreeMap<String, HeldKey>) -> T) -> Result<T> {
+        let mut keys = self.held_keys.lock().unwrap();
+        let current = keys.as_mut().context("API key recovery unavailable")?;
+        let mut next = current.clone();
+        let result = change(&mut next.entries);
+        if *current != next {
+            super::create_catalogue_dir(&self.private)?;
+            super::replace_catalogue(&self.private.join(KEY_HOLDS), &serde_json::to_vec(&next.entries)?)?;
+            *current = next;
+        }
+        Ok(result)
+    }
+
+    fn reclaimable_bytes(&self, row: &HeldItem, volume: Option<&Path>) -> u64 {
+        row.files().filter(|file| row.was_held(file)).filter_map(|file| {
+            let path = self.held_file(row, file).ok()?;
+            if volume.is_some_and(|volume| !crate::space::same_volume(&path, volume)) { return None; }
+            check_file_parents(self.held_anchor(row, file.folder), &path).ok()?;
+            let metadata = fs::symlink_metadata(path).ok()?;
+            if !metadata.is_file() { return None; }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1 { return None; }
+            }
+            #[cfg(not(unix))]
+            if row.extra_path(file).is_some_and(|original| original.exists()) { return None; }
+            Some(metadata.len())
+        }).fold(0u64, u64::saturating_add)
+    }
+
+    pub(crate) fn held_expiry_due(&self, now: u64) -> bool {
+        self.state.lock().unwrap().held.values().any(|row| {
+            !row.pending_move && row.purge_due(now)
+        })
+    }
+
+    pub(super) fn finish_interrupted_holds(&self) -> Result<()> {
+        self.change(|state| {
+            let local: Vec<_> = state.held.values().filter(|row| row.pending_move && row.local_delete).cloned().collect();
+            for row in local {
+                self.settle_interrupted_hold(state, &row);
+            }
+            state.held.retain(|_, row| {
+                if !row.pending_move || row.deletion.circle.is_group() { return true; }
+                let Some(file) = row.item.manifest.files.first() else { return false; };
+                if self.held_file(row, file).is_ok_and(|path| recovery_file_key(self.held_anchor(row, file.folder), &path).is_ok()) {
+                    row.pending_move = false;
+                    return true;
+                }
+                self.held_directory(row).exists()
+                    && self.held_file(row, file).is_ok_and(|path| path.exists())
+            });
+            Ok(())
+        })
+    }
+
+    pub(crate) fn hold_linked_file(&self, share: (&str, &Path), file: ManifestFile, delete: &Entry, actor: DeleteActor, shares: &BTreeMap<String, PathBuf>, private: bool) -> Result<AppliedDeletion> {
+        let (share_id, root) = share;
+        let folder = file.folder;
+        let kind = folder.kind().unwrap_or(Kind::Library);
+        let unit = folder.unit(&file.path).unwrap_or(&file.path).to_owned();
+        let change = ChangeStamp { at: delete.ver.at, author: delete.ver.by.clone() };
+        let id = format!("linked-{}", Hash::new(serde_json::to_vec(&(share_id, &file.path, &delete.ver))?).to_hex());
+        let item_id = ItemId(id.clone());
+        let publication = Publication { publisher: change.author.clone(), item_id: item_id.0.clone() };
+        let mut row = HeldItem {
+            item_id: item_id.clone(), item: Item {
+                kind, origin: Origin::Linked,
+                manifest: Manifest { version: 1, files: vec![file], dependencies: BTreeSet::new() }, projection: None, index_rejected: false,
+                location: Location::Root { folder, unit },
+                available: true, deleted: false, automatic: false, linked: BTreeSet::new(), incoming: false,
+                directory: None, group_version: None, seen: BTreeMap::new(),
+            },
+            publication: publication.clone(),
+            // The legacy linked record carries its original time but no retention setting.
+            deletion: Deletion { id: id.clone(), circle: Circle::linked(kind), expires_at: fixed_deadline(change.at, None), target: publication },
+            change, actor, root: Some(root.to_owned()), dependencies: BTreeMap::new(),
+            linked_share: Some(share_id.to_owned()), linked_delete: Some(delete.clone()),
+            pending_move: true, local_delete: false, binding: None, member_since: None, storage: None, hold: None,
+            other_roots: BTreeMap::new(), other_storage: BTreeMap::new(), borrowed: BTreeSet::new(),
+            interrupted: None, announced: false,
+            private, ties: LocalTies::default(),
+            retry_at: 0, retry_delay: 0, move_failures: 0, restoring: None,
+        };
+        self.change(|state| {
+            if let Some(saved) = state.held.get(&id) {
+                row = saved.clone();
+                ensure!(row.root.as_deref() == Some(root), "linked deletion belongs to a different shared root");
+                return Ok(());
+            }
+            row.storage = Some(self.storage_for(Some(root), state.roots.values().map(|root| root.path.clone()).chain(shares.values().cloned()))?);
+            if folder.kind().is_some() {
+                row.ties = self.capture_local_ties(&row, shares.get("indexes").map(PathBuf::as_path));
+            }
+            state.held.insert(id.clone(), row.clone());
+            Ok(())
+        })?;
+        if !row.pending_move { return Ok(AppliedDeletion(row)); }
+        let pieces = self.verify_hold(&row)?;
+        let hold = self.hold_period();
+        if row.hold.is_none() || pieces.iter().all(|piece| !piece.already_held) {
+            row.hold = Some(hold);
+            self.change(|state| {
+                state.held.get_mut(&id).expect("saved linked hold").hold = Some(hold);
+                Ok(())
+            })?;
+        }
+        self.move_verified_hold(&row, &pieces)?;
+        self.change(|state| {
+            state.held.get_mut(&id).expect("saved linked hold").pending_move = false;
+            Ok(())
+        })?;
+        row.pending_move = false;
+        Ok(AppliedDeletion(row))
+    }
+
+    pub(crate) fn restore_held(&self, key: &str, now: u64, attached: &BTreeMap<String, PathBuf>) -> Result<Value> {
+        let id = bare_recovery_id(key);
+        let plan = self.change(|state| {
+            let Some(row) = state.held.get(id).filter(|row| row.matches_key(key)) else { return Ok(Err("missing")) };
+            if row.restoring.is_none() && row.expires_at() <= now { return Ok(Err("expired")); }
+            if row.pending_move || state.installing.contains_key(&row.item_id) { return Ok(Err("pending")); }
+            let projected = state.rooted_group_items.contains(&row.item_id);
+            let occupied = row.restoring.is_none() && row.root.is_some() && row.primary_files().filter(|file| row.was_held(file)).any(|file| {
+                self.original_path(row, file).is_ok_and(|p| fs::symlink_metadata(p).is_ok())
+            });
+            if state.items.get(&row.item_id).is_some_and(|item| (item.available || !item.deleted)
+                && !Self::same_interrupted_installation(item, row)) || occupied && (!projected || row.interrupted.is_some())
+            {
+                return Ok(Err("conflict"));
+            }
+            let root = row.root.clone().filter(|path| {
+                let Location::Root { folder, .. } = row.item.location else { return false };
+                let link = row.linked_share.as_deref().unwrap_or(folder.name());
+                attached.get(link) == Some(path) || projected && self.approved_root(state, folder).as_ref() == Some(path)
+                    || row.deletion.circle.is_group()
+                    && state.roots.get(&folder).is_some_and(|root| root.standalone && !root.inventory_disabled && &root.path == path)
+                    && (row.interrupted.is_some()
+                        || state.get(row.deletion.circle).is_some_and(|scope| !scope.retired && scope.selected(&row.item_id, &row.item)))
+            });
+            if projected && row.root.is_some() && root.is_none() { return Ok(Err("conflict")); }
+            if root.is_some() && row.other_roots.iter().any(|(folder, path)| {
+                attached.get(folder.name()) != Some(path) && self.approved_root(state, *folder).as_ref() != Some(path)
+            }) {
+                return Ok(Err("conflict"));
+            }
+            if !row.deletion.circle.is_group() && root.is_none() { return Ok(Err("conflict")); }
+            if row.restoring.as_ref().is_some_and(|target| target.root.is_some() && target.root != root) {
+                return Ok(Err("conflict"));
+            }
+            let in_place = row.interrupted.is_some() && (root.is_some() || row.item.location == Location::Private);
+            if root.is_none() && !in_place && self.held_directories(row).iter().any(|dir| !crate::space::same_volume(dir, self.device_dir())) {
+                return Ok(Err("conflict"));
+            }
+            let directory = if root.is_none() && in_place {
+                row.item.directory.clone().unwrap_or_else(|| row.item_id.clone())
+            } else {
+                ItemId(format!("{RESTORE_DIRECTORY}{}", token()))
+            };
+            let unit = if let (true, None, Some(root), Location::Root { folder, unit }) =
+                (projected && !in_place, &row.restoring, &root, &row.item.location)
+            {
+                if matches!(folder, Folder::Maps | Folder::Regions) {
+                    if occupied { return Ok(Err("conflict")); }
+                    None
+                } else {
+                    let empty = !occupied && !root_install::unit_occupied(root, unit)?;
+                    let candidate = root_install::unused_unit(state, &row.item_id, *folder, root, unit, empty)?;
+                    (candidate != *unit).then_some(candidate)
+                }
+            } else {
+                None
+            };
+            let row = state.held.get_mut(id).expect("known hold");
+            let target = row.restoring.get_or_insert(RestoreTarget { directory, root, in_place, unit }).clone();
+            Ok(Ok((row.clone(), target)))
+        })?;
+        let (row, target) = match plan {
+            Ok(plan) => plan,
+            Err(reason) => return Ok(json!({"ok":false,"reason":reason})),
+        };
+        let mut item = row.item.clone();
+        let circle = row.deletion.circle;
+        let detached_partial = row.interrupted.is_some() && !target.in_place;
+        let restored_id = if detached_partial { target.directory.clone() } else { row.item_id.clone() };
+        item.manifest.files = row.primary_files().cloned().collect();
+        if target.root.is_none() {
+            item.location = Location::Private;
+            item.directory = Some(target.directory.clone());
+            item.projection = None;
+            item.manifest.files.extend(row.extra_files().filter(|file| row.was_held(file)).cloned());
+            item.manifest.files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
+        }
+        item.available = true;
+        item.deleted = false;
+        item.incoming = false;
+        item.linked.clear();
+        item.group_version = None;
+        if detached_partial {
+            // The other pieces still belong to the detached folder. Recover the
+            // held files as local inventory without publishing an incomplete revision.
+            item.manifest.files.retain(|file| row.was_held(file));
+            item.origin = Origin::Local;
+            item.automatic = false;
+        } else if circle.is_group() && !row.local_delete {
+            item.automatic &= !matches!(row.item.origin, Origin::Linked);
+            item.origin = Origin::Group(GroupPublication { circle, publisher: row.publication.publisher.clone(), item: row.publication.item_id.clone() });
+        }
+        let rooted_group = circle.is_group() && target.root.is_some() && matches!(item.origin, Origin::Group(_));
+        if circle.is_group() {
+            item.manifest.project_dependencies();
+        }
+        item.manifest.version = item.manifest.version.saturating_add(1);
+        if let Some(projection) = &mut item.projection {
+            projection.version = projection.version.saturating_add(1);
+        }
+        let at = now.max(row.change.at.saturating_add(1));
+        let anchor_for = |folder| {
+            target.root.as_ref().and_then(|_| row.root_for(folder)).unwrap_or_else(|| self.device_dir())
+        };
+        let mut moves = Vec::new();
+        let mut copies = Vec::new();
+        let mut preserved = BTreeMap::new();
+        if target.root.is_some() {
+            for file in row.extra_files().filter(|file| row.was_held(file)) {
+                let path = row.extra_path(file).expect("recorded dependency");
+                let extra_anchor = self.piece_anchor(&row, file.folder, path, true);
+                if path_exists(path)? {
+                    if verify_file(extra_anchor, path, file).is_err() {
+                        return Ok(json!({"ok":false,"reason":"conflict"}));
+                    }
+                } else {
+                    let held = self.held_file(&row, file)?;
+                    if verify_file(self.held_anchor(&row, file.folder), &held, file).is_err() {
+                        return Ok(json!({"ok":false,"reason":"missing_files"}));
+                    }
+                    copies.push((packages::published_last(file.folder, &file.path), held, path, file.folder));
+                }
+            }
+        }
+        let mut files = std::mem::take(&mut item.manifest.files);
+        if circle.is_group() {
+            files.sort_by_key(|file| root_install::recovery_order(&row.item.manifest, file));
+        }
+        for mut file in files {
+            let anchor = anchor_for(file.folder);
+            let from = self.held_file(&row, &file)?;
+            let Some(to) = self.restore_destination(&row, &file, &target) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
+            if row.borrowed.contains(&(file.folder, file.path.clone())) {
+                if target.root.is_none() { continue; }
+                let Ok(key) = verify_file(anchor, &to, &file) else { return Ok(json!({"ok":false,"reason":"conflict"})) };
+                preserved.insert(to, (key, file.folder));
+            } else if !row.was_held(&file) {
+                // An interrupted hold owns only the moved pieces. Keep any local edit to the others.
+                if !path_exists(&to)? { continue; }
+                let key = recovery_file_key(anchor, &to)?;
+                file.entry.hash = hash_file(&to)?;
+                file.entry.size = key.size;
+                preserved.insert(to, (key, file.folder));
+            } else if path_exists(&from)? {
+                if path_exists(&to)? { return Ok(json!({"ok":false,"reason":"conflict"})); }
+                let Ok(key) = verify_file(self.held_anchor(&row, file.folder), &from, &file) else { return Ok(json!({"ok":false,"reason":"missing_files"})) };
+                moves.push((from, to, key, file.folder));
+            } else if verify_file(anchor, &to, &file).is_err() {
+                return Ok(json!({"ok":false,"reason":"missing_files"}));
+            }
+            item.manifest.files.push(file);
+        }
+        for (path, (key, folder)) in &preserved {
+            ensure!(recovery_file_key(anchor_for(*folder), path)? == *key, "an unmoved file changed during restore");
+        }
+        copies.sort_by_key(|(last, _, _, _)| *last);
+        for (_, held, path, folder) in copies {
+            create_path(self.piece_anchor(&row, folder, path, true), path.parent().expect("dependency parent"))?;
+            retain_dependency(&held, path)?;
+        }
+        for (from, to, key, folder) in moves {
+            create_path(anchor_for(folder), to.parent().expect("restore parent"))?;
+            if path_exists(&to)? { return Ok(json!({"ok":false,"reason":"conflict"})); }
+            ensure!(recovery_file_key(self.held_anchor(&row, folder), &from)? == key, "held file changed during restore");
+            move_durable(&from, &to).context("could not restore held file on this volume")?;
+        }
+        for file in &mut item.manifest.files {
+            let path = self.restore_destination(&row, file, &target).context("invalid restore destination")?;
+            let key = if rooted_group {
+                rooted_file_key(&regular_file(&path)?)
+            } else {
+                file_key(&path)?
+            };
+            item.seen.entry(file.folder).or_default().insert(file.path.clone(), key);
+            file.entry = file.entry.next(&self.me, at, file.entry.hash.clone(), file.entry.size, false);
+        }
+        if let (Some(to), Location::Root { unit, .. }) = (&target.unit, &mut item.location) {
+            root_install::rebase_manifest(&mut item.manifest, &mut item.seen, unit, to)?;
+            unit.clone_from(to);
+        }
+        item.manifest.files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
+        #[cfg(feature = "test-hooks")]
+        if self.device_dir().join("fail-group-root-restore").exists() {
+            bail!("test: group restore stopped after moving files");
+        }
+        self.change(|state| {
+            if circle.is_group() {
+                item.manifest.project_dependencies_at(state.root_component_paths.get(&restored_id));
+                item.index_rejected = packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state),
+                    state.root_component_paths.get(&restored_id));
+                state.items.insert(restored_id.clone(), item);
+                state.root_issues.remove(&restored_id);
+                if rooted_group {
+                    state.rooted_group_items.insert(restored_id.clone());
+                } else {
+                    state.rooted_group_items.remove(&restored_id);
+                }
+                if !detached_partial {
+                    for scope in &mut state.circles {
+                        if row.local_delete {
+                            scope.serving.clear_delete(&row.item_id, Some(&row.change));
+                        } else if scope.circle == circle {
+                            scope.serving.clear_delete(&row.item_id, None);
+                        }
+                    }
+                }
+                state.refresh(None);
+            }
+            state.held.remove(id);
+            Ok(())
+        })?;
+        for directory in self.held_directories(&row) {
+            let _ = fs::remove_dir_all(directory);
+        }
+        Ok(json!({"ok":true,"itemId":restored_id,"ties":row.ties}))
+    }
+
+    pub(crate) fn purge_held(&self, key: Option<&str>, now: u64, expired_only: bool) -> Result<Value> {
+        self.purge_held_policy(key, now, expired_only, None)
+    }
+
+    pub(crate) fn expire_held_for_space(
+        &self,
+        need: u64,
+        volume: &Path,
+        now: u64,
+    ) -> Result<Vec<String>> {
+        if need == 0 {
+            return Ok(Vec::new());
+        }
+        let result = self.purge_held_policy(None, now, true, Some((need, volume)))?;
+        Ok(result
+            .get("early_removed_keys")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str).map(str::to_owned).collect())
+    }
+
+    fn purge_held_policy(
+        &self,
+        key: Option<&str>,
+        now: u64,
+        expired_only: bool,
+        pressure: Option<(u64, &Path)>,
+    ) -> Result<Value> {
+        self.change(|state| {
+            let id = key.map(bare_recovery_id);
+            let mut early_keys = BTreeSet::new();
+            if let Some((need, volume)) = pressure {
+                let mut candidates: Vec<_> = state
+                    .held
+                    .iter()
+                    .filter_map(|(key, row)| {
+                        if row.pending_move
+                            || row.retry_at != 0
+                            || row.purge_due(now)
+                        {
+                            return None;
+                        }
+                        let bytes = self.reclaimable_bytes(row, Some(volume));
+                        (bytes > 0).then_some((row.held_at(), key.clone(), bytes))
+                    })
+                    .collect();
+                candidates.sort_by_key(|(at, key, _)| (*at, key.clone()));
+                let mut reclaimed = 0u64;
+                for (_, key, bytes) in candidates {
+                    if reclaimed >= need { break; }
+                    reclaimed = reclaimed.saturating_add(bytes);
+                    early_keys.insert(key);
+                }
+            }
+            let files_gone = if let Some(key) = key {
+                let Some(row) = state.held.get(bare_recovery_id(key)).filter(|row| row.matches_key(key)) else {
+                    return Ok(json!({"ok":false,"reason":"missing","count":0,
+                        "files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)}));
+                };
+                !row.pending_move && row.files().filter(|file| row.was_held(file)).any(|file| {
+                    self.held_file(row, file).is_ok_and(|path| path_exists(&path).is_ok_and(|present| !present))
+                        && row.restoring.as_ref().and_then(|target| self.restore_destination(row, file, target))
+                            .is_none_or(|path| path_exists(&path).is_ok_and(|present| !present))
+                })
+            } else { false };
+            let mut purged = 0;
+            let mut early_removed = Vec::new();
+            state.held.retain(|key, row| {
+                if row.pending_move || id.is_some_and(|id| id != key)
+                    || expired_only && !row.purge_due(now) && !early_keys.contains(key)
+                {
+                    return true;
+                }
+                let drop_files = |path: PathBuf| fs::remove_dir_all(path).or_else(|error| {
+                    if error.kind() == ErrorKind::NotFound { Ok(()) } else { Err(error) }
+                });
+                let removed = row.restoring.as_ref().map_or(Ok(()), |target| {
+                    if target.root.is_some() || target.in_place {
+                        let moved = row.primary_files().filter(|file| row.was_held(file)).any(|file| {
+                            self.held_file(row, file).is_ok_and(|held| !held.exists())
+                                && self.restore_destination(row, file, target).is_some_and(|path| path.exists())
+                        });
+                        return if moved {
+                            Err(std::io::Error::other("restore to the shared folder is in progress"))
+                        } else { Ok(()) };
+                    }
+                    drop_files(self.private.join("items").join(&target.directory.0))
+                }).and_then(|()| self.held_directories(row).into_iter().try_for_each(drop_files));
+                if removed.is_err() {
+                    row.retry_delay = (row.retry_delay.saturating_mul(2)).clamp(FIRST_RETRY_MS, MAX_RETRY_MS);
+                    row.retry_at = now.saturating_add(row.retry_delay);
+                    return true;
+                }
+                purged += 1;
+                if early_keys.contains(key) {
+                    early_removed.push(row.key());
+                }
+                false
+            });
+            state.early_expired_total = state.early_expired_total.saturating_add(early_removed.len() as u64);
+            if !early_removed.is_empty() {
+                state.early_expired_latest_at = Some(utc_stamp(now));
+            }
+            let mut result = json!({"count":purged,"files_pending":state.held.values().any(|row| row.retry_at != 0 || row.pending_move)});
+            if !early_removed.is_empty() {
+                result["early_removed_keys"] = json!(early_removed);
+            }
+            if files_gone && purged != 0 {
+                result["ok"] = json!(false);
+                result["reason"] = json!("missing_files");
+            }
+            Ok(result)
+        })
+    }
+
+    pub(crate) fn early_expiry_status(&self) -> Value {
+        let state = self.state.lock().unwrap();
+        json!({"count":state.early_expired_total.saturating_sub(state.early_expired_seen),
+            "latestAt":state.early_expired_latest_at})
+    }
+
+    pub(crate) fn mark_early_expiry_seen(&self) -> Result<Value> {
+        self.change(|state| {
+            state.early_expired_seen = state.early_expired_total;
+            Ok(json!({"ok":true}))
+        })
+    }
+
+    fn capture_local_ties(&self, row: &HeldItem, indexes: Option<&Path>) -> LocalTies {
+        let layout = read_json::<Value>(&self.device_support_dir().join("layout.json")).unwrap_or_default();
+        let module = match row.item.kind {
+            Kind::Library => "library",
+            Kind::Maps => "maps",
+            Kind::Models => "ask",
+            Kind::Videos => "videos",
+            _ => return LocalTies::default(),
+        };
+        let mut addresses = Vec::new();
+        let mut index_keys = Vec::new();
+        for file in &row.item.manifest.files {
+            let Ok(path) = self.original_path(row, file) else { continue };
+            if file.folder == Folder::Library && file.path.to_ascii_lowercase().ends_with(".zim") {
+                if let Some(id) = zim_id(&path) {
+                    addresses.push(format!("zim:{id}/"));
+                    for category in ["zim", "zim-pdf", "zim-captions", "zim-epub"] {
+                        index_keys.push((category, id.clone()));
+                    }
+                }
+            }
+            if file.folder == Folder::Libraries && path.file_name().is_some_and(|name| name == "cache-library.json") {
+                let Some(settings) = read_json::<Value>(&path) else { continue };
+                let Some(id) = settings["library_id"].as_str() else { continue };
+                let source = settings["version"].as_str().map_or_else(|| id.to_owned(), |version| format!("{id}@{version}"));
+                addresses.push(format!("lib:{source}/"));
+                index_keys.push(("library", source));
+            }
+        }
+        LocalTies {
+            pinned_module: layout["pinned"].as_array().is_some_and(|pins| pins.iter().any(|pin| pin == module)).then(|| module.to_owned()),
+            home_shortcuts: layout["shortcuts"].as_array().into_iter().flatten().filter(|shortcut| {
+                (shortcut["kind"] == "module" && shortcut["data"]["module"] == module)
+                    || shortcut["kind"] == "page" && shortcut["data"]["address"].as_str()
+                        .is_some_and(|address| addresses.iter().any(|prefix| address.starts_with(prefix)))
+            }).cloned().collect(),
+            indexes: indexes.into_iter().flat_map(|root| index_keys.iter().filter_map(|(category, id)| {
+                let path = safe_join_with(&root.join(category), id, &[])?;
+                fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()).then_some(path)
+            })).collect(),
+        }
+    }
+}
+
+fn bare_recovery_id(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(_, id)| id)
+}
+
+fn zim_id(path: &Path) -> Option<String> {
+    let mut header = [0u8; 24];
+    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    if header[..4] != 0x044D495Au32.to_le_bytes() { return None; }
+    let id = data_encoding::HEXLOWER.encode(&header[8..24]);
+    Some(format!("{}-{}-{}-{}-{}", &id[..8], &id[8..12], &id[12..16], &id[16..20], &id[20..]))
+}
+
+pub(super) fn check_file_parents(root: &Path, path: &Path) -> Result<()> {
+    let relative = path.strip_prefix(root)?.parent().context("recovery path is its own root")?;
+    ensure!(fs::symlink_metadata(root)?.is_dir(), "recovery root is unavailable");
+    let mut parent = root.to_path_buf();
+    for component in relative.components() {
+        ensure!(matches!(component, std::path::Component::Normal(_)), "invalid recovery parent");
+        parent.push(component);
+        ensure!(fs::symlink_metadata(&parent)?.is_dir(), "recovery path has a non-directory parent");
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq)]
+struct RecoveryFileKey {
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+fn recovery_file_key(root: &Path, path: &Path) -> Result<RecoveryFileKey> {
+    check_file_parents(root, path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_file(), "recovery path is not a regular file");
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Ok(RecoveryFileKey {
+        size: metadata.len(),
+        modified: metadata.modified()?,
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino()),
+    })
+}
+
+fn verify_file(root: &Path, path: &Path, file: &ManifestFile) -> Result<RecoveryFileKey> {
+    let key = recovery_file_key(root, path)?;
+    ensure!(key.size == file.entry.size && hash_file(path)? == file.entry.hash && recovery_file_key(root, path)? == key,
+        "recovery file changed before the delete");
+    Ok(key)
+}
+
+fn path_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn recovery_location(row: &HeldItem, base: &Path, folder: Folder, path: &str) -> Option<PathBuf> {
+    if row.linked_share.is_some() {
+        // A linked path has already passed that share's hidden-file policy.
+        safe_join_with(base, path, &[path.to_owned()])
+    } else {
+        packages::join(base, folder, path)
+    }
+}
+
+pub(super) fn fixed_deadline(at: u64, preference: Option<u64>) -> u64 {
+    let days = preference.filter(|days| matches!(days, 7 | 30 | 90)).unwrap_or(30);
+    at.saturating_add(days * DAY_MS)
+}
+
+fn move_durable(from: &Path, to: &Path) -> Result<()> {
+    fs::rename(from, to)?;
+    sync_directory(from.parent().context("no source directory")?)?;
+    sync_directory(to.parent().context("no destination directory")?)?;
+    Ok(())
+}
+
+/// Published snapshots are immutable. Link on the same volume and make an
+/// atomic copy when the filesystem cannot link the original.
+fn retain_dependency(from: &Path, to: &Path) -> Result<()> {
+    if fs::hard_link(from, to).is_ok() {
+        return Ok(sync_directory(to.parent().expect("dependency parent"))?);
+    }
+    let writer = cache_temp::Writer::external(to)?;
+    ensure!(!path_exists(to)?, "a dependency appeared during recovery");
+    fs::copy(from, writer.path())?;
+    fs::File::open(writer.path())?.sync_all()?;
+    move_durable(writer.path(), to)
+}
+
+pub(super) fn create_path(root: &Path, path: &Path) -> Result<()> {
+    ensure!(path.starts_with(root), "recovery directory is outside its root");
+    if path == root {
+        ensure!(fs::symlink_metadata(root)?.is_dir(), "recovery root is unavailable");
+        return Ok(());
+    }
+    create_path(root, path.parent().context("no recovery directory parent")?)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(meta.is_dir(), "recovery directory contains a symlink"),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            create_catalogue_dir(path)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+fn same_volume(first: &Path, second: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(first)?.dev() == fs::metadata(second)?.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (first, second);
+        Ok(true) // The rename itself refuses a cross-volume move.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::group_sync::RosterHead;
+    use cache_store::keys::SecretKey;
+    use cache_store::Hash;
+
+    #[test]
+    fn e8_residual_imports_a_legacy_hold_after_migration() {
+        let temp = tempfile::tempdir().unwrap();
+        let private = temp.path();
+        let first = HeldKey { name: "live.key.first".into(), hold: HoldPeriod { at: 1, expires_at: 9 }, ready: true };
+        let later = HeldKey { name: "live.key.later".into(), hold: HoldPeriod { at: 2, expires_at: 9 }, ready: true };
+        load_key_holds(private, &BTreeMap::from([("first".into(), first)])).unwrap();
+        let legacy = BTreeMap::from([("later".into(), later)]);
+        let all = load_key_holds(private, &legacy).unwrap();
+        assert!(all.entries.contains_key("first"));
+        assert!(all.entries.contains_key("later"));
+        assert!(load_key_holds(private, &BTreeMap::new()).unwrap().entries.contains_key("later"));
+        let mut removed = all;
+        removed.entries.remove("later");
+        super::super::replace_catalogue(&private.join(KEY_HOLDS), &serde_json::to_vec(&removed.entries).unwrap()).unwrap();
+        assert!(!load_key_holds(private, &legacy).unwrap().entries.contains_key("later"));
+    }
+
+    #[test]
+    fn e8_fix_older_catalogue_writer_keeps_key_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let id = "00112233445566778899aabbccddeeff";
+        let catalogue = Catalogue::open(temp.path(), "device".into(), true).0;
+        catalogue.prepare_key_hold(id, "search.kagi.key", 123, 30).unwrap();
+        catalogue.commit_key_hold(id).unwrap();
+        let path = catalogue.state_path.clone();
+        drop(catalogue);
+        let mut older: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        older.as_object_mut().unwrap().remove("held_keys");
+        fs::write(path, serde_json::to_vec(&older).unwrap()).unwrap();
+        let catalogue = Catalogue::open(temp.path(), "device".into(), true).0;
+        let rows = catalogue.recovery_list(false, 124, None);
+        assert_eq!(rows["items"][0]["id"], id);
+        assert!(catalogue.commit_key_hold("absent").unwrap().is_none());
+    }
+
+    #[test]
+    fn deadlines_use_the_current_device_preference_and_default_to_thirty_days() {
+        let temp = tempfile::tempdir().unwrap();
+        let catalogue = Catalogue::open(temp.path(), "device".into(), false).0;
+        let prefs = temp.path().join("preferences.json");
+        let at = 123;
+        assert_eq!(catalogue.delete_deadline(at), at + 30 * DAY_MS);
+        for (value, days) in [(json!(7), 7), (json!(90), 90), (json!(30), 30), (json!(10), 30), (json!("7"), 30)] {
+            fs::write(&prefs, json!({"deletedItemRetentionDays":value}).to_string()).unwrap();
+            assert_eq!(catalogue.delete_deadline(at), at + days * DAY_MS);
+        }
+    }
+
+    #[test]
+    fn space_pressure_expires_oldest_only_and_persists_unseen_notice() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let (catalogue, _, first, binding) = pending_group_package(&device, &root);
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        catalogue.finish_held_delete(&first, binding, &roots, std::slice::from_ref(&root)).unwrap();
+
+        let original = catalogue.state.lock().unwrap().held[&first].clone();
+        let second = "later-delete".to_owned();
+        let mut later = original.clone();
+        later.deletion.id = second.clone();
+        let hold = later.hold.unwrap();
+        later.hold = Some(HoldPeriod { at: hold.at.saturating_add(1), expires_at: hold.expires_at });
+        let from = catalogue.held_directory(&original);
+        for file in &later.item.manifest.files {
+            let source = catalogue.held_file(&original, file).unwrap();
+            let target = catalogue.held_file(&later, file).unwrap();
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::copy(source, target).unwrap();
+        }
+        assert!(from.exists());
+        catalogue.change(|state| { state.held.insert(second.clone(), later); Ok(()) }).unwrap();
+
+        let removed = catalogue.expire_held_for_space(10, &root, now_ms()).unwrap();
+        assert_eq!(removed, vec![format!("group:{first}")]);
+        let state = catalogue.state.lock().unwrap();
+        assert!(!state.held.contains_key(&first));
+        assert!(state.held.contains_key(&second));
+        drop(state);
+        let notice = catalogue.early_expiry_status();
+        assert_eq!(notice["count"], 1);
+        assert!(notice["latestAt"].as_str().unwrap().ends_with('Z'));
+        assert_eq!(early_expiry_log(&removed[0]), format!("held expired early: key=group:{first} reason=space"));
+        let reopened = Catalogue::open(&device, catalogue.me.clone(), false).0;
+        assert_eq!(reopened.early_expiry_status()["count"], 1);
+        assert_eq!(reopened.mark_early_expiry_seen().unwrap(), json!({"ok":true}));
+        assert_eq!(reopened.early_expiry_status()["count"], 0);
+
+        let restarted = Catalogue::open(&device, reopened.me.clone(), false).0;
+        assert_eq!(restarted.early_expiry_status()["count"], 0);
+    }
+
+    #[test]
+    fn space_pressure_counts_only_unlinked_bytes_and_leaves_the_later_hold() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir_all(&device).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let (catalogue, _, first, binding) = pending_group_package(&device, &root);
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        catalogue.finish_held_delete(&first, binding, &roots, std::slice::from_ref(&root)).unwrap();
+        let mut held = catalogue.state.lock().unwrap().held[&first].clone();
+        let dependency = held.item.manifest.files[0].clone();
+        let outside = temp.path().join("shared-dependency");
+        fs::hard_link(catalogue.held_file(&held, &dependency).unwrap(), &outside).unwrap();
+        held.dependencies.entry(dependency.folder).or_default().insert(dependency.path.clone(), outside.clone());
+        let mut all_shared = held.clone();
+        all_shared.deletion.id = "all-shared".into();
+        all_shared.hold.as_mut().unwrap().at -= 1;
+        let mut later = held.clone();
+        later.deletion.id = "later".into();
+        later.hold.as_mut().unwrap().at += 1;
+        later.dependencies.clear();
+        for file in &held.item.manifest.files {
+            let shared = catalogue.held_file(&all_shared, file).unwrap();
+            let later_path = catalogue.held_file(&later, file).unwrap();
+            let original = catalogue.held_file(&held, file).unwrap();
+            fs::create_dir_all(shared.parent().unwrap()).unwrap();
+            fs::create_dir_all(later_path.parent().unwrap()).unwrap();
+            fs::hard_link(&outside, shared).unwrap();
+            fs::copy(original, later_path).unwrap();
+            all_shared.dependencies.entry(file.folder).or_default().insert(file.path.clone(), outside.clone());
+        }
+        catalogue.change(|state| {
+            for row in [held, all_shared, later] { state.held.insert(row.deletion.id.clone(), row); }
+            Ok(())
+        }).unwrap();
+
+        let before = catalogue.recovery_list(true, now_ms(), None)["held_bytes"].as_u64().unwrap();
+        drop(catalogue);
+        let config = serde_json::from_value(json!({"dir":device,"reticulum":false})).unwrap();
+        fs::write(device.join("group-test-free-bytes"), crate::space::GROUP_RESERVE.to_string()).unwrap();
+        let engine = crate::SyncEngine::open(config).unwrap();
+        assert!(engine.inner.reserve_group_stage(&root, 5).is_none());
+        let after = engine.circles().recovery_list(true, now_ms(), None);
+        assert_eq!(before, 15);
+        assert_eq!(after["held_bytes"], 10);
+        let held = after["items"].as_array().unwrap();
+        assert_eq!(held.len(), 2);
+        assert!(held.iter().all(|row| row["id"] != first));
+        assert!(outside.is_file());
+        engine.close();
+    }
+
+    fn pending_group_package(device: &Path, root: &Path) -> (Catalogue, ItemId, String, ScopeGeneration) {
+        let local = SecretKey::generate().public();
+        let peer = SecretKey::generate().public();
+        let circle = Circle::group([9; 16], Kind::Models);
+        let catalogue = Catalogue::open(device, local.to_string(), false).0;
+        catalogue.register_root(Folder::Models, root).unwrap();
+        catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
+        let sent = now_ms() - 91 * DAY_MS;
+        let mut index = Index::default();
+        for (relative, bytes) in [("bundle/first.gguf", b"first"), ("bundle/other.gguf", b"other")] {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+            index.files.insert(relative.into(), Entry {
+                hash: Hash::new(bytes).to_hex(), size: bytes.len() as u64, deleted: false,
+                ver: Ver { at: sent - 1, by: local.to_string() }, hist: Vec::new(), ctr: 0,
+            });
+        }
+        catalogue.observe_linked(Folder::Models, root, &index, &ViewInputs::default()).unwrap();
+        let stamp = catalogue.serving_stamp(circle).unwrap();
+        let (id, offer) = catalogue.serving_records(circle, true, 0, stamp).unwrap().remove(0);
+        let operation = token();
+        let mut record = Record::delete(Publication { publisher: peer.to_string(), item_id: operation.clone() }, 1);
+        let change = ChangeStamp { at: sent, author: peer.to_string() };
+        record.change = Some(change.clone());
+        record.deletion = Some(Deletion { id: operation.clone(), circle, expires_at: sent + 7 * DAY_MS, target: offer.publication.clone() });
+        let binding = catalogue.change(|state| {
+            let scope = state.get_or_insert(circle);
+            scope.deletes.insert(offer.publication.key(), change);
+            let head = RosterHead { version: 1, hash: [8; 32], key_epoch: 1 };
+            let roster_generation = [2; 16];
+            let binding = serde_json::from_value(json!({
+                "local":local, "peer":peer, "circle":circle, "version":1,
+                "roster":{"head":head,"generation":roster_generation}, "selection":scope.selection_generation
+            }))?;
+            catalogue.queue_recovery(state, &id, &record, DeleteActor {member:"Peer".into(), group:"Group".into()}, binding, (1, 1));
+            Ok(binding)
+        }).unwrap();
+        (catalogue, id, operation, binding)
+    }
+
+    #[test]
+    fn a_scan_midway_through_a_local_group_delete_cannot_republish_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        let (catalogue, id, op, binding) = pending_group_package(temp.path(), &root);
+        let circle = binding.request().circle;
+        let Audience::Group(group) = circle.audience else { unreachable!() };
+        let other = Circle::group([10; 16], Kind::Models);
+        catalogue.set_selection(other, Selection { enabled: true, ..Default::default() }).unwrap();
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        let groups = BTreeMap::from([(group, "Group".to_owned()), ([10; 16], "Other group".to_owned())]);
+        // Keep an inventory snapshot that was made before the delete.
+        let index = catalogue.change(|state| {
+            state.held.remove(&op);
+            let files = state.items[&id].manifest.files.iter().map(|file| {
+                (file.path.clone(), file.entry.clone())
+            }).collect();
+            Ok(Index { files, ..Index::default() })
+        }).unwrap();
+        let scan = || catalogue.observe_linked(Folder::Models, &root, &index, &ViewInputs::default()).unwrap();
+        let initial = catalogue.view(circle);
+        let delete = catalogue.prepare_local_group_delete(&id, &groups, "Local".into(), &shares).unwrap();
+        assert_eq!(catalogue.pending_linked_paths(Folder::Models, &root).len(), 2);
+        scan();
+        assert_eq!(catalogue.view(circle), initial);
+        let verified = catalogue.verify_local_group_delete(delete).unwrap();
+        let held = catalogue.commit_local_group_delete(verified, &groups, &shares).unwrap().unwrap();
+        // A scan that took the old snapshot may reach the catalogue after the delete committed.
+        scan();
+        assert_eq!(catalogue.items(Kind::Models).keys().collect::<Vec<_>>(), vec![&id]);
+        assert!(catalogue.view(circle).changes.is_empty());
+        let latest = catalogue.changes_since(circle, initial.counter);
+        assert_eq!(latest.changes.len(), 1);
+        assert_eq!(latest.changes[0].operation, super::super::Operation::Delete);
+        assert_eq!(catalogue.recovery_list(false, now_ms(), None)["items"][0]["itemId"], json!(id));
+        let stamp = catalogue.serving_stamp(circle).unwrap();
+        assert!(catalogue.serving_records(circle, true, 0, stamp).unwrap().is_empty());
+        let changes = catalogue.serving_records(circle, false, 0, stamp).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].1.operation, crate::group_serving::RecordOperation::Delete);
+        assert!(catalogue.view(other).changes.is_empty());
+        assert_eq!(catalogue.restore_held(&held.key(), now_ms(), &shares).unwrap()["ok"], true);
+        for circle in [circle, other] {
+            let stamp = catalogue.serving_stamp(circle).unwrap();
+            let records = catalogue.serving_records(circle, false, 0, stamp).unwrap();
+            assert_eq!(records.len(), 2, "the restored two-file model is shared again in {circle:?}");
+            assert!(records.iter().all(|(published, record)| {
+                *published == id && record.operation == crate::group_serving::RecordOperation::Upsert
+            }));
+        }
+    }
+
+    #[test]
+    fn a_partial_hold_is_unlocked_on_its_third_transient_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        let (catalogue, _, op, binding) = pending_group_package(temp.path(), &root);
+        let row = catalogue.state.lock().unwrap().held[&op].clone();
+        let staged = catalogue.held_file(&row, &row.item.manifest.files[0]).unwrap();
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::rename(root.join("bundle/first.gguf"), staged).unwrap();
+        let busy = anyhow::Error::from(std::io::Error::from(ErrorKind::ResourceBusy));
+
+        for _ in 0..2 {
+            catalogue.settle_failed_group_hold(&op, binding, &busy).unwrap();
+            assert_eq!(catalogue.pending_linked_paths(Folder::Models, &root).len(), 2);
+        }
+        // The attempt counter survives reopening the catalogue.
+        let catalogue = Catalogue::open(temp.path(), catalogue.me.clone(), false).0;
+        catalogue.settle_failed_group_hold(&op, binding, &busy).unwrap();
+        assert!(catalogue.pending_recovery().is_empty());
+        assert!(catalogue.pending_linked_paths(Folder::Models, &root).is_empty());
+        assert_eq!(catalogue.recovery_list(false, now_ms(), None)["items"][0]["bytes"], 5);
+    }
+
+    #[test]
+    fn a_partly_moved_group_hold_is_listed_and_restored_after_switch_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(device.join("preferences.json"), br#"{"deletedItemRetentionDays":90}"#).unwrap();
+        let (catalogue, id, op, binding) = pending_group_package(&device, &root);
+        // The process stopped just after its first same-volume rename.
+        let row = catalogue.state.lock().unwrap().held[&op].clone();
+        let staged = catalogue.held_file(&row, &row.item.manifest.files[0]).unwrap();
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::rename(root.join("bundle/first.gguf"), staged).unwrap();
+        let local = catalogue.me.clone();
+        drop(catalogue);
+
+        let catalogue = Catalogue::open(&device, local, false).0;
+        let mut selection = catalogue.selection(binding.request().circle);
+        selection.items.insert(id.clone(), false);
+        catalogue.set_selection(binding.request().circle, selection).unwrap();
+        assert_eq!(catalogue.pending_linked_paths(Folder::Models, &root).len(), 2);
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        catalogue.finish_held_delete(&op, binding, &roots, std::slice::from_ref(&root)).unwrap();
+        let row = catalogue.recovery_list(false, now_ms(), None)["items"][0].clone();
+        assert_eq!(row["id"], op);
+        assert_eq!(row["bytes"], 5);
+        assert_eq!(row["expiresAt"].as_u64().unwrap() - row["heldAt"].as_u64().unwrap(), 90 * DAY_MS);
+        assert!(catalogue.pending_recovery().is_empty());
+        assert!(catalogue.pending_linked_paths(Folder::Models, &root).is_empty());
+        let other = root.join("bundle/other.gguf");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        assert_eq!(catalogue.restore_held(&op, now_ms(), &shares).unwrap()["ok"], true);
+        assert_eq!(fs::read(root.join("bundle/first.gguf")).unwrap(), b"first");
+        assert_eq!(fs::read(other).unwrap(), b"other");
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[test]
+    fn listing_recovery_does_not_wait_for_a_groups_hash() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        let (catalogue, _, op, binding) = pending_group_package(&device, &root);
+        let marker = device.join("hold-group-recovery-hash");
+        fs::write(&marker, b"").unwrap();
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        let (listed, list_result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let holding = scope.spawn(|| catalogue.finish_held_delete(&op, binding, &roots, std::slice::from_ref(&root)));
+            let wait_until = Instant::now() + Duration::from_secs(5);
+            while !device.join("group-recovery-hash-waiting").exists() && Instant::now() < wait_until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let hashing = device.join("group-recovery-hash-waiting").is_file();
+            scope.spawn(|| listed.send(catalogue.recovery_list(false, now_ms(), None)).unwrap());
+            let during_hash = list_result.recv_timeout(Duration::from_secs(2));
+            fs::remove_file(marker).unwrap();
+            holding.join().unwrap().unwrap();
+            assert!(hashing, "the fixture did not reach hashing");
+            assert_eq!(during_hash.expect("listing waited for the hash")["files_pending"], true);
+        });
+        assert_eq!(catalogue.recovery_list(false, now_ms(), None)["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_inode_cannot_be_moved_using_an_old_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        let (catalogue, _, op, binding) = pending_group_package(temp.path(), &root);
+        let roots = BTreeMap::from([(Folder::Models, root.clone())]);
+        let plan = catalogue.verify_group_hold(&op, binding, &roots, std::slice::from_ref(&root)).unwrap().unwrap();
+        let file = root.join("bundle/first.gguf");
+        let replacement = root.join("bundle/new.gguf");
+        fs::write(&replacement, b"first").unwrap();
+        fs::File::open(&replacement).unwrap().set_modified(fs::metadata(&file).unwrap().modified().unwrap()).unwrap();
+        fs::rename(replacement, &file).unwrap();
+        assert!(catalogue.commit_group_hold(plan, &roots).is_err());
+        assert_eq!(fs::read(file).unwrap(), b"first");
+        assert_eq!(fs::read(root.join("bundle/other.gguf")).unwrap(), b"other");
+    }
+
+    #[test]
+    fn expiry_retries_failed_unlinks_with_increasing_delay_and_preserves_the_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("model.gguf"), b"model").unwrap();
+        let catalogue = Catalogue::open(&device, "device".into(), false).0;
+        let at = 123;
+        let entry = Entry {
+            hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
+            ver: Ver { at: 1, by: "sender".into() }, hist: Vec::new(), ctr: 0,
+        };
+        let file = ManifestFile { folder: Folder::Models, path: "model.gguf".into(), entry };
+        let delete = file.entry.next("sender", at, String::new(), 0, true);
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        let held = catalogue.hold_linked_file(("models", &root), file.clone(), &delete,
+            DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
+        let restarted = Catalogue::open(&device, "device".into(), false).0;
+        let replay = restarted.hold_linked_file(("models", &root), file, &delete,
+            DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
+        assert_eq!(held.key(), replay.key());
+        assert_eq!(restarted.recovery_list(true, at, None)["items"].as_array().unwrap().len(), 1);
+        assert_eq!(restarted.recovered_deletions_to_announce(false).len(), 1);
+        assert!(held.log_line().contains("kind=Model by=sender member=- group=-"));
+        assert!(!held.log_line().contains("model.gguf"));
+        drop(restarted);
+        catalogue.recovery_announced(held.id()).unwrap();
+        let row = catalogue.recovery_list(true, at, None)["items"][0].clone();
+        let id = row["id"].as_str().unwrap();
+        let deadline = row["heldAt"].as_u64().unwrap() + 30 * DAY_MS;
+        assert_eq!(row["expiresAt"], deadline);
+        assert_eq!(catalogue.restore_held(id, deadline, &BTreeMap::new()).unwrap()["reason"], "expired");
+        let directory = catalogue.held_root().join(id);
+        let saved = catalogue.held_root().join("test-held-aside");
+        fs::rename(&directory, &saved).unwrap();
+        fs::write(&directory, b"unlink blocker").unwrap();
+        let cleanup = deadline - DAY_MS;
+        assert_eq!(catalogue.purge_held(None, cleanup, false).unwrap(), json!({"count":0,"files_pending":true}));
+        assert_eq!(catalogue.state.lock().unwrap().held[id].retry_at, cleanup + FIRST_RETRY_MS);
+        assert_eq!(catalogue.recovery_list(true, cleanup, None)["items"][0]["expiresAt"], deadline);
+        assert!(!catalogue.held_expiry_due(cleanup + 1));
+        assert_eq!(catalogue.purge_held(None, cleanup + 1, true).unwrap()["count"], 0);
+        assert_eq!(catalogue.state.lock().unwrap().held[id].retry_delay, FIRST_RETRY_MS);
+        let retry = cleanup + FIRST_RETRY_MS;
+        assert!(catalogue.held_expiry_due(retry), "a failed manual purge retries before the expiry date");
+        assert_eq!(catalogue.purge_held(None, retry, true).unwrap()["count"], 0);
+        assert_eq!(catalogue.state.lock().unwrap().held[id].retry_at, retry + FIRST_RETRY_MS * 2);
+        fs::remove_file(&directory).unwrap();
+        fs::rename(&saved, &directory).unwrap();
+        assert_eq!(catalogue.purge_held(None, retry + FIRST_RETRY_MS * 2, true).unwrap(), json!({"count":1,"files_pending":false}));
+        assert_eq!(catalogue.recovery_list(true, deadline, None)["held_bytes"], 0);
+    }
+
+    #[test]
+    fn a_late_linked_delete_can_be_restored_for_the_receivers_full_retention() {
+        let temp = tempfile::tempdir().unwrap();
+        let device = temp.path().join("device");
+        let root = temp.path().join("models");
+        fs::create_dir(&device).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(device.join("preferences.json"), br#"{"deletedItemRetentionDays":7}"#).unwrap();
+        fs::write(root.join("late.gguf"), b"model").unwrap();
+        let catalogue = Catalogue::open(&device, "receiver".into(), false).0;
+        let sent = now_ms() - 91 * DAY_MS;
+        let file = ManifestFile { folder: Folder::Models, path: "late.gguf".into(), entry: Entry {
+            hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
+            ver: Ver { at: sent - 1, by: "sender".into() }, hist: Vec::new(), ctr: 0,
+        } };
+        let delete = file.entry.next("sender", sent, String::new(), 0, true);
+        let shares = BTreeMap::from([("models".into(), root.clone())]);
+        let before = now_ms();
+        let held = catalogue.hold_linked_file(("models", &root), file, &delete,
+            DeleteActor { member: "Sender".into(), group: "Models".into() }, &shares, false).unwrap();
+        catalogue.recovery_announced(held.id()).unwrap();
+        let row = catalogue.recovery_list(false, now_ms(), None)["items"][0].clone();
+        let at = row["heldAt"].as_u64().unwrap();
+        assert!((before..=now_ms()).contains(&at));
+        assert_eq!(row["deletedAt"], sent);
+        assert_eq!(row["expiresAt"], at + 7 * DAY_MS);
+        assert!(!catalogue.held_expiry_due(at + 7 * DAY_MS - 1));
+        assert!(catalogue.held_expiry_due(at + 7 * DAY_MS));
+        assert_eq!(catalogue.restore_held(held.id(), at + 7 * DAY_MS - 1, &shares).unwrap()["ok"], true);
+        assert_eq!(fs::read(root.join("late.gguf")).unwrap(), b"model");
+    }
+}

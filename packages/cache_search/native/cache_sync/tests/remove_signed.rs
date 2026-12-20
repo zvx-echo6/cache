@@ -188,10 +188,13 @@ fn a_removal_older_than_the_link_is_ignored_and_says_so_once() {
     let linked = saved(&t.db)["peers"].as_array().unwrap().iter().find(|p| p["id"] == t.x_id.as_str()).unwrap()["linked"].as_u64().unwrap();
     assert!(linked > 1000, "B saved when it linked with X");
     inject(&t.da, vec![removal(&t.da, &t.x_id, linked - 1000)]);
+    wait("B refuses the older unlink", 60, &[&t.a, &t.b], || {
+        tick(&t.b);
+        log(&t.b).contains("Not unlinked Tablet: the request from Desk is older than this link (check the clocks on both devices)")
+    });
     b_rounds(&t, 4);
     assert!(listed(&t.b, &t.x_id), "X is still linked");
     let l = log(&t.b);
-    assert!(l.contains("Not unlinked Tablet: the request from Desk is older than this link (check the clocks on both devices)"), "{l}");
     assert_eq!(l.matches("Not unlinked Tablet").count(), 1, "said once: {l}");
     t.close();
 }

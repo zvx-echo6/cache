@@ -6,6 +6,8 @@
 #![cfg(any(target_os = "linux", target_os = "android"))]
 
 mod common;
+#[path = "support/group_serving.rs"]
+mod scoped;
 use cache_sync::{take_log, Config, SyncEngine};
 use common::*;
 use serde_json::json;
@@ -99,4 +101,118 @@ fn a_quiet_device_retries_an_unfinished_fetch_on_the_timer_and_the_log_says_why_
     });
     a.close();
     b.close();
+}
+
+#[test]
+fn group_only_rounds_use_circle_offers_and_never_merge_on_a_hash() {
+    use cache_sync::circles::{Folder, Kind, Selection};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a = scoped::auto_engine(&tmp.path().join("a"), "First publisher", &hub);
+    let b = scoped::auto_engine(&tmp.path().join("b"), "Receiver", &hub);
+    let c = scoped::auto_engine(&tmp.path().join("c"), "Second publisher", &hub);
+    let first = scoped::group(&a, "First group");
+    let second = scoped::group(&c, "Second group");
+    scoped::join(&a, &b, first, false);
+    scoped::join(&c, &b, second, false);
+    let first_scope = scoped::scope(&a, first, Kind::Models);
+    let second_scope = scoped::scope(&c, second, Kind::Models);
+    let (a_root, c_root) = (tmp.path().join("models-a"), tmp.path().join("models-c"));
+    let same = random(24 * 1024, 12);
+    scoped::put(&a_root.join("same.gguf"), &same);
+    scoped::put(&c_root.join("same.gguf"), &same);
+    scoped::put(&c_root.join("different-item.gguf"), &same);
+    a.register_circle_root(Folder::Models, &a_root).unwrap();
+    c.register_circle_root(Folder::Models, &c_root).unwrap();
+    for (provider, group, scope) in [(&a, first, first_scope), (&c, second, second_scope)] {
+        scoped::enable(provider, scope);
+        scoped::enable(&b, scope);
+        scoped::negotiate(provider, &b, group);
+    }
+    let both = || scoped::installed(&b, Kind::Models, Folder::Models, "same.gguf");
+    wait_dbg("the two group-only publications", 90, || both().len() == 2
+        && scoped::installed(&b, Kind::Models, Folder::Models, "different-item.gguf").len() == 1,
+        || format!("receiver: {}", call(&b, "status", json!({}))["log"]));
+    assert!(call(&b, "status", json!({}))["peers"].as_array().unwrap().is_empty());
+    let copies = both();
+    assert!(copies.iter().all(|(_, bytes)| bytes == &same));
+    assert_ne!(copies[0].0, copies[1].0);
+    let other = scoped::installed(&b, Kind::Models, Folder::Models, "different-item.gguf").remove(0);
+    assert!(copies.iter().all(|(id, _)| *id != other.0));
+
+    let changed = random(25 * 1024, 52);
+    scoped::put(&c_root.join("same.gguf"), &changed);
+    wait("a new version through the second circle", 90, || both().iter().any(|(_, data)| *data == changed));
+    let after = both();
+    assert_eq!(after.iter().filter(|(_, data)| *data == same).count(), 1);
+    assert!(copies.iter().zip(&after).all(|((id, _), (after_id, _))| id == after_id));
+    a.circles().set_selection(first_scope.circle, Selection::default()).unwrap();
+    wait("the first publisher's copy to become an ordinary local item", 90, || {
+        after.iter().any(|(id, data)| *data == same && scoped::item_status(&b, id).is_null())
+    });
+    assert_eq!(both(), after);
+    let winner = after.iter().find(|(_, data)| *data == changed).unwrap();
+    assert_eq!(scoped::item_status(&b, &winner.0), "Up to date");
+    for engine in [a, b, c] {
+        engine.close();
+    }
+}
+
+#[test]
+fn the_same_publication_in_two_circles_has_one_installed_copy() {
+    use cache_sync::circles::{Audience, Folder, Kind, Selection};
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let dir = tmp.path().join("b");
+    let publisher_dir = tmp.path().join("a");
+    let root = tmp.path().join("models");
+    let content = random(30 * 1024, 33);
+    scoped::put(&root.join("model.gguf"), &content);
+    let config = json!({
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false}, "group_inventory_roots":{"models":root},
+    });
+    let a = scoped::configured_engine(&publisher_dir, "Publisher", config.clone());
+    let b = scoped::auto_engine(&dir, "Receiver", &hub);
+    a.register_circle_root(Folder::Models, &root).unwrap();
+    let mut circles = Vec::new();
+    for name in ["First circle", "Second circle"] {
+        let group = scoped::group(&a, name);
+        scoped::join(&a, &b, group, false);
+        let request = scoped::scope(&a, group, Kind::Models);
+        scoped::enable(&a, request);
+        scoped::enable(&b, request);
+        scoped::negotiate(&a, &b, group);
+        circles.push(request.circle);
+    }
+    let item = || scoped::installed(&b, Kind::Models, Folder::Models, "model.gguf");
+    wait("both circle offers to reconcile", 90, || {
+        let path = dir.join(".circle-items/catalogue.json");
+        let Some(catalogue) = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else {
+            return false;
+        };
+        let reconciled = catalogue["circles"].as_array().unwrap().iter().filter(|circle| {
+            circle["incoming"].as_object().is_some_and(|peers| peers.values().any(|view| {
+                view["publications"].as_object().is_some_and(|rows| rows.values().any(|row| row["offer"].is_object()))
+            }))
+        }).count();
+        reconciled == 2 && item().len() == 1
+    });
+    let id = item()[0].0.clone();
+    a.circles().set_selection(circles[0], Selection::default()).unwrap();
+    wait("the first route to be withdrawn", 90, || {
+        std::fs::read_to_string(dir.join(".circle-items/catalogue.json")).unwrap().contains("\"operation\":\"withdraw\"")
+    });
+    assert_eq!(scoped::item_status(&b, &id), "Up to date");
+    a.close();
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(scoped::item_status(&b, &id), "Up to date", "ordinary offline time keeps the remaining route");
+    let a = scoped::configured_engine(&publisher_dir, "Publisher", config);
+    let Audience::Group(group) = circles[1].audience else { unreachable!() };
+    scoped::negotiate(&a, &b, group);
+    a.circles().set_selection(circles[1], Selection::default()).unwrap();
+    wait("the final route to retire", 90, || scoped::item_status(&b, &id).is_null());
+    assert_eq!(item(), vec![(id, content)]);
+    assert_eq!(std::fs::read_dir(dir.join(".circle-items/items")).unwrap().count(), 1);
+    b.close();
+    a.close();
 }

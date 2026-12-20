@@ -268,10 +268,12 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
 
   /// The saved places' notebook, made by the core the first time.
   @override
-  Future<Notebook> ensureSavedPlaces() async {
+  Future<Notebook> ensureSavedPlaces({bool linkedImport = false}) async {
     final have = savedPlaces;
     if (have != null) return have;
-    return _change(() async => Notebook.fromJson(await backend.call('saved_places')));
+    return _change(() async => Notebook.fromJson(await backend.call('saved_places', {
+      if (linkedImport) 'linked_import': true,
+    })));
   }
 
   /// Reads a map layer file (KML, KMZ, GPX, GeoJSON) into a Places notebook ([notebookId], else a new one named after the
@@ -309,12 +311,34 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     notifyListeners();
   }
 
+  Future<void> refreshFromSync() {
+    _revision++;
+    return reload();
+  }
+
   Future<T> _change<T>(Future<T> Function() f) async {
     final r = await f();
     _revision++;
     await reload();
     onChanged?.call();
     return r;
+  }
+
+  Future<Map<String, dynamic>> groupSyncCall(String op, Map<String, dynamic> args) async {
+    final result = await backend.call(op, args);
+    if (op == 'group_sync_save_notebook' || op == 'group_sync_save_entry') {
+      _revision++;
+      await reload();
+    }
+    return result;
+  }
+
+  Future<String> groupShareIdentity(String notebookId) async {
+    final reply = await groupSyncCall('group_sync_identities', const {});
+    final row = (reply['identities'] as List).cast<Map>().where((row) => row['local_id'] == notebookId).firstOrNull;
+    final identity = row?['sync_id'] as String?;
+    if (identity == null || identity.isEmpty) throw const CacheSearchException('unavailable', 'The notebook’s group identity is unavailable');
+    return identity;
   }
 
   // ---- notebooks ----
@@ -326,7 +350,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   /// fields it has, hidden ones included, whatever [def] lists. Its name, icon, color, Due again and switches still change. A new
   /// notebook gets [def]'s fields.
   @override
-  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef}) =>
+  Future<Notebook> saveNotebook({String? id, String? template, required NotebookDef def, bool? private, bool? map, String? templateRef, String? fresh, bool linkedImport = false}) =>
       _change(() async {
         final have = id == null ? null : await _stored(id);
         return Notebook.fromJson(await backend.call('notebook_save', {
@@ -336,6 +360,8 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
           'private': ?private,
           'map': ?map,
           'template_ref': ?templateRef,
+          'fresh': ?fresh,
+          if (linkedImport) 'linked_import': true,
         }));
       });
 
@@ -405,6 +431,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     Map<String, dynamic> props = const {},
     HeldSyncEdit? syncEdit,
     ({String format, List<String> lines})? syncExtra,
+    String? fresh,
   }) =>
       _change(() async => NbEntry.fromJson(await backend.call('entry_save', {
             'id': ?id,
@@ -418,6 +445,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
             'files': [for (final f in files) f.toJson()],
             'draft': draft,
             'private': private,
+            'fresh': ?fresh,
             if (props.isNotEmpty) 'props': props,
             if (syncEdit != null) 'held_sync_edit': heldSyncEditJson(syncEdit),
             if (syncExtra != null) 'sync_extra': {'format': syncExtra.format, 'lines': syncExtra.lines},

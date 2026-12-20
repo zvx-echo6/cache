@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/browse/web/build_api.dart';
+import 'package:cache/browse/web/build_state.dart';
 import 'package:cache/browse/web/build_text.dart';
 import 'package:cache/browse/web/device_api.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,37 @@ import 'package:http/testing.dart';
 String sample(String name) => File('test/fixtures/device_build/$name.json').readAsStringSync();
 
 void main() {
+  test('a busy built library is refused before its group hold', () async {
+    var busy = true;
+    var holds = 0;
+    final controller = BuildController(api: HttpBuildApi(client: MockClient((request) async {
+      if (request.method != 'DELETE') return http.Response('{"ok":true,"result":[]}', 200);
+      if (busy) return http.Response('{"ok":false,"error":{"code":"busy","message":"Building"}}', 409);
+      if (request.url.queryParameters['group'] == '1') holds++;
+      return http.Response('{"ok":true,"result":{}}', 200);
+    })));
+    addTearDown(controller.dispose);
+    controller.guardLibraryDelete = () => true;
+    await expectLater(controller.deleteLibrary('built'), throwsA(isA<DeviceException>().having((e) => e.code, 'code', 'busy')));
+    expect(holds, 0);
+    busy = false;
+    await controller.deleteLibrary('built');
+    expect(holds, 1);
+  });
+
+  test('a built library sends the group guard only when exchange is on', () async {
+    final requests = <String>[];
+    final controller = BuildController(api: HttpBuildApi(client: MockClient((request) async {
+      if (request.method == 'DELETE') requests.add('${request.method} ${request.url}');
+      return http.Response('{"ok":true,"result":{}}', 200);
+    })));
+    addTearDown(controller.dispose);
+    controller.guardLibraryDelete = () => true;
+    await controller.deleteLibrary('shared');
+    controller.guardLibraryDelete = () => false;
+    await controller.deleteLibrary('ordinary');
+    expect(requests, ['DELETE /api/build/libraries/shared?group=1', 'DELETE /api/build/libraries/ordinary']);
+  });
   final calls = <String>[];
   late HttpBuildApi api;
 

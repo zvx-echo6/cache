@@ -374,6 +374,18 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
     // framework). Answers the same strings as the Android side.
     let deviceLock = FlutterMethodChannel(name: "co.cache/device_lock", binaryMessenger: messenger)
     deviceLock.setMethodCallHandler { call, result in
+      if call.method == "available" {
+        var unavailable: NSError?
+        let available = LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: &unavailable)
+        if available {
+          result(true)
+        } else if unavailable?.code == LAError.passcodeNotSet.rawValue {
+          result(false)
+        } else {
+          result(nil)
+        }
+        return
+      }
       guard call.method == "confirm" else {
         result(FlutterMethodNotImplemented)
         return

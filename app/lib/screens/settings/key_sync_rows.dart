@@ -4,6 +4,7 @@ import '../../settings/api_keys.dart';
 import '../../sharing/settings_sync.dart';
 import '../../theme.dart';
 import 'deps.dart';
+import 'settings_link_pages.dart' show linkedSharingOwner;
 
 /// "Shared with" in an open key row: each linked device that takes this key, from the same switches as Sharing and sync > a device >
 /// API keys (one state, two views). Nothing is listed where there is no sync or the key cannot sync.
@@ -24,7 +25,7 @@ List<Widget> keySharedWithRows(BuildContext context, SettingsDeps deps, KeyProvi
           Switch(
             key: ValueKey('shared-${p.id}-$id'),
             value: sync.includeKeys(id) && sync.keyOn(id, name),
-            onChanged: sync.includeKeys(id) ? (v) => sync.setKeyOn(id, name, v) : null,
+            onChanged: sync.includeKeys(id) ? (v) => sync.setKeyOn(id, name, v, askOwner: linkedSharingOwner(context)) : null,
           ),
         ],
       ),

@@ -54,6 +54,112 @@ fn add(nb: &Notebook, notebook: &str, when: &str, values: Value) -> Value {
 }
 
 #[test]
+fn group_identity_checkpoint_recovers_the_same_stage_after_two_interruptions() {
+    let (nb, t) = notebook("group-identity");
+    let camp = new_log(&nb, json!({"name":"Camp","fields":[]}));
+    nb.raw_sql("CREATE TRIGGER interrupt_group_checkpoint BEFORE INSERT ON meta
+                WHEN NEW.key='group_notebook_identity_version'
+                BEGIN SELECT RAISE(ABORT, 'interrupted'); END;").unwrap();
+    let staged_id = |nb: &Notebook| nb.with_conn(|c| Ok(c.query_row(
+        "SELECT sync_id FROM group_notebook_identity_stage WHERE local_id=?1", [&camp], |r| r.get::<_, String>(0),
+    )?)).unwrap();
+    err(&nb, "group_sync_identities", json!({}));
+    let staged = staged_id(&nb);
+    drop(nb);
+    let nb = Notebook::new(cfg(&t.0));
+    err(&nb, "group_sync_identities", json!({}));
+    assert_eq!(staged_id(&nb), staged);
+    nb.with_conn(|c| {
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM group_notebook_identity", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }).unwrap();
+    nb.raw_sql("DROP TRIGGER interrupt_group_checkpoint").unwrap();
+    let inventory = call(&nb, "group_sync_identities", json!({}));
+    assert_eq!(inventory["version"], 1);
+    let id_for = |items: &Value, id: &str| items["identities"].as_array().unwrap().iter()
+        .find(|row| row["local_id"] == id).unwrap()["sync_id"].clone();
+    assert_eq!(id_for(&inventory, &camp), staged);
+    call(&nb, "notebook_delete", json!({"id":camp}));
+    let recreated = new_log(&nb, json!({"name":"Camp","fields":[]}));
+    let inventory = call(&nb, "group_sync_identities", json!({}));
+    assert_eq!(id_for(&inventory, &camp), staged);
+    assert_ne!(id_for(&inventory, &recreated), staged);
+}
+
+#[test]
+fn group_notebook_name_conflicts_and_fields_are_local_without_changing_identity() {
+    let (nb, _t) = notebook("group-name-conflict");
+    let camp = new_log(&nb, json!({"name":"Camp","fields":[]}));
+    let uuid = "24760068-dead-4570-85a1-ad0ae25c6da3";
+    let mut request = json!({
+        "sync_id":uuid,"origin_group":"family","display_name":"camp","expected_rev":null,
+        "book":{"id":"new-camp","template":"log","def":{"name":"camp","fields":[{"fid":"f9","label":"Trail photo","type":"photo"}]}}
+    });
+    let saved = call(&nb, "group_sync_save_notebook", request.clone());
+    assert_eq!(saved["def"]["name"], "camp (24760068)");
+    assert_eq!(saved["def"]["fields"][0]["fid"], "f9");
+    assert_eq!(saved["group_origin"], "family");
+    assert_eq!(call(&nb, "notebook", json!({"id":camp}))["def"]["name"], "Camp");
+    assert_eq!(err(&nb, "group_sync_save_notebook", request.clone()).code, "conflict");
+    request["expected_rev"] = saved["rev"].clone();
+    request["display_name"] = json!("Camp west");
+    assert_eq!(call(&nb, "group_sync_save_notebook", request)["def"]["name"], "Camp west");
+    let inventory = call(&nb, "group_sync_identities", json!({}));
+    assert!(inventory["identities"].as_array().unwrap().iter().any(|row| {
+        row["local_id"] == "new-camp" && row["sync_id"] == uuid && row["display_name"] == "Camp west"
+    }));
+}
+
+#[test]
+fn group_entry_import_cannot_steal_a_private_attachment_or_move_another_books_entry() {
+    let (nb, _t) = notebook("group-photo-owner");
+    let private = call(&nb, "notebook_save", json!({"template":"log","private":true,"def":{"name":"Private","fields":[]}}));
+    let public = new_log(&nb, json!({"name":"Public","fields":[{"label":"Photo","type":"photo"}]}));
+    let owned = call(&nb, "entry_save", json!({
+        "id":"original", "notebook_id":private["id"], "occurred_at":"2026-12-17T09:00:00Z",
+        "photos":[{"id":"private-photo"}]
+    }));
+    let mut request = json!({
+        "origin_group":"family","expected_rev":null,
+        "entry":{"id":"foreign","notebook_id":public,"occurred_at":"2026-12-17T09:00:01Z","values":{"f1":["private-photo"]}}
+    });
+    assert_eq!(err(&nb, "group_sync_save_entry", request.clone()).code, "conflict");
+    request["expected_rev"] = owned["rev"].clone();
+    request["entry"]["id"] = json!("original");
+    request["entry"]["values"] = json!({});
+    assert_eq!(err(&nb, "group_sync_save_entry", request.clone()).code, "conflict");
+    assert_eq!(call(&nb, "group_sync_photo_owners", json!({"notebook_id":private["id"]}))["owners"],
+        json!({"private-photo":"original"}));
+    request["expected_rev"] = Value::Null;
+    request["entry"]["id"] = json!("foreign");
+    request["entry"]["values"] = json!({"f1":["own-field-photo"]});
+    assert_eq!(call(&nb, "group_sync_save_entry", request)["group_origin"], "family");
+    assert_eq!(call(&nb, "group_sync_photo_owners", json!({"notebook_id":public}))["owners"],
+        json!({"own-field-photo":"foreign"}));
+}
+
+#[test]
+fn group_saved_places_use_the_existing_role_and_keep_local_place_keys() {
+    let (nb, _t) = notebook("group-places");
+    let ordinary = call(&nb, "notebook_save", json!({"template":"places","def":{"name":"Places","fields":[]}}));
+    let places = call(&nb, "saved_places", json!({}));
+    assert_ne!(ordinary["id"], places["id"]);
+    assert_eq!(places["saved_places"], true);
+    let mut request = json!({
+        "expected_rev":null, "origin_group":"family",
+        "entry":{"id":"foreign-place","notebook_id":places["id"],"occurred_at":"2026-12-17T09:00:00Z",
+            "place":{"key":"a-foreign-key","lat":43.6,"lon":-116.2}}
+    });
+    let saved = call(&nb, "group_sync_save_entry", request.clone());
+    assert_eq!(saved["place"]["key"], "group-foreign-place");
+    request["expected_rev"] = saved["rev"].clone();
+    request["entry"]["place"]["lat"] = json!(43.7);
+    assert_eq!(call(&nb, "group_sync_save_entry", request)["place"],
+        json!({"key":"group-foreign-place","lat":43.7,"lon":-116.2}));
+    assert_eq!(call(&nb, "saved_places", json!({}))["id"], places["id"]);
+}
+
+#[test]
 fn a_journal_exists_by_default_and_stays_deleted() {
     let (nb, t) = notebook("journal-default");
     let all = call(&nb, "notebooks", json!({}));

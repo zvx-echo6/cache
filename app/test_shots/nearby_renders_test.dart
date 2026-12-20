@@ -41,7 +41,13 @@ void main() {
           ..nearbyState = {'state': 'idle'};
         // opened from Sharing and sync as the app does, so the page has its back arrow
         await tester.pumpWidget(shotApp(const Scaffold(), theme: theme));
-        tester.state<NavigatorState>(find.byType(Navigator)).push(MaterialPageRoute<void>(builder: (_) => LinkCodePage(sharing: r.sharing, code: _code, share: (_) async {})));
+        tester.state<NavigatorState>(find.byType(Navigator)).push(MaterialPageRoute<void>(builder: (_) => LinkCodePage(
+          sharing: r.sharing,
+          code: _code,
+          nearbyCall: r.sharing.callQuiet,
+          singleNearbyLink: false,
+          share: (_) async {},
+        )));
         await tick(900);
       await tick(400);
         await tick();

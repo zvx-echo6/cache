@@ -56,7 +56,8 @@ pub(super) struct PlaceWatch {
     logs: Mutex<HashMap<GroupId, EventLog>>,
     outbox: Mutex<Vec<Owed>>,
     next_id: AtomicU64,
-    busy: Mutex<HashSet<u64>>,
+    /// Addresses of receipt tokens kept alive by the corresponding attempts.
+    busy: Mutex<HashSet<usize>>,
     wake: tokio::sync::Notify,
     last_seq: AtomicU64,
     sinks: Mutex<Vec<Arc<dyn ActivitySink>>>,
@@ -463,11 +464,14 @@ impl Inner {
                 out.iter().filter(|o| o.next <= now).cloned().collect()
             };
             for o in due {
-                if !w.busy.lock().unwrap().insert(o.id) {
+                // A replacement close has a new row id but needs the receipt from the
+                // in-flight open before deciding whether the recipient can see it.
+                let receipt = Arc::as_ptr(&o.receipt) as usize;
+                if !w.busy.lock().unwrap().insert(receipt) {
                     continue;
                 }
                 let inner = self.clone();
-                self.runtime.spawn(async move { inner.place_try(o).await });
+                self.runtime.spawn(async move { inner.place_try(o, receipt).await });
             }
             let wait = {
                 let out = w.outbox.lock().unwrap();
@@ -481,7 +485,7 @@ impl Inner {
     }
 
     /// One try of one owed event: sent; dropped when taken or no longer wanted, or its next try put further off.
-    async fn place_try(self: Arc<Self>, o: Owed) {
+    async fn place_try(self: Arc<Self>, o: Owed, receipt: usize) {
         let _slot = self.groups.notices_slots.clone().acquire_owned().await.ok();
         #[cfg(feature = "test-hooks")]
         if let Some(ms) = std::fs::read_to_string(self.dir.join("group-place-delay")).ok().and_then(|m| m.trim().parse::<u64>().ok()) {
@@ -493,7 +497,7 @@ impl Inner {
         // dropped it, and the copy taken when it was due is never what goes.
         let current = self.groups.places.outbox.lock().unwrap().iter().find(|x| x.id == o.id).cloned();
         let Some(o) = current else {
-            self.groups.places.busy.lock().unwrap().remove(&o.id);
+            self.groups.places.busy.lock().unwrap().remove(&receipt);
             return;
         };
         // Check before selecting the event: if the missing roster is recovered concurrently, defer once and
@@ -565,7 +569,7 @@ impl Inner {
             }
             self.place_save_outbox(&out);
         }
-        self.groups.places.busy.lock().unwrap().remove(&o.id);
+        self.groups.places.busy.lock().unwrap().remove(&receipt);
         #[cfg(feature = "test-hooks")]
         if held_receipt {
             let _ = std::fs::write(self.dir.join("group-told-finished"), "");

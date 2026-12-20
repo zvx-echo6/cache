@@ -3,6 +3,10 @@ import 'dart:ffi';
 import 'dart:io';
 
 import '../../../packages/cache_search/lib/src/native_io.dart';
+import '../../../app/lib/library/group_library_metadata.dart';
+import '../../../app/lib/sharing/groups_models.dart';
+import '../../../app/lib/video/video_prefs.dart';
+import '../../../app/lib/sources/zim_sidecar_recovery.dart';
 import 'core_open.dart';
 import 'desktop_alerts.dart';
 import 'own_libraries.dart';
@@ -13,6 +17,7 @@ import 'host_load.dart';
 import 'index_driver.dart';
 import 'indexes_sync.dart';
 import 'keystore.dart';
+import '../../../app/lib/sharing/group_place_references.dart';
 import 'pdf_zim_indexer.dart';
 import 'starter_layers.dart';
 import 'line_protocol.dart';
@@ -60,7 +65,9 @@ Future<void> main() async {
   void log(String m) => stderr.writeln('cache_core_helper: $m');
   // The keystore file is outside both fs.* roots: CACHE_KEYSTORE, else beside them in <support>/../keystore.json.
   final keystorePath = Platform.environment['CACHE_KEYSTORE'];
-  final keys = KeyStore(File(keystorePath != null && keystorePath.isNotEmpty ? keystorePath : '${dirs.support.parent.path}/keystore.json'), log: log);
+  final groupExchange = Platform.environment['CACHE_GROUP_EXCHANGE'] == '1';
+  final keys = KeyStore(File(keystorePath != null && keystorePath.isNotEmpty ? keystorePath : '${dirs.support.parent.path}/keystore.json'),
+      log: log, trackGroupKeys: groupExchange);
   final extras = serverCoreExtras(dirs);
   // The starter map layers, put in place before the core opens and reads them (the phone does this at every start).
   final starter = Platform.environment['CACHE_STARTER_LAYERS'];
@@ -124,6 +131,10 @@ Future<void> main() async {
   final SharingHost? sharing = data == null
       ? null
       : SharingHost(dataDir: data, supportDir: dirs.support, docsDir: dirs.docs, deviceName: Platform.localHostname, libraryPath: path, log: log,
+          engineConfig: {
+            if (groupExchange) 'group_exchange': true,
+            if (Platform.environment['CACHE_GROUP_ONLY'] == '1') 'group_only': true,
+          },
           // the engine's own lines go to the server's app log (cache.log): the server reads this prefix on the helper's stderr
           engineLog: (l) => stderr.writeln('cache-log: $l'));
   final recordingIdentity = hostRecordingIdentity();
@@ -141,8 +152,18 @@ Future<void> main() async {
   ServerSettingsSync? settingsSync;
   if (sharing != null) {
     final host = sharing;
+    final groupPlaces = CoreNotebookStore(
+      call: (op, args) => (dispatcher.handle('notebook', {'op': op, 'args': args}) as Map).cast<String, dynamic>(),
+      mediaDir: Directory('${dirs.support.path}/notebook'),
+    );
     settingsSync = ServerSettingsSync(support: dirs.support, running: () => host.running, myId: () => host.myId, peers: () => host.peers, askSince: () => host.askSince,
         log: log, keys: keys, setSecrets: host.setSecrets, takeSecrets: host.takeSecrets,
+        groupCall: groupExchange ? host.groupPreferenceCall : null,
+        groupPlaceReferences: groupExchange ? (group) => GroupPlaceReferences.read(
+          directory: Directory('${dirs.support.path}/notebook-sync'),
+          group: group, entries: groupPlaces.entries, exchange: host.groupNotebookCall,
+        ) : null,
+        onGroupKeyChanged: (name) => keys.applyGroupKey(name, dispatcher),
         onWebKeyKept: () => keys.replay(dispatcher));
     host.settingsApplied = () => settingsSync!.applied;
     host.keyNames = settingsSync.keyNames;
@@ -151,6 +172,7 @@ Future<void> main() async {
     host.includeKeys = settingsSync.includeKeyDevices;
     host.setIncludeKeys = settingsSync.setIncludeKeys;
     host.onUnlinked = settingsSync.forgetPeer;
+    host.groupPreferenceBrowserCall = settingsSync.groupBrowserCall;
     unawaited(settingsSync.start());
   }
   // One pass at a time across the notebook sync with linked devices and the notes folders (the phone's one guard).
@@ -171,13 +193,20 @@ Future<void> main() async {
   );
   if (sharing != null) {
     final host = sharing;
+    final notebookStore = CoreNotebookStore(
+      call: (op, args) => notebookRecovery.syncWrite(host, op, args),
+      mediaDir: Directory('${dirs.support.path}/notebook'),
+    );
+    host.notebookShareIdentity = (id) async {
+      final identities = (await notebookStore.groupSyncCall('group_sync_identities', const {}))['identities'] as List;
+      return identities.cast<Map>().where((row) => row['local_id'] == id).firstOrNull?['sync_id'] as String?;
+    };
     final nb = NotebookSyncHost(
       support: dirs.support,
-      store: CoreNotebookStore(
-        call: notebookRecovery.call,
-        mediaDir: Directory('${dirs.support.path}/notebook'),
-      ),
+      store: notebookStore,
       shareOn: () => host.running && host.shareOf('notebooks') != null,
+      groupExchange: host.groupNotebookCall,
+      holdGroupDelete: notebookStore.holdIncomingDelete,
       prepareShare: host.refreshGate,
       offChanged: host.refreshOff,
       readShareVersions: () => host.call('share_file_versions', {'id': 'notebooks'}, trusted: true),
@@ -193,8 +222,9 @@ Future<void> main() async {
   // the folder are kept the same by the phone's engine (`nbfolders.*`), with no tab open. It needs no sharing.
   folders = FolderConnections(
     support: dirs.support,
+    protectNotebookStorage: groupExchange,
     store: CoreNotebookStore(
-      call: notebookRecovery.call,
+      call: (op, args) => notebookRecovery.syncWrite(sharing, op, args),
       mediaDir: Directory('${dirs.support.path}/notebook'),
     ),
     templates: serverTemplates(Platform.environment['CACHE_NOTEBOOK_TEMPLATES'], log: log),
@@ -204,7 +234,13 @@ Future<void> main() async {
   );
   // Not awaited: the helper is ready at once, and sharing starts (when it was set up) in the background.
   if (sharing != null) {
-    indexesSync = IndexesSync(host: sharing, dispatcher: dispatcher, savedVideos: () => videoOps.savedVideos(), log: log);
+    indexesSync = IndexesSync(
+      host: sharing, dispatcher: dispatcher, savedVideos: () => videoOps.savedVideos(),
+      regionStatus: () => (regionsOps.handle('regions.call', {
+        'method': 'status', 'args': {'group_packages': true},
+      }) as Map).cast<String, dynamic>(),
+      log: log,
+    );
     // a snapshot of the search indexes that arrived is attached when the core is given its sources again, and the driver is kicked
     final indexesArrived = IndexesShareReaction(
       refreshSources: () => rescanOp.handle('sources.rescan', {'sources': givenSources.value}),
@@ -219,6 +255,33 @@ Future<void> main() async {
       if (s != null) unawaited(s.shareChanged(ids));
       final n = notebookSync;
       if (n != null) unawaited(n.shareChanged(ids));
+    };
+    final zimSidecars = ZimSidecarRecovery(
+      stateFile: () async => File('${dirs.support.path}/group-zim-sidecars.json'),
+      root: () => Directory('${dirs.docs.path}/zims'),
+      heldItems: () => ZimSidecarRecovery.readHeld(
+        (method, args) => sharing.call(method, args.cast<String, dynamic>(), trusted: true), null,
+      ),
+      log: log,
+    );
+    sharing.onGroupRecoveryPoll = zimSidecars.sweep;
+    sharing.onGroupSyncApplied = (update) async {
+      final kinds = update.kinds;
+      if (kinds.contains(GroupSyncKind.library)) {
+        cleanHeldLibraryMetadata(update, Directory('${dirs.docs.path}/libraries'));
+        await zimSidecars.rememberUpdate(update);
+        await own.run();
+      }
+      if (kinds.contains(GroupSyncKind.videos)) {
+        await VideoPrefs(file: File('${dirs.support.path}/${VideoPrefs.fileName}')).applyGroupDeletes(
+          update, videosRoot: Directory('${dirs.docs.path}/videos'),
+        );
+      }
+      if (kinds.contains(GroupSyncKind.notebooks)) await notebookSync?.run();
+      if (kinds.any((k) => k == GroupSyncKind.library || k == GroupSyncKind.maps || k == GroupSyncKind.videos)) {
+        rescanOp.handle('sources.rescan', const {});
+        indexer.kick();
+      }
     };
     // The share engine starts first (the notebook pass needs it); the first pass follows, and the core opens a moment after start,
     // so a pass that cannot read the notebooks yet is only logged and the next trigger (a share change, a write) does it again.
@@ -259,7 +322,8 @@ Future<void> main() async {
       IndexPauseOp(indexer),
       IndexRetryOp(indexer),
       FeaturesOp(dirs),
-      FsOps(support: dirs.support, docs: dirs.docs, onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
+      FsOps(support: dirs.support, docs: dirs.docs, protectNotebookSharing: groupExchange,
+          onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
       regionsOps,
       videoOps,
       history,
@@ -275,6 +339,9 @@ Future<void> main() async {
       nbSync?.changed();
       folders.changed();
     }, then: keys, recovery: notebookRecovery, recoveryPurged: nbSync?.changed),
+    notebookSave: (request, save) => saveNotebookFromBrowser(
+      request, save, groupExchange: groupExchange, sharing: sharing, read: notebookRecovery.dispatch,
+    ),
     onEnd: () async {
       history.stopExpiry();
       expiry.stop();

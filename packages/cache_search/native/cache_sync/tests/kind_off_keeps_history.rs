@@ -94,9 +94,12 @@ fn a_kind_switched_off_and_on_keeps_each_sides_changes() {
         assert_eq!(std::fs::read_to_string(d.join("x")).unwrap(), "x edited on A", "{d:?}: {n:?}");
         assert_eq!(std::fs::read_to_string(d.join("w")).unwrap(), "w edited on B", "{d:?}: {n:?}");
         assert!(d.join("a1").exists() && d.join("b1").exists(), "{d:?}: {n:?}");
-        assert!(!d.join("y").exists() && !d.join("v").exists(), "a deleted file came back in {d:?}: {n:?}");
+        assert!(!d.join("y").exists() && !d.join("v").exists(), "a deleted file came back before restore in {d:?}: {n:?}");
         assert!(n.iter().all(|f| !f.contains("conflict")), "a conflict copy in {d:?}: {n:?}");
     }
+    common::restore_linked_hold(&b, "y");
+    common::restore_linked_hold(&a, "v");
+    wait("both controlled restores sync back", 90, || fa.join("y").exists() && fb.join("v").exists());
     a.close();
     b.close();
 }
@@ -136,4 +139,63 @@ fn share_remove_without_keep_history_deletes_index_and_seen() {
     assert_eq!(call(&a, "test_file_tags", json!({"id": id}))["count"], 0,
         "the old scan cannot publish a tag after removal");
     a.close();
+}
+
+#[test]
+fn switching_off_one_group_keeps_the_file_and_the_other_circle_history() {
+    use cache_sync::circles::{Circle, Folder, Kind, Operation, Selection};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("sync");
+    let root = tmp.path().join("models");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("local.gguf");
+    std::fs::write(&path, b"one model").unwrap();
+    std::fs::File::open(&path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now() - Duration::from_secs(10)))
+        .unwrap();
+    let cfg: Config = serde_json::from_value(json!({"dir":dir, "reticulum":false})).unwrap();
+    let e = SyncEngine::open(cfg).unwrap();
+    e.register_circle_root(Folder::Models, &root).unwrap();
+    let a = Circle::group([1; 16], Kind::Models);
+    let b = Circle::group([2; 16], Kind::Models);
+    let enabled = Selection {
+        enabled: true,
+        ..Default::default()
+    };
+    e.circles().set_selection(a, enabled.clone()).unwrap();
+    e.circles().set_selection(b, enabled.clone()).unwrap();
+    e.rescan_circle_items().unwrap();
+    let active_a = e.circles().view(a);
+    let active_b = e.circles().view(b);
+    let id = active_a.changes[0].item.clone();
+    e.circles().set_selection(a, Selection::default()).unwrap();
+    let stopped = e.circles().changes_since(a, active_a.counter);
+    assert_eq!(stopped.changes[0].operation, Operation::Withdraw);
+    assert_eq!(e.circles().view(b), active_b);
+    assert!(path.exists());
+
+    // A missing directory is not evidence of deliberate deletion.
+    let aside = root.with_extension("aside");
+    std::fs::rename(&root, &aside).unwrap();
+    e.rescan_circle_items().unwrap();
+    assert_eq!(e.circles().view(b), active_b);
+    std::fs::rename(&aside, &root).unwrap();
+
+    e.circles().record_delete(&id).unwrap();
+    std::fs::remove_file(path).unwrap();
+    e.rescan_circle_items().unwrap();
+    assert!(e.circles().changes_since(a, stopped.counter).changes.is_empty());
+    let deleted = e.circles().changes_since(b, active_b.counter);
+    assert_eq!(deleted.changes.len(), 1);
+    assert_eq!(deleted.changes[0].operation, Operation::Delete);
+    e.close();
+
+    let cfg: Config = serde_json::from_value(json!({"dir":dir, "reticulum":false})).unwrap();
+    let e = SyncEngine::open(cfg).unwrap();
+    e.circles().set_selection(a, enabled).unwrap();
+    assert!(e.circles().changes_since(a, stopped.counter).changes.is_empty());
+    assert_eq!(e.circles().changes_since(b, active_b.counter), deleted);
+    e.close();
 }

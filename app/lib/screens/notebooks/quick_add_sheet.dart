@@ -110,6 +110,7 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
         place: widget.entry?.place,
         photos: widget.entry?.photos ?? const [],
         files: widget.entry?.files ?? const [],
+        private: widget.entry?.private ?? false,
       );
       if (!mounted) return;
       Navigator.pop(context);

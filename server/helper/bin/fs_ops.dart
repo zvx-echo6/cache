@@ -24,7 +24,7 @@ import 'line_protocol.dart';
 /// A write goes to a temp file beside the target and is renamed over it, and makes missing parent folders. Errors: not_found,
 /// bad_path, io_error.
 class FsOps implements OpHandler {
-  FsOps({required this.support, required this.docs, this.onWritten, DateTime Function()? clock}) : _clock = clock ?? DateTime.now {
+  FsOps({required this.support, required this.docs, this.onWritten, this.protectNotebookSharing = false, DateTime Function()? clock}) : _clock = clock ?? DateTime.now {
     _recoverIncoming();
   }
   final DateTime Function() _clock;
@@ -41,6 +41,7 @@ class FsOps implements OpHandler {
 
   final Directory support;
   final Directory docs;
+  final bool protectNotebookSharing;
 
   @override
   bool handles(String op) => op.startsWith('fs.');
@@ -59,6 +60,9 @@ class FsOps implements OpHandler {
     if (op == 'fs.rename') return _rename(root, a);
     final rel = _segments(a['path']);
     _checkHistoryPath(root, rel);
+    if (op == 'fs.write' || op == 'fs.delete' || op == 'fs.mkdir') {
+      _checkNotebookWrite(root, rel);
+    }
     switch (op) {
       case 'fs.read':
         final f = _target(root, rel, needFile: true);
@@ -187,6 +191,8 @@ class FsOps implements OpHandler {
     final to = _segments(a['to']);
     _checkHistoryPath(root, from);
     _checkHistoryPath(root, to);
+    _checkNotebookWrite(root, from);
+    _checkNotebookWrite(root, to);
     if (from.isEmpty || to.isEmpty) throw const CacheSearchException('bad_path', 'The root itself cannot be renamed');
     final src = _join(root, from);
     final dst = _join(root, to);
@@ -237,6 +243,32 @@ class FsOps implements OpHandler {
   void _checkHistoryPath(Directory root, List<String> rel) {
     if (identical(root, support) && rel.isNotEmpty && _isHistoryName(rel.first)) {
       throw const CacheSearchException('bad_path', 'Conversation files are accessible through Ask history');
+    }
+  }
+
+  /// Notebook privacy and its exported copy are owned by the notebook APIs.
+  /// Media below the notebook folder remains available to normal file operations.
+  void _checkNotebookWrite(Directory root, List<String> rel) {
+    if (!protectNotebookSharing || rel.isEmpty) return;
+    final sep = Platform.pathSeparator;
+    final supportPath = _io(support.resolveSymbolicLinksSync);
+    String resolve(String path) {
+      var probe = path;
+      while (FileSystemEntity.typeSync(probe, followLinks: false) == FileSystemEntityType.notFound) {
+        probe = Directory(probe).parent.path;
+      }
+      return _io(() => File(probe).resolveSymbolicLinksSync()) + path.substring(probe.length);
+    }
+    final resolved = resolve(_join(root, rel));
+    final notebook = resolve('$supportPath${sep}notebook');
+    final share = resolve('$supportPath${sep}notebook-share');
+    final state = resolve('$supportPath${sep}notebook-sync');
+    final db = resolve('$notebook${sep}notebook.sqlite');
+    if (resolved == notebook || resolved == db || resolved.startsWith('$db-') ||
+        [notebook, db, share, state].any((owned) => owned.startsWith('$resolved$sep')) ||
+        resolved == share || resolved.startsWith('$share$sep') ||
+        resolved == state || resolved.startsWith('$state$sep')) {
+      throw const CacheSearchException('bad_path', 'Notebook sharing files are managed by Cache Server');
     }
   }
 

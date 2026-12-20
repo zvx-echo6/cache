@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
 
 /// A device heard nearby (`nearby_list`). [name] is null until the engine has asked for it.
@@ -78,11 +79,12 @@ String nearbyDroppedMessage(String? reason) {
 typedef EngineCall = Future<Map<String, dynamic>> Function(String method, [Map<String, Object?> args]);
 
 /// The Nearby side of "Show my link code": starts it when the page opens (`pairing_open`), asks the engine who is nearby and how a
-/// link stands every half second, and stops when the page closes (`pairing_close`). Talks to the engine only through [call].
+/// link stands every half second, and stops when the page closes (`pairing_close`).
 class NearbyController extends ChangeNotifier {
-  NearbyController(this._call, {this.every = const Duration(milliseconds: 500)});
+  NearbyController(this._call, {this.singleLink = false, this.every = const Duration(milliseconds: 500)});
 
   final EngineCall _call;
+  final bool singleLink;
   final Duration every;
 
   Timer? _timer;
@@ -101,6 +103,7 @@ class NearbyController extends ChangeNotifier {
 
   NearbyState _raw = NearbyState.idle;
   bool _hidden = false, _answered = false, _ownCancel = false;
+  bool _answering = false, _attempted = false, _outgoingStarted = false;
 
   /// Told once when a link ended without linking.
   void Function(String? reason)? onDropped;
@@ -119,7 +122,7 @@ class NearbyController extends ChangeNotifier {
       await _call('pairing_open');
     } catch (_) {
       available = false;
-      notifyListeners();
+      if (!_closed) notifyListeners();
       return;
     }
     if (_closed) return;
@@ -145,6 +148,7 @@ class NearbyController extends ChangeNotifier {
     _ticking = true;
     try {
       final list = await _call('nearby_list');
+      final outgoingStarted = _outgoingStarted;
       final st = await _call('nearby_state');
       if (_closed) return;
       devices = [
@@ -154,6 +158,7 @@ class NearbyController extends ChangeNotifier {
       looked = true;
       final before = _raw.phase;
       _raw = NearbyState.parse(st);
+      if (_raw.active) _attempted = true;
       if (_raw.phase != NearbyPhase.words) _answered = false;
       if (_raw.phase != NearbyPhase.linked && !_raw.active) _hidden = false;
       if (_raw.phase == NearbyPhase.dropped && before != NearbyPhase.dropped) {
@@ -161,10 +166,20 @@ class NearbyController extends ChangeNotifier {
         if (!(_ownCancel && _raw.reason == 'cancelled')) onDropped?.call(_raw.reason);
         _ownCancel = false;
       }
+      final returnedToIdle = _raw.phase == NearbyPhase.idle && (outgoingStarted || before != NearbyPhase.idle);
+      if (singleLink && _attempted && (_raw.phase == NearbyPhase.linked || _raw.phase == NearbyPhase.dropped || returnedToIdle)) {
+        if (returnedToIdle) onDropped?.call(null);
+        _finishSingleLink();
+      }
       if (_raw.phase != NearbyPhase.idle) linking = null;
       notifyListeners();
+    } on CacheSearchException catch (error) {
+      if (!_closed && singleLink && error.code == 'proof_required') {
+        _finishSingleLink();
+        notifyListeners();
+      }
     } catch (_) {
-      // a missed answer: the next one tries again
+      // A missed answer can be retried on the next poll.
     } finally {
       _ticking = false;
     }
@@ -172,32 +187,72 @@ class NearbyController extends ChangeNotifier {
 
   /// This side tapped Link on [d].
   Future<void> link(NearbyDevice d) async {
-    if (linking != null || state.active) return;
+    if (_closed || linking != null || state.active || (singleLink && _attempted)) return;
+    _attempted = true;
     linking = d.id;
     notifyListeners();
     try {
       await _call('nearby_link', {'id': d.id});
+      _outgoingStarted = true;
       await poll();
+    } catch (_) {
+      if (!_closed) {
+        onDropped?.call(null);
+        if (singleLink) {
+          _finishSingleLink();
+          notifyListeners();
+        }
+      }
     } finally {
       linking = null;
       if (!_closed) notifyListeners();
     }
   }
 
+  void _finishSingleLink() {
+    if (!singleLink) return;
+    unawaited(close());
+    available = false;
+  }
+
   /// Link or Cancel on the words (or Cancel while waiting). A Cancel closes the dialog at once.
   Future<void> answer(bool ok) async {
-    if (ok) {
-      _answered = true;
-    } else {
+    if (_closed) return;
+    if (!ok) {
       _hidden = true;
       _ownCancel = true;
       onDropped?.call('cancelled');
+      notifyListeners();
+      try {
+        await _call('nearby_answer', {'ok': false});
+      } finally {
+        if (singleLink && !_closed) {
+          _finishSingleLink();
+          notifyListeners();
+        } else {
+          await poll();
+        }
+      }
+      return;
     }
-    notifyListeners();
+    if (_answering || state.phase != NearbyPhase.words) return;
+    _answering = true;
     try {
-      await _call('nearby_answer', {'ok': ok});
+      _answered = true;
+      notifyListeners();
+      await _call('nearby_answer', {'ok': true});
+    } catch (_) {
+      _answered = false;
+      if (!_closed) {
+        onDropped?.call(null);
+        if (singleLink) {
+          _finishSingleLink();
+          notifyListeners();
+        }
+      }
     } finally {
-      await poll();
+      _answering = false;
+      if (!_closed) await poll();
     }
   }
 

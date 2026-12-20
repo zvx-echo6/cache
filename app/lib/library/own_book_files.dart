@@ -35,6 +35,12 @@ class OwnBookFiles extends ChangeNotifier implements BookFiles {
   }
   @override
   Future<void> deleteEverywhere(ShelfBook book) async {
+    final groups = sharing?.groupDeletion;
+    if (groups != null) {
+      for (final folder in shelves.ownCopiesOf(book).map((f) => f.library.folderName).toSet()) {
+        await groups.checkEdit('libraries', folder);
+      }
+    }
     await shelves.deleteOwnBook(book);
     notifyListeners();
   }

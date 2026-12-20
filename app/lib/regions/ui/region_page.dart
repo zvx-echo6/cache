@@ -57,10 +57,11 @@ String regionBarLabel(RegionsState regions, LocalRegion l) {
 /// its name, one line (the whole region's progress, speed and time left while it downloads), one bar, and Pause, Resume or Free
 /// space. Tap opens its page in every state; press and hold opens Pause, Resume and Remove while it downloads, else its menu.
 class RegionRow extends StatelessWidget {
-  const RegionRow({super.key, required this.regions, required this.region});
+  const RegionRow({super.key, required this.regions, required this.region, this.statusExtra});
 
   final RegionsState regions;
   final LocalRegion region;
+  final Widget? statusExtra;
 
   @override
   Widget build(BuildContext context) {
@@ -74,6 +75,7 @@ class RegionRow extends StatelessWidget {
       actions: regionDlActions(context, regions, l),
       selected: isPaneSelected(context, 'region-${l.id}'),
       doneLine: regionDoneLine(l),
+      extra: statusExtra,
       doneAction: Icon(Icons.chevron_right, color: context.t.secondary),
       onOpen: () => openRegionPage(context, regions, l.id),
       onDoneHold: () => showRegionActions(context, regions, l),

@@ -445,10 +445,12 @@ class DeviceLibrary extends ChangeNotifier {
   // ---- removing
 
   /// Removes an installed item (its files, its index) from the device.
-  Future<void> remove(String kind, String name) async {
+  Future<bool> Function(String kind, String name)? holdGroupItem;
+
+  Future<void> remove(String kind, String name, {bool groupDelete = true}) async {
     final it = items.where((i) => i.kind == kind && i.name == name).firstOrNull;
     if (it == null) return;
-    await api.removeItem(it.id);
+    if (!groupDelete || !(await holdGroupItem?.call(kind, name) ?? false)) await api.removeItem(it.id);
     await refresh();
     await onItemsChanged?.call();
   }

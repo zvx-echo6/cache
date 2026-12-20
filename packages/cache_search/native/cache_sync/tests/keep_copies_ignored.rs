@@ -99,6 +99,9 @@ fn a_stored_keep_copies_flag_is_ignored_edits_and_deletes_arrive_and_old_side_co
     let after = names(&fa.join("Journal"));
     assert_eq!(after, ["entry (from Tablet).md", "entry.md"], "nothing written beside a file, and nothing else lost");
     assert!(is(&fa.join("Journal/entry (from Tablet).md"), b"an old side copy"), "the old side copy is left alone");
+    common::restore_linked_hold(&a, "del.md");
+    until("the restored file on the Tablet", 120, &all, || fc.join("Journal/del.md").exists());
+    assert_eq!(std::fs::read(fa.join("Journal/del.md")).unwrap(), std::fs::read(fc.join("Journal/del.md")).unwrap());
     a.close();
     c.close();
 }

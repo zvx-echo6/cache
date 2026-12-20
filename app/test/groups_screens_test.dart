@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache/groups/groups_env.dart';
 import 'package:cache/groups/group_requests.dart' show ActivityPage;
 import 'package:cache/groups/groups_pages.dart';
@@ -7,11 +9,17 @@ import 'package:cache/layout/layout_state.dart';
 import 'package:cache/layout/modules_screen.dart';
 import 'package:cache/location/position_source.dart' show LocationPermissionState;
 import 'package:cache/platform/device_lock.dart';
+import 'package:cache/platform/owner_check.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/location_access.dart';
+import 'package:cache/sharing/group_share_choices.dart';
+import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/nearby.dart';
+import 'package:cache/sharing/settings_sync.dart';
 import 'package:cache/theme.dart';
+import 'package:cache_search/cache_search.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/groups_rig.dart';
@@ -45,6 +53,7 @@ List<Map<String, Object?>> family() => [
 void main() {
   _always();
   _extra();
+  _sharingChoices();
   testWidgets('the Groups screen lists the groups with what the location is doing, and Join and Create', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
@@ -122,6 +131,58 @@ void main() {
     expect(find.textContaining('Admin'), findsNothing, reason: 'no admins from the person\'s point of view');
     expect(find.text('Notebooks, places, library and more are coming.'), findsOneWidget);
     expect(find.text('Leave group'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('an older member status stays on the existing member row on narrow and desktop layouts', (tester) async {
+    final g = await GroupsRig.create(tester, groupExchange: true);
+    g.fake
+      ..add('g1', 'Weekend', state: 'sharing', precision: 'exact', who: family())
+      ..memberCompatibility['iph'] = 'update_required'
+      ..positions['g1'] = [position('iph', 'iPhone', at: DateTime.now())];
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    expect(g.sharing.groupSync?.groups['g1']?.on, isTrue);
+    expect(g.sharing.groupMemberCompatibility('g1', 'iph'), GroupMemberCompatibility.updateRequired);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    expect(find.text('Update Cache to sync with Weekend'), findsOneWidget);
+    expect(find.textContaining('Sharing location · now'), findsOneWidget, reason: 'location remains visible on the same row');
+    expect(find.byKey(const ValueKey('member-iph')), findsOneWidget);
+    expect(find.byKey(const ValueKey('invite-people')), findsOneWidget, reason: 'the status adds no navigation or action');
+
+    tester.view.physicalSize = const Size(1440, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: GroupPage(env: g.env, groupId: 'g1')));
+    await g.settle(tester);
+    expect(find.text('Update Cache to sync with Weekend'), findsOneWidget);
+    expect(find.byKey(const ValueKey('member-iph')), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a compatibility timeout clears an earlier old-member label without changing the member row', (tester) async {
+    final g = await GroupsRig.create(tester, groupExchange: true);
+    g.fake
+      ..add('g1', 'Weekend', who: family())
+      ..memberCompatibility['iph'] = 'unknown';
+    await g.start(tester);
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    expect(find.textContaining('Update Cache to sync with'), findsNothing, reason: 'unknown compatibility is not an older-build result');
+    g.fake.memberCompatibility['iph'] = 'update_required';
+    g.fake.bump();
+    g.fake.syncCursor++;
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    await tester.pump();
+    expect(find.text('Update Cache to sync with Weekend'), findsOneWidget);
+    g.fake.refuse['group_sync_status'] = 'timeout';
+    g.fake.bump();
+    g.fake.syncCursor++;
+    await tester.runAsync(g.sharing.refreshGroupSync);
+    await tester.pump();
+    expect(find.textContaining('Update Cache to sync with'), findsNothing);
+    expect(find.byKey(const ValueKey('member-iph')), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -857,3 +918,858 @@ void _always() {
     await g.dispose(tester);
   });
 }
+
+const _shareKinds = ['maps', 'library', 'models', 'videos', 'notebooks', 'settings', 'api_keys'];
+
+class _SharingGroupsFake extends GroupsFake {
+  final inventory = <String, List<Map<String, Object>>>{
+    'models': [
+      _item('valley', 'Valley', 1024),
+      _item('ridge', 'Ridge', 2048),
+      _item('other-group', 'From Camping', 4096, automatic: false),
+      _item('linked', 'From Linked', 8192, automatic: false),
+    ],
+    'notebooks': [
+      _item('journal', 'Journal', 256, private: true),
+      _item('places', 'Saved Places', 512, places: true),
+      _item('camp', 'Camp log', 1024),
+    ],
+  };
+
+  static Map<String, Object> _item(String id, String name, int size, {
+    bool automatic = true, bool private = false, bool places = false,
+  }) => {'id': id, 'name': name, 'size': size, 'automatic': automatic, 'private': private, 'saved_places': places};
+
+  final drafts = <(String, String), Map<String, Object?>>{};
+  final generations = <(String, String), int>{};
+  final writes = <(String, Map<String, Object?>)>[];
+  bool notebooksAvailable = true;
+  String notebookPreviewError = 'notebooks_unconfigured';
+  bool staleNextCommit = false;
+  bool rejectUnknownItems = false;
+  Future<void> Function(String, Map<String, Object?>)? beforeChoice;
+  int _preview = 0;
+  final preferencePreviews = <Map<String, Object?>>[];
+  static const fieldNames = ['appearance.theme', 'weather.sources'];
+  static const apiKeyNames = ['live.key.forecast', 'search.kagi.key'];
+  static const unrenderedValue = 'fixture value outside the preview schema';
+
+  Map<String, Object?> _draft(String group, String kind) => drafts[(group, kind)] ?? {'enabled': false};
+  String _generation(String group, String kind) => '${generations[(group, kind)] ?? 0}';
+
+  String _mode(String group) {
+    final draft = _draft(group, 'settings');
+    return draft['enabled'] == true ? draft['settings_mode'] as String : 'Off';
+  }
+
+  Set<String> _directions(Object? mode) => switch (mode) {
+    'Match' => {'send', 'take'},
+    'SendMine' => {'send'},
+    'TakeTheirs' => {'take'},
+    _ => {},
+  };
+
+  List<Map<String, Object>> _rows(String kind, Map draft) => [
+    for (final row in inventory[kind] ?? const [])
+      _row(kind, row, draft),
+  ];
+
+  Map<String, Object> _row(String kind, Map<String, Object> item, Map draft) {
+    final id = item['id'];
+    final choice = (draft['items'] as Map?)?[id];
+    final privateIncluded = (draft['include_private'] as List?)?.contains(id) ?? false;
+    final selected = draft['enabled'] == true && choice != false &&
+        (item['private'] == true ? privateIncluded : choice == true || item['automatic'] == true);
+    return {
+      ...item,
+      'size_estimated': kind == 'notebooks',
+      'private_included': privateIncluded,
+      'selected': selected,
+      'would_send': selected,
+    };
+  }
+
+  Map<String, dynamic> _state(String group) => {
+    'group': group,
+    'roster_version': 1,
+    'kinds': [
+      for (final kind in _shareKinds)
+        {
+          'kind': kind,
+          'enabled': _draft(group, kind)['enabled'],
+          'selection_generation': _generation(group, kind),
+          'inventory_available': kind != 'notebooks' || notebooksAvailable,
+          'items': [
+            if (kind != 'notebooks' || notebooksAvailable)
+              ..._rows(kind, _draft(group, kind)).where((row) => row['selected'] == true),
+          ],
+          'item_choices': _draft(group, kind)['items'] ?? <String, bool>{},
+          'include_private': _draft(group, kind)['include_private'] ?? <String>[],
+          'settings_mode': _draft(group, kind)['settings_mode'] ?? 'Off',
+          'settings': _draft(group, kind)['settings'] ?? <String>[],
+          'key_names': _draft(group, kind)['key_names'] ?? <String>[],
+        },
+    ],
+  };
+
+  @override
+  Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    if (method.startsWith('group_share_')) await beforeChoice?.call(method, args);
+    switch (method) {
+      case 'group_snapshot':
+      case 'group_changes_since':
+        return {'enabled': true, 'state': 'unavailable'};
+      case 'group_preference_status':
+        return {'enabled': true};
+      case 'group_preference_inventory':
+        return {'ok': true};
+      case 'group_settings_preview':
+        preferencePreviews.add(Map.of(args));
+        final group = args['group'] as String;
+        final mode = args['mode'] ?? _mode(group);
+        final sends = _directions(mode).contains('send');
+        final fields = args['fields'] as List? ?? _draft(group, 'settings')['settings'] as List? ?? const [];
+        final keys = args['key_names'] as List? ?? _draft(group, 'api_keys')['key_names'] as List? ?? const [];
+        return {
+          'enabled': true, 'mode': _mode(group), 'preview_mode': mode,
+          'available_fields': fieldNames, 'available_key_names': apiKeyNames,
+          'fields': [if (sends) ...fieldNames.where(fields.contains)],
+          'key_names': [if (sends) ...apiKeyNames.where(keys.contains)],
+          'value': unrenderedValue,
+        };
+      case 'group_share_state':
+        return _state(args['group'] as String);
+      case 'group_share_preview':
+        final group = args['group'] as String;
+        final kind = args['kind'] as String;
+        final draft = args['draft'] as Map;
+        if (draft['remove_key'] != null &&
+            (kind != 'api_keys' || draft['enabled'] == true)) {
+          throw const CacheSearchException('invalid_draft', 'Invalid share choices');
+        }
+        if (kind == 'notebooks' && !notebooksAvailable && draft['enabled'] == true) {
+          throw CacheSearchException(notebookPreviewError, 'Notebook inventory read failed');
+        }
+        final rows = _rows(kind, draft);
+        final outgoing = rows.where((row) => row['would_send'] == true);
+        final prior = _draft(group, kind);
+        bool added(String field) => (draft[field] as List? ?? const []).any((name) => !(prior[field] as List? ?? const []).contains(name));
+        final selected = _rows(kind, _draft(group, kind)).where((row) => row['selected'] == true).map((row) => row['id']).toSet();
+        return {
+          'group': group, 'kind': kind, 'enabled': draft['enabled'], 'roster_version': 1,
+          'selection_generation': _generation(group, kind),
+          'items': rows, 'total_bytes': outgoing.fold(0, (int sum, row) => sum + (row['size'] as int)),
+          'new_items_included': draft['enabled'],
+          'places_warning': outgoing.any((row) => row['saved_places'] == true),
+          'widening': draft['enabled'] == true &&
+              (prior['enabled'] == false || outgoing.any((row) => !selected.contains(row['id'])) ||
+                  !_directions(prior['settings_mode']).containsAll(_directions(draft['settings_mode'])) ||
+                  added('settings') || added('key_names')),
+          'preview': 'preview-${++_preview}',
+        };
+      case 'group_share_commit':
+      case 'group_share_narrow':
+        writes.add((method, args));
+        final group = args['group'] as String;
+        final kind = args['kind'] as String;
+        if (method == 'group_share_commit' && staleNextCommit) {
+          staleNextCommit = false;
+          inventory[kind]?.add(_item('replacement', 'New on this device', 4096));
+          generations.update((group, kind), (old) => old + 1, ifAbsent: () => 1);
+          throw const CacheSearchException('stale', 'Preview again');
+        }
+        if (method == 'group_share_narrow' && (args['draft'] as Map)['enabled'] == true) {
+          expect(args['selection_generation'], _generation(group, kind));
+        }
+        final proposed = (args['draft'] as Map).cast<String, Object?>();
+        final saved = _draft(group, kind);
+        final edits = proposed['items'] as Map? ?? {};
+        if (rejectUnknownItems && edits.entries.any((entry) =>
+            (saved['items'] as Map?)?[entry.key] != entry.value &&
+            !inventory[kind]!.any((row) => row['id'] == entry.key))) {
+          throw const CacheSearchException('unknown_item', 'Item removed');
+        }
+        drafts[(group, kind)] = proposed['enabled'] == true ? proposed : {
+          ...saved,
+          'enabled': false,
+          if (proposed['remove_key'] case final String removed)
+            'key_names': (saved['key_names'] as List? ?? []).where((name) => name != removed).toList(),
+        };
+        generations.update((group, kind), (old) => old + 1, ifAbsent: () => 1);
+        return _state(group);
+      default:
+        return super.call(method, args);
+    }
+  }
+}
+
+void _sharingChoices() {
+  const add = 'group-share-add';
+  Finder byKey(String key) => find.byKey(ValueKey(key));
+  bool ticked(WidgetTester tester, String id) => tester.widget<Checkbox>(byKey('group-share-tick-$id')).value!;
+
+  Future<({GroupsRig rig, _SharingGroupsFake engine})> setup(
+    WidgetTester tester, {
+    Future<DeviceLockResult> Function(String, String)? confirm,
+    bool notebooksAvailable = true,
+  }) async {
+    final engine = _SharingGroupsFake()..notebooksAvailable = notebooksAvailable;
+    engine.add('g1', 'Family', who: family());
+    final rig = await GroupsRig.create(tester, fake: engine, groupExchange: true);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(420, 1900);
+    final settings = SettingsSync(
+      sharing: rig.sharing,
+      settings: [
+        for (final (key, label, group) in [
+          ('appearance.theme', 'Theme', SettingsGroupId.appearance),
+          ('weather.sources', 'Weather sources', SettingsGroupId.weather),
+        ])
+          SyncedSetting(key: key, label: label, group: group, listenable: rig.sharing,
+              read: () => fail('The preview may not read setting values'), write: (_) async => false),
+      ],
+      keys: () => [
+        const SyncedKey(name: 'search.kagi.key', label: 'Kagi', read: _keyValueRead),
+      ],
+      storeKey: (_, _) async => false,
+      dir: () async => null,
+    );
+    addTearDown(settings.dispose);
+    await rig.start(tester, makeEnv: (groups) => GroupsEnv(groups: groups, confirmLock: confirm, settingsSync: settings));
+    return (rig: rig, engine: engine);
+  }
+
+  testWidgets('each file kind previews, adds once, and narrows without changing location', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    for (final kind in _shareKinds.take(5)) {
+      await tapKey(tester, rig, 'group-share-switch-$kind');
+      expect(byKey(add), findsOneWidget, reason: '$kind has a preview and one Add action');
+      expect(engine.writes.lastOrNull?.$1, isNot('group_share_commit'), reason: '$kind preview is read-only');
+      await tapKey(tester, rig, add);
+      expect(engine.writes.last.$1, 'group_share_commit', reason: '$kind Add commits the preview');
+      expect((engine.writes.last.$2['draft'] as Map)['enabled'], true);
+      await tapKey(tester, rig, 'group-share-switch-$kind');
+      expect(engine.writes.last.$1, 'group_share_narrow', reason: '$kind switches off without another preview');
+      expect((engine.writes.last.$2['draft'] as Map)['enabled'], false);
+    }
+    expect(engine.calls.where((call) => call == 'group_set_location'), isEmpty);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('group preferences preview all Settings directions and narrow immediately', (tester) async {
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+      prompts++;
+      return DeviceLockResult.ok;
+    });
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-switch-settings');
+    for (final label in ['Match', 'Send mine', 'Take theirs', 'Off']) {
+      expect(find.text(label), findsWidgets);
+    }
+    await tapKey(tester, rig, 'group-setting-mode-Match');
+    expect(ticked(tester, 'appearance.theme'), isTrue);
+    expect(ticked(tester, 'weather.sources'), isTrue);
+    expect(find.textContaining('Send 2 settings'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    expect(engine.preferencePreviews.last['mode'], 'Match');
+    await tapKey(tester, rig, add);
+    expect(engine.writes.single.$1, 'group_share_commit');
+    expect(prompts, 1);
+
+    await tapKey(tester, rig, 'group-share-tick-weather.sources');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    await tapKey(tester, rig, 'group-setting-mode-TakeTheirs');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    await tapKey(tester, rig, 'group-setting-mode-SendMine');
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, hasLength(3));
+    expect(prompts, 1);
+    await tapKey(tester, rig, add);
+    expect(engine.writes.last.$1, 'group_share_commit');
+    expect(prompts, 2);
+    await tapKey(tester, rig, 'group-setting-mode-Off');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    expect(prompts, 2);
+    expect(engine.writes.every((write) => write.$2['group'] == 'g1'), isTrue);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('group preferences preview key names and require both sending and an individual tick', (tester) async {
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+      prompts++;
+      return DeviceLockResult.ok;
+    });
+    engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'TakeTheirs'};
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-api_keys');
+    expect(find.text('Kagi'), findsOneWidget);
+    expect(find.text(_SharingGroupsFake.unrenderedValue), findsNothing);
+    expect(tester.widget<Checkbox>(byKey('group-share-tick-search.kagi.key')).onChanged, isNull);
+    expect(byKey(add), findsNothing);
+    expect(engine.writes, isEmpty);
+
+    await tapKey(tester, rig, 'group-share-settings');
+    await tapKey(tester, rig, 'group-setting-mode-Match');
+    await tapKey(tester, rig, add);
+    await tapKey(tester, rig, 'group-share-switch-api_keys');
+    expect(ticked(tester, 'live.key.forecast'), isFalse);
+    expect(ticked(tester, 'search.kagi.key'), isFalse);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    expect(find.text('1 API key to send to Family'), findsOneWidget);
+    expect(engine.preferencePreviews.last['key_names'], ['search.kagi.key']);
+    expect(engine.writes, hasLength(1));
+    expect(prompts, 1);
+    await tapKey(tester, rig, add);
+    expect((engine.writes.last.$2['draft'] as Map)['key_names'], ['search.kagi.key']);
+    expect(prompts, 2);
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    expect((engine.writes.last.$2['draft'] as Map)['enabled'], false);
+    expect(engine.drafts[('g1', 'api_keys')]!['key_names'], isEmpty);
+    expect(tester.widget<Switch>(byKey('group-share-switch-api_keys')).value, isFalse);
+    expect(prompts, 2);
+    expect(engine.calls.where((method) => method == 'set_link' || method == 'set_secrets'), isEmpty);
+    expect(find.text(_SharingGroupsFake.unrenderedValue), findsNothing);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 residual an unticked draft key does not block the next tick', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'SendMine'};
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-api_keys');
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    expect(ticked(tester, 'search.kagi.key'), isFalse);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    expect(find.text('Sharing choices are unavailable.'), findsNothing);
+    expect(ticked(tester, 'live.key.forecast'), isTrue);
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    await tapKey(tester, rig, add);
+    final committed = engine.writes.single.$2['draft'] as Map;
+    expect(committed['remove_key'], isNull);
+    expect(committed['key_names'], ['live.key.forecast']);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 residual a rebased draft drops an applied key removal', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'SendMine'};
+    engine.drafts[('g1', 'api_keys')] = {'enabled': true, 'key_names': ['search.kagi.key']};
+    final previews = <Map>[];
+    engine.beforeChoice = (method, args) async {
+      if (method == 'group_share_preview' && args['kind'] == 'api_keys') {
+        previews.add(args['draft'] as Map);
+      }
+    };
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-api_keys');
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    engine.generations[('g1', 'api_keys')] = 1;
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    await tapKey(tester, rig, add);
+    expect(find.text('Sharing changed. Review the updated choices before adding.'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+
+    // The replacement is pending, with the saved key as its only tick.
+    await tapKey(tester, rig, 'group-share-tick-search.kagi.key');
+    final removal = engine.writes.single;
+    expect(removal.$1, 'group_share_narrow');
+    expect((removal.$2['draft'] as Map)['remove_key'], 'search.kagi.key');
+    expect(previews.last['enabled'], isFalse);
+    expect(previews.last['remove_key'], isNull);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-tick-live.key.forecast');
+    expect(ticked(tester, 'live.key.forecast'), isTrue);
+    expect(engine.writes, hasLength(1));
+    await tapKey(tester, rig, add);
+    expect((engine.writes.last.$2['draft'] as Map)['key_names'], ['live.key.forecast']);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('group file choices start Off and enable with one Add after a read-only preview', (tester) async {
+    final owner = Completer<DeviceLockResult>();
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) {
+      prompts++;
+      return owner.future;
+    });
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    for (final kind in _shareKinds.take(5)) {
+      expect(tester.widget<Switch>(byKey('group-share-switch-$kind')).value, isFalse);
+    }
+    expect(byKey(add), findsNothing);
+    expect(find.text("Off. You're not sending your location to Family."), findsOneWidget);
+
+    await tapKey(tester, rig, 'group-share-switch-models');
+    expect(find.text('Valley'), findsOneWidget);
+    expect(find.text('Ridge'), findsOneWidget);
+    expect(find.textContaining('2 items to send to Family'), findsOneWidget);
+    expect(find.textContaining('3 KB'), findsOneWidget);
+    expect(ticked(tester, 'valley'), isTrue);
+    expect(ticked(tester, 'other-group'), isFalse);
+    expect(ticked(tester, 'linked'), isFalse);
+    expect(find.text('From Camping'), findsOneWidget);
+    expect(find.text('From Linked'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    expect(prompts, 0);
+
+    await tester.ensureVisible(byKey(add));
+    await tester.tap(byKey(add));
+    await tester.tap(byKey(add));
+    await rig.settle(tester);
+    expect(prompts, 1);
+    expect(engine.writes, isEmpty);
+    owner.complete(DeviceLockResult.ok);
+    await rig.settle(tester);
+    expect(engine.writes.single.$1, 'group_share_commit');
+    expect(engine.writes.single.$2['owner_checked'], isTrue);
+    expect(byKey(add), findsNothing);
+    expect(engine.calls.where((call) => call == 'group_set_location'), isEmpty);
+
+    await tapKey(tester, rig, 'group-share-tick-valley');
+    expect(engine.writes.last.$1, 'group_share_narrow');
+    expect(ticked(tester, 'valley'), isFalse);
+    expect(byKey(add), findsNothing);
+    await tapKey(tester, rig, 'group-share-switch-models');
+    expect(engine.writes.where((write) => write.$1 == 'group_share_narrow'), hasLength(2));
+    expect(prompts, 1);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('private notebooks and Places use the Notebook preview and a separate item tick', (tester) async {
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.ok);
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-notebooks');
+    expect(ticked(tester, 'places'), isFalse);
+    expect(ticked(tester, 'journal'), isFalse);
+    await tapKey(tester, rig, 'group-share-tick-journal');
+    expect(ticked(tester, 'journal'), isTrue);
+    expect(ticked(tester, 'places'), isFalse);
+    expect(ticked(tester, 'camp'), isFalse);
+    expect(find.textContaining('1 item to send to Family'), findsOneWidget);
+    expect(find.textContaining('Private', findRichText: true), findsWidgets);
+    expect(engine.writes, isEmpty);
+    await tapKey(tester, rig, add);
+    expect((engine.writes.single.$2['draft'] as Map)['include_private'], ['journal']);
+    await tapKey(tester, rig, 'group-share-tick-places');
+    expect(
+      find.text("Places: your saved places will be merged with Family's, and anyone in Family can change or delete them."),
+      findsOneWidget,
+    );
+    expect(find.textContaining('2 items to send to Family'), findsOneWidget);
+    expect(engine.writes, hasLength(1));
+    await rig.dispose(tester);
+  });
+
+  testWidgets('missing Notebook inventory says no notebooks yet and Off still works', (tester) async {
+    final (:rig, :engine) = await setup(tester, notebooksAvailable: false);
+    engine.drafts[('g1', 'notebooks')] = {'enabled': true};
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-notebooks');
+    expect(find.text('No notebooks yet.'), findsOneWidget);
+    expect(find.textContaining('unavailable'), findsNothing);
+    await tapKey(tester, rig, 'group-share-switch-notebooks');
+    expect(engine.writes.single.$1, 'group_share_narrow');
+    expect((engine.writes.single.$2['draft'] as Map)['enabled'], false);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 fix a Notebook bridge failure is unavailable', (tester) async {
+    final (:rig, :engine) = await setup(tester, notebooksAvailable: false);
+    engine.notebookPreviewError = 'unavailable';
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-notebooks');
+    expect(find.text('Sharing choices are unavailable.'), findsOneWidget);
+    expect(find.text('No notebooks yet.'), findsNothing);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 fix Off applies after a saved item disappears', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.rejectUnknownItems = true;
+    engine.drafts[('g1', 'models')] = {'enabled': true, 'items': {'valley': false}};
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    engine.drafts[('g1', 'models')] = {'enabled': true, 'items': {'ridge': false}};
+    engine.inventory['models']!.removeWhere((row) => row['id'] == 'valley');
+    await tapKey(tester, rig, 'group-share-switch-models');
+    expect(engine.writes.single.$1, 'group_share_narrow');
+    expect((engine.writes.single.$2['draft'] as Map)['items'], anyOf(isNull, isEmpty));
+    expect(engine.drafts[('g1', 'models')]!['enabled'], false);
+    expect(tester.widget<Switch>(byKey('group-share-switch-models')).value, isFalse);
+    await rig.dispose(tester);
+  });
+
+  for (final refusal in ['unknown_item', 'not_member']) {
+    testWidgets('A3 fix $refusal refreshes visible choices', (tester) async {
+      final (:rig, :engine) = await setup(tester);
+      engine.drafts[('g1', 'models')] = {'enabled': true};
+      await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+      var reads = 0;
+      var previewRefused = false;
+      engine.beforeChoice = (method, _) async {
+        if (method == 'group_share_preview') {
+          previewRefused = true;
+          engine.drafts[('g1', 'models')] = {'enabled': false};
+          throw CacheSearchException(refusal, 'The choices changed');
+        }
+        if (method == 'group_share_state' && previewRefused) {
+          reads++;
+          if (refusal == 'not_member') throw const CacheSearchException('not_member', 'Group left');
+        }
+      };
+      await tapKey(tester, rig, 'group-share-models');
+      expect(reads, 1);
+      expect(tester.widget<Switch>(byKey('group-share-switch-models')).value, isFalse);
+      expect(tester.widget<Switch>(byKey('group-share-switch-models')).onChanged,
+          refusal == 'not_member' ? isNull : isNotNull);
+      expect(byKey(add), findsNothing);
+      await rig.dispose(tester);
+    });
+
+    testWidgets('A3 fix $refusal during a narrow refreshes visible choices', (tester) async {
+      final (:rig, :engine) = await setup(tester);
+      engine.drafts[('g1', 'models')] = {'enabled': true};
+      await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+      await tapKey(tester, rig, 'group-share-models');
+      var refused = false;
+      var reads = 0;
+      engine.beforeChoice = (method, _) async {
+        if (method == 'group_share_narrow') {
+          refused = true;
+          engine.drafts[('g1', 'models')] = {'enabled': false};
+          throw CacheSearchException(refusal, 'The choices changed');
+        }
+        if (refused && method == 'group_share_state') {
+          reads++;
+          if (refusal == 'not_member') throw const CacheSearchException('not_member', 'Group left');
+        }
+      };
+      await tapKey(tester, rig, 'group-share-tick-valley');
+      expect(reads, 1);
+      expect(tester.widget<Switch>(byKey('group-share-switch-models')).value, isFalse);
+      expect(tester.widget<Switch>(byKey('group-share-switch-models')).onChanged,
+          refusal == 'not_member' ? isNull : isNotNull);
+      expect(byKey(add), findsNothing);
+      await rig.dispose(tester);
+    });
+  }
+
+  testWidgets('A3 fix opening a stale row shows one snapshot', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    engine.drafts[('g1', 'models')] = {'enabled': true, 'items': {'valley': false}};
+    engine.generations[('g1', 'models')] = 1;
+    await tapKey(tester, rig, 'group-share-models');
+    expect(tester.widget<Switch>(byKey('group-share-switch-models')).value, isTrue);
+    expect(ticked(tester, 'valley'), isFalse);
+    expect(ticked(tester, 'ridge'), isTrue);
+    expect(byKey(add), findsNothing);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('a stale commit replaces the preview and waits for another Add', (tester) async {
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+      prompts++;
+      return DeviceLockResult.ok;
+    });
+    engine.staleNextCommit = true;
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-switch-models');
+    await tapKey(tester, rig, add);
+    expect(find.text('New on this device'), findsOneWidget);
+    expect(find.textContaining('3 items to send to Family'), findsOneWidget);
+    expect(find.text('Sharing changed. Review the updated choices before adding.'), findsOneWidget);
+    expect(engine.writes, hasLength(1));
+    expect(prompts, 1);
+    await tapKey(tester, rig, add);
+    expect(engine.writes, hasLength(2));
+    expect(engine.writes.last.$2['preview'], isNot(engine.writes.first.$2['preview']));
+    expect(prompts, 2);
+    expect(byKey(add), findsNothing);
+    await rig.dispose(tester);
+  });
+
+  for (final kind in ['settings', 'api_keys']) {
+    final settings = kind == 'settings';
+    testWidgets('A3 fix $kind retains an owner-cancelled draft and reviews a stale replacement', (tester) async {
+      var prompts = 0;
+      final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+        return ++prompts == 1 ? DeviceLockResult.cancelled : DeviceLockResult.ok;
+      });
+      if (!settings) {
+        engine.drafts[('g1', 'settings')] = {'enabled': true, 'settings_mode': 'SendMine'};
+      }
+      await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+      await tapKey(tester, rig, 'group-share-$kind');
+      await tapKey(tester, rig, settings ? 'group-setting-mode-SendMine' : 'group-share-tick-search.kagi.key');
+      final tick = settings ? 'appearance.theme' : 'search.kagi.key';
+      expect(ticked(tester, tick), isTrue);
+      await tapKey(tester, rig, add);
+      expect(byKey(add), findsOneWidget);
+      expect(ticked(tester, tick), isTrue);
+      expect(engine.writes, isEmpty);
+      engine.staleNextCommit = true;
+      await tapKey(tester, rig, add);
+      expect(byKey(add), findsOneWidget);
+      expect(ticked(tester, tick), isTrue);
+      expect(find.text('Sharing changed. Review the updated choices before adding.'), findsOneWidget);
+      expect(engine.writes, hasLength(1));
+      await tapKey(tester, rig, add);
+      expect(engine.writes, hasLength(2));
+      expect(engine.writes.last.$2['preview'], isNot(engine.writes.first.$2['preview']));
+      expect(prompts, 3);
+      expect(byKey(add), findsNothing);
+      await rig.dispose(tester);
+    });
+  }
+
+  for (final changeMode in [false, true]) {
+    for (final stale in [false, true]) {
+      testWidgets('A3 fix ${stale ? 'stale' : 'current'} preference rebase while narrowing a ${changeMode ? 'mode' : 'tick'}', (tester) async {
+        var prompts = 0;
+        final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+          prompts++;
+          return DeviceLockResult.ok;
+        });
+        engine.drafts[('g1', 'settings')] = {
+          'enabled': true,
+          'settings_mode': changeMode ? 'Match' : 'SendMine',
+          'settings': ['appearance.theme'],
+        };
+        await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+        await tapKey(tester, rig, 'group-share-settings');
+        await tapKey(tester, rig, changeMode ? 'group-share-tick-weather.sources' : 'group-setting-mode-Match');
+        expect(byKey(add), findsOneWidget);
+        if (stale) engine.generations[('g1', 'settings')] = 1;
+        await tapKey(tester, rig, changeMode ? 'group-setting-mode-SendMine' : 'group-share-tick-appearance.theme');
+        expect(byKey(add), findsOneWidget);
+        expect(prompts, 0);
+        expect(engine.writes.map((write) => write.$1), stale ? isEmpty : ['group_share_narrow']);
+        expect(ticked(tester, 'appearance.theme'), changeMode);
+        expect(ticked(tester, 'weather.sources'), changeMode);
+        expect(engine.preferencePreviews.last['mode'], changeMode ? 'SendMine' : 'Match');
+        await tapKey(tester, rig, add);
+        expect(prompts, 1);
+        expect(engine.writes.last.$1, 'group_share_commit');
+        expect(engine.drafts[('g1', 'settings')]!['settings'],
+            changeMode ? ['appearance.theme', 'weather.sources'] : isEmpty);
+        expect(byKey(add), findsNothing);
+        await rig.dispose(tester);
+      });
+    }
+  }
+
+  testWidgets('Add works after a screen lock is set following an initial refusal', (tester) async {
+    const channel = MethodChannel('co.cache/device_lock');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    var hasLock = false;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'available');
+      return hasLock;
+    });
+    var prompts = 0;
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+      prompts++;
+      return hasLock ? DeviceLockResult.ok : DeviceLockResult.none;
+    });
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-switch-models');
+    await tapKey(tester, rig, add);
+    expect(engine.writes, isEmpty);
+    expect(prompts, 1);
+    expect(byKey(add), findsOneWidget);
+    expect(ticked(tester, 'ridge'), isTrue);
+    hasLock = true;
+    await tapKey(tester, rig, add);
+    expect(prompts, 2);
+    expect(engine.writes.single.$1, 'group_share_commit');
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 fix reopening a row clears a resolved screen lock notice', (tester) async {
+    const channel = MethodChannel('co.cache/device_lock');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    var hasLock = false;
+    messenger.setMockMethodCallHandler(channel, (_) async => hasLock);
+    final (:rig, :engine) = await setup(tester, confirm: (_, _) async => DeviceLockResult.none);
+    await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+    await tapKey(tester, rig, 'group-share-switch-models');
+    await tapKey(tester, rig, add);
+    expect(find.text('Set a screen lock to widen sharing.'), findsOneWidget);
+    await tapKey(tester, rig, 'group-share-maps');
+    hasLock = true;
+    await tapKey(tester, rig, 'group-share-models');
+    await tapKey(tester, rig, 'group-share-tick-ridge');
+    expect(find.text('Set a screen lock to widen sharing.'), findsNothing);
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    await rig.dispose(tester);
+  });
+
+  for (final busy in [false, true]) {
+    testWidgets('A3 residual Add keeps its draft when ${busy ? 'busy' : 'unavailable'}', (tester) async {
+      var prompts = 0;
+      final (:rig, :engine) = await setup(tester, confirm: (_, _) async {
+        prompts++;
+        return DeviceLockResult.ok;
+      });
+      await show(tester, rig, GroupPage(env: rig.env, groupId: 'g1'));
+      await tapKey(tester, rig, 'group-share-switch-models');
+      final submitted = <Object?>[];
+      engine.beforeChoice = (method, args) async {
+        if (method == 'group_share_commit') {
+          submitted.add(args['preview']);
+          if (!busy && submitted.length == 1) {
+            throw const CacheSearchException('unavailable', 'Sharing temporarily unavailable');
+          }
+        }
+      };
+
+      final owner = Completer<OwnerProof?>();
+      addTearDown(() { if (!owner.isCompleted) owner.complete(); });
+      Future<GroupShareResult>? other;
+      if (busy) {
+        final choices = await rig.sharing.groupShareChoices('g1');
+        final preview = await rig.sharing.previewGroupShare(
+          'g1', GroupSyncKind.maps, GroupShareDraft(enabled: true),
+          basis: choices.kinds[GroupSyncKind.maps]!,
+        );
+        expect(preview.widening, isTrue);
+        other = rig.sharing.commitGroupShare(preview, askOwner: () => owner.future);
+      }
+      await tapKey(tester, rig, add);
+      expect(find.text(busy ? 'Another sharing change is in progress.' : 'Sharing choices are unavailable.'), findsOneWidget);
+      expect(byKey(add), findsOneWidget);
+      expect(ticked(tester, 'ridge'), isTrue);
+      expect(engine.writes, isEmpty);
+      expect(prompts, busy ? 0 : 1);
+      owner.complete();
+      await other;
+      await tapKey(tester, rig, add);
+      expect(engine.writes.single.$1, 'group_share_commit');
+      if (!busy) expect(submitted, [submitted.first, submitted.first]);
+      expect(prompts, busy ? 1 : 2);
+      expect(byKey(add), findsNothing);
+      await rig.dispose(tester);
+    });
+  }
+
+  testWidgets('A3 fix a link page keeps the draft during a roster lookup', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.peers.add({'id': 'iph', 'name': 'iPhone'});
+    await tester.runAsync(rig.sharing.refresh);
+    await show(tester, rig, SharingDevicePage(sharing: rig.sharing, peer: 'iph', groups: rig.env));
+    await tapKey(tester, rig, 'share-group-g1');
+    await tapKey(tester, rig, 'group-share-switch-maps');
+    expect(byKey(add), findsOneWidget);
+    final lookup = Completer<void>();
+    var started = false;
+    engine.before = (method, _) async {
+      if (method == 'group_members') {
+        started = true;
+        await lookup.future;
+      }
+    };
+    addTearDown(() { if (!lookup.isCompleted) lookup.complete(); });
+    engine.groups.single['version'] = 2;
+    engine.bump();
+    await tester.runAsync(rig.sharing.refresh);
+    await rig.settle(tester);
+    expect(started, isTrue);
+    expect(byKey(add), findsOneWidget);
+    lookup.complete();
+    await rig.settle(tester);
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('A3 residual a failed roster lookup retains the draft until membership is known', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.peers.add({'id': 'iph', 'name': 'iPhone'});
+    await tester.runAsync(rig.sharing.refresh);
+    await show(tester, rig, SharingDevicePage(sharing: rig.sharing, peer: 'iph', groups: rig.env));
+    await tapKey(tester, rig, 'share-group-g1');
+    await tapKey(tester, rig, 'group-share-switch-maps');
+    expect(byKey(add), findsOneWidget);
+
+    var denied = 0;
+    engine.before = (method, _) async {
+      if (method == 'group_members') {
+        denied++;
+        throw const CacheSearchException('unavailable', 'Roster temporarily unavailable');
+      }
+    };
+    engine.groups.single['version'] = 2;
+    engine.bump();
+    await tester.runAsync(rig.sharing.refresh);
+    await rig.settle(tester);
+    expect(denied, greaterThan(0));
+    expect(byKey('share-group-g1'), findsOneWidget);
+    expect(byKey(add), findsOneWidget);
+    expect(engine.writes, isEmpty);
+
+    engine.before = null;
+    engine.members['g1'] = family().where((row) => row['dev'] != 'iph').toList();
+    engine.groups.single['version'] = 3;
+    engine.bump();
+    await tester.runAsync(rig.sharing.refresh);
+    await rig.settle(tester);
+    expect(byKey('share-group-g1'), findsNothing);
+    expect(byKey(add), findsNothing);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('Sharing and a common member link show the same scoped group choices', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.add('g2', 'Camping');
+    engine.peers.add({'id': 'iph', 'name': 'iPhone'});
+    await tester.runAsync(rig.sharing.refresh);
+    await show(tester, rig, SharingPage(sharing: rig.sharing, groups: rig.env));
+    await tapKey(tester, rig, 'share-group-g1');
+    await tapKey(tester, rig, 'group-share-switch-maps');
+    expect(find.textContaining('to send to Family'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+
+    await show(tester, rig, SharingDevicePage(sharing: rig.sharing, peer: 'iph', groups: rig.env));
+    expect(byKey('share-group-g2'), findsNothing);
+    await tapKey(tester, rig, 'share-group-g1');
+    await tapKey(tester, rig, 'group-share-switch-maps');
+    expect(find.textContaining('to send to Family'), findsOneWidget);
+    expect(engine.writes, isEmpty);
+    await tapKey(tester, rig, 'group-share-settings');
+    await tapKey(tester, rig, 'group-setting-mode-SendMine');
+    expect(engine.preferencePreviews.last['group'], 'g1');
+    expect(engine.preferencePreviews.last['mode'], 'SendMine');
+    expect(engine.writes, isEmpty);
+    await rig.dispose(tester);
+  });
+
+  testWidgets('a failed member lookup keeps a previously known common group visible', (tester) async {
+    final (:rig, :engine) = await setup(tester);
+    engine.peers.add({'id': 'iph', 'name': 'iPhone'});
+    await tester.runAsync(rig.sharing.refresh);
+    await show(tester, rig, SharingDevicePage(sharing: rig.sharing, peer: 'iph', groups: rig.env));
+    expect(byKey('share-group-g1'), findsOneWidget);
+
+    engine.groups.single['version'] = 2;
+    engine.refuse['group_members'] = 'temporary timeout';
+    engine.bump();
+    await rig.env.groups.refresh();
+    await rig.settle(tester);
+    expect(byKey('share-group-g1'), findsOneWidget, reason: 'a temporary lookup failure keeps the previous common-group result');
+    await rig.dispose(tester);
+  });
+}
+
+Future<String?> _keyValueRead() async => fail('The preview may not read API key values');

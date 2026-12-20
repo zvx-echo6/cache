@@ -61,6 +61,11 @@ abstract class LayerEngine extends ChangeNotifier {
   /// Update published layer definitions and their release versions.
   Future<void> refreshCatalogue() async {}
 
+  Future<void> refreshInstalled() async {}
+
+  /// A deliberate area edit, through the existing confirmed action.
+  Future<void> deleteConfirmed(DownloadedArea area) => delete(area.id);
+
   /// Counts the times the connection came back. It is part of [tilesUrl] and [tileJsonUrl] (and of the map's style key), so
   /// the map loads its sources again: tiles it could not have while offline are asked for again.
   int get sourcesGeneration => 0;

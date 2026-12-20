@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import '../browse/web/device_api.dart' show ServerCleanup, ServerCleanupResult, readServerCleanup, readServerStorage, runServerCleanup;
 import '../browse/web/device_library.dart' show DeviceLibrary;
 import '../browse/zim_download.dart' show FreeSpace, freeBytesOnDisk;
+import '../sharing/groups_models.dart' show GroupDeletion;
 import 'damaged_files.dart';
 import 'data_kinds.dart';
 import 'recently_deleted.dart';
@@ -37,6 +38,7 @@ class StorageUsage extends ChangeNotifier {
     this.leftovers = _noDirs,
     this.keep = _noKeep,
     this.manifests = _noManifests,
+    this.groupDeletion,
     this.busy = _idle,
     this.recoverTemps = _noTemps,
     this.recentlyDeleted,
@@ -67,6 +69,7 @@ class StorageUsage extends ChangeNotifier {
   final Future<ServerCleanupResult?> Function()? deviceCleanUpDetails;
   final Future<ServerCleanup?> Function()? deviceCleanupDetails;
   final RecentlyDeleted? recentlyDeleted;
+  final GroupDeletion? groupDeletion;
 
   /// The kinds Storage lists, in order.
   final List<DataKind> kinds;
@@ -275,7 +278,15 @@ class StorageUsage extends ChangeNotifier {
         await measure();
       }
     }
-    for (final m in await _damaged.find(manifests())) {
+    final damaged = await _damaged.find(manifests());
+    // Group Regions packages can contain these packs. Leave repair of their
+    // files to the engine instead of holding or removing the whole package.
+    final groups = groupDeletion;
+    final ordinary = [
+      for (final file in damaged)
+        if (groups == null || !await groups.protects((folder: 'regions', name: 'regions', path: file.path))) file,
+    ];
+    for (final m in ordinary) {
       try {
         await File(m.path).delete();
       } catch (_) {}

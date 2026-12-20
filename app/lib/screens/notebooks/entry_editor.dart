@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 
 import '../../browse/web/file_drop_zone.dart';
@@ -13,6 +14,8 @@ import '../../notebook/notebook_state.dart';
 import '../../notebook/notebook_text.dart';
 import '../../notebook/places.dart';
 import '../../notebook/sync/connections.dart';
+import '../../platform/owner_check.dart';
+import '../../sharing/sharing_state.dart';
 import '../../theme.dart';
 import 'field_inputs.dart';
 import '../delete_feedback.dart';
@@ -21,7 +24,7 @@ import '../delete_feedback.dart';
 /// formatted as it is typed; a checklist is `- [ ]` lines in it); then only what applies: the notebook's fields when it has
 /// some, photos, the documents once something is attached, the place, Private. Saves as you type: a new entry is an unfinished draft until Done; [x] keeps it.
 class EntryEditor extends StatefulWidget {
-  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.deviceImportSource, this.onShowOnMap, this.dropListener});
+  const EntryEditor({super.key, required this.notebook, required this.book, required this.places, this.entry, this.at, this.now = DateTime.now, this.connections, this.deviceImportSource, this.onShowOnMap, this.dropListener, this.sharing});
 
   /// The tests' stand-in for the browser's drop listener; null listens to the page.
   final DropListenerMaker? dropListener;
@@ -37,6 +40,7 @@ class EntryEditor extends StatefulWidget {
   final NotebookState notebook;
   final Notebook book;
   final PlaceChoices places;
+  final SharingState? sharing;
 
   /// The entry to edit (a draft is continued); null makes a new one.
   final NbEntry? entry;
@@ -61,6 +65,7 @@ class _EntryEditorState extends State<EntryEditor> {
   late List<NbFile> _files = [...?widget.entry?.files];
   late NbPlace? _place = widget.entry?.place ?? widget.at;
   late bool _private = widget.entry?.private ?? false;
+  late bool _savedPrivate = widget.entry?.private ?? false;
   bool _placePending = false;
   final List<NbPhoto> _addedPhotos = [];
   final List<NbFile> _addedFiles = [];
@@ -115,7 +120,7 @@ class _EntryEditorState extends State<EntryEditor> {
     final run = () async {
       try {
         final body = _text.text.trim();
-        final saved = await widget.notebook.saveEntry(
+        Future<NbEntry> write({String? fresh}) => widget.notebook.saveEntry(
           id: _id,
           notebookId: widget.book.id,
           occurredAt: _occurredAt ?? isoLocal(_when),
@@ -127,9 +132,31 @@ class _EntryEditorState extends State<EntryEditor> {
           files: _files,
           draft: _draft && !done,
           private: _private,
+          fresh: fresh,
           // the entry's own icon, colour and map switch are not the editor's to drop
           props: widget.entry?.props ?? const {},
         );
+        NbEntry saved;
+        try {
+          saved = await write();
+        } on CacheSearchException catch (error) {
+          if (!mounted || error.code != 'proof_required' || !_savedPrivate || _private ||
+              widget.sharing?.onServer != true) {
+            rethrow;
+          }
+          final proof = await confirmSharingOwner(context, browser: true, title: 'Share this entry',
+            action: 'share this entry with your groups');
+          if (!mounted) return;
+          if (proof?.fresh == null) {
+            setState(() {
+              _private = true;
+              _failed = true;
+            });
+            return;
+          }
+          saved = await write(fresh: proof!.fresh);
+        }
+        _savedPrivate = saved.private;
         _id = saved.id;
         _occurredAt = saved.occurredAt;
         if (done) _draft = false;
