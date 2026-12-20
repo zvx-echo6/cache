@@ -6,6 +6,7 @@ import 'package:test/test.dart';
 
 import '../../../app/lib/sharing/groups_models.dart';
 import '../../../app/lib/sharing/share_rules.dart' show kLibraryNotShared;
+import '../../../app/test/support/file_recovery_fake.dart';
 import '../../../packages/cache_search/lib/src/core_dispatch.dart';
 import '../../../packages/cache_search/lib/src/errors.dart';
 import '../bin/line_protocol.dart';
@@ -41,6 +42,7 @@ class FakeCore implements SyncCoreLike {
   bool? groupsOff;
   String? groupNotebookRevision;
   Map<String, dynamic> Function(String, Map<String, Object?>)? catalogueReply;
+  FileRecoveryFake? fileRecovery;
 
   /// `groups` rows: {group, location: {state, precision}}.
   List<Map<String, dynamic>> groupRows = [];
@@ -53,6 +55,10 @@ class FakeCore implements SyncCoreLike {
     if (closed) throw const CacheSearchException('sync', 'Sharing is stopped');
     calls.add((method, args));
     if (failures.containsKey(method)) throw failures[method]!;
+    final recovery = fileRecovery;
+    if (recovery != null && (method.startsWith('group_recovery_') || method.startsWith('group_early_expiry_'))) {
+      return recovery.call(method, args);
+    }
     switch (method) {
       case 'sync_now':
         return syncReply;
@@ -965,7 +971,87 @@ void main() {
     }
   });
 
-  test('group inventory is registered by the host and browser calls can only read or delete it', () async {
+  test('browser file recovery scopes restore and both purges to linked holds with Groups off', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    final recovery = FileRecoveryFake(DateTime.now)
+      ..hold('group:expired', 'Group file', 'Deleted by Jo · Family', expired: true, bytes: 8000)
+      ..hold('linked:expired', 'Old linked file', 'Deleted by Tablet', expired: true)
+      ..hold('linked:restored', 'Linked file', 'Deleted by Tablet')
+      ..hold('linked:unannounced', 'Moving linked file', 'Deleted by Tablet', expired: true, announced: false);
+    core
+      ..groupsOff = true
+      ..fileRecovery = recovery;
+    await h.call('sync_now', {});
+    Future<Map<String, dynamic>> call(String method, [Map<String, dynamic> args = const {}]) => h.call(method, args);
+    final list = await call('group_recovery_list', {'includeExpired': true});
+    expect((list['items'] as List).map((row) => row['key']), ['linked:expired', 'linked:restored', 'linked:unannounced']);
+    expect(list['held_bytes'], 3072);
+    expect((await call('group_recovery_restore', {'id': 'group:expired'}))['ok'], isFalse);
+    expect((await call('group_recovery_restore', {'id': 'linked:restored'}))['ok'], isTrue);
+    expect(await h.purgeExpiredFileHolds(), isFalse);
+    expect(recovery.rows.map((row) => row['key']), ['group:expired', 'linked:unannounced']);
+    expect((await call('group_recovery_purge_all'))['count'], 1);
+    expect(recovery.rows.single['key'], 'group:expired');
+    expect(core.argsOf('group_recovery_restore'), [{'id': 'linked:restored'}]);
+    expect(core.argsOf('group_recovery_purge'), [{'id': 'linked:expired'}, {'id': 'linked:unannounced'}]);
+  });
+
+  test('host Clean up prefers explicit file failures and supports the legacy pending reply', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final recovery = FileRecoveryFake(DateTime.now)..filesPending = true;
+    opened.single.fileRecovery = recovery;
+    expect(await h.purgeExpiredFileHolds(), isTrue);
+    recovery.filesFailed = false;
+    expect(await h.purgeExpiredFileHolds(), isFalse);
+    recovery
+      ..filesPending = false
+      ..filesFailed = true;
+    expect(await h.purgeExpiredFileHolds(), isTrue);
+  });
+
+  test('browser file restore requires fresh proof only for group re-sharing', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    final recovery = FileRecoveryFake(DateTime.now)
+      ..hold('linked:local', 'Linked file', 'Deleted by Tablet')
+      ..hold('group:local', 'Local group copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:shared', 'Shared copy', 'Deleted by Jo · Family', reshares: true)
+      ..hold('group:legacy', 'Legacy shared copy', 'Deleted by Jo · Family')
+      ..hold('group:stale', 'Stale local copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:purge', 'Delete permanently', 'Deleted by Jo · Family', reshares: true)
+      ..reshareRequired.add('group:stale');
+    core.fileRecovery = recovery;
+
+    Future<Object?> restore(String id, {bool fresh = false}) => h.invoke('sharing.call', {
+      'method': 'group_recovery_restore',
+      'args': {'id': id, 'reshare': true},
+      if (fresh) 'fresh_ok': true,
+    });
+    const requiredProof = {'ok': false, 'error': 'proof_required', 'reshares': true};
+    expect(await restore('linked:local'), containsPair('ok', true));
+    expect(await restore('group:local'), containsPair('ok', true));
+    expect(await restore('group:shared'), requiredProof);
+    expect(await restore('legacy'), requiredProof, reason: 'a legacy bare id inherits its canonical group key');
+    expect(core.argsOf('group_recovery_restore'), [{'id': 'linked:local'}, {'id': 'group:local'}]);
+    expect(await restore('group:stale'), requiredProof);
+    expect(await restore('group:stale', fresh: true), containsPair('ok', true));
+    expect(await restore('group:shared', fresh: true), containsPair('ok', true));
+    expect(await restore('legacy', fresh: true), containsPair('ok', true));
+    expect(core.argsOf('group_recovery_restore').skip(2), [
+      {'id': 'group:stale'},
+      {'id': 'group:stale', 'reshare': true},
+      {'id': 'group:shared', 'reshare': true},
+      {'id': 'group:legacy', 'reshare': true},
+    ]);
+    expect(await h.call('group_recovery_purge', {'id': 'group:purge'}), containsPair('count', 1));
+    expect(recovery.rows, isEmpty);
+  });
+
+  test('group inventory is registered by the host and browser calls can read, delete and recover files', () async {
     final disabled = host(poll: const Duration(hours: 1));
     await disabled.setUp();
     expect(opened.single.argsOf('register_circle_root'), isEmpty);
@@ -997,12 +1083,20 @@ void main() {
       'group_item_status': {},
       'group_sync_status': {'group': 'group-1'},
       'group_delete_item': {'id': 'item-1'},
+      'group_recovery_list': {'includeExpired': true, 'key': 'group:hold'},
+      'group_recovery_purge': {'id': 'linked:hold'},
+      'group_recovery_purge_expired': {},
+      'group_recovery_purge_all': {},
+      'group_early_expiry_status': {},
+      'group_early_expiry_mark_seen': {},
     };
     for (final entry in calls.entries) {
       final result = await h.invoke('sharing.call', {'method': entry.key, 'args': entry.value});
       expect(result, {'ok': true}, reason: entry.key);
       expect(core.argsOf(entry.key), [entry.value], reason: entry.key);
     }
+    await h.invoke('sharing.call', {'method': 'group_recovery_purge_expired', 'args': {'now': 9999999999999}});
+    expect(core.argsOf('group_recovery_purge_expired'), [{}, {}], reason: 'the engine checks expiry with the host clock');
 
     final outside = File('${tmp.path}/outside')..writeAsStringSync('outside');
     final sibling = File('${docs.path}/zimsX/test.zim')

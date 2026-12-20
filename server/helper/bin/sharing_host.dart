@@ -9,6 +9,7 @@ import '../../../app/lib/notebook/sync/group_notebook_state.dart' show groupDeri
 import '../../../app/lib/sharing/group_share_choices.dart';
 import '../../../app/lib/sharing/share_rules.dart';
 import '../../../app/lib/sharing/groups_models.dart';
+import '../../../app/lib/sharing/linked_file_recovery.dart';
 import '../../../app/lib/sharing/settings_files.dart' show kSettingsFileMap, settingsGroupOf;
 import '../../../app/lib/sharing/settings_log.dart' show linkIncludes, linkOfRecord, linkSends, linkTakes;
 import '../../../app/lib/sharing/stored_group_presence.dart';
@@ -1423,6 +1424,7 @@ class SharingHost {
   ///  - change: `group_rename`, `group_remove`, `group_leave`. The phones ask for the screen lock before a removal; a browser gives the
   ///    password again (`POST /auth/confirm`), and `group_remove` (like `unlink`) is refused without it ([freshMethods]);
   ///  - Groups on or off on this device: `groups_set_enabled`. `group_delete_item` moves a publication to recovery.
+  ///  - Storage recovery: restore and purge held files, and acknowledge the early-removal notice.
   ///  - location settings: `group_set_location`, `group_pause_all`, `group_place_settings`. A browser may switch sharing on and off, but it
   ///    sends no position: `group_report_position` is not allowed (see test/browser_parity_test.dart); the host gives the engine this server's
   ///    own fixed place itself ([deviceLocationMethods]).
@@ -1432,7 +1434,7 @@ class SharingHost {
     'group_positions', 'group_place_events', 'group_create', 'group_invite_code', 'group_join_code', 'group_invite_nearby',
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
     'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled',
-    ...groupInventoryReads, ...groupPreferenceBrowserMethods, 'group_delete_item',
+    ...groupInventoryReads, ...groupPreferenceBrowserMethods, ..._fileRecoveryWrites, 'group_delete_item',
   };
 
   static const Set<String> groupPreferenceBrowserMethods = {
@@ -1442,8 +1444,50 @@ class SharingHost {
   Future<Map<String, dynamic>> Function(String method, Map<String, dynamic> args)? groupPreferenceBrowserCall;
 
   static const Set<String> groupInventoryReads = {
-    'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status', 'group_recovery_list',
+    'group_snapshot', 'group_changes_since', 'group_item_for_path', 'group_item_status', 'group_sync_status',
+    ..._fileRecoveryReads,
   };
+
+  static const _fileRecoveryReads = {'group_recovery_list', 'group_early_expiry_status'};
+  static const _fileRecoveryWrites = {
+    'group_recovery_restore', 'group_recovery_purge', 'group_recovery_purge_expired', 'group_recovery_purge_all',
+    'group_early_expiry_mark_seen',
+  };
+
+  Future<Map<String, dynamic>> _fileRecovery(String method, Map<String, Object?> args, {bool fresh = false}) => _locked(() async {
+    _needCore();
+    final core = _core!.call;
+    final GroupSyncCall call = groupExchange && status['groups_off'] != true
+        ? core
+        : (method, args) => linkedFileRecovery(core, method, args);
+    final request = method == 'group_recovery_purge_expired' ? const <String, Object?>{} : args;
+    final reply = method == 'group_recovery_restore'
+        ? await _restoreHeldFile(call, request, fresh: fresh)
+        : await call(method, request);
+    if (_fileRecoveryWrites.contains(method)) await _refresh();
+    return reply;
+  });
+
+  Future<Map<String, dynamic>> _restoreHeldFile(GroupSyncCall call, Map<String, Object?> args, {required bool fresh}) async {
+    final id = args['id'] is String ? args['id'] : args['key'];
+    if (id is! String || id.isEmpty) throw const CacheSearchException('bad_args', 'id is required');
+    final reply = await call('group_recovery_list', {'id': id, 'includeExpired': true});
+    final row = (reply['items'] as List? ?? const []).whereType<Map>().where((item) =>
+        fileRecoveryKey(item['key']) != null && (item['key'] == id || item['id'] == id)).firstOrNull;
+    if (row == null) return {'ok': false, 'reason': 'missing'};
+    final key = row['key'] as String;
+    final reshares = fileRestoreReshares(key, row['reshares']);
+    if (reshares && !fresh) {
+      return {'ok': false, 'error': 'proof_required', 'reshares': true};
+    }
+    return call('group_recovery_restore', {'id': key, if (fresh && (reshares || args['reshare'] == true)) 'reshare': true});
+  }
+
+  Future<bool> purgeExpiredFileHolds() async {
+    if (!running) return false;
+    final reply = await _fileRecovery('group_recovery_purge_expired', const {});
+    return reply['files_failed'] as bool? ?? reply['files_pending'] == true;
+  }
 
   /// This server's fixed location (a Linux machine has no GPS): read, set from a browser and cleared. The host keeps it with its settings
   /// and gives it to the engine as the device's position (see [_reportFixed]); a browser never sends a position itself.
@@ -1498,6 +1542,10 @@ class SharingHost {
     }
     if (!trusted && !fresh && freshMethods.contains(method)) {
       throw const CacheSearchException('fresh_auth_required', 'Enter your password again to do that');
+    }
+    if (method == 'group_recovery_restore' ||
+        (!trusted && (_fileRecoveryReads.contains(method) || _fileRecoveryWrites.contains(method)))) {
+      return _fileRecovery(method, args, fresh: fresh);
     }
     if (!trusted) {
       if (groupExchange && method == 'link_code') return _locked(() => _linkCode(fresh, browserSession));

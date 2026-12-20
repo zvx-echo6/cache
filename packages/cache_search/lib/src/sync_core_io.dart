@@ -38,6 +38,30 @@ String? _take(DynamicLibrary lib, Pointer<Utf8> p) {
   return s;
 }
 
+Map<String, dynamic> decodeSyncReply(String method, String? reply) {
+  final value = reply == null ? null : jsonDecode(reply);
+  if (value is! Map<String, dynamic>) {
+    throw CacheSearchException('sync', 'No answer from the sync engine');
+  }
+  // This refusal tells the caller to run the owner check and retry.
+  if (method == 'group_recovery_restore' &&
+      value['ok'] == false &&
+      value['error'] == 'proof_required' &&
+      value['reshares'] == true) {
+    return value;
+  }
+  // The stable failure kind is for callers. The error text is for people.
+  // Bluetooth session health is part of the successful status payload.
+  if (value['error'] is String) {
+    throw CacheSearchException.fromWire({
+      'code': value['kind'] is String ? value['kind'] : 'sync',
+      'message': value['error'],
+      'items': value['items'],
+    });
+  }
+  return value;
+}
+
 /// The sync engine: identity, links, shared folders and transfers, all in the Rust core. Every call runs off the UI thread (a
 /// call such as `link` waits for the other device).
 class SyncCore {
@@ -105,20 +129,7 @@ class SyncCore {
       final path = _path;
       final a = jsonEncode(args);
       final out = await _callNative(address, path, method, a);
-      final j = out == null ? null : jsonDecode(out);
-      if (j is! Map<String, dynamic>) {
-        throw CacheSearchException('sync', 'No answer from the sync engine');
-      }
-      // `kind` (when the engine gives one) is the stable name of a failure the app tells apart; the text is only for people.
-      // Bluetooth session health is part of the successful status payload (`health_message` and per-part state).
-      if (j['error'] is String) {
-        throw CacheSearchException.fromWire({
-          'code': j['kind'] is String ? j['kind'] : 'sync',
-          'message': j['error'],
-          'items': j['items'],
-        });
-      }
-      return j;
+      return decodeSyncReply(method, out);
     } finally {
       _lifetime.release();
     }
