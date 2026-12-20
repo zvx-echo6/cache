@@ -1,0 +1,9 @@
+whisper	small.en-encoder.onnx	409528992	e6e3d58bc6600d54f18b982a800c3cb56c62b014da127ef4adb175e6d28f2702	https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small.en/resolve/d9533f6/small.en-encoder.onnx
+whisper	small.en-decoder.onnx	559124757	619aa554c30f6440d1c087e72695a65b2d9cfdfb415ef7152d652c2685ee4cc3	https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small.en/resolve/d9533f6/small.en-decoder.onnx
+whisper	small.en-tokens.txt	835554	306cd27f03c1a714eca7108e03d66b7dc042abe8c258b44c199a7ed9838dd930	https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small.en/resolve/d9533f6/small.en-tokens.txt
+tts	joe/model.onnx	63222144	e9d36aaef565223103eac636b8edc39283cdb75b24505ff63e2f3e72c37884f6
+tts	joe/tokens.txt	1008	3fb2f4f0911e15547b6405bc3d20de5449f7b333123dbfba8dc5f81da33366ce
+tts	kokoro-v1/model.onnx	325560556	b40f62b166ac8164b0627ef48a0b358eda0985e272fb03ef5252e7206305da11
+tts	kokoro-v1/tokens.txt	687	6ebb6bb288f20f3ae8d004d3c2ca27697da27c037d75e81a60e2a6a663f95425
+tts	kokoro-v1/voices.bin	28200960	1c5a5b983d3d50d8586d437a51f3faa2da7919ce76a013c081e65671a3447c29
+tts	kokoro-v1/lexicon.txt	5958637	bc26921b63c138740af51650e4f7a8586119dbdece745af09df901e1ad458003
