@@ -1,0 +1,33 @@
+{
+  "currency": "USD",
+  "unit": "million_tokens",
+  "openai": {
+    "url": "https://developers.openai.com/api/docs/pricing",
+    "date_read": "2026-12-20",
+    "tier": "batch",
+    "short_context_max_input": 272000,
+    "models": {
+      "gpt-6-luna": {
+        "short": ["0.05", "0.005", "0.25", "0.0625", "0.125"],
+        "long": ["0.10", "0.01", "0.375", "0.125", "0.25"]
+      },
+      "gpt-6.2-sol": {
+        "short": ["1.00", "0.05", "5.00", "1.25", "2.50"],
+        "long": ["2.00", "0.10", "7.50", "2.50", "5.00"]
+      }
+    }
+  },
+  "anthropic": {
+    "url": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "date_read": "2026-12-20",
+    "tier": "standard",
+    "short_context_max_input": 100000,
+    "models": {
+      "claude-haiku-5-5": {
+        "short": ["0.10", "0.01", "0.50", "0.125", "0.20"],
+        "long": ["0.50", "0.05", "2.50", "0.625", "1.00"]
+      }
+    }
+  },
+  "rate_order": ["input", "cached_input", "output", "cache_write_short_ttl", "cache_write_long_ttl"]
+}

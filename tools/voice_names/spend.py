@@ -1,20 +1,35 @@
 """Durable request reservations and Responses API accounting."""
 
 import json
+import math
 import os
 import re
 import threading
+from collections import Counter
+from datetime import datetime
 from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 LUNA = "gpt-6-luna"
 SOL = "gpt-6.2-sol"
+HAIKU = "claude-haiku-5-5"
 
 # Nanodollars per token: uncached input, cached input, output.
 RATES = {LUNA: (100, 10, 500), SOL: (2000, 100, 10000)}
 NANODOLLARS = 1_000_000_000
+PICODOLLARS_PER_NANODOLLAR = 1000
 # The JSON bytes bound byte-level tokens in caller-supplied content, including the
 # schema. Also allow for server-side message framing and structured-output setup.
 FRAMING_TOKENS = 4096
+BOISE = ZoneInfo("America/Boise")
+BATCH_MODELS = {"luna": LUNA, "sol": SOL, "judge": SOL, "tie-breaker": HAIKU}
+STAGE_ALLOWANCES = {"blind": 59, "judge": 33, "tie-breaker": 2}
+OVERALL_USD = 100
+HELD_USD = 6
+ANTHROPIC_USD = 2
+REQUEST_ATTEMPTS = 2
 
 
 class Stop(Exception):
@@ -33,21 +48,38 @@ def encode(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def check_window(ledger, operation, now=None):
+    local = datetime.now(BOISE) if now is None else now.astimezone(BOISE)
+    minute = local.hour * 60 + local.minute
+    end = 21 * 60 if operation == "submit" else 21 * 60 + 30
+    if not 8 * 60 <= minute < end:
+        ledger.append({
+            "event": "window_refusal", "operation": operation, "at": local.isoformat(),
+            "timezone": BOISE.key,
+        })
+        raise Stop(f"Mountain Time window closed for {operation}. Resume during the daytime.")
+
+
+def tokens(value):
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid usage tokens")
+    return value
+
+
+def resolved_model(model):
+    if not isinstance(model, str):
+        raise ValueError("missing response model")
+    return re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
+
+
 def priced_usage(reply):
     """Return actual usage, including reasoning already included in output."""
     if reply.get("service_tier") not in (None, "default"):
         raise ValueError("unpriced service tier")
     model = reply.get("model")
-    if not isinstance(model, str):
-        raise ValueError("missing response model")
-    rate_model = re.sub(r"-\d{4}-\d{2}-\d{2}$", "", model)
+    rate_model = resolved_model(model)
     if rate_model not in RATES:
         raise ValueError("unpriced response model")
-
-    def tokens(value):
-        if type(value) is not int or value < 0:
-            raise ValueError("invalid usage tokens")
-        return value
 
     usage = reply["usage"]
     input_tokens = tokens(usage["input_tokens"])
@@ -68,6 +100,90 @@ def priced_usage(reply):
         "cost_nusd": (input_tokens - cached) * input_rate + cached * cached_rate
         + output_tokens * output_rate,
     }
+
+
+class BatchPricing:
+    """Published first-party text rates, embedded in the immutable run contract."""
+
+    @classmethod
+    def load(cls):
+        return cls(json.loads(Path(__file__).with_name("batch-pricing.json").read_bytes()))
+
+    def __init__(self, record):
+        self.record = record
+        if (record["currency"], record["unit"]) != ("USD", "million_tokens"):
+            raise ValueError("unexpected pricing units")
+        if record["rate_order"] != [
+            "input", "cached_input", "output", "cache_write_short_ttl", "cache_write_long_ttl",
+        ]:
+            raise ValueError("unexpected pricing columns")
+        self.rates = {}
+        for provider, tier, models in (
+            ("openai", "batch", (LUNA, SOL)),
+            ("anthropic", "standard", (HAIKU,)),
+        ):
+            source = record[provider]
+            if source["tier"] != tier or not source["url"] or not source["date_read"]:
+                raise ValueError("missing official pricing provenance")
+            for model in models:
+                for context in ("short", "long"):
+                    rates = tuple(Fraction(price) * 1000 for price in source["models"][model][context])
+                    if len(rates) != 5 or any(rate <= 0 or (
+                        rate * PICODOLLARS_PER_NANODOLLAR
+                    ).denominator != 1 for rate in rates):
+                        raise ValueError("invalid token pricing")
+                    self.rates[provider, model, context] = rates
+
+    def rate(self, provider, model, input_tokens=0):
+        bound = self.record[provider]["short_context_max_input"]
+        return self.rates[provider, model, "short" if input_tokens <= bound else "long"]
+
+    def usage(self, request, reply):
+        model = reply.get("model")
+        provider = request["provider"]
+        if resolved_model(model) != request["model"]:
+            raise ValueError("response model differs from the reservation")
+        usage = reply["usage"]
+        output = tokens(usage["output_tokens"])
+        reasoning = 0
+        if provider == "openai":
+            if reply.get("service_tier") not in (None, "default", "batch"):
+                raise ValueError("unpriced service tier")
+            input_total = tokens(usage["input_tokens"])
+            details = usage.get("input_tokens_details") or {}
+            cached = tokens(details.get("cached_tokens", 0))
+            writes = details.get("cache_write_tokens_details") or {}
+            short = tokens(writes.get("ttl_30m_tokens", 0))
+            long = tokens(writes.get("ttl_12h_tokens", 0))
+            reasoning = tokens((usage.get("output_tokens_details") or {}).get("reasoning_tokens", 0))
+            if (tokens(details.get("cache_write_tokens", short + long)) != short + long
+                    or tokens(usage.get("total_tokens", input_total + output)) != input_total + output
+                    or reasoning > output):
+                raise ValueError("inconsistent usage details")
+        else:
+            if (usage.get("service_tier") not in (None, "standard")
+                    or usage.get("inference_geo") not in (None, "global")
+                    or any((usage.get("server_tool_use") or {}).values())):
+                raise ValueError("unpriced Anthropic usage")
+            cached = tokens(usage.get("cache_read_input_tokens") or 0)
+            writes = usage.get("cache_creation") or {}
+            short = tokens(writes.get("ephemeral_5m_input_tokens", 0))
+            long = tokens(writes.get("ephemeral_1h_input_tokens", 0))
+            if tokens(usage.get("cache_creation_input_tokens") or 0) != short + long:
+                raise ValueError("inconsistent Anthropic cache writes")
+            input_total = tokens(usage["input_tokens"]) + cached + short + long
+        ordinary = input_total - cached - short - long
+        if ordinary < 0:
+            raise ValueError("inconsistent input usage")
+        rates = self.rate(provider, request["model"], input_total)
+        charge = sum(count * rate for count, rate in zip((ordinary, cached, output, short, long), rates))
+        return {
+            "model": model, "input_tokens": input_total, "cached_input_tokens": cached,
+            "output_tokens": output, "reasoning_tokens": reasoning,
+            "cache_write_short_tokens": short, "cache_write_long_tokens": long,
+            "cost_nusd": math.ceil(charge),
+            "cost_pusd": int(charge * PICODOLLARS_PER_NANODOLLAR),
+        }
 
 
 class Ledger:
@@ -247,3 +363,205 @@ class Ledger:
                 "unresolved_reservations_usd": usd(self.spent - self.actual),
                 "attempts": len(self.attempts),
             }
+
+
+class BatchLedger(Ledger):
+    """One cumulative budget and one unsettled OpenAI Batch job per slate."""
+
+    def __init__(self, path, contract, pricing):
+        super().__init__(path, contract | {
+            "pricing": pricing.record,
+            "allowances_usd": STAGE_ALLOWANCES,
+            "anthropic_cap_usd": ANTHROPIC_USD,
+            "held_reserve_usd": HELD_USD,
+            "overall_cap_usd": OVERALL_USD,
+        }, OVERALL_USD * NANODOLLARS)
+        self.pricing = pricing
+        self.dispatch_cap = (OVERALL_USD - HELD_USD) * NANODOLLARS
+        self.stage_spend = dict.fromkeys(STAGE_ALLOWANCES, 0)
+        self.provider_spend = dict.fromkeys(("openai", "anthropic"), 0)
+        self.pending_batch = None
+        self.collected_batches = 0
+        self.actual_pusd = 0
+
+    def apply(self, event):
+        kind = event["event"]
+        if kind == "batch_start":
+            if self.pending_batch is not None:
+                raise Stop("ledger contains overlapping Batch jobs")
+            self.pending_batch = dict(event)
+            for request in event["requests"]:
+                self.apply(request)
+            return
+        if kind in ("batch_upload", "batch_create_intent", "batch_create_deferred",
+                    "batch_submitted", "batch_terminal"):
+            batch = self.pending_batch
+            if batch is None or event["key"] != batch["key"]:
+                raise Stop("ledger Batch checkpoint does not match the active job")
+            if kind == "batch_terminal":
+                for response in event["responses"]:
+                    self.apply(response)
+                self.pending_batch = None
+                self.collected_batches += 1
+            elif kind == "batch_create_deferred":
+                del batch["batch_create_intent"]
+            else:
+                batch[kind] = event
+            return
+        if kind == "start":
+            if event["attempt"] in self.attempts:
+                raise Stop("ledger contains a duplicate reservation")
+            request = event
+            delta = request["reserve_nusd"]
+        elif kind == "response":
+            request = self.attempts[event["attempt"]]
+            delta = event["charged_nusd"] - request["reserve_nusd"]
+        else:
+            super().apply(event)
+            return
+        super().apply(event)
+        if kind == "response" and event["usage"] is not None:
+            self.actual_pusd += event["usage"]["cost_pusd"]
+        self.stage_spend[request["allowance"]] += delta
+        self.provider_spend[request["provider"]] += delta
+
+    def stage_progress(self, stage):
+        accepted = {}
+        attempted = Counter()
+        blocked = set()
+        for request in self.attempts.values():
+            if request["stage"] != stage:
+                continue
+            attempted.update(request["ids"])
+            receipt = request.get("response")
+            if not receipt or receipt.get("disposition") == "unreconciled" or receipt["accounting_stop"]:
+                blocked.update(request["ids"])
+            else:
+                accepted.update((row["id"], row) for row in receipt["results"])
+        blocked.update(item_id for item_id, count in attempted.items() if count >= REQUEST_ATTEMPTS)
+        return accepted, blocked
+
+    def reservation(self, stage, provider, spec, attempt):
+        suffix = stage.rsplit("/", 1)[-1]
+        model = BATCH_MODELS[suffix]
+        if (provider == "anthropic") != (suffix == "tie-breaker") or spec["body"]["model"] != model:
+            raise Stop("provider or model does not match the budgeted stage")
+        allowance = "blind" if suffix in ("luna", "sol") else suffix
+        body = spec["body"]
+        if body.get("tools") or body.get("service_tier") not in (None, "standard", "default"):
+            raise Stop("tools or service tier are outside the recorded text pricing")
+        if provider == "anthropic" and body.get("inference_geo") not in (None, "global"):
+            raise Stop("Haiku requires the recorded global pricing")
+        output_limit = tokens(body["max_tokens" if provider == "anthropic" else "max_output_tokens"])
+        input_limit = len(encode(body).encode()) + FRAMING_TOKENS
+        if provider == "anthropic" and input_limit > self.pricing.record[provider]["short_context_max_input"]:
+            raise Stop("Haiku request exceeds the short-context input bound")
+        input_rate, cache_rate, output_rate, write_short, write_long = self.pricing.rate(
+            provider, model, input_limit,
+        )
+        reserve = input_limit * max(input_rate, cache_rate, write_short, write_long)
+        reserve += output_limit * output_rate
+        event = {
+            "event": "start", "attempt": attempt, "job": spec["custom_id"], "stage": stage,
+            "allowance": allowance, "provider": provider, "model": model,
+            "ids": spec["ids"], "reserve_nusd": math.ceil(reserve),
+            "input_limit": input_limit, "output_limit": output_limit,
+        }
+        if "choices" in spec:
+            event["choices"] = spec["choices"]
+        return event
+
+    def enforce_budget(self, requests):
+        if self.halted:
+            raise Stop("ledger halted because previous response accounting failed")
+        if "projection_stop" in self.notes:
+            raise Stop("Projection stop is recorded. A new decision is required.", 3)
+        total = sum(request["reserve_nusd"] for request in requests)
+        exceeded = []
+        if self.spent + total > self.cap:
+            exceeded.append("overall")
+        if self.spent + total > self.dispatch_cap:
+            exceeded.append("held_reserve")
+        for stage, cap in STAGE_ALLOWANCES.items():
+            added = sum(request["reserve_nusd"] for request in requests if request["allowance"] == stage)
+            if self.stage_spend[stage] + added > cap * NANODOLLARS:
+                exceeded.append(stage)
+        added = sum(request["reserve_nusd"] for request in requests if request["provider"] == "anthropic")
+        if self.provider_spend["anthropic"] + added > ANTHROPIC_USD * NANODOLLARS:
+            exceeded.append("anthropic")
+        if exceeded:
+            self.append({
+                "event": "stop", "reason": "request_cap", "limits": exceeded,
+                "stage": requests[0]["stage"], "ids": [item for request in requests for item in request["ids"]],
+                "spent_nusd": self.spent, "next_reserve_nusd": total, "cap_nusd": self.cap,
+                "dispatch_cap_nusd": self.dispatch_cap, "stage_spent_nusd": self.stage_spend,
+                "provider_spent_nusd": self.provider_spend,
+            })
+            raise Stop("Cap stop before dispatch (" + ", ".join(exceeded) + ").", 3)
+
+    def reserve_batch(self, key, stage, specs, file_sha256):
+        with self.lock:
+            if self.pending_batch is not None:
+                raise Stop("collect the existing Batch job before reserving a new one")
+            requests = [
+                self.reservation(stage, "openai", spec, number)
+                for number, spec in enumerate(specs, len(self.attempts) + 1)
+            ]
+            self.enforce_budget(requests)
+            self.append({
+                "event": "batch_start", "key": key, "stage": stage,
+                "file_sha256": file_sha256, "requests": requests,
+            })
+            return self.pending_batch
+
+    def reserve_tiebreak(self, stage, spec):
+        with self.lock:
+            request = self.reservation(stage, "anthropic", spec, len(self.attempts) + 1)
+            self.enforce_budget([request])
+            self.append(request)
+            return self.attempts[request["attempt"]]
+
+    def receipt(self, request, status, raw, results, disposition):
+        usage = None
+        accounting_stop = False
+        if isinstance(raw, dict) and raw.get("usage") is not None:
+            try:
+                usage = self.pricing.usage(request, raw)
+                accounting_stop = (
+                    usage["input_tokens"] > request["input_limit"]
+                    or usage["output_tokens"] > request["output_limit"]
+                    or usage["cost_nusd"] > request["reserve_nusd"]
+                )
+            except (ValueError, KeyError, TypeError, AttributeError):
+                accounting_stop = True
+        elif disposition == "priced":
+            accounting_stop = True
+        charge = request["reserve_nusd"]
+        if usage is not None:
+            charge = usage["cost_nusd"]
+        elif disposition == "not_executed":
+            charge = 0
+        return {
+            "event": "response", "attempt": request["attempt"], "http_status": status,
+            "custom_id": request["job"], "disposition": disposition,
+            "usage": usage, "charged_nusd": charge, "accounting_stop": accounting_stop,
+            "raw": raw, "results": results,
+        }
+
+    def settle_tiebreak(self, request, status, raw, results):
+        with self.lock:
+            if "response" in self.attempts[request["attempt"]]:
+                raise Stop("request already has a receipt")
+            response = self.receipt(request, status, raw, results, "priced")
+            self.append(response)
+            if self.halted:
+                raise Stop("Haiku receipt could not be reconciled. The ledger is halted.")
+
+    def summary(self):
+        return super().summary() | {
+            "actual_usd": format(Decimal(self.actual_pusd) / (NANODOLLARS * PICODOLLARS_PER_NANODOLLAR), ".12f"),
+            "held_reserve_usd": usd(self.cap - self.dispatch_cap),
+            "stages_usd": {stage: usd(amount) for stage, amount in self.stage_spend.items()},
+            "providers_usd": {provider: usd(amount) for provider, amount in self.provider_spend.items()},
+            "collected_batches": self.collected_batches,
+        }

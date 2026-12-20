@@ -1,0 +1,337 @@
+"""OpenAI Batch transport and durable submit/collect checkpoints."""
+
+import hashlib
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from spend import Stop, check_window, encode, tokens
+
+RESPONSES_PATH = "/v1/responses"
+API_ROOT = "https://api.openai.com/v1"
+MAX_DOCUMENT_BYTES = 4 * 1024 * 1024
+MAX_FILE_BYTES = 128 * 1024 * 1024
+ACTIVE = {"validating", "in_progress", "finalizing", "cancelling"}
+TERMINAL = {"completed", "expired", "failed", "cancelled"}
+METADATA_KEY = "voice_names_batch"
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def strict_json(value):
+    def object_from_pairs(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate JSON key")
+        return result
+
+    def reject_constant(_):
+        raise ValueError("invalid JSON constant")
+
+    return json.loads(value, object_pairs_hook=object_from_pairs, parse_constant=reject_constant)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None
+
+
+def provider_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        raise Stop("OpenAI Batch returned an invalid resource ID")
+    return value
+
+
+class BatchAPI:
+    def __init__(self, key, loopback_port=None):
+        self.key = key
+        self.root = API_ROOT if loopback_port is None else f"http://127.0.0.1:{loopback_port}/v1"
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+    def request(self, path, body=None, content_type="application/json", *, file=False):
+        headers = {"Authorization": "Bearer " + self.key}
+        if body is not None:
+            headers["Content-Type"] = content_type
+        request = urllib.request.Request(self.root + path, data=body, headers=headers)
+        limit = MAX_FILE_BYTES if file else MAX_DOCUMENT_BYTES
+        try:
+            with self.opener.open(request, timeout=180) as response:
+                payload = response.read(limit + 1)
+        except urllib.error.HTTPError as error:
+            error.close()
+            raise Stop(f"OpenAI Batch endpoint returned HTTP {error.code}.") from None
+        except Exception:
+            raise Stop("OpenAI Batch transport failed.") from None
+        if len(payload) > limit or self.key.encode() in payload:
+            raise Stop("OpenAI Batch reply exceeded its limit or contained a credential.")
+        if file:
+            # JSON can encode key characters with escapes. Reject such replies
+            # before the unmodified provider bytes are written to disk.
+            for line in payload.splitlines():
+                if line.strip() and self.key in encode(strict_json(line)):
+                    raise Stop("OpenAI Batch reply contained a credential.")
+            return payload
+        document = strict_json(payload)
+        if not isinstance(document, dict) or self.key in encode(document):
+            raise Stop("OpenAI Batch returned an invalid or unsafe document.")
+        return document
+
+    def upload(self, data):
+        boundary = "voice-names-" + uuid.uuid4().hex
+        body = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="purpose"\r\n\r\nbatch\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="requests.jsonl"\r\n'
+            'Content-Type: application/jsonl\r\n\r\n'
+        ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        document = self.request("/files", body, "multipart/form-data; boundary=" + boundary)
+        return provider_id(document.get("id"))
+
+    def create(self, input_file, key):
+        return self.request("/batches", encode({
+            "input_file_id": input_file, "endpoint": RESPONSES_PATH, "completion_window": "24h",
+            "metadata": {METADATA_KEY: key},
+        }).encode())
+
+    def retrieve(self, batch_id):
+        return self.request("/batches/" + provider_id(batch_id))
+
+    def list_page(self, after):
+        query = {"limit": 100}
+        if after is not None:
+            query["after"] = provider_id(after)
+        return self.request("/batches?" + urllib.parse.urlencode(query))
+
+    def file_content(self, file_id):
+        return self.request("/files/" + provider_id(file_id) + "/content", file=True)
+
+
+class BatchPaused(Exception):
+    """The current session has no more authorized Batch work."""
+
+
+def store_file(path, data):
+    """Keep original upload/output bytes and make a complete file crash durable."""
+    if path.exists():
+        if path.read_bytes() != data:
+            raise Stop("saved Batch artifact differs from the current file")
+        return
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    temporary.replace(path)
+    fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def matches(document, batch):
+    return (
+        document.get("input_file_id") == batch["batch_upload"]["input_file_id"]
+        and (document.get("metadata") or {}).get(METADATA_KEY) == batch["key"]
+        and document.get("endpoint") == RESPONSES_PATH
+        and document.get("completion_window") == "24h"
+    )
+
+
+class BatchSession:
+    def __init__(self, ledger, api, build_request, accept, request_count, clock=None):
+        self.ledger = ledger
+        self.api = api
+        self.build_request = build_request
+        self.accept = accept
+        self.request_count = request_count
+        self.clock = clock
+
+    def window(self, operation):
+        check_window(self.ledger, operation, None if self.clock is None else self.clock())
+
+    def artifact(self, batch_key, kind):
+        return self.ledger.path.with_name(f"{self.ledger.path.name}.{batch_key}.{kind}.jsonl")
+
+    def recover(self, batch):
+        # The create endpoint does not document an idempotency guarantee.
+        # A lost reply permits lookup, never a second create for this intent.
+        cursor = None
+        seen = set()
+        found = []
+        while True:
+            self.window("collect")
+            page = self.api.list_page(cursor)
+            records, more = page.get("data"), page.get("has_more")
+            if not isinstance(records, list) or type(more) is not bool:
+                raise Stop("invalid OpenAI Batch listing")
+            found.extend(row for row in records if matches(row, batch))
+            if not more:
+                break
+            cursor = provider_id(page.get("last_id"))
+            if cursor in seen:
+                raise Stop("OpenAI Batch listing repeated a cursor")
+            seen.add(cursor)
+        if len(found) != 1:
+            raise Stop("OpenAI Batch create outcome is unresolved. Keep the reservation and reconcile the job.")
+        return self.record_submission(batch, found[0])
+
+    def record_submission(self, batch, document):
+        if not matches(document, batch):
+            raise Stop("OpenAI Batch submission does not match the saved file and run")
+        batch_id = provider_id(document.get("id"))
+        self.ledger.append({"event": "batch_submitted", "key": batch["key"], "batch_id": batch_id})
+        return batch_id
+
+    def submit(self, batch):
+        self.window("submit")
+        key = batch["key"]
+        data = self.artifact(key, "input").read_bytes()
+        if digest(data) != batch["file_sha256"]:
+            raise Stop("saved Batch input does not match its ledger reservation")
+        if "batch_upload" not in batch:
+            input_file = self.api.upload(data)
+            self.ledger.append({"event": "batch_upload", "key": key, "input_file_id": input_file})
+        self.window("submit")
+        self.ledger.append({"event": "batch_create_intent", "key": key})
+        try:
+            self.window("submit")
+        except Stop:
+            self.ledger.append({"event": "batch_create_deferred", "key": key})
+            raise
+        batch_id = self.record_submission(
+            batch, self.api.create(batch["batch_upload"]["input_file_id"], key),
+        )
+        raise BatchPaused(f"Submitted {batch_id} for {batch['stage']}. Collect in a later daytime session.")
+
+    def collect(self):
+        batch = self.ledger.pending_batch
+        if batch is None or "batch_create_intent" not in batch:
+            return
+        self.window("collect")
+        batch_id = (batch["batch_submitted"]["batch_id"] if "batch_submitted" in batch
+                    else self.recover(batch))
+        self.window("collect")
+        document = self.api.retrieve(batch_id)
+        if document.get("id") != batch_id or not matches(document, batch):
+            raise Stop("OpenAI Batch status does not match the saved job")
+        state = document.get("status")
+        if state in ACTIVE:
+            raise BatchPaused(f"{batch_id} for {batch['stage']} is {state}. Collect in a later daytime session.")
+        if state not in TERMINAL:
+            raise Stop("OpenAI Batch returned an unknown status")
+        requests = {request["job"]: request for request in batch["requests"]}
+        results = {}
+        files = {}
+        for kind in ("output", "error"):
+            file_id = document.get(kind + "_file_id")
+            if file_id is None:
+                continue
+            self.window("collect")
+            payload = self.api.file_content(file_id)
+            store_file(self.artifact(batch["key"], kind), payload)
+            files[kind] = {"id": file_id, "sha256": digest(payload)}
+            for line in payload.splitlines():
+                if not line.strip():
+                    continue
+                row = strict_json(line)
+                custom_id = row["custom_id"]
+                if custom_id in results or custom_id not in requests:
+                    raise Stop("OpenAI Batch output contains a duplicate or foreign custom ID")
+                results[custom_id] = row
+        self.window("collect")
+        self.settle(batch, document, results, files)
+        print(f"Collected {batch_id} ({state}) for {batch['stage']}.", flush=True)
+
+    def settle(self, batch, document, results, files):
+        state = document["status"]
+        counts = document.get("request_counts") or {}
+        completed = 0
+        receipts = []
+        for request in batch["requests"]:
+            row = results.get(request["job"], {})
+            response = row.get("response") or {}
+            status = response.get("status_code")
+            ok = type(status) is int and 200 <= status < 300
+            completed += ok
+            raw = response.get("body")
+            error = row.get("error") or {}
+            if ok or (isinstance(raw, dict) and raw.get("usage") is not None):
+                disposition = "priced"
+            elif (state == "failed" and not document.get("in_progress_at")
+                  or state == "expired" and error.get("code") == "batch_expired"):
+                disposition = "not_executed"
+            else:
+                disposition = "unreconciled"
+            accepted = self.accept(request, raw) if ok else []
+            receipt = self.ledger.receipt(request, status, raw, accepted, disposition)
+            receipt["openai_request_id"] = response.get("request_id")
+            receipt["batch_error"] = error.get("code")
+            receipts.append(receipt)
+        expected = len(batch["requests"])
+        if state == "failed":
+            if (tokens(counts.get("completed", 0)) or completed or files
+                    or document.get("in_progress_at") or tokens(counts.get("total", 0)) not in (0, expected)):
+                raise Stop("OpenAI Batch validation failure contains inconsistent execution evidence")
+        elif (tokens(counts.get("completed")) != completed or tokens(counts.get("total")) != expected
+              or completed + tokens(counts.get("failed")) > expected):
+            raise Stop("OpenAI Batch request counts do not reconcile with the output file")
+        if document.get("usage") is not None:
+            usage = document["usage"]
+            aggregates = {
+                "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"],
+                "cached_input_tokens": (usage.get("input_tokens_details") or {}).get("cached_tokens"),
+                "reasoning_tokens": (usage.get("output_tokens_details") or {}).get("reasoning_tokens"),
+            }
+            for field, total in aggregates.items():
+                if total is not None and tokens(total) != sum(
+                    (receipt["usage"] or {}).get(field, 0) for receipt in receipts
+                ):
+                    raise Stop("OpenAI Batch aggregate usage does not reconcile with the request receipts")
+            # A terminal batch may omit rows for work that never ran. Once the
+            # completed count and token totals reconcile, missing IDs can be
+            # retried without retaining a phantom charge or repeating billed work.
+            for receipt in receipts:
+                if receipt["disposition"] == "unreconciled" and receipt["custom_id"] not in results:
+                    receipt.update(disposition="not_executed", charged_nusd=0)
+        self.ledger.append({
+            "event": "batch_terminal", "key": batch["key"], "batch": document, "files": files,
+            "responses": receipts,
+        })
+        if self.ledger.halted:
+            raise Stop("Batch usage exceeded its reservation or could not be priced. The ledger is halted.")
+
+    def fetch(self, stage, rows, group_size, choices=None, *, collect_only=False):
+        accepted, blocked = self.ledger.stage_progress(stage)
+        missing = [
+            row for row in rows if row["id"] not in accepted and row["id"] not in blocked
+        ][:group_size * self.request_count]
+        if not missing:
+            return accepted
+        if collect_only:
+            raise BatchPaused(f"Collection finished. {stage} has work ready to submit.")
+        self.window("submit")
+        key = digest(encode([self.ledger.contract, stage, len(self.ledger.attempts) + 1]).encode())
+        specs = []
+        lines = []
+        for start in range(0, len(missing), group_size):
+            group = missing[start:start + group_size]
+            ids = [row["id"] for row in group]
+            body = self.build_request(stage, group, choices)
+            custom_id = digest(encode([key, ids, body]).encode())
+            spec = {"body": body, "custom_id": custom_id, "ids": ids}
+            if choices is not None:
+                spec["choices"] = {item_id: list(choices[item_id]) for item_id in ids}
+            specs.append(spec)
+            lines.append(encode({"custom_id": custom_id, "method": "POST", "url": RESPONSES_PATH,
+                                 "body": body}) + "\n")
+        data = "".join(lines).encode()
+        if len(data) > MAX_FILE_BYTES:
+            raise Stop("Batch request file exceeds the local upload bound")
+        store_file(self.artifact(key, "input"), data)
+        batch = self.ledger.reserve_batch(key, stage, specs, digest(data))
+        self.submit(batch)

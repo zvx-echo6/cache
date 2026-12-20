@@ -7,7 +7,9 @@ from collections import Counter, defaultdict
 from fractions import Fraction
 
 from ipa import canonical, to_joe
-from spend import Stop, encode, usd
+from spend import (
+    BATCH_MODELS, NANODOLLARS, PICODOLLARS_PER_NANODOLLAR, STAGE_ALLOWANCES, Stop, encode, usd,
+)
 
 CALIBRATION_SIZE = 250
 HIGH_FREQUENCY = 25
@@ -270,6 +272,234 @@ def run_passes(ledger, items, fetch, sol_selection=DEFAULT_SOL_SELECTION):
     judges = select_judges(selected, luna, sol, sol_selection)
     if judges:
         fetch("full/judge", [row for row in selected if row["id"] in judges], judges)
+
+
+# Idaho receipt allocations and outcome counts from the December 20 NA plan.
+# These supply a priced fallback when a calibration stratum has no receipt.
+IDAHO_TOKEN_FALLBACK = {
+    "locality": ((47.97, 68.91), (48.22, 49.79), (115.17, 28.55)),
+    "phrase": ((58.51, 70.19), (59.07, 50.17), (125.65, 28.20)),
+    "word": ((59.33, 67.20), (59.89, 48.45), (120.81, 28.34)),
+}
+IDAHO_OUTCOMES = {"locality": (1548, 840, 609), "phrase": (237, 185, 140),
+                  "word": (1304, 697, 508)}
+BATCH_STAGES = tuple(BATCH_MODELS)
+HIGH_TOKEN_FACTOR = Fraction(6, 5)
+HIGH_DISAGREEMENT = Fraction(1, 10)
+
+
+def needs_corroboration(item, luna, sol, choices, judgment):
+    chosen = canonical(choices.get(judgment["choice"]))
+    return (chosen is not None and chosen != canonical(item["baseline"])
+            and chosen in (canonical(reading(luna)), canonical(reading(sol))))
+
+
+def batch_receipt_rates(ledger, strata):
+    """Allocate each priced request across its IDs, including billed repairs."""
+    per_stratum_ids = defaultdict(set)
+    costs = defaultdict(Fraction)
+    uncached_costs = defaultdict(Fraction)
+    for request in ledger.attempts.values():
+        response = request.get("response")
+        usage = response and response["usage"]
+        if usage is None or not (usage["input_tokens"] or usage["output_tokens"]):
+            continue
+        suffix = request["stage"].rsplit("/", 1)[-1]
+        rates = ledger.pricing.rate(request["provider"], request["model"], usage["input_tokens"])
+        uncached = (
+            (usage["input_tokens"] - usage["cache_write_short_tokens"]
+             - usage["cache_write_long_tokens"]) * rates[0] + usage["output_tokens"] * rates[2]
+            + usage["cache_write_short_tokens"] * rates[3] + usage["cache_write_long_tokens"] * rates[4]
+        )
+        per_id = Fraction(usage["cost_pusd"], PICODOLLARS_PER_NANODOLLAR * len(request["ids"]))
+        uncached_per_id = uncached / len(request["ids"])
+        for item_id in request["ids"]:
+            key = suffix, strata[item_id]
+            per_stratum_ids[key].add(item_id)
+            costs[key] += per_id
+            uncached_costs[key] += uncached_per_id
+    return {
+        key: (costs[key] / len(ids), uncached_costs[key] / len(ids), len(ids))
+        for key, ids in per_stratum_ids.items()
+    }
+
+
+def fallback_rate(ledger, stage, unit):
+    if stage == "tie-breaker":
+        provider, quantities = "anthropic", (118.58, 28.43)
+    else:
+        provider = "openai"
+        quantities = IDAHO_TOKEN_FALLBACK[unit][BATCH_STAGES.index(stage)]
+    rates = ledger.pricing.rate(provider, BATCH_MODELS[stage])
+    return sum(Fraction(str(quantity)) * rate for quantity, rate in zip(quantities, (rates[0], rates[2])))
+
+
+def batch_projection(ledger, items, sample_ids):
+    """Forecast known outstanding work and model the still-unknown stage volume."""
+    strata = {row["id"]: stratum(row) for row in items}
+    rates = batch_receipt_rates(ledger, strata)
+    states = {
+        (phase, stage): ledger.stage_progress(f"{phase}/{stage}")
+        for phase in ("cal", "full") for stage in BATCH_STAGES
+    }
+    counts = defaultdict(Counter)
+    remaining = defaultdict(list)
+    held = set()
+    for row in items:
+        item_id = row["id"]
+        name = strata[item_id]
+        count = counts[name]
+        phase = "cal" if item_id in sample_ids else "full"
+        reads = {}
+        ready = set()
+        for stage in BATCH_STAGES:
+            results, blocked = states[phase, stage]
+            reads[stage] = results.get(item_id)
+            if reads[stage] is None and item_id not in blocked:
+                ready.add(stage)
+        for stage in ("luna", "sol"):
+            if reads[stage] is None:
+                remaining[stage].append(item_id)
+                if stage in ready:
+                    count[stage] += 1
+                else:
+                    held.add(item_id)
+        if ready.intersection(("luna", "sol")):
+            count["unknown_blinds"] += 1
+            continue
+        count["finished_blinds"] += 1
+        choices = judge_candidates(row, reads["luna"], reads["sol"])
+        if not choices:
+            continue
+        count["judge_eligible"] += 1
+        if reads["judge"] is None:
+            remaining["judge"].append(item_id)
+            if "judge" in ready:
+                count["judge"] += 1
+            else:
+                held.add(item_id)
+            continue
+        count["finished_judges"] += 1
+        if needs_corroboration(row, reads["luna"], reads["sol"], choices, reads["judge"]):
+            count["tie_eligible"] += 1
+            if reads["tie-breaker"] is None:
+                remaining["tie-breaker"].append(item_id)
+                if "tie-breaker" in ready:
+                    count["tie-breaker"] += 1
+                else:
+                    held.add(item_id)
+
+    details = {}
+    stage_totals = {
+        stage: {"cap_nusd": cap * NANODOLLARS, "accounted_nusd": ledger.stage_spend[stage],
+                "trend_remaining_nusd": 0, "high_remaining_nusd": 0}
+        for stage, cap in STAGE_ALLOWANCES.items()
+    }
+    for name, count in sorted(counts.items()):
+        unit = name.split("/", 1)[0]
+        population, judged, held_idaho = IDAHO_OUTCOMES[unit]
+        judge_rate = (Fraction(count["judge_eligible"], count["finished_blinds"])
+                      if count["finished_blinds"] else Fraction(judged, population))
+        tie_rate = (Fraction(count["tie_eligible"], count["finished_judges"])
+                    if count["finished_judges"] else Fraction(held_idaho, judged))
+        unknown = count["unknown_blinds"]
+        judge_high = 1 if unit == "locality" else min(1, judge_rate + HIGH_DISAGREEMENT)
+        # The high case moves ten points of the still-unknown phrase/word
+        # population directly from blind agreement to a held judge selection.
+        tie_high = 1 if unit == "locality" else min(judge_high, judge_rate * tie_rate + HIGH_DISAGREEMENT)
+        volume = {
+            "luna": (count["luna"], count["luna"]),
+            "sol": (count["sol"], count["sol"]),
+            "judge": (count["judge"] + unknown * judge_rate, count["judge"] + unknown * judge_high),
+            "tie-breaker": (
+                count["tie-breaker"] + (count["judge"] + unknown * judge_rate) * tie_rate,
+                count["tie-breaker"] + count["judge"] * (1 if unit == "locality" else tie_rate)
+                + unknown * tie_high,
+            ),
+        }
+        for stage, (trend, high) in volume.items():
+            fallback = fallback_rate(ledger, stage, unit)
+            rate, uncached_rate, measured = rates.get((stage, name), (fallback, fallback, 0))
+            trend_units, high_units = trend, high
+            if stage == "tie-breaker" and not measured:
+                # The plan's fallback budgets a full request even for a short tail.
+                trend_units = 50 * math.ceil(trend / 50)
+                high_units = 50 * math.ceil(high / 50)
+            trend_cost = math.ceil(trend_units * rate)
+            high_cost = math.ceil(high_units * uncached_rate * HIGH_TOKEN_FACTOR)
+            details.setdefault(name, {})[stage] = {
+                "receipted_ids": measured, "cost_per_id_nusd": float(rate),
+                "trend_remaining_items": math.ceil(trend), "high_remaining_items": math.ceil(high),
+                "trend_remaining_nusd": trend_cost, "high_remaining_nusd": high_cost,
+            }
+            allowance = "blind" if stage in ("luna", "sol") else stage
+            stage_totals[allowance]["trend_remaining_nusd"] += trend_cost
+            stage_totals[allowance]["high_remaining_nusd"] += high_cost
+    return {
+        "accounted_nusd": ledger.spent, "dispatch_cap_nusd": ledger.dispatch_cap,
+        "trend_total_nusd": ledger.spent + sum(row["trend_remaining_nusd"] for row in stage_totals.values()),
+        "high_total_nusd": ledger.spent + sum(row["high_remaining_nusd"] for row in stage_totals.values()),
+        "stages": stage_totals, "strata": details,
+    }, dict(remaining), sorted(held)
+
+
+def check_batch_projection(ledger, items, sample_ids, *, calibrated):
+    if "projection_stop" in ledger.notes:
+        raise Stop("Projection stop is recorded. A new decision is required.", 3)
+    checkpoint = {
+        "collected_batches": ledger.collected_batches, "calibrated": calibrated,
+        "accounted_nusd": ledger.spent,
+    }
+    previous = ledger.notes.get("projection", {})
+    if all(previous.get(field) == value for field, value in checkpoint.items()):
+        return
+    stats, remaining, held = batch_projection(ledger, items, sample_ids)
+    snapshot = checkpoint | stats
+    over = [case for case in ("trend", "high") if stats[case + "_total_nusd"] > ledger.dispatch_cap]
+    # Persist the latch in the same append as the blocking forecast. A crash
+    # cannot leave a recorded over-budget forecast with dispatch still enabled.
+    if calibrated and over:
+        count = len({item_id for ids in remaining.values() for item_id in ids})
+        ledger.append(snapshot | {
+            "event": "projection_stop", "reason": "remaining_slate_over_cap", "cases": over,
+            "remaining_count": count, "remaining_ids_by_stage": remaining, "held_ids": held,
+        })
+        cases = ", ".join(over)
+        raise Stop(f"Cap stop after projection ({cases}). {count} IDs remain. A new decision is required.", 3)
+    ledger.append(snapshot | {"event": "projection"})
+    print(f"Projection ${usd(stats['trend_total_nusd'])} trend, "
+          f"${usd(stats['high_total_nusd'])} high, "
+          f"${usd(ledger.dispatch_cap)} available for dispatch.", flush=True)
+
+
+def run_batch_passes(ledger, items, fetch, *, sample=None):
+    sample = calibration_sample(items) if sample is None else sample
+    sample_ids = {row["id"] for row in sample}
+    calibrated = "batch_calibration" in ledger.notes
+    if calibrated or ledger.collected_batches:
+        check_batch_projection(ledger, items, sample_ids, calibrated=calibrated)
+
+    def run_group(phase, rows):
+        luna = fetch(f"{phase}/luna", rows)
+        sol = fetch(f"{phase}/sol", rows)
+        choices = select_judges(rows, luna, sol, DEFAULT_SOL_SELECTION)
+        if choices:
+            fetch(f"{phase}/judge", [row for row in rows if row["id"] in choices], choices)
+
+    if not calibrated:
+        run_group("cal", sample)
+        ledger.append({"event": "batch_calibration", "ids": [row["id"] for row in sample]})
+        check_batch_projection(ledger, items, sample_ids, calibrated=True)
+    remaining = sorted(
+        (row for row in items if row["id"] not in sample_ids),
+        key=lambda row: (not priority(row), -row["frequency"], row["id"]),
+    )
+    run_group("full", remaining)
+    if "openai_complete" not in ledger.notes:
+        _, pending, held = batch_projection(ledger, items, sample_ids)
+        ledger.append({
+            "event": "openai_complete", "remaining_ids_by_stage": pending, "held_ids": held,
+        } | ledger.summary())
 
 
 def decisions(ledger, items):

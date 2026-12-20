@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Offline-first strict request builder/replayer for the Idaho name review."""
 import argparse
-import hashlib
 import json
 import pathlib
 import re
@@ -11,12 +10,17 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from decimal import Decimal, InvalidOperation
-from zoneinfo import ZoneInfo
 
-from pipeline import DEFAULT_SOL_SELECTION, SOL_SELECTIONS, run_passes, save_decisions
-from spend import LUNA, NANODOLLARS, RATES, SOL, Ledger, Stop, encode
+from batch import BatchAPI, BatchPaused, BatchSession, NoRedirect, digest, strict_json
+from pipeline import (
+    DEFAULT_SOL_SELECTION, SOL_SELECTIONS, eligible_items, run_batch_passes, run_passes,
+    save_decisions,
+)
+from spend import (
+    BATCH_MODELS, LUNA, NANODOLLARS, RATES, SOL, BatchLedger, BatchPricing, Ledger, Stop,
+    check_window, encode, resolved_model,
+)
 
 SCHEMA = {
     "type": "object",
@@ -163,10 +167,6 @@ LIVE_PROMPT = (
 )
 
 
-def digest(value):
-    return hashlib.sha256(value).hexdigest()
-
-
 def request_body(model, group, output_per_item, choices=None):
     contexts = []
     public = []
@@ -198,17 +198,14 @@ def request_body(model, group, output_per_item, choices=None):
     }).encode()
 
 
-def strict_json(value):
-    def object_from_pairs(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate JSON key")
-        return result
-
-    def reject_constant(_):
-        raise ValueError("invalid JSON constant")
-
-    return json.loads(value, object_pairs_hook=object_from_pairs, parse_constant=reject_constant)
+def batch_request_body(stage, group, output_per_item, choices):
+    model = BATCH_MODELS[stage.rsplit("/", 1)[-1]]
+    body = strict_json(request_body(model, group, output_per_item, choices))
+    del body["service_tier"]
+    # Explicit mode with no breakpoints avoids writing a different cache for
+    # each public-name group. Batch tier is selected by the endpoint itself.
+    body["prompt_cache_options"] = {"mode": "explicit"}
+    return body
 
 
 def output_items(reply, ids, choices):
@@ -266,9 +263,16 @@ def output_items(reply, ids, choices):
     return list(accepted.values())
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *_):
-        return None
+def accept_batch_reply(request, reply):
+    if not isinstance(reply, dict) or reply.get("usage") is None:
+        return []
+    try:
+        model = resolved_model(reply.get("model"))
+    except ValueError:
+        return []
+    if model != request["model"]:
+        return []
+    return output_items(reply, request["ids"], request.get("choices"))
 
 
 class Responses:
@@ -343,13 +347,9 @@ class Dispatch:
                 if remaining_pause > 0:
                     self.changed.wait(remaining_pause)
                     continue
-                if not self.client.loopback:
-                    now = datetime.now(ZoneInfo("America/Boise"))
-                    if 1 <= now.hour < 8 or (now.hour == 0 and now.minute >= 57):
-                        error = Stop("Mountain Time quiet hours; run can resume after 08:00")
-                        self.stop(error)
-                        raise error
                 try:
+                    if not self.client.loopback:
+                        check_window(self.ledger, "submit")
                     attempt = self.ledger.reserve(
                         job, stage, ids, body, max_output, defer_for_settlement=self.in_flight > 0,
                     )
@@ -539,6 +539,12 @@ PRE_JOE_STORAGE_SOURCE = {
     "spend.py": "ea97dbc0e7535d3df944db93f132442cddfb91ad2f334d2ec30b96fc661c4e52",
     "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
 }
+PRE_BATCH_SOURCE = {
+    "generate.py": "b519cf74af4695e77dfe275144f232f9239545a90166ab15d575418c00e9cede",
+    "pipeline.py": "6298768abf353e93f1e480b79544ce763d9489743710d6964ab2a39de40b3298",
+    "spend.py": "1d335a1d39ea55cdc1467c5c188f114ee5f8b265eb751eab28fde82fc65b2097",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
 
 
 def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
@@ -558,25 +564,20 @@ def live_contract(raw_items, batch_size, max_output_per_item, loopback=False):
     }
 
 
-def live(args):
-    if not args.key_stdin:
-        raise Stop("live mode requires --key-stdin", 2)
+def live_paths(args):
     if not args.ledger:
-        raise Stop("live mode requires --ledger", 2)
-    cap = args.cap_usd
-    if cap is None or not cap.is_finite() or cap <= 0:
-        raise Stop("live mode requires a positive finite --cap-usd", 2)
-    if args.workers < 1:
-        raise Stop("worker count must be positive", 2)
+        raise Stop("live and Batch modes require --ledger", 2)
     if not 1 <= args.batch_size <= 50 or not 16 <= args.max_output_tokens <= 2048:
         raise Stop("batch size must be 1..50 and output tokens per item 16..2048", 2)
     paths = [pathlib.Path(value).resolve() for value in (args.items, args.ledger, args.out)]
     if len(set(paths)) != 3:
         raise Stop("items, ledger and decisions must use separate paths", 2)
-    raw_items = paths[0].read_bytes()
-    items = live_items(raw_items)
-    contract = live_contract(raw_items, args.batch_size, args.max_output_tokens,
-                             loopback=args.loopback_port is not None)
+    return paths
+
+
+def stdin_key(args):
+    if not args.key_stdin:
+        raise Stop("live and Batch modes require --key-stdin", 2)
     # Accept only one line of Bearer-token characters. Keep it outside args and
     # outside the generic error handler, and don't read subsequent stdin data.
     try:
@@ -585,9 +586,23 @@ def live(args):
         raise Stop("could not read the stdin key", 2) from None
     if not re.fullmatch(r"[A-Za-z0-9._~+/-]{8,512}={0,2}", key):
         raise Stop("invalid or absent stdin key", 2)
-    client = Responses(key, args.loopback_port)
-    with Ledger(paths[1], contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS,
-                resume_sources=(SEQUENTIAL_SOURCE, PRE_JOE_STORAGE_SOURCE)) as ledger:
+    return key
+
+
+def live(args):
+    cap = args.cap_usd
+    if cap is None or not cap.is_finite() or cap <= 0:
+        raise Stop("live mode requires a positive finite --cap-usd", 2)
+    if args.workers < 1:
+        raise Stop("worker count must be positive", 2)
+    items_path, ledger_path, out_path = live_paths(args)
+    raw_items = items_path.read_bytes()
+    items = live_items(raw_items)
+    contract = live_contract(raw_items, args.batch_size, args.max_output_tokens,
+                             loopback=args.loopback_port is not None)
+    client = Responses(stdin_key(args), args.loopback_port)
+    with Ledger(ledger_path, contract, int(cap * NANODOLLARS), LEDGER_PREDECESSORS,
+                resume_sources=(SEQUENTIAL_SOURCE, PRE_JOE_STORAGE_SOURCE, PRE_BATCH_SOURCE)) as ledger:
         if ledger.halted:
             raise Stop("ledger halted because previous response accounting failed")
         try:
@@ -604,13 +619,63 @@ def live(args):
             if "complete" not in ledger.notes:
                 ledger.append({"event": "complete", **ledger.summary()})
         finally:
-            save_decisions(paths[2], ledger, items)
+            save_decisions(out_path, ledger, items)
+            print("Spend " + encode(ledger.summary()), flush=True)
+    return 0
+
+
+def batch_live(args):
+    if args.cap_usd is not None or args.workers != 1 or args.sol_selection != DEFAULT_SOL_SELECTION:
+        raise Stop("Batch mode uses the fixed NA budget, both blind readers and one in-flight job.", 2)
+    if not 1 <= args.batch_requests <= 100:
+        raise Stop("Batch requests per job must be 1..100.", 2)
+    items_path, ledger_path, out_path = live_paths(args)
+    raw_items = items_path.read_bytes()
+    items = live_items(raw_items)
+    eligible = eligible_items(items)
+    pricing = BatchPricing.load()
+    contract = live_contract(raw_items, args.batch_size, args.max_output_tokens)
+    del contract["rates_nusd"]
+    contract.update(
+        transport="batch-loopback-test" if args.loopback_port is not None else "openai-batch",
+        batch_requests=args.batch_requests,
+    )
+    contract["source_sha256"]["batch.py"] = digest(pathlib.Path(__file__).with_name("batch.py").read_bytes())
+    client = BatchAPI(stdin_key(args), args.loopback_port)
+    with BatchLedger(ledger_path, contract, pricing) as ledger:
+        if ledger.halted:
+            raise Stop("ledger halted because previous response accounting failed")
+        session = BatchSession(
+            ledger, client,
+            lambda stage, group, choices: batch_request_body(stage, group, args.max_output_tokens, choices),
+            accept_batch_reply, args.batch_requests,
+        )
+        try:
+            if args.collect_only:
+                session.window("collect")
+            pending = ledger.pending_batch
+            if pending is not None and "batch_create_intent" not in pending:
+                if args.collect_only:
+                    raise BatchPaused("The saved Batch reservation is awaiting submission.")
+                session.submit(pending)
+            session.collect()
+            run_batch_passes(
+                ledger, eligible,
+                lambda stage, group, choices=None: session.fetch(
+                    stage, group, args.batch_size, choices, collect_only=args.collect_only,
+                ),
+            )
+            print("OpenAI passes finished. See the ledger for held IDs and tie-breaker work.", flush=True)
+        except BatchPaused as pause:
+            print(pause, flush=True)
+        finally:
+            save_decisions(out_path, ledger, items)
             print("Spend " + encode(ledger.summary()), flush=True)
     return 0
 
 
 def run(args):
-    return live(args) if args.mode == "live" else replay(args)
+    return {"live": live, "batch": batch_live, "replay": replay}[args.mode](args)
 
 
 def main():
@@ -619,7 +684,7 @@ def main():
     parser.add_argument("--responses")
     parser.add_argument("--out", required=True)
     parser.add_argument("--requests-out")
-    parser.add_argument("--mode", choices=("replay", "live"), default="replay")
+    parser.add_argument("--mode", choices=("replay", "live", "batch"), default="replay")
     parser.add_argument("--cap-usd", type=Decimal)
     parser.add_argument("--ledger")
     parser.add_argument("--key-stdin", action="store_true")
@@ -629,6 +694,8 @@ def main():
     parser.add_argument("--max-output-tokens", type=int, default=128, help="output limit per item")
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--workers", type=int, default=1, help="maximum in-flight live requests")
+    parser.add_argument("--batch-requests", type=int, default=100, help="Responses requests per Batch job")
+    parser.add_argument("--collect-only", action="store_true", help="poll and collect without opening a new Batch job")
     args = parser.parse_args()
     try:
         if args.loopback_port is not None and not 1 <= args.loopback_port <= 65535:
