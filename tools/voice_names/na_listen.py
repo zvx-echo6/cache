@@ -80,7 +80,14 @@ def indexed_decisions(rows, items):
         if row["status"] != "keep_joe" and not ipa:
             raise ValueError(f"missing stored IPA for {row['id']}")
         path = ("published" if row.get("published") else row["source"]) if ipa else "baseline"
-        known_slots = {tuple(pair) for pair in item["coverage"]}
+        coverage = item["coverage"]
+        if path == "osm":
+            # The feed binds tagged spellings to their own witnessed slots.
+            # A model or published decision cannot borrow those slots.
+            if not item.get("map_ipa") or canonical(ipa) != canonical(item["map_ipa"]):
+                raise ValueError(f"map reading differs from the feed for {row['id']}")
+            coverage = item["map_coverage"]
+        known_slots = {tuple(pair) for pair in coverage}
         for cell, scope in row["coverage"]:
             if (cell, scope) not in known_slots:
                 raise ValueError(f"decision covers a foreign slot for {row['id']}")
@@ -118,7 +125,7 @@ def witnesses_by_item(items, choices, witnesses):
                 item_id = by_key.get((match["unit"], match["key"]))
                 if not item_id:
                     continue
-                langs = flags_for(items[item_id]).intersection(match["language_evidence"])
+                langs = flags_for(items[item_id]).intersection(match.get("language_evidence", ()))
                 if langs:
                     for cell in row["cells"]:
                         if (cell, row["scope"]) in choices[item_id]:

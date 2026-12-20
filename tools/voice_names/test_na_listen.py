@@ -103,6 +103,28 @@ class NameSelectionTest(unittest.TestCase):
             self.assertEqual(selected["path"], "published")
             self.assertEqual(selected["candidate_ipa"], published["ipa"])
 
+    def test_map_only_slot_requires_the_exact_map_decision_and_a_language_witness(self):
+        item, decision, witness = example("Tag Road", "es", "road", region="mx-mexico")
+        item.update(map_ipa=decision["ipa"], map_coverage=[[124, "road"]])
+        decision["coverage"] = item["map_coverage"]
+        witness["cells"] = [124]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_witnesses(root, [(item, decision, witness)])
+            for substitute, message in (
+                (decision, "foreign slot"),
+                (decision | {"source": "osm", "ipa": "bˈɔɪsi"}, "map reading differs"),
+                (decision | {"source": "osm", "coverage": item["coverage"]}, "foreign slot"),
+            ):
+                with self.assertRaisesRegex(ValueError, message):
+                    listen.sample([substitute], [item], root, 1, SEED)
+            decision["source"] = "osm"
+            selected, = listen.sample([decision], [item], root, 1, SEED)
+            self.assertEqual((selected["cell"], selected["path"]), (124, "osm"))
+            del witness["items"][0]["language_evidence"]
+            write_witnesses(root, [(item, decision, witness)])
+            self.assertEqual(listen.sample([decision], [item], root, 1, SEED), [])
+
 
 class CarrierGateTest(unittest.TestCase):
     def test_asr_name_errors_are_excluded_and_limit_is_inclusive(self):
