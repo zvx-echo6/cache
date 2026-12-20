@@ -1,0 +1,667 @@
+{
+  "items_sha256": "87e4776610a0349a6505d32c6346ed96c7faba563e55c067a70be4ffbcdb9b8d",
+  "ledger_sha256": "014ef27b121aafe1866743081b2ad8881fef73d9d5c99e4debbcd8a5ec11c8c0",
+  "records": [
+    {
+      "id": "n7929204764f428ad1c6d",
+      "key": "acequia",
+      "coverage": [
+        [
+          47586,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Acequia, Idaho",
+      "revision_id": 1378234478,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Acequia,_Idaho&oldid=1378234478",
+      "source_scope": "matching Idaho article title; accepted manual",
+      "variants": [
+        {
+          "notation": "respelling",
+          "transcription": "ah-SEE-kwa",
+          "local": false,
+          "source_markup": "pronounced ''ah-SEE-kwa''",
+          "mapping": [
+            [
+              "ah",
+              "ɑ"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "S",
+              "ˈs"
+            ],
+            [
+              "EE",
+              "iː"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "k",
+              "k"
+            ],
+            [
+              "w",
+              "w"
+            ],
+            [
+              "a",
+              "ə"
+            ]
+          ],
+          "mapping_reference": {
+            "decision": "Matt resolved this ambiguous Wikipedia respelling on 2026-12-20 at 08:28 MT. Cache-pm relayed the ruling.",
+            "ruled_at": "2026-12-20T08:28:00-07:00",
+            "interpretation": "The final unstressed a is schwa."
+          }
+        }
+      ]
+    },
+    {
+      "id": "n23b81e282f760790de6b",
+      "key": "asotin",
+      "coverage": [
+        [
+          49022,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Asotin, Washington",
+      "revision_id": 1379152088,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Asotin,_Washington&oldid=1379152088",
+      "source_scope": "matching article subject and retained one-degree OSM place cell; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "əˈsoʊtən",
+          "local": false,
+          "source_markup": "{{IPAc-en|ə|ˈ|s|oʊ|t|ə|n}}"
+        }
+      ]
+    },
+    {
+      "id": "n826a135bfc443a37a807",
+      "key": "athol",
+      "coverage": [
+        [
+          49383,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Athol, Idaho",
+      "revision_id": 1378480332,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Athol,_Idaho&oldid=1378480332",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈæ θəl",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˈ|æ|_|θ|ə|l|}}",
+          "spaces_are_syllable_breaks": true
+        }
+      ]
+    },
+    {
+      "id": "nb1069b2a4a75a3ac6913",
+      "key": "boise",
+      "coverage": [
+        [
+          47943,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Boise, Idaho",
+      "revision_id": 1391679610,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Boise,_Idaho&oldid=1391679610",
+      "source_scope": "matching Idaho article title; opening label; The city node 59900417 and city relation 121360 are in 47943. The article is for the city.",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈbɔɪsi",
+          "local": true,
+          "source_markup": "{{IPAc-en|local|audio=EN-US-Boise.ogg|ˈ|b|ɔɪ|s|i}}"
+        },
+        {
+          "notation": "ipa",
+          "transcription": "bɔɪzi",
+          "local": false,
+          "source_markup": "{{IPAc-en|b|ɔɪ|z|i}}"
+        }
+      ]
+    },
+    {
+      "id": "n1f468daaf3e08f9978fc",
+      "key": "burley",
+      "coverage": [
+        [
+          47586,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Burley, Idaho",
+      "revision_id": 1387582088,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Burley,_Idaho&oldid=1387582088",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈbʊrliː",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˈ|b|ʊ|r|l|iː|}}"
+        }
+      ]
+    },
+    {
+      "id": "ne53c0b1cf1dfc3516a13",
+      "key": "coeur d'alene",
+      "coverage": [
+        [
+          49383,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Coeur d'Alene, Idaho",
+      "revision_id": 1390061412,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Coeur_d%27Alene,_Idaho&oldid=1390061412",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˌkɔːr dəˈleɪn",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˌ|k|ɔːr|_|d|ə|ˈ|l|eɪ|n|audio=EN-US-CoeurdAlene.ogg}}"
+        }
+      ]
+    },
+    {
+      "id": "n737516da3a2f2c2eaf89",
+      "key": "de smet",
+      "coverage": [
+        [
+          49383,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "De Smet, Idaho",
+      "revision_id": 1374302148,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=De_Smet,_Idaho&oldid=1374302148",
+      "source_scope": "matching Idaho article title; accepted manual",
+      "variants": [
+        {
+          "notation": "respelling",
+          "transcription": "də SMET",
+          "local": false,
+          "source_markup": "{{Respell|də SMET}}",
+          "mapping": [
+            [
+              "d",
+              "d"
+            ],
+            [
+              "ə",
+              "ə"
+            ],
+            [
+              " ",
+              " "
+            ],
+            [
+              "S",
+              "ˈs"
+            ],
+            [
+              "M",
+              "m"
+            ],
+            [
+              "E",
+              "ɛ"
+            ],
+            [
+              "T",
+              "t"
+            ]
+          ],
+          "mapping_reference": "Archived study reading-review.csv for the lead Respells"
+        },
+        {
+          "notation": "respelling",
+          "transcription": "dez-MET",
+          "local": false,
+          "source_markup": "{{Respell|dez|MET}}",
+          "mapping": [
+            [
+              "d",
+              "d"
+            ],
+            [
+              "e",
+              "ɛ"
+            ],
+            [
+              "z",
+              "z"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "M",
+              "ˈm"
+            ],
+            [
+              "E",
+              "ɛ"
+            ],
+            [
+              "T",
+              "t"
+            ]
+          ],
+          "mapping_reference": "Archived study reading-review.csv for the lead Respells"
+        }
+      ]
+    },
+    {
+      "id": "nef94814c0bb166ebb203",
+      "key": "dubois",
+      "coverage": [
+        [
+          48307,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Dubois, Idaho",
+      "revision_id": 1388756536,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Dubois,_Idaho&oldid=1388756536",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "duːˌbɔɪs",
+          "local": false,
+          "source_markup": "{{IPAc-en|d|uː|ˌ|b|ɔɪ|s}}"
+        }
+      ]
+    },
+    {
+      "id": "n8d5381ea225b9403c970",
+      "key": "kooskia",
+      "coverage": [
+        [
+          49024,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Kooskia, Idaho",
+      "revision_id": 1382674162,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Kooskia,_Idaho&oldid=1382674162",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈkuːskiː",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˈ|k|uː|s|k|iː}}"
+        }
+      ]
+    },
+    {
+      "id": "nb036b09c87c22e40ce5d",
+      "key": "lapwai",
+      "coverage": [
+        [
+          49023,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Lapwai, Idaho",
+      "revision_id": 1386855161,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Lapwai,_Idaho&oldid=1386855161",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈlæp.weɪ",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˈ|l|æ|p|.|w|eɪ}}"
+        }
+      ]
+    },
+    {
+      "id": "n743a1eb213cbfeb21554",
+      "key": "mackay",
+      "coverage": [
+        [
+          47946,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Mackay, Idaho",
+      "revision_id": 1378754103,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Mackay,_Idaho&oldid=1378754103",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈmækiː",
+          "local": false,
+          "source_markup": "{{IPAc-en|audio=mackay.ogg|'|m|ae|k|iː}}"
+        }
+      ]
+    },
+    {
+      "id": "n8c994ebb97a361943f57",
+      "key": "orofino",
+      "coverage": [
+        [
+          49023,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Orofino, Idaho",
+      "revision_id": 1390425224,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Orofino,_Idaho&oldid=1390425224",
+      "source_scope": "matching Idaho article title; accepted manual",
+      "variants": [
+        {
+          "notation": "respelling",
+          "transcription": "oro-FEE-noh",
+          "local": false,
+          "source_markup": "{{Respell|oro|FEE|noh}}",
+          "mapping": [
+            [
+              "or",
+              "ɔːr"
+            ],
+            [
+              "o",
+              "ɒ"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "F",
+              "ˈf"
+            ],
+            [
+              "EE",
+              "iː"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "n",
+              "n"
+            ],
+            [
+              "oh",
+              "oʊ"
+            ]
+          ],
+          "mapping_reference": {
+            "title": "Help:Pronunciation respelling key",
+            "url": "https://en.wikipedia.org/wiki/Help:Pronunciation_respelling_key",
+            "evidence": "The archived study links the key. Its archived Wikipedia leads print equivalent IPA and Respelling templates, which establish the groups below.",
+            "grouping": "Read the unsegmented oro as or + o. The hyphens delimit syllables and do not add sounds. F and n are literal consonants. FEE is the only uppercase syllable, which places primary stress before f.",
+            "paired_leads": [
+              {
+                "group": "or",
+                "respelling": "KOR də-LAYN",
+                "ipa": "ˌkɔːr dəˈleɪn",
+                "revision_id": 1390061412
+              },
+              {
+                "group": "o",
+                "respelling": "POND-ə-RAY",
+                "ipa": "ˌpɒndəˈreɪ",
+                "revision_id": 1378796094
+              },
+              {
+                "group": "ee",
+                "respelling": "KOO-skee",
+                "ipa": "ˈkuːskiː",
+                "revision_id": 1382674162
+              },
+              {
+                "group": "oh",
+                "respelling": "shoh-SHOHN",
+                "ipa": "ʃoʊˈʃoʊn",
+                "revision_id": 1382740317
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "id": "nebc738c3e193b2555fcb",
+      "key": "picabo",
+      "coverage": [
+        [
+          47945,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Picabo, Idaho",
+      "revision_id": 1377368989,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Picabo,_Idaho&oldid=1377368989",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈpiːkəbuː",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˈ|p|iː|k|ə|b|uː}}"
+        }
+      ]
+    },
+    {
+      "id": "n4977578cdd62e3d691e9",
+      "key": "ponderay",
+      "coverage": [
+        [
+          49743,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Ponderay, Idaho",
+      "revision_id": 1378796094,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Ponderay,_Idaho&oldid=1378796094",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˌpɒndəˈreɪ",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˌ|p|ɒ|n|d|ə|ˈ|r|eɪ}}"
+        }
+      ]
+    },
+    {
+      "id": "n8a31b83eb7a71a148a87",
+      "key": "shoshone",
+      "coverage": [
+        [
+          47585,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Shoshone, Idaho",
+      "revision_id": 1382740317,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Shoshone,_Idaho&oldid=1382740317",
+      "source_scope": "matching Idaho article title; opening label; The Lincoln County city node 150947582 and relation 121436 are in 47585. The northern matching place name and POI are outside this article's scope.",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ʃoʊˈʃoʊn",
+          "local": false,
+          "source_markup": "{{IPAc-en|ʃ|oʊ|ˈ|ʃ|oʊ|n}}"
+        }
+      ]
+    },
+    {
+      "id": "n61cbb57a5896e01e5929",
+      "key": "syringa",
+      "coverage": [
+        [
+          49024,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Syringa, Idaho",
+      "revision_id": 1377946387,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Syringa,_Idaho&oldid=1377946387",
+      "source_scope": "matching Idaho article title; accepted manual; The unincorporated community node 150944033 is in 49024. The other place-scope hit is a POI in 49383.",
+      "variants": [
+        {
+          "notation": "respelling",
+          "transcription": "sə-ˈriŋ-gə",
+          "local": false,
+          "source_markup": "pronounced \\sə-ˈriŋ-gə\\",
+          "mapping": [
+            [
+              "s",
+              "s"
+            ],
+            [
+              "ə",
+              "ə"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "ˈr",
+              "ɹˈ"
+            ],
+            [
+              "i",
+              "ɪ"
+            ],
+            [
+              "ŋ",
+              "ŋ"
+            ],
+            [
+              "-",
+              ""
+            ],
+            [
+              "g",
+              "ɡ"
+            ],
+            [
+              "ə",
+              "ə"
+            ]
+          ],
+          "mapping_reference": {
+            "decision": "Matt resolved this ambiguous Wikipedia respelling on 2026-12-20 at 08:28 MT. Cache-pm relayed the ruling.",
+            "ruled_at": "2026-12-20T08:28:00-07:00",
+            "interpretation": "The i is the KIT vowel /ɪ/. The stored Joe IPA places the primary stress mark directly before that vowel."
+          }
+        }
+      ]
+    },
+    {
+      "id": "nb70a386994dbf57d315e",
+      "key": "weippe",
+      "coverage": [
+        [
+          49024,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Weippe, Idaho",
+      "revision_id": 1382632633,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Weippe,_Idaho&oldid=1382632633",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈwiːaɪp",
+          "local": false,
+          "source_markup": "{{IPAc-en|ˈ|w|iː|aɪ|p|}}"
+        },
+        {
+          "notation": "ipa",
+          "transcription": "wiˈaɪp",
+          "local": false,
+          "source_markup": "{{IPAc-en|w|i|ˈ|aɪ|p|}}"
+        }
+      ]
+    },
+    {
+      "id": "ndcda77b1e0c8afa5e3b4",
+      "key": "weiser",
+      "coverage": [
+        [
+          48303,
+          "place"
+        ]
+      ],
+      "source": "wikipedia",
+      "page_title": "Weiser, Idaho",
+      "revision_id": 1390287370,
+      "licence": "CC BY-SA 4.0",
+      "archived_url": "https://en.wikipedia.org/w/index.php?title=Weiser,_Idaho&oldid=1390287370",
+      "source_scope": "matching Idaho article title; opening label",
+      "variants": [
+        {
+          "notation": "ipa",
+          "transcription": "ˈwiːzər",
+          "local": false,
+          "source_markup": "{{IPAc-en|'|w|i:|z|ər}}"
+        }
+      ]
+    }
+  ]
+}
