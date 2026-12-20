@@ -318,7 +318,7 @@ Future<void> showMemberSheet(
                   Expanded(child: FilledButton.icon(key: const ValueKey('member-directions'), onPressed: () { Navigator.pop(c); onDirections(member); }, icon: const Icon(Icons.directions), label: const Text('Directions'))),
                   const SizedBox(width: 12),
                 ],
-                Expanded(child: OutlinedButton(key: const ValueKey('member-hide'), onPressed: () { state.setMemberShown(member.group, member.dev, false); Navigator.pop(c); }, child: const Text('Hide on map'))),
+                Expanded(child: OutlinedButton(key: const ValueKey('member-hide'), onPressed: () { state.setMemberShownForGroups(member.contributingGroups, member.dev, false); Navigator.pop(c); }, child: const Text('Hide on map'))),
               ],
             ),
           ],

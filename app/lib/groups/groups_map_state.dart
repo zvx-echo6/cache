@@ -11,11 +11,13 @@ import 'groups_text.dart';
 
 /// One member of a group, as the map draws and the member sheet describes them.
 class MapMember {
-  const MapMember({required this.group, required this.groupName, required this.position, this.label});
+  const MapMember({required this.group, required this.groupName, required this.position, this.contributingGroups = const [], this.label});
 
   final String group;
   final String groupName;
   final GroupPosition position;
+  /// The shown groups whose member rows contributed a usable position for this device.
+  final List<String> contributingGroups;
   /// What the member is called, numbered where two share a name ("iPhone (2)"); null: just their name.
   final String? label;
 
@@ -28,8 +30,11 @@ class MapMember {
   bool get lastKnown => position.state == GroupPositionState.lastKnown;
 
   /// Picks the place to draw when the same device is shown in more than one group.
-  /// Exact beats approximate; within the same precision the newer place wins. A tie keeps [a].
+  /// Live beats last-known, then exact beats approximate, then newer wins. A tie keeps [a].
   static MapMember prefer(MapMember a, MapMember b) {
+    final aLive = a.position.state == GroupPositionState.live;
+    final bLive = b.position.state == GroupPositionState.live;
+    if (aLive != bLive) return aLive ? a : b;
     final aExact = a.position.precision == GroupPrecision.exact;
     final bExact = b.position.precision == GroupPrecision.exact;
     if (aExact != bExact) return aExact ? a : b;
@@ -131,6 +136,13 @@ class GroupsMapState extends ChangeNotifier {
     notifyListeners();
   }
 
+  void setMemberShownForGroups(Iterable<String> groups, String dev, bool shown) {
+    for (final group in groups) {
+      shown ? _hiddenMembers.remove('$group|$dev') : _hiddenMembers.add('$group|$dev');
+    }
+    notifyListeners();
+  }
+
   /// The positions heard in [group] (this device's own included).
   List<GroupPosition> positionsOf(String group) => _positions[group] ?? const [];
 
@@ -147,7 +159,7 @@ class GroupsMapState extends ChangeNotifier {
       if (!groupShown(g.id)) continue;
       final labels = _labelsOf(g.id);
       for (final p in positionsOf(g.id)) {
-        if (!p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(g.id, p.dev)) {
+        if (p.dev.isNotEmpty && !p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(g.id, p.dev)) {
           candidates.putIfAbsent(p.dev, () => []).add(MapMember(group: g.id, groupName: g.name, position: p, label: labels[p.dev]));
         }
       }
@@ -155,8 +167,12 @@ class GroupsMapState extends ChangeNotifier {
     final out = <MapMember>[];
     for (final choices in candidates.values) {
       final chosen = choices.reduce(MapMember.prefer);
-      final names = choices.map((choice) => choice.groupName).join(' · ');
-      out.add(MapMember(group: chosen.group, groupName: names, position: chosen.position, label: chosen.label));
+      final contributingGroups = <String>{};
+      final names = <String>[];
+      for (final choice in choices) {
+        if (contributingGroups.add(choice.group)) names.add(choice.groupName);
+      }
+      out.add(MapMember(group: chosen.group, groupName: names.join(' · '), position: chosen.position, contributingGroups: contributingGroups.toList(growable: false), label: chosen.label));
     }
     return out;
   }

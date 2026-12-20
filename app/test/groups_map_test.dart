@@ -192,6 +192,129 @@ void main() {
     await g.dispose(tester);
   });
 
+  testWidgets('a live approximate position wins over a last-known exact position', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', state: 'last_known', lat: 43.6, lon: -116.2, at: g.clock.subtract(const Duration(hours: 6)))]
+      ..positions['g2'] = [position('same', 'Sam', precision: 'approx', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    expect(g.map.members, hasLength(1));
+    expect(g.map.members.single.group, 'g2');
+    expect(g.map.members.single.lastKnown, isFalse);
+    expect(g.map.members.single.approximate, isTrue);
+    await g.dispose(tester);
+  });
+
+  testWidgets('position rows with an empty device id are skipped', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true)])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true)])
+      ..positions['g1'] = [position('', 'Unknown', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('', 'Unknown', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    expect(g.map.members, isEmpty);
+    await g.dispose(tester);
+  });
+
+  testWidgets('paused and stopped copies do not replace a live position or appear on the card', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g3', 'Hiking', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', state: 'paused', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)]
+      ..positions['g3'] = [position('same', 'Sam', state: 'off', lat: 43.8, lon: -116.0, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    final chosen = g.map.members.single;
+    expect(chosen.group, 'g2');
+    expect(chosen.groupName, 'The Boys');
+    expect(chosen.position.lat, 43.7);
+    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(
+      key: const ValueKey('open-live-member'),
+      onPressed: () => showMemberSheet(c, state: g.map, member: chosen, fmt: const Fmt(UnitSystem.imperial)),
+      child: const Text('open'),
+    ))));
+    await tapKey(tester, g, 'open-live-member');
+    expect(find.text('The Boys'), findsOneWidget);
+    expect(find.text('Family'), findsNothing);
+    expect(find.text('Hiking'), findsNothing);
+    await g.dispose(tester);
+  });
+
+  testWidgets('the newest exact position wins through members', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock.subtract(const Duration(minutes: 4)))]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock.subtract(const Duration(minutes: 1)))];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    expect(g.map.members.single.group, 'g2');
+    expect(g.map.members.single.position.lat, 43.7);
+    await g.dispose(tester);
+  });
+
+  testWidgets('the first group wins when exact positions tie', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    expect(g.map.members.single.group, 'g1');
+    expect(g.map.members.single.position.lat, 43.6);
+    await g.dispose(tester);
+  });
+
+  testWidgets('Hide on map hides all copies of a shared device and Show hidden restores it', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    final chosen = g.map.members.single;
+
+    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(
+      key: const ValueKey('open-shared-member'),
+      onPressed: () => showMemberSheet(c, state: g.map, member: chosen, fmt: const Fmt(UnitSystem.imperial)),
+      child: const Text('open'),
+    ))));
+    await tapKey(tester, g, 'open-shared-member');
+    await tapKey(tester, g, 'member-hide');
+    expect(g.map.members, isEmpty, reason: 'Hide on map must hide the device from each group that contributed it');
+
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    expect(find.text('Show 2 hidden members'), findsOneWidget);
+    await tapKey(tester, g, 'show-hidden-members');
+    expect(g.map.members, hasLength(1), reason: 'Show hidden restores every group copy');
+    expect(g.map.members.single.groupName, 'Family · The Boys');
+    await g.dispose(tester);
+  });
+
   testWidgets('sharing counts remain per group when a device belongs to both', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
