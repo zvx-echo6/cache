@@ -2,7 +2,7 @@
 use cache_regions::{
     index::Current,
     voice_names::{
-        index_header, key, valid_ipa, valid_key, Contract, Release, ReleaseId, CELL_COUNT, FORMAT,
+        index_header, key, span_keys, valid_ipa, valid_key, Contract, Release, ReleaseId, CELL_COUNT, FORMAT,
         MAX_INDEX_BYTES, MAX_INDEX_GZ, MAX_KEY_BYTES, MAX_SHARD_BYTES, MAX_SHARD_GZ, MAX_SHARD_ROWS,
     },
 };
@@ -340,6 +340,14 @@ fn main() {
                     println!("{}", json!(keys));
                 })
         }
+        [_, cmd] if cmd == "span-keys" => {
+            serde_json::from_reader::<_, Vec<String>>(std::io::stdin().lock())
+                .map_err(|e| e.to_string())
+                .map(|names| {
+                    let keys: Vec<_> = names.iter().map(|name| span_keys(name)).collect();
+                    println!("{}", json!(keys));
+                })
+        }
         [_, cmd, roads, index, objects, revision, config_sha256, espeak_data] if cmd == "verify" => {
             verify(roads.as_ref(), index.as_ref(), objects.as_ref(), revision, Contract {
                 voice: "en_US-joe-medium".into(),
@@ -348,7 +356,7 @@ fn main() {
             }).map(|summary| println!("{summary:#}"))
         }
         _ => Err(concat!(
-            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | coverage <outline.geojson> | keys | ",
+            "usage: voice_names extract <idaho.pbf> --out <records.jsonl> | coverage <outline.geojson> | keys | span-keys | ",
             "pack <decisions.jsonl> <shards-dir> <index.tsv.gz> <road-build> <road-index-sha256> | ",
             "verify <road-current.json> <index.tsv.gz> <shards-dir> <revision> <joe-config-sha256> <espeak-data>",
         ).into()),

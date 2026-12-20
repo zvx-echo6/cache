@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+from collections import defaultdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -62,14 +63,51 @@ def read_snapshot(feed, ledger, decisions):
         status = "held_no_baseline" if baseline is None else "keep_joe"
         if row["status"] != status or row["baseline"] != baseline or "ipa" in row or "source" in row:
             raise ValueError("the snapshot overrides the Joe fallback for unfinished work")
-    return items, rows, source, manifest
+    return items, rows, source, manifest, pending
+
+
+def device_spans(packer, names):
+    reply = subprocess.run([packer, "span-keys"], input=json.dumps(names),
+                           encoding="utf-8", stdout=subprocess.PIPE, check=True)
+    return dict(zip(names, map(set, json.loads(reply.stdout)), strict=True))
+
+
+def withhold_pending_spans(rows, pending, keys, spans_for):
+    # The device matches whole keys and subspans in the same cell and scope.
+    offered = defaultdict(set)
+    authoritative = set()
+    for row in rows:
+        if "ipa" not in row or not keys[row["key"]]["valid"]:
+            continue
+        key = keys[row["key"]]["key"]
+        for cell, scope in row["coverage"]:
+            offered[cell, scope].add(key)
+            if row["source"] == "osm" or row.get("published"):
+                authoritative.add((cell, scope, key))
+    guarded = [row for row in rows if row["id"] in pending and not row.get("published")
+               and any(tuple(pair) in offered for pair in row["coverage"])]
+    spans = spans_for(sorted({row["target"] for row in guarded})) if guarded else {}
+    blocked = set()
+    for row in guarded:
+        for cell, scope in row["coverage"]:
+            for key in offered.get((cell, scope), ()):
+                if key in spans[row["target"]] and (key != row["key"] or (cell, scope, key) not in authoritative):
+                    blocked.add((cell, scope, key))
+    for row in rows:
+        if "ipa" not in row:
+            continue
+        key = keys[row["key"]]["key"]
+        row["coverage"] = [pair for pair in row["coverage"] if (*pair, key) not in blocked]
+    return blocked
 
 
 def build_pack(feed, ledger, decisions, roads, packer, output, revision):
-    items, rows, source, manifest = read_snapshot(feed, ledger, decisions)
+    items, rows, source, manifest, pending = read_snapshot(feed, ledger, decisions)
     route = json.loads(roads.read_bytes())
     cells = {cell for row in rows for cell, _ in row["coverage"]}
     keys = device_keys(rows, packer)
+    blocked = withhold_pending_spans(rows, pending, keys, lambda names: device_spans(packer, names)) if pending else set()
+    source["stored"] = [row for row in source["stored"] if (row["cell"], row["scope"], row["key"]) not in blocked]
     if output.exists():
         raise ValueError("the pack output directory already exists")
     with TemporaryDirectory(dir=output.parent) as staging:
@@ -86,7 +124,8 @@ def build_pack(feed, ledger, decisions, roads, packer, output, revision):
             VOICE_CONTRACT["config_sha256"], VOICE_CONTRACT["espeak_data"],
         ], capture_output=True, check=True)
         verified = json.loads(verification.stdout)
-        report = {"pack": verified, "selection": summary, "cap_stop": manifest.get("cap_stop")}
+        report = {"pack": verified, "selection": summary, "cap_stop": manifest.get("cap_stop"),
+                  "withheld_lookup_slots": sorted(blocked)}
         for name, data in (("voice_names.json", verified["voice_names"]),
                            ("source-manifest.json", source), ("pack-verification.json", report)):
             (pack / name).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

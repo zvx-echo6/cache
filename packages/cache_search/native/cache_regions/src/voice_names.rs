@@ -41,6 +41,11 @@ mod tests {
         assert_eq!(key("Cafe\u{301}"), "café");
     }
     #[test]
+    fn lookup_keys_use_device_word_boundaries() {
+        assert_eq!(span_keys("(D’Alène North)"), ["d'alène", "d'alène north", "north"]);
+        assert_eq!(span_keys("1045"), ["1045"]);
+    }
+    #[test]
     fn cells_are_sorted_unique() {
         assert_eq!(cells_for_points(&[(43.6, -116.2), (43.61, -116.2)]).len(), 1);
     }
@@ -339,7 +344,7 @@ fn pronunciation(options: &[(Kind, String, Source)], kind: Kind) -> Option<&str>
     ipas.all(|ipa| ipa == first).then_some(first)
 }
 
-fn matches<'a>(dict: &'a Dictionary, kind: Kind, text: &str) -> Vec<(usize, usize, &'a str)> {
+fn visit_spans(text: &str, mut visit: impl FnMut(usize, usize, usize)) {
     // Normalize apostrophes before finding the boundaries, retaining offsets into the original text.
     // The substitute is one code point, but can have a different UTF-8 width.
     let mut offsets = Vec::new();
@@ -362,21 +367,34 @@ fn matches<'a>(dict: &'a Dictionary, kind: Kind, text: &str) -> Vec<(usize, usiz
         original = end;
     }
 
-    let mut found = Vec::new();
     for (i, &(start, _)) in tokens.iter().enumerate() {
         for (extra, &(_, end)) in tokens[i..].iter().enumerate() {
             // Normalization can shorten the UTF-8 representation (NFC and apostrophes).
             if end - start > MAX_KEY_BYTES * 4 {
                 break;
             }
-            if let Some(ipa) = dict
-                .get(&key(&text[start..end]))
-                .and_then(|options| pronunciation(options, kind))
-            {
-                found.push((extra, start, end, ipa));
-            }
+            visit(extra, start, end);
         }
     }
+}
+
+/// Dictionary keys the device can match in this name, using its word boundaries.
+pub fn span_keys(text: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    visit_spans(text, |_, start, end| keys.push(key(&text[start..end])));
+    keys
+}
+
+fn matches<'a>(dict: &'a Dictionary, kind: Kind, text: &str) -> Vec<(usize, usize, &'a str)> {
+    let mut found = Vec::new();
+    visit_spans(text, |extra, start, end| {
+        if let Some(ipa) = dict
+            .get(&key(&text[start..end]))
+            .and_then(|options| pronunciation(options, kind))
+        {
+            found.push((extra, start, end, ipa));
+        }
+    });
     found.sort_by_key(|&(extra, start, _, _)| (std::cmp::Reverse(extra), start));
     let mut chosen = Vec::new();
     for (_, start, end, ipa) in found {

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from na_pack import file_hash, read_snapshot
+from na_pack import file_hash, read_snapshot, withhold_pending_spans
 
 
 class PartialPackTest(unittest.TestCase):
@@ -51,3 +51,20 @@ class PartialPackTest(unittest.TestCase):
         self.decisions.write_text("")
         with self.assertRaisesRegex(ValueError, "do not match"):
             self.read()
+
+    def test_pending_names_block_overlapping_lookup_slots(self):
+        pending = [self.base | {"target": "Old Quebec Road", "key": "old quebec road"},
+                   self.base | {"id": "b", "target": "Québec", "key": "québec"}]
+        approved = [
+            {"id": "c", "key": "quebec road", "source": "model", "ipa": "kˈwɛbɛk ɹˈoʊd",
+             "coverage": [[1, "place"], [2, "place"], [1, "road"]]},
+            {"id": "b", "key": "québec", "source": "model", "ipa": "kebˈɛk", "published": True,
+             "coverage": [[1, "place"]]},
+        ]
+        keys = {row["key"]: {"key": row["key"], "valid": True} for row in approved}
+        spans = {"Old Quebec Road": {"old quebec road", "quebec road"}, "Québec": {"québec"}}
+        blocked = withhold_pending_spans(pending + approved, {"a", "b"}, keys,
+                                         lambda names: {name: spans[name] for name in names})
+        self.assertEqual(blocked, {(1, "place", "quebec road")})
+        self.assertEqual(approved[0]["coverage"], [[2, "place"], [1, "road"]])
+        self.assertEqual(approved[1]["coverage"], [[1, "place"]])
