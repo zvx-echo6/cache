@@ -21,6 +21,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'browse/fakes.dart' show testPolicy;
+import 'support/file_recovery_fake.dart';
 import 'support/notebook_fake.dart';
 import 'support/sharing_host_fake.dart';
 import 'support/sync_fake.dart';
@@ -162,6 +163,10 @@ class _OneUseHost extends FakeSharingHost {
         takeProof(args['fresh']);
         return engine.call(method, {...body, 'owner_checked': true});
       }
+      if (method == 'group_recovery_restore' && args['fresh'] != null) {
+        expect(body['reshare'], isTrue);
+        takeProof(args['fresh']);
+      }
       return engine.call(method, body);
     }
     return super.call(op, args);
@@ -254,6 +259,33 @@ Future<void> _settleLink(WidgetTester tester) async {
 }
 
 void main() {
+  testWidgets('browser restore sends one-use proof only for re-sharing files', (tester) async {
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('linked:local', 'Linked file', 'Deleted by Tablet')
+      ..hold('group:local', 'Local group copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:reshare', 'Shared group copy', 'Deleted by Jo · Family', reshares: true);
+    final host = _OneUseHost()..enabled = true;
+    host.engine.fileRecovery = engine.call;
+    final sharing = SharingState(
+      policy: testPolicy(), supportDir: () async => Directory.systemTemp, kinds: const [], remote: host,
+    );
+    addTearDown(sharing.dispose);
+    await tester.runAsync(sharing.init);
+
+    Future<OwnerProof?> unexpectedProof() async => fail('a local restore does not use owner proof');
+    expect((await sharing.restoreFileHold('linked:local', reshares: false, askOwner: unexpectedProof))?['ok'], isTrue);
+    expect((await sharing.restoreFileHold('group:local', reshares: false, askOwner: unexpectedProof))?['ok'], isTrue);
+    expect(host.consumed, 0);
+    expect(await sharing.restoreFileHold('group:reshare', reshares: true, askOwner: () async => const OwnerProof()), isNull);
+    expect(engine.rows.single['key'], 'group:reshare');
+    final result = await sharing.restoreFileHold(
+      'group:reshare', reshares: true, askOwner: () async => const OwnerProof(fresh: 'server-proof'),
+    );
+    expect(result?['ok'], isTrue);
+    expect(host.consumed, 1);
+    expect(engine.rows, isEmpty);
+  });
+
   test('one owner check and one exact commit for repeated Add taps', () async {
     final engine = _ChoicesEngine();
     final sharing = await _phone(engine);

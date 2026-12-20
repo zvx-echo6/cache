@@ -500,6 +500,10 @@ class JoinRequest {
 String? fileRecoveryKey(Object? key) =>
     key is String && (key.startsWith('group:') || key.startsWith('linked:')) ? key : null;
 
+/// Older engines did not say whether a restore publishes to a group.
+bool fileRestoreReshares(String key, Object? reshares) =>
+    reshares is bool ? reshares : key.startsWith('group:');
+
 /// One line of a group's activity log (`group_activity`): [kind] says what happened and [data] holds what that kind needs. Kinds are
 /// open: a reader shows one it does not know as a plain line (see `activityText`).
 class ActivityEntry {

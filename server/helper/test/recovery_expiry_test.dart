@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:test/test.dart';
 
+import '../../../app/test/support/file_recovery_fake.dart';
 import '../bin/history_ops.dart';
 import '../bin/recovery_expiry.dart';
 
@@ -19,11 +20,38 @@ void main() {
       purgeExpiredFiles: () async => ++sweeps == 1,
     );
     addTearDown(host.stop);
-    expect(await host.sweep(), {'has_due': false});
-    expect(sweeps, 0, reason: 'the sync engine owns its background sweep');
     expect(await host.handle('recovery.sweep', {}), {'has_due': true, 'recovery_warning': true});
     expect(await host.handle('recovery.sweep', {}), {'has_due': false});
     expect(sweeps, 2);
+  });
+
+  test('the background sweep removes expired file holds without a browser', () async {
+    final dir = Directory.systemTemp.createTempSync('host-background-file-expiry');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    var now = DateTime.utc(2026, 12, 19);
+    final history = HistoryOps(Directory('${dir.path}/history'), now: () => now);
+    final files = FileRecoveryFake(() => now)..hold('group:held', 'Held file', 'Deleted by Jo · Family', reshares: true);
+    final firstSweep = Completer<void>();
+    final expiredSweep = Completer<void>();
+    final host = RecoveryExpiry(
+      notebook: (_, _) => {'batches': []},
+      applySharedChanges: () async {},
+      history: history, log: (_) {}, now: () => now,
+      purgeExpiredFiles: () async {
+        final result = await files.call('group_recovery_purge_expired', const {});
+        if (!firstSweep.isCompleted) firstSweep.complete();
+        if (result['count'] == 1 && !expiredSweep.isCompleted) expiredSweep.complete();
+        return result['files_pending'] == true;
+      },
+    );
+    addTearDown(host.stop);
+    host.start(interval: const Duration(milliseconds: 10));
+    await firstSweep.future.timeout(const Duration(seconds: 2));
+    expect(files.rows.single['key'], 'group:held');
+    now = now.add(const Duration(days: 8));
+    await expiredSweep.future.timeout(const Duration(seconds: 2));
+    expect(files.rows, isEmpty);
+    expect(files.calls.map((call) => call.$1), everyElement('group_recovery_purge_expired'));
   });
 
   test('the host finishes received restores before expiry and retries failed unlinks without a tab', () async {

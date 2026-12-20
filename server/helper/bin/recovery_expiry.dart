@@ -58,7 +58,7 @@ class RecoveryExpiry implements OpHandler {
   }
 
   Future<void> _background({bool atDeadline = false}) async {
-    if ((atDeadline || _retry.ready(_now())) && status()['has_due'] == true) await sweep();
+    if ((atDeadline || _retry.ready(_now())) && (purgeExpiredFiles != null || status()['has_due'] == true)) await sweep();
     _schedule();
   }
 
@@ -116,6 +116,11 @@ class RecoveryExpiry implements OpHandler {
     } catch (_) {
       failed = true;
     }
+    try {
+      if (await purgeExpiredFiles?.call() == true) failed = true;
+    } catch (_) {
+      failed = true;
+    }
     final result = status(failed: failed);
     if (result['has_due'] == true) {
       _retry.failed(_now(), _interval ?? const Duration(minutes: 1));
@@ -134,12 +139,6 @@ class RecoveryExpiry implements OpHandler {
     if (op != 'recovery.sweep') return status();
     final result = await sweep();
     _schedule();
-    // The sync engine runs its own background sweep. Clean up asks it to run now.
-    try {
-      if (await purgeExpiredFiles?.call() != true) return result;
-    } catch (_) {
-      // Keep the cleanup warning when the file sweep could not finish.
-    }
-    return {...result, 'has_due': true, 'recovery_warning': true};
+    return result;
   }
 }

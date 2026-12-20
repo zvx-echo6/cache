@@ -10,9 +10,10 @@ class FileRecoveryFake {
   bool failList = false;
   bool filesPending = false;
   bool? filesFailed;
+  final reshareRequired = <String>{};
 
   void hold(String key, String title, String parent, {
-    String kind = 'File', bool private = false, bool expired = false, int bytes = 1024, bool? announced,
+    String kind = 'File', bool private = false, bool expired = false, int bytes = 1024, bool? announced, bool? reshares,
   }) {
     final end = now().add(Duration(days: expired ? -1 : 7));
     rows.add({
@@ -26,7 +27,9 @@ class FileRecoveryFake {
       'expiresAt': end.millisecondsSinceEpoch,
       'bytes': bytes,
       'announced': ?announced,
+      'reshares': ?reshares,
     });
+    if (reshares == true) reshareRequired.add(key);
   }
 
   bool _expired(Map<String, Object?> row) => (row['expiresAt'] as int) <= now().millisecondsSinceEpoch;
@@ -37,8 +40,12 @@ class FileRecoveryFake {
     switch (method) {
       case 'group_recovery_list':
         if (failList) throw StateError('File recovery list temporarily unavailable');
+        final id = args['id'] ?? args['key'];
         return {
-          'items': [for (final row in rows) if (args['includeExpired'] == true || !_expired(row)) row],
+          'items': [
+            for (final row in rows)
+              if ((id == null || row['key'] == id || row['id'] == id) && (args['includeExpired'] == true || !_expired(row))) row,
+          ],
           'held_bytes': rows.fold<int>(0, (bytes, row) => bytes + (row['bytes'] as int)),
           'files_pending': filesPending,
         };
@@ -46,6 +53,9 @@ class FileRecoveryFake {
         final row = rows.where((row) => row['key'] == args['id']).firstOrNull;
         if (row == null) return {'ok': false, 'reason': 'missing'};
         if (_expired(row)) return {'ok': false, 'reason': 'expired'};
+        if (reshareRequired.contains(row['key']) && args['reshare'] != true) {
+          return {'ok': false, 'error': 'proof_required', 'reshares': true};
+        }
         rows.remove(row);
         return {'ok': true, 'itemId': 'restored', 'ties': {}};
       case 'group_recovery_purge_expired':

@@ -12,6 +12,7 @@ import '../../desktop/fact_table.dart';
 import '../../linux_ui.dart';
 import '../../platform/app_log.dart';
 import '../../platform/app_log_io.dart' show appLogSize, shareAppLog;
+import '../../platform/owner_check.dart';
 import '../../settings/app_settings.dart';
 import '../../settings/data_kinds.dart';
 import '../../settings/recently_deleted.dart';
@@ -190,8 +191,8 @@ class _StoragePageState extends State<StoragePage> {
       _restoredWithLaterEdit = null;
     });
     try {
-      final laterEdit = await _deleted!.restore(item);
-      if (!mounted) return;
+      final laterEdit = await _deleted!.restore(item, askOwner: _confirmFileRestore);
+      if (!mounted || laterEdit == null) return;
       if (laterEdit) {
         setState(() => _restoredWithLaterEdit = item);
       }
@@ -212,6 +213,21 @@ class _StoragePageState extends State<StoragePage> {
     } finally {
       if (mounted) setState(() => _restoring.remove(item.key));
     }
+  }
+
+  Future<OwnerProof?> _confirmFileRestore() async {
+    if (!mounted) return null;
+    final groups = d.hub.groups;
+    final sharing = d.hub.sharing;
+    return confirmSharingOwner(
+      context,
+      browser: sharing?.onServer ?? _deleted?.hosted == true,
+      title: 'Restore and share again',
+      action: 'restore this item to group sharing',
+      lock: groups?.confirmLock,
+      serverPassword: groups?.serverPassword,
+      onNoLock: sharing?.groupWideningScreenLockAbsent,
+    );
   }
 
   Future<void> _freeSpace() async {

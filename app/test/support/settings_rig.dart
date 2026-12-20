@@ -228,6 +228,7 @@ class SettingsRig {
         onPurged: () {},
         hosted: hostedStorage,
         fileRecovery: fileRecovery,
+        restoreFile: (key, {required reshares, askOwner}) => r.sharing.restoreFileHold(key, reshares: reshares, askOwner: askOwner),
       ),
       kinds: [
         DataKind(

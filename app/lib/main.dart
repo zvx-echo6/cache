@@ -1281,6 +1281,7 @@ class _CacheAppState extends State<CacheApp> {
     },
     hosted: plat.isWeb,
     fileRecovery: sharing.fileRecoveryCall,
+    restoreFile: sharing.restoreFileHold,
     keyHolds: sharing.groupExchange ? settingsSync.groupKeyRecoveryRows : null,
     restoreKey: sharing.groupExchange ? settingsSync.restoreGroupKey : null,
     purgeKeys: sharing.groupExchange ? ({required expired}) => settingsSync.purgeGroupKeys(expired: expired) : null,

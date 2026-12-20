@@ -26,6 +26,66 @@ import 'support/settings_rig.dart';
 import 'support/notebook_fake.dart';
 
 void main() {
+  testWidgets('phone Storage checks the screen lock for re-sharing and retries a stale local-only row once', (tester) async {
+    const lock = MethodChannel('co.cache/device_lock');
+    var prompts = 0;
+    var answer = 'cancelled';
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(lock, (call) async {
+      if (call.method == 'available') return true;
+      expect(call.method, 'confirm');
+      prompts++;
+      return answer;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(lock, null));
+    final engine = FileRecoveryFake(DateTime.now)
+      ..hold('linked:local', 'Linked file', 'Deleted by Tablet')
+      ..hold('group:local', 'Local group copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:reshare', 'Shared group copy', 'Deleted by Jo · Family', reshares: true)
+      ..hold('group:legacy', 'Legacy group copy', 'Deleted by Jo · Family')
+      ..hold('group:stale', 'Stale group copy', 'Deleted by Jo · Family', reshares: false)
+      ..reshareRequired.add('group:stale');
+    final notebook = fakeNotebook(FakeNotebookBackend());
+    late SettingsRig r;
+    r = await SettingsRig.create(tester, recoveryNotebooks: notebook, groupExchange: true,
+      fileRecovery: (method, args) => r.sharing.fileRecoveryCall(method, args));
+    r.sync.fileRecovery = engine.call;
+    await tester.runAsync(r.sharing.setUp);
+    await r.show(tester, StoragePage(deps: r.deps));
+    await tester.pumpAndSettle();
+
+    Future<void> restore(String key) async {
+      final row = find.byKey(ValueKey(key));
+      final button = find.descendant(of: row, matching: find.text('Restore'));
+      await tester.ensureVisible(button);
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+    }
+
+    await restore('linked:local');
+    await restore('group:local');
+    expect(prompts, 0);
+    expect(r.sync.argsOf['group_recovery_restore'], [{'id': 'linked:local'}, {'id': 'group:local'}]);
+
+    await restore('group:reshare');
+    expect(prompts, 1);
+    expect(r.sync.argsOf['group_recovery_restore'], hasLength(2));
+    expect(find.byKey(const ValueKey('group:reshare')), findsOneWidget);
+    answer = 'ok';
+    await restore('group:reshare');
+    await restore('group:legacy');
+    await restore('group:stale');
+    expect(prompts, 4);
+    expect(r.sync.argsOf['group_recovery_restore']!.skip(2), [
+      {'id': 'group:reshare', 'reshare': true},
+      {'id': 'group:legacy', 'reshare': true},
+      {'id': 'group:stale'},
+      {'id': 'group:stale', 'reshare': true},
+    ]);
+    expect(engine.rows, isEmpty);
+    await r.dispose(tester);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android}));
+
   for (final (count, line) in [
     (1, '1 item was removed early to keep free space'),
     (3, '3 items were removed early to keep free space'),

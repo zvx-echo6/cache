@@ -1454,16 +1454,34 @@ class SharingHost {
     'group_early_expiry_mark_seen',
   };
 
-  Future<Map<String, dynamic>> _fileRecovery(String method, Map<String, Object?> args) => _locked(() async {
+  Future<Map<String, dynamic>> _fileRecovery(String method, Map<String, Object?> args, {bool fresh = false}) => _locked(() async {
     _needCore();
-    final call = _core!.call;
+    final core = _core!.call;
+    final GroupSyncCall call = groupExchange && status['groups_off'] != true
+        ? core
+        : (method, args) => linkedFileRecovery(core, method, args);
     final request = method == 'group_recovery_purge_expired' ? const <String, Object?>{} : args;
-    final reply = groupExchange && status['groups_off'] != true
-        ? await call(method, request)
-        : await linkedFileRecovery(call, method, request);
+    final reply = method == 'group_recovery_restore'
+        ? await _restoreHeldFile(call, request, fresh: fresh)
+        : await call(method, request);
     if (_fileRecoveryWrites.contains(method)) await _refresh();
     return reply;
   });
+
+  Future<Map<String, dynamic>> _restoreHeldFile(GroupSyncCall call, Map<String, Object?> args, {required bool fresh}) async {
+    final id = args['id'] is String ? args['id'] : args['key'];
+    if (id is! String || id.isEmpty) throw const CacheSearchException('bad_args', 'id is required');
+    final reply = await call('group_recovery_list', {'id': id, 'includeExpired': true});
+    final row = (reply['items'] as List? ?? const []).whereType<Map>().where((item) =>
+        fileRecoveryKey(item['key']) != null && (item['key'] == id || item['id'] == id)).firstOrNull;
+    if (row == null) return {'ok': false, 'reason': 'missing'};
+    final key = row['key'] as String;
+    final reshares = fileRestoreReshares(key, row['reshares']);
+    if (reshares && !fresh) {
+      return {'ok': false, 'error': 'proof_required', 'reshares': true};
+    }
+    return call('group_recovery_restore', {'id': key, if (fresh && (reshares || args['reshare'] == true)) 'reshare': true});
+  }
 
   Future<bool> purgeExpiredFileHolds() async {
     if (!running) return false;
@@ -1525,7 +1543,10 @@ class SharingHost {
     if (!trusted && !fresh && freshMethods.contains(method)) {
       throw const CacheSearchException('fresh_auth_required', 'Enter your password again to do that');
     }
-    if (!trusted && (_fileRecoveryReads.contains(method) || _fileRecoveryWrites.contains(method))) return _fileRecovery(method, args);
+    if (method == 'group_recovery_restore' ||
+        (!trusted && (_fileRecoveryReads.contains(method) || _fileRecoveryWrites.contains(method)))) {
+      return _fileRecovery(method, args, fresh: fresh);
+    }
     if (!trusted) {
       if (groupExchange && method == 'link_code') return _locked(() => _linkCode(fresh, browserSession));
       if (groupExchange && (nearbyMethods.contains(method) || method == 'group_invite_nearby')) {

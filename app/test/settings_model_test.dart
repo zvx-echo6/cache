@@ -88,6 +88,7 @@ void main() {
       restoreChat: (_, _) async => false,
       onPurged: () {},
       fileRecovery: engine.call,
+      restoreFile: (key, {required reshares, askOwner}) => engine.call('group_recovery_restore', {'id': key}),
       now: engine.now,
     );
     addTearDown(recently.dispose);
@@ -188,13 +189,13 @@ void main() {
 
   test('restoring a file sends its full recovery key', () async {
     final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
-      ..hold('group:restore', 'guide.zim', 'Deleted by Jo · Family');
+      ..hold('linked:restore', 'guide.zim', 'Deleted by Tablet');
     final recently = fileRecovery(engine);
     await recently.refresh();
     expect(recently.items, hasLength(1));
     expect(await recently.restore(recently.items.single), isFalse);
     expect(engine.calls.map((call) => call.$1), contains('group_recovery_restore'));
-    expect(engine.calls.singleWhere((call) => call.$1 == 'group_recovery_restore').$2, {'id': 'group:restore'});
+    expect(engine.calls.singleWhere((call) => call.$1 == 'group_recovery_restore').$2, {'id': 'linked:restore'});
     expect(recently.items, isEmpty);
     expect(recently.heldBytes, 0);
   });

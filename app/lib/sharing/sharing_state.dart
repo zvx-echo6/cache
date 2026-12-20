@@ -694,10 +694,31 @@ class SharingState extends ChangeNotifier {
   }
 
   /// Local file recovery belongs to the engine on this device, including when this is a browser tab.
-  Future<Map<String, dynamic>> fileRecoveryCall(String method, Map<String, Object?> args) async {
+  Future<Map<String, dynamic>> fileRecoveryCall(String method, Map<String, Object?> args) => _fileRecovery(method, args);
+
+  Future<Map<String, dynamic>> _fileRecovery(String method, Map<String, Object?> args, {OwnerProof? proof}) async {
     if (!running) return const {};
-    if (!onServer && !_groupSyncAllowed) return linkedFileRecovery(_driver.callQuiet, method, args);
-    return _driver.callQuiet(method, args);
+    final GroupSyncCall call = proof == null
+        ? _driver.callQuiet
+        : (method, args) => _driver.callFresh(method, args, proof.fresh, refresh: false);
+    if (!onServer && !_groupSyncAllowed) return linkedFileRecovery(call, method, args);
+    return call(method, args);
+  }
+
+  /// Null means the owner check was declined or could not be completed.
+  Future<Map<String, dynamic>?> restoreFileHold(String key, {required bool reshares, AskOwner? askOwner}) async {
+    if (!running || _disposed) return const {};
+    Future<Map<String, dynamic>?> checkedRestore() async {
+      final proof = askOwner == null ? null : await _ownerProof(askOwner);
+      if (proof == null) return null;
+      return _fileRecovery('group_recovery_restore', {'id': key, 'reshare': true}, proof: proof);
+    }
+
+    final reply = reshares
+        ? await checkedRestore()
+        : await fileRecoveryCall('group_recovery_restore', {'id': key});
+    if (reply?['error'] == 'proof_required') return checkedRestore();
+    return reply;
   }
 
   String get name => (status['name'] as String?) ?? deviceName;

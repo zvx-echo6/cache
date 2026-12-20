@@ -1012,6 +1012,45 @@ void main() {
     expect(await h.purgeExpiredFileHolds(), isTrue);
   });
 
+  test('browser file restore requires fresh proof only for group re-sharing', () async {
+    final h = host(engineConfig: {'group_exchange': true}, poll: const Duration(hours: 1));
+    await h.setUp();
+    final core = opened.single;
+    final recovery = FileRecoveryFake(DateTime.now)
+      ..hold('linked:local', 'Linked file', 'Deleted by Tablet')
+      ..hold('group:local', 'Local group copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:shared', 'Shared copy', 'Deleted by Jo · Family', reshares: true)
+      ..hold('group:legacy', 'Legacy shared copy', 'Deleted by Jo · Family')
+      ..hold('group:stale', 'Stale local copy', 'Deleted by Jo · Family', reshares: false)
+      ..hold('group:purge', 'Delete permanently', 'Deleted by Jo · Family', reshares: true)
+      ..reshareRequired.add('group:stale');
+    core.fileRecovery = recovery;
+
+    Future<Object?> restore(String id, {bool fresh = false}) => h.invoke('sharing.call', {
+      'method': 'group_recovery_restore',
+      'args': {'id': id, 'reshare': true},
+      if (fresh) 'fresh_ok': true,
+    });
+    const requiredProof = {'ok': false, 'error': 'proof_required', 'reshares': true};
+    expect(await restore('linked:local'), containsPair('ok', true));
+    expect(await restore('group:local'), containsPair('ok', true));
+    expect(await restore('group:shared'), requiredProof);
+    expect(await restore('legacy'), requiredProof, reason: 'a legacy bare id inherits its canonical group key');
+    expect(core.argsOf('group_recovery_restore'), [{'id': 'linked:local'}, {'id': 'group:local'}]);
+    expect(await restore('group:stale'), requiredProof);
+    expect(await restore('group:stale', fresh: true), containsPair('ok', true));
+    expect(await restore('group:shared', fresh: true), containsPair('ok', true));
+    expect(await restore('legacy', fresh: true), containsPair('ok', true));
+    expect(core.argsOf('group_recovery_restore').skip(2), [
+      {'id': 'group:stale'},
+      {'id': 'group:stale', 'reshare': true},
+      {'id': 'group:shared', 'reshare': true},
+      {'id': 'group:legacy', 'reshare': true},
+    ]);
+    expect(await h.call('group_recovery_purge', {'id': 'group:purge'}), containsPair('count', 1));
+    expect(recovery.rows, isEmpty);
+  });
+
   test('group inventory is registered by the host and browser calls can read, delete and recover files', () async {
     final disabled = host(poll: const Duration(hours: 1));
     await disabled.setUp();
@@ -1045,7 +1084,6 @@ void main() {
       'group_sync_status': {'group': 'group-1'},
       'group_delete_item': {'id': 'item-1'},
       'group_recovery_list': {'includeExpired': true, 'key': 'group:hold'},
-      'group_recovery_restore': {'id': 'group:hold'},
       'group_recovery_purge': {'id': 'linked:hold'},
       'group_recovery_purge_expired': {},
       'group_recovery_purge_all': {},

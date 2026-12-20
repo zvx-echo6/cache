@@ -957,7 +957,7 @@ fn fresh_auth_args(app: &App, session: &str, body: &[u8], at: u64) -> Vec<u8> {
             let method = req["args"]["method"].as_str().unwrap_or("");
             needs_scope = matches!(method, "link_code" | "pairing_open" | "pairing_close" | "nearby_list" | "nearby_state" | "nearby_link" | "nearby_answer" | "group_invite_nearby");
             match method {
-                "group_remove" | "unlink" | "group_share_commit" | "link_code" | "set_link" => true,
+                "group_remove" | "unlink" | "group_share_commit" | "group_recovery_restore" | "link_code" | "set_link" => true,
                 "set_key_on" | "set_include_keys" => req["args"]["args"]["on"] == true,
                 _ => false,
             }
@@ -2540,6 +2540,7 @@ mod tests {
         let now = crate::auth::now;
         let requests = [
             json!({"op":"sharing.call", "args":{"method":"group_share_commit", "args":{}}}),
+            json!({"op":"sharing.call", "args":{"method":"group_recovery_restore", "args":{"id":"group:held", "reshare":true}}}),
             json!({"op":"sharing.call", "args":{"method":"link_code", "args":{}}}),
             json!({"op":"sharing.call", "args":{"method":"set_link", "args":{"link":{"mode":"send"}}}}),
             json!({"op":"sharing.call", "args":{"method":"set_key_on", "args":{"on":true}}}),

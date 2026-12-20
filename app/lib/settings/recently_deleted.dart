@@ -5,8 +5,11 @@ import 'package:flutter/foundation.dart';
 
 import '../history/conversation_store.dart';
 import '../notebook/notebook_store.dart';
-import '../sharing/groups_models.dart' show GroupSyncCall, fileRecoveryKey;
+import '../platform/owner_check.dart' show AskOwner;
+import '../sharing/groups_models.dart' show GroupSyncCall, fileRecoveryKey, fileRestoreReshares;
 import 'recovery_retry.dart';
+
+typedef RestoreFileHold = Future<Map<String, dynamic>?> Function(String key, {required bool reshares, AskOwner? askOwner});
 
 class RecentlyDeletedItem {
   RecentlyDeletedItem.notebook(DeletedNotebookBatch batch)
@@ -25,6 +28,7 @@ class RecentlyDeletedItem {
         keyHoldId = null,
         syncFile = false,
         announced = true,
+        reshares = false,
         chat = null;
 
   RecentlyDeletedItem.chat(DeletedConversation value)
@@ -41,6 +45,7 @@ class RecentlyDeletedItem {
         keyHoldId = null,
         syncFile = false,
         announced = true,
+        reshares = false,
         chat = value;
 
   RecentlyDeletedItem.apiKey(Map<String, dynamic> row)
@@ -57,6 +62,7 @@ class RecentlyDeletedItem {
         keyHoldId = row['id'] as String,
         syncFile = false,
         announced = true,
+        reshares = false,
         chat = null;
 
   RecentlyDeletedItem.file(Map row, String recoveryKey)
@@ -73,6 +79,7 @@ class RecentlyDeletedItem {
         keyHoldId = null,
         syncFile = true,
         announced = row['announced'] != false,
+        reshares = fileRestoreReshares(recoveryKey, row['reshares']),
         chat = null;
 
   static String _fileKind(Map row) => row['kind'] as String? ?? 'File';
@@ -87,6 +94,7 @@ class RecentlyDeletedItem {
   final String? keyHoldId;
   final bool syncFile;
   final bool announced;
+  final bool reshares;
   final DeletedConversation? chat;
 
   bool dueAt(DateTime time) => announced && !expiresAt.isAfter(time);
@@ -106,6 +114,7 @@ class RecentlyDeleted extends ChangeNotifier {
     this.restoreKey,
     this.purgeKeys,
     this.fileRecovery,
+    this.restoreFile,
     this.hosted = false,
     DateTime Function()? now,
     this.log,
@@ -121,6 +130,7 @@ class RecentlyDeleted extends ChangeNotifier {
   final Future<bool> Function(String id)? restoreKey;
   final Future<int> Function({required bool expired})? purgeKeys;
   final GroupSyncCall? fileRecovery;
+  final RestoreFileHold? restoreFile;
   final bool hosted;
   final DateTime Function() _clock;
   Duration _hostClockOffset = Duration.zero;
@@ -289,8 +299,9 @@ class RecentlyDeleted extends ChangeNotifier {
     if (delay != null) _timer = Timer(delay, () => unawaited(_sweep()));
   }
 
-  /// Returns whether the restored entry includes a later edit.
-  Future<bool> restore(RecentlyDeletedItem item) => _serial(() async {
+  /// Returns whether the restored entry includes a later edit. Null means the
+  /// owner check was cancelled or unavailable.
+  Future<bool?> restore(RecentlyDeletedItem item, {AskOwner? askOwner}) => _serial(() async {
     final chat = item.chat;
     bool laterEdit;
     if (chat != null) {
@@ -306,9 +317,12 @@ class RecentlyDeleted extends ChangeNotifier {
       }
       laterEdit = false;
     } else if (item.syncFile) {
-      final reply = await fileRecovery?.call('group_recovery_restore', {'id': item.key});
-      if (reply?['ok'] != true) {
-        throw switch (reply?['reason']) {
+      final restore = restoreFile;
+      if (restore == null) throw const CacheSearchException('unavailable', 'Could not restore this item. Try again.');
+      final reply = await restore(item.key, reshares: item.reshares, askOwner: askOwner);
+      if (reply == null) return null;
+      if (reply['ok'] != true) {
+        throw switch (reply['reason']) {
           'missing' || 'expired' => const CacheSearchException('not_found', 'That item is no longer in Recently deleted.'),
           'conflict' => const CacheSearchException('conflict', ''),
           _ => const CacheSearchException('unavailable', 'Could not restore this item. Try again.'),
