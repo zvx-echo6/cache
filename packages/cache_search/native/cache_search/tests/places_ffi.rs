@@ -73,6 +73,10 @@ impl H {
         let p = unsafe { cs_map_search(self.0, cstr(&req.to_string()).as_ptr()) };
         serde_json::from_str(&take(p).unwrap_or_else(|| panic!("{}", last_error(self.0)))).unwrap()
     }
+    fn notebook(&self, op: &str, args: Value) -> Value {
+        let p = unsafe { cs_notebook(self.0, cstr(op).as_ptr(), cstr(&args.to_string()).as_ptr()) };
+        serde_json::from_str(&take(p).unwrap_or_else(|| panic!("{}", last_error(self.0)))).unwrap()
+    }
     fn refresh(&self, args: Option<&str>) -> Option<Value> {
         let a = args.map(cstr);
         let p = unsafe { cs_places_refresh(self.0, a.as_ref().map(|a| a.as_ptr()).unwrap_or(ptr::null())) };
@@ -87,6 +91,47 @@ impl Drop for H {
 
 fn near_burley(q: &str) -> Value {
     json!({"query": q, "near": {"lat": BURLEY.0, "lon": BURLEY.1}, "meaning": false})
+}
+
+#[test]
+fn map_handle_reads_notebooks_and_layers_with_no_region() {
+    let t = Tmp::new("map-stores");
+    let h = H::open(json!({
+        "sources": [],
+        "places": {"packs": []},
+        "user": {"db_path": t.0.join("user.sqlite")},
+        "notebook": {"db_path": t.0.join("notebook.sqlite"), "media_dir": t.0.join("media")}
+    }));
+    let book = h.notebook("notebook_save", json!({"template": "places", "map": true, "def": {"name": "Camp pins", "fields": []}}));
+    let pin = h.notebook("entry_save", json!({
+        "notebook_id": book["id"], "occurred_at": "2026-12-21T16:00:00-07:00",
+        "title": "Camp lookout", "place": {"lat": BURLEY.0, "lon": BURLEY.1}
+    }));
+    let pins = h.notebook("pins", json!({}));
+    assert!(pins["entries"].as_array().unwrap().iter().any(|p| p["id"] == pin["id"]), "{pins}");
+    let layers = take(unsafe { cs_userlayers_list(h.0) }).unwrap();
+    assert!(layers.contains("Camp pins"), "{layers}");
+    assert_eq!(h.search(near_burley("Camp lookout"))["warning_code"], "no_places");
+    assert_eq!(h.search(near_burley("42.5, -113.7"))["results"][0]["type"], "coordinates");
+}
+
+#[test]
+fn map_keyword_timing_fixture() {
+    let t = Tmp::new("keyword-timing");
+    let pack = t.0.join("idaho.sqlite");
+    write_fixture_pack(&pack);
+    let h = H::open(json!({"sources": [], "places": {"packs": [pack]}}));
+    let mut samples = Vec::new();
+    for turn in 0..100 {
+        let q = ["Walgreens", "pharmacy", "Burley", "Kimberly Rd", "Twin Falls"][turn % 5];
+        let req = near_burley(q);
+        let start = std::time::Instant::now();
+        let out = h.search(req);
+        samples.push(start.elapsed());
+        assert_eq!(out["query"], q);
+    }
+    samples.sort_unstable();
+    eprintln!("Installed keyword fixture, 100 calls, p95 {:.3} ms", samples[94].as_secs_f64() * 1000.0);
 }
 
 #[test]
