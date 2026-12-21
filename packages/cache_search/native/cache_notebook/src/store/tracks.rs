@@ -448,6 +448,18 @@ pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> 
         "track_checkpoint" => checkpoint(&tx, args, false)?,
         "track_pause" => checkpoint(&tx, args, true)?,
         "track_resume" => resume(&tx, args)?,
+        "track_reject_checkpoint" => {
+            let id = str_arg(args, "id")?;
+            // A permanently invalid batch never reached the point table. Pause
+            // at the durable geometry even if another checkpoint changed the count.
+            tx.execute(
+                "UPDATE tracks SET state='paused',reason='write',partial=1,
+                 active_ms=MAX(active_ms,?2),checkpoint_ms=MAX(checkpoint_ms,?3)
+                 WHERE id=?1 AND state<>'finished'",
+                params![id, integer(args, "active_ms")?, integer(args, "checkpoint_ms")?],
+            )?;
+            required(&tx, id)?
+        }
         "track_finalize" => finalize(&tx, args)?,
         "track_discard" => {
             tx.execute("DELETE FROM tracks WHERE id=?1 AND state<>'finished'", [str_arg(args, "id")?])?;

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cache_search/cache_search.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
@@ -58,6 +59,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   Map<String, dynamic>? _pendingWrite;
   String? _pendingOp;
   String? _needsPause;
+  bool _rejectedWrite = false;
   bool _attached = false, _closed = false, _busy = false, _ticking = false;
 
   TrackSummary? summary;
@@ -332,7 +334,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     await Future.wait([if (fixes != null) fixes.cancel(), if (services != null) services.cancel()]);
   }
 
-  Future<void> _write({String? pause}) async {
+  Future<bool> _write({String? pause}) async {
     final track = summary!;
     final op = pause == null ? 'track_checkpoint' : 'track_pause';
     final args = _pendingWrite ?? {
@@ -347,7 +349,22 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     };
     _pendingWrite = args;
     _pendingOp ??= op;
-    final json = await backend.call(_pendingOp!, args);
+    final Map<String, dynamic> json;
+    try {
+      json = await backend.call(_pendingOp!, args);
+    } on CacheSearchException catch (error) {
+      if (error.code != 'bad_json' && error.code != 'conflict') rethrow;
+      _pendingOp = null;
+      _pendingWrite = null;
+      _points = [];
+      _rejectedWrite = true;
+      pauseCutoff ??= _now();
+      await _release();
+      _intervalStart = null;
+      await _recoverRejectedWrite();
+      _changed();
+      return false;
+    }
     _pendingWrite = null;
     _pendingOp = null;
     for (final fix in _points) {
@@ -357,6 +374,19 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     _points = [];
     _update(json);
     if (foreground() || pause != null) _changed();
+    return true;
+  }
+
+  Future<void> _recoverRejectedWrite() async {
+    _update(await backend.call('track_reject_checkpoint', {
+      'id': summary!.id,
+      'active_ms': active.inMilliseconds,
+      'checkpoint_ms': pauseCutoff!.millisecondsSinceEpoch,
+    }));
+    active = summary!.active;
+    _rejectedWrite = false;
+    _needsPause = null;
+    problem = 'Some fixes could not be saved. Resume or save the partial track.';
   }
 
   Future<void> _writeFailed() async {
@@ -370,6 +400,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<bool> _retryPause() async {
     try {
+      if (_rejectedWrite) await _recoverRejectedWrite();
       if (_pendingWrite != null) await _write();
       final reason = _needsPause;
       if (reason != null && summary!.recording) await _write(pause: reason);
@@ -395,7 +426,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
       await _readClock();
       await _release();
       _intervalStart = null;
-      if (summary?.recording == true) await _write(pause: reason);
+      if (summary?.recording == true && !await _write(pause: reason)) return;
       problem = switch (reason) {
         'permission' => 'Location permission changed. Allow location in Settings to resume.',
         'service' => 'Location Services are off. Turn them on to resume.',
@@ -423,14 +454,31 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     final geometry = await readGeometry(track.id);
-    final heights = await (elevation?.call(geometry.segments) ?? trackElevationTotals(geometry.segments));
-    lastSaved = NbEntry.fromJson(await backend.call('track_finalize', {
-      'id': track.id,
-      'ascent': heights.ascent,
-      'descent': heights.descent,
-      'height_partial': heights.partial,
-      'terrain': [for (final p in heights.terrain) {'seq': p.seq, 'metres': p.metres}],
-    }));
+    TrackElevation? heights;
+    try {
+      heights = await (elevation?.call(geometry.segments) ?? trackElevationTotals(geometry.segments));
+    } catch (_) {
+      // Terrain is optional. The saved path still has its original device heights.
+    }
+    Map<String, dynamic> savedRow;
+    final fallback = {'id': track.id, 'height_partial': true};
+    if (heights == null) {
+      savedRow = await backend.call('track_finalize', fallback);
+    } else {
+      try {
+        savedRow = await backend.call('track_finalize', {
+          'id': track.id,
+          'ascent': heights.ascent,
+          'descent': heights.descent,
+          'height_partial': heights.partial,
+          'terrain': [for (final p in heights.terrain) {'seq': p.seq, 'metres': p.metres}],
+        });
+      } on CacheSearchException catch (error) {
+        if (error.code != 'bad_json' || heights.terrain.isEmpty) rethrow;
+        savedRow = await backend.call('track_finalize', fallback);
+      }
+    }
+    lastSaved = NbEntry.fromJson(savedRow);
     _clearSession();
     await saved?.call();
   });
@@ -456,6 +504,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     _pendingWrite = null;
     _pendingOp = null;
     _needsPause = null;
+    _rejectedWrite = false;
     active = Duration.zero;
     walking = false;
     showScope = false;

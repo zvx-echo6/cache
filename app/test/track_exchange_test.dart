@@ -134,16 +134,77 @@ void main() {
         ? 'CACHE_CORE_LIB is not set'
         : null,
   );
-}
 
+  for (final invalidTerrain in [false, true]) {
+    test('drop a rejected batch and save when terrain ${invalidTerrain ? 'is rejected' : 'throws'}', () async {
+      final storage = await Directory.systemTemp.createTemp('cache-track-rejected-');
+      addTearDown(() => storage.delete(recursive: true));
+      final core = await SearchCore.open(const [], extra: {
+        'notebook': {'db_path': '${storage.path}/notebook.sqlite', 'media_dir': '${storage.path}/media'},
+      });
+      addTearDown(core.close);
+      final backend = _ObservedBackend(CoreNotebookBackend(() async => core));
+      final gps = StreamController<Position>.broadcast();
+      addTearDown(gps.close);
+      var now = DateTime.utc(2026, 12, 21, 22);
+      var boot = 0;
+      final recorder = TrackRecorder(
+        backend: backend, position: _Permission(), stream: (_) => gps.stream,
+        serviceChanges: () => const Stream.empty(), foreground: () => true, android: false, ios: true,
+        now: () => now, elapsedMs: () async => boot,
+        elevation: (_) async {
+          if (!invalidTerrain) throw StateError('Terrain tiles failed');
+          return (terrain: [(seq: 99, metres: 600.0)], ascent: 50.0, descent: 10.0, partial: false);
+        },
+      );
+      addTearDown(recorder.dispose);
+      Future<void> fix(double lon, int seconds) async {
+        now = now.add(Duration(seconds: seconds));
+        boot += seconds * 1000;
+        gps.add(Position(latitude: 0, longitude: lon, timestamp: now, accuracy: 4,
+          altitude: 50, altitudeAccuracy: 3, heading: 0, headingAccuracy: 0, speed: 3, speedAccuracy: 1));
+        await Future<void>.delayed(Duration.zero);
+      }
+
+      await recorder.start();
+      final checkpoint = backend.checkpoint = Completer<Map<String, dynamic>>();
+      await fix(0, 1);
+      await fix(.0003, 6);
+      expect((await checkpoint.future.timeout(const Duration(seconds: 2)))['count'], 2);
+      backend.rejectNext = true;
+      await fix(.0006, 3);
+      await recorder.pause();
+      expect(recorder.summary?.partial, isTrue);
+      expect(recorder.summary?.count, 2);
+      expect(recorder.recording, isFalse);
+      await recorder.resume();
+      expect(recorder.recording, isTrue);
+      await fix(.0009, 1);
+      await fix(.0012, 6);
+      await recorder.stop();
+      final track = recorder.lastSaved?.track;
+      expect(track?.count, 4);
+      expect(track?.lineCount, 2);
+      expect(track?.partial, isTrue);
+      expect(track?.heightPartial, isTrue);
+      expect(track?.ascent, isNull);
+      expect(track?.descent, isNull);
+    }, skip: Platform.environment['CACHE_CORE_LIB'] == null ? 'CACHE_CORE_LIB is not set' : null);
+  }
+}
 
 class _ObservedBackend implements NotebookBackend {
   _ObservedBackend(this.inner);
   final NotebookBackend inner;
   Completer<Map<String, dynamic>>? checkpoint;
+  bool rejectNext = false;
 
   @override
   Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    if (rejectNext && (op == 'track_checkpoint' || op == 'track_pause') && (args['points'] as List).isNotEmpty) {
+      rejectNext = false;
+      return inner.call(op, {...args, 'count': -1});
+    }
     final result = await inner.call(op, args);
     if (checkpoint case final waiting? when op == 'track_checkpoint' && !waiting.isCompleted) {
       waiting.complete(result);
