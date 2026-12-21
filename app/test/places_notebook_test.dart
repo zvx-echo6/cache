@@ -106,6 +106,9 @@ void main() {
     await tester.tap(find.text('Creek walk'));
     await tester.pumpAndSettle();
     expect(find.text('Average pace'), findsOneWidget);
+    await tester.tap(find.text('Export GPX'));
+    await tester.pumpAndSettle();
+    expect(r.store.calls, contains('track_export'));
     expect(find.byKey(const ValueKey('place-directions')), findsNothing);
     await tester.tap(find.byKey(const ValueKey('track-edit')));
     await tester.pumpAndSettle();

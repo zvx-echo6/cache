@@ -144,6 +144,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<bool> _access({Future<bool> Function()? explain, bool ask = true}) async {
     try {
+      if (ask && !await _waitForForeground()) return false;
       var access = await position.permission();
       if (access == LocationPermissionState.deniedForever) {
         problem = 'Allow location in Settings to record.';
@@ -169,10 +170,23 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  Future<bool> _waitForForeground() async {
+    // The permission result can arrive before both the app and phone window
+    // report that they are active. Start native sampling once they do.
+    for (var attempt = 0; attempt < 60 && !_closed; attempt++) {
+      if (foreground()) return true;
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    }
+    if (_closed) return false;
+    if (foreground()) return true;
+    problem = 'Return to Maps and try again to record.';
+    return false;
+  }
+
   Future<void> start({Future<bool> Function()? explain}) => _action(() async {
-    if (summary != null || !foreground()) return;
+    if (summary != null) return;
     problem = null;
-    if (!await _access(explain: explain) || !foreground()) return;
+    if (!await _access(explain: explain) || !await _waitForForeground()) return;
     final started = _now();
     final boot = await _elapsedMs();
     _update(await backend.call('track_start', {
@@ -195,9 +209,9 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   });
 
   Future<void> resume({Future<bool> Function()? explain}) => _action(() async {
-    if (summary == null || recording || !foreground()) return;
+    if (summary == null || recording) return;
     problem = null;
-    if (!await _retryPause() || !await _access(explain: explain) || !foreground()) return;
+    if (!await _retryPause() || !await _access(explain: explain) || !await _waitForForeground()) return;
     final track = summary!;
     final boot = await _elapsedMs();
     final started = _now();
@@ -483,6 +497,11 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     _clearSession();
     await saved?.call();
   });
+
+  void dismissProblem() {
+    problem = null;
+    _changed();
+  }
 
   void dismissSaved() {
     lastSaved = null;

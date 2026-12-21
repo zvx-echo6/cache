@@ -2348,17 +2348,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     return false;
   }
 
-  Future<bool> _explainTrack() async => await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('Use location for this track?'),
-      content: const Text(trackLocationDisclosure),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
-        TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),
-      ],
-    ),
-  ) == true;
+  Future<bool> _explainTrack() => confirmTrackLocation(context);
 
   Widget _trackLayout(Widget map) {
     final tracks = widget.tracks;

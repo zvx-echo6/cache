@@ -718,28 +718,6 @@ class _TrackPlaceView extends StatelessWidget {
       appBar: AppBar(
         title: Text(entryTitle(entry), maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
-          if (track.hasLine)
-            PopupMenuButton<String>(
-              tooltip: 'Track actions',
-              onSelected: (_) async {
-                final messenger = ScaffoldMessenger.of(context);
-                try {
-                  await exportTrackFile(context, deps.notebook.backend, entry.id);
-                } catch (_) {
-                  messenger.showSnackBar(const SnackBar(content: Text('The GPX file could not be exported.')));
-                }
-              },
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: 'gpx',
-                  child: ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: const Text('Export GPX'),
-                    subtitle: Text(track.timedCount == track.count ? 'Includes the route and point times' : 'Includes the route and any recorded times'),
-                  ),
-                ),
-              ],
-            ),
           IconButton(
             key: const ValueKey('track-edit'),
             tooltip: 'Edit track',
@@ -756,6 +734,27 @@ class _TrackPlaceView extends StatelessWidget {
       body: LayoutBuilder(builder: (context, c) => ListView(
         padding: ContentWidth.padFor(c.maxWidth, min: 16).copyWith(top: 8, bottom: 24),
         children: [
+          if (track.hasLine)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Tooltip(
+                message: track.timedCount == track.count
+                    ? 'Includes the route and point times'
+                    : 'Includes the route and any recorded times',
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.ios_share),
+                  label: const Text('Export GPX'),
+                  onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    try {
+                      await exportTrackFile(context, deps.notebook.backend, entry.id);
+                    } catch (_) {
+                      messenger.showSnackBar(const SnackBar(content: Text('The GPX file could not be exported.')));
+                    }
+                  },
+                ),
+              ),
+            ),
           if (read != null)
             FutureBuilder<TrackGeometry>(
               future: read(entry.id),

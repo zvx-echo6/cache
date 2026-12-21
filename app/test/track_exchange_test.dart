@@ -11,13 +11,16 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 
 class _Permission implements PositionSource {
+  _Permission({this.onPrompt});
+  final void Function()? onPrompt;
   int prompts = 0;
   @override
   Future<LocationPermissionState> permission() async =>
-      LocationPermissionState.granted;
+      onPrompt == null || prompts > 0 ? LocationPermissionState.granted : LocationPermissionState.notAsked;
   @override
   Future<LocationPermissionState> requestPermission() async {
     prompts++;
+    onPrompt?.call();
     return LocationPermissionState.granted;
   }
 
@@ -54,10 +57,13 @@ void main() {
       );
       addTearDown(core.close);
       final gps = StreamController<Position>.broadcast();
-      final permission = _Permission();
       var at = DateTime.utc(2026, 12, 21, 22);
       var boot = 0;
       var inFront = true;
+      final permission = _Permission(onPrompt: () {
+        inFront = false;
+        Timer(const Duration(milliseconds: 80), () => inFront = true);
+      });
       final backend = _ObservedBackend(CoreNotebookBackend(() async => core));
       final recorder = TrackRecorder(
         backend: backend,
@@ -86,7 +92,9 @@ void main() {
         await Future<void>.delayed(Duration.zero);
       }
 
-      await recorder.start();
+      var explanations = 0;
+      await recorder.start(explain: () async { explanations++; return true; });
+      expect(inFront, isTrue);
       expect(recorder.recording, isTrue);
       expect(recorder.summary!.count, 0);
       final id = recorder.summary!.id;
@@ -113,7 +121,8 @@ void main() {
       expect(recorder.lastSaved?.track?.lineCount, 2);
       expect(recorder.lastSaved?.track?.metres, closeTo(200.15, .2));
       expect(recorder.lastSaved?.track?.active.inSeconds, 32);
-      expect(permission.prompts, 0);
+      expect(permission.prompts, 1);
+      expect(explanations, 1);
 
       final exported = await core.notebook('track_export', {'id': id});
       final file = exported['gpx'] as String;

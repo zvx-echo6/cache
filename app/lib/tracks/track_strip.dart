@@ -10,6 +10,18 @@ const trackLocationDisclosure =
     'Cache uses your location during recording, including while the screen is locked or another app is open. '
     'Pause or stop on Maps. Your track stays on this device unless you export it.';
 
+Future<bool> confirmTrackLocation(BuildContext context) async => await showDialog<bool>(
+  context: context,
+  builder: (ctx) => AlertDialog(
+    title: const Text('Use location for this track?'),
+    content: const Text(trackLocationDisclosure),
+    actions: [
+      TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
+      TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),
+    ],
+  ),
+) == true;
+
 String trackTime(Duration duration) {
   final hours = duration.inHours;
   final minutes = (duration.inMinutes % 60).toString().padLeft(2, '0');
@@ -43,18 +55,6 @@ class _TrackStripState extends State<TrackStrip> {
   bool _expanded = false;
   TrackRecorder get recorder => widget.recorder;
 
-  Future<bool> _explain() async => await showDialog<bool>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: const Text('Use location for this track?'),
-      content: const Text(trackLocationDisclosure),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Not now')),
-        TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Continue')),
-      ],
-    ),
-  ) == true;
-
   Future<void> _discard() async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -86,7 +86,7 @@ class _TrackStripState extends State<TrackStrip> {
       children: [
         if (track != null) ...[
           TextButton.icon(
-            onPressed: recorder.busy ? null : active ? recorder.pause : () => recorder.resume(explain: _explain),
+            onPressed: recorder.busy ? null : active ? recorder.pause : () => recorder.resume(explain: () => confirmTrackLocation(context)),
             icon: Icon(active ? Icons.pause : Icons.play_arrow, size: 18),
             label: Text(active ? 'Pause' : 'Resume'),
           ),
@@ -104,7 +104,9 @@ class _TrackStripState extends State<TrackStrip> {
           }, child: const Text('Open')),
           IconButton(onPressed: recorder.dismissSaved, icon: const Icon(Icons.close), tooltip: 'Dismiss saved track message'),
         ] else
-          TextButton(onPressed: recorder.busy ? null : () => recorder.start(explain: _explain), child: const Text('Record')),
+          TextButton(onPressed: recorder.busy ? null : () => recorder.start(explain: () => confirmTrackLocation(context)), child: const Text('Record')),
+        if (track == null && problem != null)
+          IconButton(onPressed: recorder.dismissProblem, icon: const Icon(Icons.close), tooltip: 'Dismiss recording message'),
         if (problem?.contains('Settings') == true)
           TextButton(onPressed: recorder.position.openAppSettings, child: const Text('Settings')),
         if (problem?.startsWith('Turn on Location') == true)

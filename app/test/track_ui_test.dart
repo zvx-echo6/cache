@@ -89,6 +89,19 @@ void main() {
     expect(reads, ['one', 'two', 'one', 'one']);
   });
 
+  testWidgets('an idle recording problem can be dismissed', (tester) async {
+    final recorder = _Recorder()..problem = 'Location access is needed to record.';
+    addTearDown(recorder.dispose);
+    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: Scaffold(
+      body: ListenableBuilder(listenable: recorder, builder: (_, _) => TrackStrip(recorder: recorder, fmt: fmt)),
+    )));
+    expect(find.text(recorder.problem!), findsOneWidget);
+    await tester.tap(find.byTooltip('Dismiss recording message'));
+    await tester.pump();
+    expect(recorder.problem, isNull);
+    expect(find.text('Location access is needed to record.'), findsNothing);
+  });
+
   testWidgets('the paused strip wraps at large text size with one-tap save in Tactical', (tester) async {
     final recorder = _Recorder()..summary = summary()..active = const Duration(minutes: 2);
     addTearDown(recorder.dispose);
