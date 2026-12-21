@@ -36,6 +36,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   final bool _android, _ios;
 
   StreamSubscription<Position>? _sub;
+  Timer? _retry;
   Fix? _fix;
   bool _busy = false, _again = false, _observing = false, _disposed = false;
   int _generation = 0;
@@ -116,6 +117,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
       if (_disposed || generation != _generation) return;
       unawaited(_stop());
       notifyListeners();
+      _retry = Timer(const Duration(seconds: 1), apply);
     }
     _sub = _positions(settings).listen(
       (p) {
@@ -123,12 +125,18 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
         _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
         notifyListeners();
       },
-      onError: (Object _) => ended(),
+      onError: (Object _) {
+        if (_disposed || generation != _generation || _fix == null) return;
+        _fix = null;
+        notifyListeners();
+      },
       onDone: ended,
     );
   }
 
   Future<void> _stop() async {
+    _retry?.cancel();
+    _retry = null;
     _generation++;
     final sub = _sub;
     _sub = null;

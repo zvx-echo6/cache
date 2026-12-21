@@ -104,25 +104,32 @@ void main() {
     await owner.close();
   });
 
-  test('stream end notifies dependents and retries via a new subscription', () async {
+  test('upstream errors leave position demands live and a real end resubscribes', () async {
     final streams = <StreamController<Position>>[];
-    final owner = PositionOwner(source: (_) {
+    final owner = PositionOwner(retryDelay: Duration.zero, source: (_) {
       final wire = StreamController<Position>();
       streams.add(wire);
       return wire.stream;
     });
-    final closed = Completer<void>();
     final errors = <Object>[];
-    owner.positions(PositionUse.groups, demand(PositionUse.groups)).listen((_) {},
-      onError: errors.add, onDone: closed.complete,
+    final fixes = <double>[];
+    final subscription = owner.positions(PositionUse.guidance, demand(PositionUse.guidance)).listen(
+      (p) => fixes.add(p.longitude), onError: errors.add,
     );
     await Future<void>.delayed(Duration.zero);
-    await streams.single.close();
-    await closed.future;
+    streams.single.addError(StateError('temporarily unavailable'));
+    streams.single.add(fix(0, 0));
+    await Future<void>.delayed(Duration.zero);
     expect(errors, hasLength(1));
-    final subscription = owner.positions(PositionUse.groups, demand(PositionUse.groups)).listen((_) {});
+    expect(fixes, [0]);
+    expect(streams, hasLength(1));
+    await streams.single.close();
+    await Future<void>.delayed(Duration.zero);
     await Future<void>.delayed(Duration.zero);
     expect(streams, hasLength(2));
+    streams.last.add(fix(.001, 3));
+    await Future<void>.delayed(Duration.zero);
+    expect(fixes, [0, .001]);
     await subscription.cancel();
     await owner.close();
   });

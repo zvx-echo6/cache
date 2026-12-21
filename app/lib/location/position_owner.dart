@@ -14,6 +14,7 @@ class PositionOwner with WidgetsBindingObserver {
   PositionOwner({
     Stream<Position> Function(LocationSettings)? source,
     this.phoneVisible,
+    this.retryDelay = const Duration(seconds: 1),
   }) : _source = source ?? _geolocator;
 
   static Stream<Position> _geolocator(LocationSettings s) =>
@@ -21,6 +22,8 @@ class PositionOwner with WidgetsBindingObserver {
 
   final Stream<Position> Function(LocationSettings) _source;
   final ValueNotifier<bool>? phoneVisible;
+  final Duration retryDelay;
+  Timer? _retry;
   final Set<_Demand> _demands = {};
   Future<void> _tail = Future.value();
   StreamSubscription<Position>? _upstream;
@@ -140,6 +143,11 @@ class PositionOwner with WidgetsBindingObserver {
   Future<void> _apply() async {
     try {
       var next = _select();
+      if (next != null && _retry != null) return;
+      if (next == null) {
+        _retry?.cancel();
+        _retry = null;
+      }
       if (next != null && _upstream != null) {
         if (_same(next, _applied)) return;
         // Keep the working service while the phone is locked. Removed
@@ -159,7 +167,7 @@ class PositionOwner with WidgetsBindingObserver {
           }
         },
         onError: (Object e, StackTrace st) {
-          if (generation == _generation) _ended(e, st);
+          if (generation == _generation) _notifyError(e, st);
         },
         onDone: () {
           if (generation == _generation) _ended(StateError('Location stream ended'), StackTrace.current);
@@ -179,13 +187,20 @@ class PositionOwner with WidgetsBindingObserver {
   }
 
   void _ended(Object e, StackTrace st) {
-    final active = _demands.toList();
-    _demands.clear();
-    for (final demand in active) {
-      demand.out.addError(e, st);
-      unawaited(demand.out.close());
+    _notifyError(e, st);
+    // Keep the remaining requests through a real stream end. A retry delay
+    // prevents a synchronously ending source from spinning the event loop.
+    _retry ??= Timer(retryDelay, () {
+      _retry = null;
+      _queue();
+    });
+    _tail = _tail.then((_) => _cancel());
+  }
+
+  void _notifyError(Object error, StackTrace stack) {
+    for (final demand in _demands.toList()) {
+      demand.out.addError(error, stack);
     }
-    _queue();
   }
 
   Future<void> close() async {
@@ -194,6 +209,8 @@ class PositionOwner with WidgetsBindingObserver {
       phoneVisible?.removeListener(_queue);
     }
     _closed = true;
+    _retry?.cancel();
+    _retry = null;
     final active = _demands.toList();
     _demands.clear();
     for (final d in active) {

@@ -11,7 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
 
-class _NoSource implements PositionSource {
+class _StationaryPhonePosition implements PositionSource {
   @override
   Future<LocationPermissionState> permission() async => LocationPermissionState.granted;
   @override
@@ -21,7 +21,8 @@ class _NoSource implements PositionSource {
   @override
   Future<Fix> current() async => fixAt(42.5, -113.8);
   @override
-  Stream<Fix> stream() => const Stream.empty();
+  // A held position remains subscribed while the phone stands still.
+  Stream<Fix> stream() => StreamController<Fix>().stream;
   @override
   Future<void> openAppSettings() async {}
   @override
@@ -49,7 +50,7 @@ void main() {
 
   setUp(() async {
     dir = Directory.systemTemp.createTempSync('nav');
-    location = LocationService(source: _NoSource(), settingsDirOverride: dir);
+    location = LocationService(source: _StationaryPhonePosition(), settingsDirOverride: dir);
     await location.init();
     backend = FakeBackend();
     speaker = FakeSpeaker();
