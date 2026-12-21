@@ -1,6 +1,7 @@
 import AVFoundation
 import CarPlay
 import CoreBluetooth
+import CoreLocation
 import Flutter
 import LocalAuthentication
 import Darwin
@@ -12,6 +13,60 @@ import UniformTypeIdentifiers
 import UserNotifications
 import flutter_local_notifications
 import workmanager_apple
+
+/// A group subscription has a separate manager from the map and guidance, so its background options always apply.
+private final class GroupLocationStream: NSObject, FlutterStreamHandler, CLLocationManagerDelegate {
+  private var manager: CLLocationManager?
+  private var sink: FlutterEventSink?
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    let location = CLLocationManager()
+    guard location.authorizationStatus == .authorizedAlways else {
+      events(FlutterError(code: "group_location_unavailable", message: "Always location permission is required", details: nil))
+      return nil
+    }
+    let settings = arguments as? [String: Any]
+    sink = events
+    manager = location
+    location.delegate = self
+    location.desiredAccuracy = kCLLocationAccuracyNearestTenMeters
+    location.distanceFilter = (settings?["distanceFilter"] as? NSNumber)?.doubleValue ?? 100
+    location.pausesLocationUpdatesAutomatically = settings?["pauseLocationUpdatesAutomatically"] as? Bool ?? false
+    location.allowsBackgroundLocationUpdates = true
+    location.showsBackgroundLocationIndicator = true
+    location.startUpdatingLocation()
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    manager?.stopUpdatingLocation()
+    manager?.delegate = nil
+    manager = nil
+    sink = nil
+    return nil
+  }
+
+  func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+    guard manager === self.manager, let fix = locations.last, fix.horizontalAccuracy >= 0 else { return }
+    sink?([
+      "latitude": fix.coordinate.latitude,
+      "longitude": fix.coordinate.longitude,
+      "accuracy": fix.horizontalAccuracy,
+      "timestamp": Int64(fix.timestamp.timeIntervalSince1970 * 1000)
+    ])
+  }
+
+  func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+    guard manager === self.manager, (error as? CLError)?.code != .locationUnknown else { return }
+    sink?(FlutterError(code: "group_location_unavailable", message: error.localizedDescription, details: nil))
+  }
+
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    guard manager === self.manager, manager.authorizationStatus != .authorizedAlways else { return }
+    manager.stopUpdatingLocation()
+    sink?(FlutterError(code: "group_location_unavailable", message: "Always location permission is required", details: nil))
+  }
+}
 
 /// Permission and power UI only. Prns owns the restoration-aware data managers and all BLE packet traffic.
 private final class BluetoothAccess: NSObject, CBCentralManagerDelegate {
@@ -276,6 +331,7 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
     }
     GeneratedPluginRegistrant.register(with: registry)
     guidanceSpeech = GuidanceSpeech(messenger: messenger)
+    FlutterEventChannel(name: "co.cache/group_location_ios", binaryMessenger: messenger).setStreamHandler(GroupLocationStream())
     let bluetooth = FlutterMethodChannel(name: "co.cache/bluetooth", binaryMessenger: messenger)
     bluetooth.setMethodCallHandler { [weak self] call, result in
       guard let self else { result(nil); return }

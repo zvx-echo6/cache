@@ -64,14 +64,14 @@ void main() {
     await ctl.close();
   });
 
-  test('iPhone: background updates with a 100 m distance filter and automatic pause', () async {
+  test('iPhone keeps the background session active while stationary', () async {
     final access = FakeAccess(LocationAccess.always);
     final (b, made, ctl, _) = await make(access: access, wanted: () => true, android: false);
     await b.apply();
     final s = made.single as AppleSettings;
     expect(s.distanceFilter, 100);
     expect(s.allowBackgroundLocationUpdates, isTrue);
-    expect(s.pauseLocationUpdatesAutomatically, isTrue);
+    expect(s.pauseLocationUpdatesAutomatically, isFalse);
     b.dispose();
     await ctl.close();
   });

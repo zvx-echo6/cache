@@ -14,7 +14,7 @@ import '../settings/location_access.dart';
 /// Android uses a location foreground service with its own stream. iPhone uses background location updates
 /// (the "location" background mode is already in Info.plist). It asks for nothing of its own. To save battery it asks the phone
 /// for a fix only after 100 m of movement (the same distance as the sharing rule; the 30 s gap and the 15-minute heartbeat are kept by
-/// GroupsLocationFeed, which takes these fixes through [fix]), and on iPhone the system pauses updates itself while the phone is still.
+/// GroupsLocationFeed, which takes these fixes through [fix]). iPhone keeps its group location session active while stationary.
 class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserver {
   GroupsBackgroundLocation({
     required this.access,
@@ -47,6 +47,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
 
   static const _androidControl = MethodChannel('co.cache/group_location');
   static const _androidEvents = EventChannel('co.cache/group_location_events');
+  static const _iosEvents = EventChannel('co.cache/group_location_ios');
 
   bool get _nativeAndroid => _android && _positions == null;
 
@@ -137,12 +138,12 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             accuracy: LocationAccuracy.high,
             distanceFilter: 100,
             activityType: ActivityType.other,
-            pauseLocationUpdatesAutomatically: true,
+            pauseLocationUpdatesAutomatically: false,
             showBackgroundLocationIndicator: true,
             allowBackgroundLocationUpdates: true,
           );
-    final positions = _positions?.call(settings) ??
-        (_android ? _androidPositions() : Geolocator.getPositionStream(locationSettings: settings));
+    final positions = _positions?.call(settings) ?? (_android ? _androidPositions() :
+        _iosEvents.receiveBroadcastStream(settings.toJson()).map(Position.fromMap));
     _sub = positions.listen(
       (p) {
         _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
