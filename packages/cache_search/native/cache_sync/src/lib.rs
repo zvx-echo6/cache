@@ -6037,8 +6037,11 @@ impl SyncEngine {
                     let key = inner.circles.held_recovery_key(&id);
                     let result = inner.circles.restore_held(&id, now_ms(), &attached, reshare)?;
                     if result["ok"] == true {
+                        let text = if result["files_retained"] == true {
+                            "Restore rollback abandoned. Files were kept."
+                        } else { "Restored a retained item" };
                         inner.run.lock().unwrap().push_activity(
-                            "Restored a retained item".into(), key, result["restored_locally"] == true,
+                            text.into(), key, result["restored_locally"] == true,
                         );
                         inner.circles.group_wake.notify_one();
                         inner.wake.notify_one();
@@ -6053,7 +6056,8 @@ impl SyncEngine {
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let result = inner.circles.purge_held(id.as_deref(), now, expired)?;
-                    if result["count"].as_u64().unwrap_or_default() > 0 {
+                    inner.note_abandoned_recovery_rollbacks(&result);
+                    if result["count"].as_u64().unwrap_or_default() > 0 || result["rollback_abandoned"].as_u64().unwrap_or_default() > 0 {
                         inner.circles.group_wake.notify_one();
                         inner.wake.notify_one();
                     }

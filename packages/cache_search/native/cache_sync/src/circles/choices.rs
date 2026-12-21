@@ -200,7 +200,7 @@ fn digest(value: &impl Serialize) -> blake3::Hash {
 }
 
 impl Inventory<'_> {
-    fn rows(&self, scope: &CircleState, preview: bool) -> Vec<Row> {
+    fn rows(&self, scope: &CircleState, restore_ticks: &BTreeSet<ItemId>) -> Vec<Row> {
         match self {
             Self::Files(items) => items
                 .iter()
@@ -215,8 +215,7 @@ impl Inventory<'_> {
                         private_included: false,
                         saved_places: false,
                         selected,
-                        would_send: selected && item.sendable && (!item.restored_locally
-                            || preview && scope.selection.items.get(id) == Some(&true)),
+                        would_send: selected && item.sendable && (!item.restored_locally || restore_ticks.contains(id)),
                         restored_locally: item.restored_locally,
                     }
                 })
@@ -293,7 +292,7 @@ impl Inventory<'_> {
     fn adds_selection(&self, before: &CircleState, after: &CircleState) -> bool {
         match self {
             Self::Files(items) => items.iter().any(|(id, item)| {
-                file_selected(after, id, item) && !file_selected(before, id, item)
+                !item.restored_locally && file_selected(after, id, item) && !file_selected(before, id, item)
             }),
             Self::Notebooks(inventory) => {
                 let Audience::Group(group) = before.circle.audience else {
@@ -310,12 +309,17 @@ impl Inventory<'_> {
         }
     }
 
-    fn restore_ticks(&self, scope: &CircleState) -> Vec<ItemId> {
-        let Self::Files(items) = self else { return Vec::new() };
-        if !scope.selection.enabled || scope.retired { return Vec::new(); }
-        scope.selection.items.iter()
-            .filter(|&(id, &on)| on && items.get(id).is_some_and(|item| item.restored_locally))
+    fn restore_ticks(&self, before: &CircleState, after: &CircleState) -> BTreeSet<ItemId> {
+        let Self::Files(items) = self else { return BTreeSet::new() };
+        if !after.selection.enabled || after.retired { return BTreeSet::new(); }
+        after.selection.items.iter()
+            .filter(|&(id, &on)| on && before.selection.items.get(id) != Some(&true)
+                && items.get(id).is_some_and(|item| item.restored_locally))
             .map(|(id, _)| id.clone()).collect()
+    }
+
+    fn restored_item_is_held(&self, id: &ItemId) -> bool {
+        matches!(self, Self::Files(items) if items.get(id).is_some_and(|item| item.restored_locally))
     }
 }
 
@@ -511,9 +515,9 @@ impl Catalogue {
                     FileChoice {
                         name,
                         size,
-                        automatic: !item.restored_locally && item.selected_by_default(circle),
+                        automatic: !item.restore_held_in(circle) && item.selected_by_default(circle),
                         sendable,
-                        restored_locally: item.restored_locally,
+                        restored_locally: item.restore_held_in(circle),
                         manifest: digest(manifest),
                     },
                 )
@@ -693,7 +697,7 @@ fn widens(before: &CircleState, after: &CircleState, inventory: &Inventory<'_>) 
         || prior
             .items
             .iter()
-            .any(|(id, on)| !*on && next.items.get(id) != Some(&false))
+            .any(|(id, on)| !*on && next.items.get(id) != Some(&false) && !inventory.restored_item_is_held(id))
         || before
             .notebook_choices
             .iter()
@@ -726,7 +730,7 @@ impl KindListing<'_> {
             .inventory
             .as_ref()
             .into_iter()
-            .flat_map(|inventory| inventory.rows(&scope, false))
+            .flat_map(|inventory| inventory.rows(&scope, &BTreeSet::new()))
             .filter(|row| row.selected)
             .collect();
         json!({
@@ -745,6 +749,7 @@ struct PreviewReply<'a> {
     generation: [u8; 16],
     proposed: CircleState,
     inventory: Inventory<'a>,
+    restore_ticks: BTreeSet<ItemId>,
 }
 
 enum ReplyBody<'a> {
@@ -767,7 +772,7 @@ impl ChoiceReply<'_> {
                 json!({"group": group, "roster_version": self.roster_version, "kinds": kinds})
             }
             ReplyBody::Preview(preview) => {
-                let mut rows = preview.inventory.rows(&preview.proposed, true);
+                let mut rows = preview.inventory.rows(&preview.proposed, &preview.restore_ticks);
                 rows.sort_by(|a, b| a.id.cmp(&b.id));
                 let total_bytes = rows
                     .iter()
@@ -888,7 +893,7 @@ pub(crate) fn call<'a>(
             proposed.notebook_choices.clone_from(&choices.choices);
             proposed.notebook_public_choices.clone_from(&choices.public);
         }
-        let restore_ticks = if previewing || committing { inventory.restore_ticks(&proposed) } else { Vec::new() };
+        let restore_ticks = inventory.restore_ticks(current, &proposed);
         let widening = widens(current, &proposed, inventory) || !restore_ticks.is_empty();
         if widening && !previewing {
             if !committing {
@@ -903,7 +908,7 @@ pub(crate) fn call<'a>(
     if previewing {
         let state = catalogue.state.lock().unwrap();
         let inventory = inventory(&state);
-        let (proposed, _, widening, _) = evaluate(&state, &inventory)?;
+        let (proposed, _, widening, restore_ticks) = evaluate(&state, &inventory)?;
         let generation = state
             .get(circle)
             .map_or([0; 16], |scope| scope.selection_generation);
@@ -921,6 +926,7 @@ pub(crate) fn call<'a>(
             generation,
             proposed,
             inventory,
+            restore_ticks,
         }))));
     }
     let (kinds, projection_changed) = catalogue
@@ -928,7 +934,7 @@ pub(crate) fn call<'a>(
             let inventory = inventory(state);
             let (proposed, notebooks, _, restore_ticks) = evaluate(state, &inventory)?;
             for id in restore_ticks {
-                state.items.get_mut(&id).expect("restored item in inventory").restored_locally = false;
+                state.items.get_mut(&id).expect("restored item in inventory").released_restore_circles.insert(circle);
             }
             let changed = state.set_selection(circle, proposed.selection, notebooks, committing)?;
             Ok((

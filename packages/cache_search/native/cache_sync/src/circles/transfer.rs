@@ -871,7 +871,7 @@ impl Catalogue {
             }),
             manifest: transfer.manifest.clone(), projection: None, index_rejected: false,
             location: Location::Private, available: true,
-            deleted: false, automatic: false, restored_locally: false, restored_linked_files: BTreeMap::new(),
+            deleted: false, automatic: false, restored_locally: false, released_restore_circles: BTreeSet::new(), restored_linked_files: BTreeMap::new(),
             linked: BTreeSet::new(), incoming: true,
             directory: Some(stage.id.clone()), group_version: Some(transfer.manifest.version), seen,
         };
@@ -925,6 +925,7 @@ impl Catalogue {
             let mut old_dir = None;
             if let Some(item) = state.items.get(&transfer.id) {
                 incoming.restored_locally = item.restored_locally;
+                incoming.released_restore_circles.clone_from(&item.released_restore_circles);
                 if item.already_has(&transfer.offer, &transfer.manifest) {
                     return Ok((false, None));
                 }
@@ -995,6 +996,7 @@ impl Catalogue {
         let keep: BTreeSet<_> = state.items.iter().filter(|(_, item)| !item.deleted && item.directory.is_some())
             .map(|(id, item)| self.item_directory(id, item))
             .chain(state.held.values().filter_map(recovery::HeldItem::private_restore_directory).map(|id| items.join(id)))
+            .chain(state.abandoned_restore_dirs.iter().map(|id| items.join(&id.0)))
             .collect();
         if fs::symlink_metadata(&items).is_ok_and(|meta| meta.is_dir()) {
             let Ok(dirs) = fs::read_dir(items) else { return };
@@ -1081,7 +1083,7 @@ mod tests {
             kind: Kind::Notebooks, origin: Origin::Local, manifest: prior.manifest(Kind::Notebooks).unwrap(),
             projection: None,
             index_rejected: false,
-            location: Location::Private, available: true, deleted: false, automatic: false, restored_locally: false,
+            location: Location::Private, available: true, deleted: false, automatic: false, restored_locally: false, released_restore_circles: BTreeSet::new(),
             restored_linked_files: BTreeMap::new(), linked: BTreeSet::new(), incoming: true,
             directory: None, group_version: None, seen: BTreeMap::new(),
         };

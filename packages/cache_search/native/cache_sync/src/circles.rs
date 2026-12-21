@@ -319,9 +319,11 @@ pub struct Item {
     deleted: bool,
     /// Legacy scans cannot establish that a notebook is non-private.
     automatic: bool,
-    /// A file restored without proof can be shared by an explicit item choice.
+    /// A restored file stays local in each circle until that circle is released.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     restored_locally: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    released_restore_circles: BTreeSet<Circle>,
     /// The local restore becomes a new linked version with the peer's
     /// tombstone in its history. That history does not change its origin.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -464,7 +466,7 @@ impl CircleState {
             },
             Audience::Group(_) => {
                 self.selection.enabled
-                    && !item.restored_locally
+                    && !item.restore_held_in(self.circle)
                     && explicit.unwrap_or_else(|| item.selected_by_default(self.circle))
             }
         }
@@ -576,6 +578,8 @@ struct State {
     item_deletes: BTreeMap<ItemId, crate::group_serving::ChangeStamp>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     held: BTreeMap<String, recovery::HeldItem>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    abandoned_restore_dirs: BTreeSet<ItemId>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", rename = "held_keys")]
     legacy_held_keys: BTreeMap<String, recovery::HeldKey>,
     #[serde(default)]
@@ -1400,6 +1404,7 @@ impl Catalogue {
                 deleted: false,
                 automatic: false,
                 restored_locally: false,
+                released_restore_circles: BTreeSet::new(),
                 restored_linked_files: BTreeMap::new(),
                 linked: BTreeSet::new(),
                 incoming: false,
@@ -1970,6 +1975,7 @@ impl Item {
             deleted: false,
             automatic: kind != Kind::Notebooks,
             restored_locally: false,
+            released_restore_circles: BTreeSet::new(),
             restored_linked_files: BTreeMap::new(),
             linked: BTreeSet::new(),
             incoming: false,
@@ -1977,6 +1983,10 @@ impl Item {
             group_version: None,
             seen: BTreeMap::new(),
         }
+    }
+
+    fn restore_held_in(&self, circle: Circle) -> bool {
+        self.restored_locally && !self.released_restore_circles.contains(&circle)
     }
 
     fn selected_by_default(&self, circle: Circle) -> bool {
