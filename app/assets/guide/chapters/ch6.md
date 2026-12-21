@@ -241,7 +241,7 @@ In the layer definition editor (["Maps" > "Maps settings" > "Advanced"](cache://
 
 ## Map search messages
 
-Under "Search places or coordinates":
+Under "Search places, your pins, layers or coordinates":
 - `Nothing found for "[words]"`: try other words, a nearby town or coordinates.
 - "No places on this device.": tap "Get a region".
 - "No places downloaded here.": tap "Get this area".

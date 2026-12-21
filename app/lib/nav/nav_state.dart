@@ -6,6 +6,7 @@ import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 
 import '../car/car_overlay.dart' show pointAtFraction;
+import '../groups/groups_map_state.dart';
 import '../location/coords.dart';
 import '../chat/navigation_action.dart';
 import '../location/location_service.dart';
@@ -19,6 +20,7 @@ import '../roads/road_route_match.dart';
 import 'elevation/elevation_profile.dart';
 import 'eta_blend.dart';
 import 'guidance.dart';
+import 'map_search_results.dart';
 import 'nav_backend.dart';
 import 'nav_position.dart';
 import 'route_choices.dart';
@@ -141,10 +143,12 @@ class NavState extends ChangeNotifier {
     this.coreMessage,
     this.coreChanges,
     this.onChoiceElevation,
+    this.groupsMap,
   }) : _clock = clock ?? DateTime.now {
     _choices = RouteChoices(clock: _clock, policy: routeChoicePolicy);
     routeChoiceDataChanges?.addListener(_onRouteChoiceData);
     coreChanges?.addListener(_onCoreChanged);
+    groupsMap?.addListener(_onSearchMembersChanged);
     location.addListener(_onLocation);
     restored = _restore();
   }
@@ -152,6 +156,7 @@ class NavState extends ChangeNotifier {
   /// Where the way of travel and its options are remembered across restarts; null remembers nothing (tests).
   final TravelPrefs? prefs;
   final DiagnosticRecorderGetter? diagnostics;
+  final GroupsMapState? groupsMap;
 
   /// The Voice guidance step in force for a way of travel (the engine's id: drive, walk...); null: Landmarks.
   final VoiceLevel Function(String mode)? voiceLevel;
@@ -648,6 +653,25 @@ class NavState extends ChangeNotifier {
 
   // ---- search ------------------------------------------------------------------------------------------------
 
+  String? _resultQuery;
+  List<MapPlace> _resultSaved = const [];
+  List<MapPlace> _resultPlaces = const [];
+
+  void _mergeSearchResults(String text, List<MapPlace> saved, List<MapPlace> places) {
+    _resultQuery = text;
+    _resultSaved = saved;
+    _resultPlaces = places;
+    final groups = groupsMap;
+    final members = groups == null ? const <MapPlace>[] : memberSearchResults(text, groups.members, mapCentre ?? here, groups.now);
+    results = mapSearchResults(text, saved, places, members);
+  }
+
+  void _onSearchMembersChanged() {
+    if (!searchOpen || _resultQuery != query) return;
+    _mergeSearchResults(query, _resultSaved, _resultPlaces);
+    notifyListeners();
+  }
+
   void setMapCentre(double lat, double lon) => mapCentre = GeoPoint(lat, lon);
 
   void openSearch() {
@@ -660,6 +684,7 @@ class NavState extends ChangeNotifier {
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
     _searchSeq++;
+    _resultQuery = null;
     searchOpen = false;
     searching = false;
     if (clear) {
@@ -675,12 +700,12 @@ class NavState extends ChangeNotifier {
   /// The field changed: show the fast answer (names, categories, coordinates) soon, and the answer by meaning when typing
   /// pauses.
   void onQueryChanged(String text) {
+    _searchSeq++;
     query = text;
     searchOpen = true;
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
     if (text.trim().isEmpty) {
-      _searchSeq++;
       results = const [];
       searching = false;
       searchNote = null;
@@ -723,12 +748,16 @@ class NavState extends ChangeNotifier {
       // An old core without saved places: the place search alone.
     }
     try {
-      final r = await backend.search(text, near: mapCentre ?? here, limit: 10, meaning: meaning);
+      final b = backend;
+      final near = mapCentre ?? here;
+      final r = await (b is CoreMapBackend
+          ? b.searchMap(text, near: near, limit: 10, meaning: meaning)
+          : b.search(text, near: near, limit: 10, meaning: meaning));
       if (seq != _searchSeq) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return;
       }
-      results = savedFirst(text, saved, r.results);
+      _mergeSearchResults(text, saved, r.results);
       searchError = null;
       final words = meaning && r.kind == 'text';
       searchNote = words && (r.meaning == 'no_vectors' || r.meaning == 'model_mismatch')
@@ -751,7 +780,7 @@ class NavState extends ChangeNotifier {
       }
       _navFailure(span, e);
       searchError = e is CacheSearchException ? e.message : 'Search failed';
-      results = savedFirst(text, saved, const []);
+      _mergeSearchResults(text, saved, const []);
       placesState = PlacesState.ok;
     } finally {
       if (seq == _searchSeq) searching = false;
@@ -2115,6 +2144,7 @@ class NavState extends ChangeNotifier {
     _invalidateChoice();
     routeChoiceDataChanges?.removeListener(_onRouteChoiceData);
     coreChanges?.removeListener(_onCoreChanged);
+    groupsMap?.removeListener(_onSearchMembersChanged);
     location.removeListener(_onLocation);
     _searchTimer?.cancel();
     _meaningTimer?.cancel();

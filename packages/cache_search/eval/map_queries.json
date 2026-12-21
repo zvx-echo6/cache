@@ -1,0 +1,47 @@
+{
+  "about": "Phase A fixture expectations from the stored notebook pins, GeoJSON, repeater list and merged Idaho test tiles. Each expected row must occur in the answer.",
+  "personal": [
+    {"query": "Walgreens", "expect": {"name": "Walgreens", "source": "mine"}},
+    {"query": "walgre", "expect": {"name": "Walgreens", "source": "mine"}},
+    {"query": "Walgreens roa", "expect": {"name": "Walgreens road", "type": "line", "hidden": true}},
+    {"query": "road Walgreens", "expect": {"name": "Walgreens road", "type": "line"}},
+    {"query": "Walgreens camp", "expect": {"name": "Walgreens camp", "type": "area", "hidden": true}},
+    {"query": "Walgreens ca", "expect": {"name": "Walgreens camp", "type": "area"}},
+    {"query": "walgreens turn", "expect": {"name": "Walgreens turn", "type": "layer_pin"}},
+    {"query": "Walgreens tur", "expect": {"name": "Walgreens turn", "hidden": true}},
+    {"query": "Journal text", "expect": {"name": "Journal text", "type": "entry"}},
+    {"query": "Walgreens", "expect": {"name": "Journal text", "matched": "text"}},
+    {"query": "TEST1", "expect": {"name": "TEST1", "type": "repeater"}},
+    {"query": "test2", "expect": {"name": "TEST2", "type": "repeater"}},
+    {"query": "Walgreens draft", "expect": null},
+    {"query": "Walgreens off map", "expect": null}
+  ],
+  "coordinates": [
+    {"query": "42.5, -113.7", "expect": {"type": "coordinates", "format": "decimal"}},
+    {"query": "43.6 -116.2", "expect": {"type": "coordinates", "format": "decimal"}},
+    {"query": "43.6N 116.2W", "expect": {"type": "coordinates", "format": "decimal"}},
+    {"query": "116.2W 43.6N", "expect": {"type": "coordinates", "format": "decimal"}},
+    {"query": "43° 36′ 0″ N 116° 12′ 0″ W", "expect": {"type": "coordinates", "format": "dms"}},
+    {"query": "43 30.512 N 114 18.2 W", "expect": {"type": "coordinates", "format": "ddm"}},
+    {"query": "11T 563412 4812345", "expect": {"type": "coordinates", "format": "utm"}},
+    {"query": "11N 563412E 4812345N", "expect": {"type": "coordinates", "format": "utm"}},
+    {"query": "11 N 563412 E 4812345 N", "expect": {"type": "coordinates", "format": "utm"}},
+    {"query": "56H 334369 6250948", "expect": {"type": "coordinates", "format": "utm"}},
+    {"query": "12T VN 6478 1023", "expect": {"type": "coordinates", "format": "usng"}},
+    {"query": "849VCWC8+R9", "expect": {"type": "coordinates", "format": "plus_code"}},
+    {"query": "99T 563412 4812345", "expect": null},
+    {"query": "93.6,-116.2", "expect": null}
+  ],
+  "installed": [
+    {"query": "Burley", "expect": {"name": "Burley", "type": "town"}},
+    {"query": "Twin Falls", "expect": {"name": "Twin Falls", "type": "town"}},
+    {"query": "pharmacy", "expect": {"type": "category", "category": "pharmacy"}},
+    {"query": "Walgreens", "expect": {"name": "Walgreens", "source": "mine"}},
+    {"query": "Overland Avenue", "expect": {"name": "Overland Ave", "type": "street"}},
+    {"query": "Overland Ave, Burley", "expect": {"name": "Overland Ave", "type": "street"}},
+    {"query": "W 10th St", "expect": {"name": "W 10TH ST", "type": "street"}},
+    {"query": "Baseline Rd", "expect": {"name": "Baseline Rd", "type": "street"}},
+    {"query": "1414 Overland Ave", "expect": {"name": "1414 Overland Ave", "type": "address"}},
+    {"query": "2040 Baseline Rd", "expect": {"name": "2040 Baseline Rd", "type": "address"}}
+  ]
+}

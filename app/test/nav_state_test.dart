@@ -4,12 +4,15 @@ import 'dart:io';
 import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
+import 'package:cache/nav/map_search_results.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache_search/cache_search.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
+import 'support/groups_rig.dart';
 
 class _NoSource implements PositionSource {
   @override
@@ -121,6 +124,55 @@ void main() {
   });
 
   group('search', () {
+    testWidgets('live member rows update without a core search and a stale answer cannot replace them', (tester) async {
+      final g = await GroupsRig.create(tester);
+      final at = g.clock.subtract(const Duration(minutes: 3));
+      g.fake
+        ..add('g1', 'Family', who: [member('sam', 'Sam')])
+        ..positions['g1'] = [position('sam', 'Sam', precision: 'approx', at: at)];
+      await g.start(tester);
+      g.map.setActive(true);
+      await g.settle(tester);
+      final maps = NavState(backend: backend, location: location, speaker: speaker, positionSource: gps,
+        fmt: const Fmt(UnitSystem.imperial), groupsMap: g.map);
+      final pending = Completer<MapSearchResponse>();
+      final started = Completer<void>();
+      backend.onSearch = (q, {near, meaning}) {
+        if (q == 'old') {
+          started.complete();
+          return pending.future;
+        }
+        return Future.value(MapSearchResponse(query: q, kind: 'text', meaning: 'off', warningCode: 'no_places', results: const []));
+      };
+      maps.onQueryChanged('old');
+      final earlier = maps.submitSearch();
+      await started.future;
+      maps.onQueryChanged('Sam');
+      await maps.submitSearch();
+      pending.complete(MapSearchResponse(query: 'old', kind: 'text', meaning: 'off', results: [place('old', 'Old')]));
+      await earlier;
+      expect(maps.results.single.ref, 'sam');
+      expect(maps.results.single.detail, 'Family · 3 min ago · Approximate area');
+      expect(maps.placesState, PlacesState.none);
+      final calls = backend.calls.length;
+      g.map.setMemberShown('sam', false);
+      expect(maps.results, isEmpty);
+      g.map.setMemberShown('sam', true);
+      expect(maps.results.single.name, 'Sam');
+      expect(backend.calls.length, calls);
+      final members = List.generate(20, (_) => g.map.members.single);
+      final samples = <int>[];
+      for (var i = 0; i < 100; i++) {
+        final watch = Stopwatch()..start();
+        memberSearchResults('Sam', members, const GeoPoint(43.6, -116.24), g.clock);
+        samples.add(watch.elapsedMicroseconds);
+      }
+      samples.sort();
+      debugPrint('Member filter, 20 positions, 100 calls, p95 ${samples[94] / 1000} ms');
+      maps.dispose();
+      await g.dispose(tester);
+    });
+
     test('typing shows the quick answer first and the answer by meaning when typing pauses', () async {
       backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(
             query: q,

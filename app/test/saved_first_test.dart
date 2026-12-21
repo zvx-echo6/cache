@@ -7,6 +7,7 @@ import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
 import 'package:cache/nav/nav_state.dart';
+import 'package:cache/nav/map_search_results.dart';
 import 'package:cache/nav/saved_first.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/search/app_search_providers.dart';
@@ -69,6 +70,23 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('the rule', () {
+    test('Maps keeps the actual saved entry, then name matches, then exact members and scored results', () {
+      final saved = savedAsPlace(const SavedPlaceRecord(key: 'q', name: 'Rally', lat: 42.5, lon: -113.5));
+      MapPlace hit(String id, String source, String matched, double score, {double lon = -113.5}) =>
+          MapPlace(id: id, ref: id, type: 'place', name: 'Rally', kind: '', lat: 42.5, lon: lon, source: source, matched: matched, score: score);
+      final rows = mapSearchResults('Rally', [saved], [
+        hit('entry:a', 'mine', 'saved', 0.9),
+        hit('entry:b', 'mine', 'name', 0.8, lon: -113.6),
+        hit('item:y2/1', 'mine', 'name', 0.7, lon: -113.7),
+        hit('duplicate', 'places', 'name', 1.0),
+        hit('nearby', 'places', 'name', 0.8, lon: -113.65),
+        hit('weak', 'mine', 'text', 0.5, lon: -113.67),
+      ], [hit('member:exact', 'member', 'name', 0.6), hit('member:prefix', 'member', 'text', 0.55)]);
+      expect(rows.map((p) => p.id), ['entry:a', 'entry:b', 'item:y2/1', 'member:exact', 'nearby', 'member:prefix', 'weak']);
+      final pin = MapPlace.pin(42.5, -113.5);
+      expect(mapSearchResults('42.5,-113.5', [saved], [pin], rows), [pin]);
+    });
+
     test('whole name, then a start of the name or of a word, then held anywhere; case, apostrophes and spaces do not matter', () {
       expect(savedMatch("Rowan's House", "Rowan's House"), 0);
       expect(savedMatch("Rowan's House", "rowan's house"), 0);

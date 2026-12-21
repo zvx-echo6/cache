@@ -1,7 +1,10 @@
 //! Places through the handle: cs_places_refresh, the places feed a map search fetches through first, the regions engine's
 //! merged database found with no `merged_dir`, and `kind:` route ends.
 
-use cache_places::fixture::{fixture_tiles, write_fixture_common, write_fixture_pack, write_fixture_shard, FIXTURE_BUILD};
+use cache_places::fixture::{
+    fake_embed, fixture_tiles, write_fixture_common, write_fixture_pack, write_fixture_pack_with_vectors,
+    write_fixture_shard, FAKE_MODEL, FIXTURE_BUILD,
+};
 use cache_places::{merged, PlacesFeed, PrepareAnswer};
 use cache_search::ffi::*;
 use cache_search::handle::Handle;
@@ -140,11 +143,25 @@ fn map_items_request(q: &str) -> Value {
     req
 }
 
+fn check_map_queries(h: &H, section: &str) {
+    let eval: Value = serde_json::from_str(include_str!("../../../eval/map_queries.json")).unwrap();
+    for example in eval[section].as_array().unwrap() {
+        let query = example["query"].as_str().unwrap();
+        let answer = h.search(map_items_request(query));
+        let results = answer["results"].as_array().unwrap();
+        match example["expect"].as_object() {
+            None => assert!(results.is_empty(), "{query}: {answer}"),
+            Some(want) => assert!(results.iter().any(|row| want.iter().all(|(key, value)| row[key] == *value)), "{query}: {answer}"),
+        }
+    }
+}
+
 #[test]
 fn interactive_map_search_includes_mine_and_preserves_coordinate_and_home_queries() {
     let t = Tmp::new("map-mine");
+    let merged_dir = t.0.join("places");
     let h = H::open(json!({
-        "sources": [], "places": {"packs": []},
+        "sources": [], "places": {"packs": [], "merged_dir": merged_dir},
         "user": {"db_path": t.0.join("user.sqlite")},
         "notebook": {"db_path": t.0.join("notebook.sqlite"), "media_dir": t.0.join("media")}
     }));
@@ -194,14 +211,16 @@ fn interactive_map_search_includes_mine_and_preserves_coordinate_and_home_querie
     let coords = h.search(map_items_request("42.5, -113.7"));
     assert_eq!(coords["results"].as_array().unwrap().len(), 1);
     assert_eq!(coords["results"][0]["type"], "coordinates");
+    check_map_queries(&h, "personal");
+    check_map_queries(&h, "coordinates");
 
     // A same-name place within ten metres is shown as the notebook entry.
-    let pack = t.0.join("idaho.sqlite");
-    write_fixture_pack(&pack);
-    h.refresh(Some(&json!({"packs": [pack]}).to_string())).unwrap();
+    merged_db(&merged_dir);
+    h.refresh(Some("{}")).unwrap();
     let v = h.search(map_items_request("Walgreens"));
     assert_eq!(v["results"][0]["source"], "mine", "{v}");
     assert_eq!(v["results"].as_array().unwrap().iter().filter(|r| r["name"] == "Walgreens").count(), 1, "{v}");
+    check_map_queries(&h, "installed");
 }
 
 #[test]
@@ -233,23 +252,36 @@ fn map_items_timing_fixture() {
         assert!(take(unsafe { cs_userlayers_import(h.0, args.as_ptr()) }).is_some());
     }
     let pack = t.0.join("idaho.sqlite");
-    write_fixture_pack(&pack);
+    write_fixture_pack_with_vectors(&pack);
     for installed in [false, true] {
         if installed {
             h.refresh(Some(&json!({"packs": [pack]}).to_string())).unwrap();
         }
         for meaning in [false, true] {
-            let mut samples = Vec::new();
+            let mut baseline = Vec::new();
+            let mut interactive = Vec::new();
             for i in 0..100 {
-                let mut req = map_items_request(["Camp 100", "Rally 456", "Walgreens", "No Result", "Camp", "Rally"][i % 6]);
+                let q = ["Camp 100", "Rally 456", "Walgreens", "No Result", "Camp", "Rally"][i % 6];
+                let mut req = map_items_request(q);
                 req["meaning"] = json!(meaning);
-                let start = std::time::Instant::now();
-                let _ = h.search(req);
-                samples.push(start.elapsed());
+                if meaning {
+                    req["query_vector"] = json!({"model": FAKE_MODEL, "vector": fake_embed(q)});
+                }
+                for enabled in [i % 2 == 0, i % 2 != 0] {
+                    req["map_items"] = json!(enabled);
+                    let start = std::time::Instant::now();
+                    let out = h.search(req.clone());
+                    if installed && meaning {
+                        assert_eq!(out["meaning"], "used");
+                    }
+                    let samples = if enabled { &mut interactive } else { &mut baseline };
+                    samples.push(start.elapsed());
+                }
             }
-            samples.sort_unstable();
-            eprintln!("2,000 entries + 10,000 items, installed={installed}, meaning={meaning}, 100 calls, p95 {:.3} ms",
-                samples[94].as_secs_f64() * 1000.0);
+            baseline.sort_unstable();
+            interactive.sort_unstable();
+            eprintln!("2,000 entries + 10,000 items, installed={installed}, meaning={meaning}, 100 calls per path, p95 baseline {:.3} ms, interactive {:.3} ms",
+                baseline[94].as_secs_f64() * 1000.0, interactive[94].as_secs_f64() * 1000.0);
         }
     }
 }

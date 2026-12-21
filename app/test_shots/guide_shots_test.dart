@@ -1356,10 +1356,21 @@ void main() {
   /// Tells the screen its style has loaded, as the map does after the first style and after each new one, and waits until the
   /// screen has added its images and put its data on the map (the measure line is the last it sets).
   Future<void> styleLoaded(WidgetTester tester, _MapRig m) async {
-    mapOf(tester).onStyleLoadedCallback!();
+    void mapReady() {
+      final map = mapOf(tester);
+      map.onStyleLoadedCallback!();
+      map.onMapIdle?.call();
+    }
+    var styleSets = m.kit.controller.styleSets;
+    mapReady();
     for (var i = 0; i < 300 && !m.kit.controller.sources.containsKey(kMeasureSource); i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 20)));
       await tester.pump(const Duration(milliseconds: 20));
+      if (styleSets != m.kit.controller.styleSets) {
+        // The base style becomes the full style after the first idle event.
+        styleSets = m.kit.controller.styleSets;
+        mapReady();
+      }
     }
     expect(m.kit.controller.sources.containsKey(kMeasureSource), isTrue, reason: 'the Maps screen did not put its data on the map');
     await settle(tester);
@@ -1508,8 +1519,12 @@ void main() {
     await mapShot(tester, m, 'place-card', 'place-card');
     m.nav.clearSelection();
 
-    // A search, with the map where the place card left it: the park's arches, nearest to the phone first.
-    m.backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: GuideSample.arches);
+    // A search for a saved notebook pin and the park's nearby arches.
+    m.backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [
+      MapPlace(id: 'entry:guide-arch', ref: 'entry:guide-arch', type: 'entry', source: 'mine', name: 'Arch picnic spot',
+        kind: '', detail: 'Trip pins', pinColor: 'teal', matched: 'name', lat: GuideSample.arch.lat, lon: GuideSample.arch.lon),
+      ...GuideSample.arches,
+    ]);
     await tester.tap(find.byKey(const ValueKey('map-search-field')));
     await tester.pump();
     await tester.enterText(find.byKey(const ValueKey('map-search-field')), 'arch');

@@ -194,6 +194,18 @@ class UserLayersState extends ChangeNotifier {
   /// A point of an imported layer ([ord]: the point's number in the layer, as `layer:<layer>/<point>` gives it), with the layer
   /// it is in; null when the layer or the point is not there any more.
   Future<({UserLayer layer, String name, double lat, double lon})?> layerPoint(String layerId, int ord) async {
+    final found = await layerFeature(layerId, ord);
+    if (found == null) return null;
+    final (l, m) = found;
+    final geo = m['geometry'] as Map?;
+    final c = geo?['coordinates'];
+    if (geo?['type'] != 'Point' || c is! List || c.length < 2 || c[0] is! num || c[1] is! num) return null;
+    final name = '${(m['properties'] as Map?)?['name'] ?? ''}'.trim();
+    return (layer: l, name: name.isEmpty ? '${l.name} point $ord' : name, lat: (c[1] as num).toDouble(), lon: (c[0] as num).toDouble());
+  }
+
+  /// A picked feature by its layer key and item number. Hidden layers can be read as well.
+  Future<(UserLayer, Map<String, dynamic>)?> layerFeature(String layerId, int ord) async {
     final l = layerById(layerId);
     if (l == null || l.isRepeaters) return null;
     try {
@@ -201,11 +213,7 @@ class UserLayersState extends ChangeNotifier {
       for (final f in (g['features'] as List? ?? const [])) {
         final m = f as Map;
         if ((m['id'] as num?)?.toInt() != ord) continue;
-        final geo = m['geometry'] as Map?;
-        final c = geo?['coordinates'];
-        if (geo?['type'] != 'Point' || c is! List || c.length < 2 || c[0] is! num || c[1] is! num) return null;
-        final name = '${(m['properties'] as Map?)?['name'] ?? ''}'.trim();
-        return (layer: l, name: name.isEmpty ? '${l.name} point $ord' : name, lat: (c[1] as num).toDouble(), lon: (c[0] as num).toDouble());
+        return (l, Map<String, dynamic>.from(m));
       }
     } catch (e) {
       logError('User layers', error: e);
@@ -291,7 +299,8 @@ class UserLayersState extends ChangeNotifier {
         } else {
           for (final f in (g['features'] as List? ?? const [])) {
             final m = f as Map;
-            if ((m['geometry'] as Map?)?['type'] == 'Point') continue;
+            // Notebook pins already have their own layer, with the entry's style and card.
+            if (l.notebookId != null && (m['geometry'] as Map?)?['type'] == 'Point') continue;
             features.add({'type': 'Feature', 'geometry': m['geometry'], 'properties': {'layer': l.id, 'name': (m['properties'] as Map?)?['name']}});
           }
         }
