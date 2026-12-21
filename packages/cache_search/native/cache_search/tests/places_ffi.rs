@@ -134,6 +134,126 @@ fn map_keyword_timing_fixture() {
     eprintln!("Installed keyword fixture, 100 calls, p95 {:.3} ms", samples[94].as_secs_f64() * 1000.0);
 }
 
+fn map_items_request(q: &str) -> Value {
+    let mut req = near_burley(q);
+    req["map_items"] = json!(true);
+    req
+}
+
+#[test]
+fn interactive_map_search_includes_mine_and_preserves_coordinate_and_home_queries() {
+    let t = Tmp::new("map-mine");
+    let h = H::open(json!({
+        "sources": [], "places": {"packs": []},
+        "user": {"db_path": t.0.join("user.sqlite")},
+        "notebook": {"db_path": t.0.join("notebook.sqlite"), "media_dir": t.0.join("media")}
+    }));
+    let book = h.notebook("notebook_save", json!({"template": "places", "map": true, "def": {"name": "My stops", "fields": []}}));
+    let save = |title: &str, extra: Value| {
+        let mut args = json!({
+            "notebook_id": book["id"], "title": title, "occurred_at": "2026-12-21T16:00:00-07:00",
+            "place": {"lat": 42.5390, "lon": -113.7870}
+        });
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        h.notebook("entry_save", args)
+    };
+    let pin = save("Walgreens", json!({"private": true}));
+    save("Walgreens draft", json!({"draft": true}));
+    save("Walgreens off map", json!({"props": {"on_map": false}}));
+    save("Journal text", json!({"body": "Walgreens"}));
+    let path = t.0.join("fixtures.geojson");
+    std::fs::write(&path, r#"{"type":"FeatureCollection","features":[
+      {"type":"Feature","properties":{"name":"Walgreens road"},"geometry":{"type":"LineString","coordinates":[[-113.8,42.5],[-113.7,42.6]]}},
+      {"type":"Feature","properties":{"name":"Walgreens camp"},"geometry":{"type":"Polygon","coordinates":[[[-113.8,42.5],[-113.7,42.6],[-113.8,42.6],[-113.8,42.5]]]}},
+      {"type":"Feature","properties":{"name":"Walgreens turn"},"geometry":{"type":"Point","coordinates":[-113.8,42.5]}}
+    ]}"#).unwrap();
+    let import = cstr(&json!({"kind": "layer", "paths": [path], "private": true}).to_string());
+    let layer: Value = serde_json::from_str(&take(unsafe { cs_userlayers_import(h.0, import.as_ptr()) }).unwrap()).unwrap();
+    let hide = cstr(&json!({"id": layer["id"], "visible": false}).to_string());
+    take(unsafe { cs_userlayer_set_visible(h.0, hide.as_ptr()) }).unwrap();
+    let repeater = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cache_user/tests/fixtures/repeaters-fixture.kml");
+    h.notebook("repeaters_import", json!({"paths": [repeater], "name": "Radio"}));
+    let r = h.search(map_items_request("TEST1"));
+    assert_eq!(r["results"][0]["type"], "repeater", "{r}");
+    assert_eq!(r["results"][0]["detail"], "Radio");
+
+    let v = h.search(map_items_request("Walgreens"));
+    assert_eq!(v["warning_code"], "no_places", "{v}");
+    let rows = v["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 5, "{v}");
+    assert_eq!(rows[0]["id"], format!("entry:{}", pin["id"].as_str().unwrap()));
+    assert_eq!(rows[0]["source"], "mine");
+    assert_eq!(rows[0]["detail"], "My stops");
+    for kind in ["line", "area", "layer_pin"] {
+        let r = rows.iter().find(|r| r["type"] == kind).unwrap();
+        assert_eq!(r["hidden"], true);
+        assert_eq!(r["bbox"].is_array(), kind != "layer_pin", "{r}");
+    }
+    assert_eq!(rows[4]["matched"], "text");
+    assert!(h.search(near_burley("Walgreens"))["results"].as_array().unwrap().is_empty());
+    let coords = h.search(map_items_request("42.5, -113.7"));
+    assert_eq!(coords["results"].as_array().unwrap().len(), 1);
+    assert_eq!(coords["results"][0]["type"], "coordinates");
+
+    // A same-name place within ten metres is shown as the notebook entry.
+    let pack = t.0.join("idaho.sqlite");
+    write_fixture_pack(&pack);
+    h.refresh(Some(&json!({"packs": [pack]}).to_string())).unwrap();
+    let v = h.search(map_items_request("Walgreens"));
+    assert_eq!(v["results"][0]["source"], "mine", "{v}");
+    assert_eq!(v["results"].as_array().unwrap().iter().filter(|r| r["name"] == "Walgreens").count(), 1, "{v}");
+}
+
+#[test]
+fn map_items_timing_fixture() {
+    let t = Tmp::new("mine-timing");
+    let h = H::open(json!({
+        "sources": [], "places": {"packs": []},
+        "user": {"db_path": t.0.join("user.sqlite")},
+        "notebook": {"db_path": t.0.join("notebook.sqlite"), "media_dir": t.0.join("media")}
+    }));
+    h.notebook("notebook_save", json!({"template": "places", "map": true, "def": {"name": "Fixture notes", "fields": []}}));
+    // Fill the FTS and geometry tables in the same shape as ordinary writes; no network or device data.
+    let notebook = unsafe { &*h.0 }.ext.notebook.as_ref().unwrap();
+    notebook.raw_sql(
+        "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<2000)
+         INSERT INTO entries(id, notebook_id, occurred_at, occurred_day, occurred_ts, created, updated, rev, title, lat, lon)
+         SELECT 'fixture-'||n, (SELECT id FROM notebooks WHERE json_extract(def_json,'$.name')='Fixture notes'),
+                '2026-12-21T16:00:00', '2026-12-21', 0, 0, 0, 1, 'Camp '||n, 42.5, -113.7 FROM seq;
+         INSERT INTO entries_fts(rowid, title, notebook_name) SELECT rowid, title, 'Fixture notes' FROM entries WHERE id LIKE 'fixture-%';"
+    ).unwrap();
+    for list in 0..20 {
+        let path = t.0.join(format!("list-{list}.geojson"));
+        let features: Vec<_> = (0..500).map(|n| json!({
+            "type": "Feature", "properties": {"name": format!("Rally {}", list * 500 + n)},
+            "geometry": {"type": "Point", "coordinates": [-113.7, 42.5]}
+        })).collect();
+        std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
+        let args = cstr(&json!({"kind": "layer", "paths": [path]}).to_string());
+        assert!(take(unsafe { cs_userlayers_import(h.0, args.as_ptr()) }).is_some());
+    }
+    let pack = t.0.join("idaho.sqlite");
+    write_fixture_pack(&pack);
+    for installed in [false, true] {
+        if installed {
+            h.refresh(Some(&json!({"packs": [pack]}).to_string())).unwrap();
+        }
+        for meaning in [false, true] {
+            let mut samples = Vec::new();
+            for i in 0..100 {
+                let mut req = map_items_request(["Camp 100", "Rally 456", "Walgreens", "No Result", "Camp", "Rally"][i % 6]);
+                req["meaning"] = json!(meaning);
+                let start = std::time::Instant::now();
+                let _ = h.search(req);
+                samples.push(start.elapsed());
+            }
+            samples.sort_unstable();
+            eprintln!("2,000 entries + 10,000 items, installed={installed}, meaning={meaning}, 100 calls, p95 {:.3} ms",
+                samples[94].as_secs_f64() * 1000.0);
+        }
+    }
+}
+
 #[test]
 fn places_refresh_replaces_the_packs_and_reads_the_merged_database() {
     let t = Tmp::new("refresh");

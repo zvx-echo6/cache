@@ -665,7 +665,9 @@ impl crate::handle::Handle {
             opts.prepared = core.feed.prepare(lat, lon, cache_places::feed::SEARCH_PREPARE_WAIT);
         }
         let embed: Option<&QueryEmbedder> = self.embedder.as_deref().map(|f| f as _);
-        let v = core.search(&query, &opts, embed).map_err(map_err)?;
+        let v = core.search_with_personal(&query, &opts, embed, |q, centre| {
+            if opts.map_items { self.ext.search_map_items(q, centre) } else { Vec::new() }
+        }).map_err(map_err)?;
         Ok(v.to_string())
     }
 

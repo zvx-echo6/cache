@@ -18,6 +18,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The most layers `nearby` offers.
 pub const MAX_LAYER_CATEGORIES: usize = 10;
@@ -58,6 +59,20 @@ pub const REPEATER_DETAILS: &str = "full page on RepeaterBook (opens in the brow
 
 pub struct MapStore {
     path: PathBuf,
+    search_db: Mutex<Option<Connection>>,
+}
+
+/// The map position and stable key of a matched item. Shape bounds are south, west, north, east.
+pub struct MapItemMatch {
+    pub key: String,
+    pub name: String,
+    pub detail: String,
+    pub kind: &'static str,
+    pub hidden: bool,
+    pub name_match: bool,
+    pub lat: f64,
+    pub lon: f64,
+    pub bbox: Option<[f64; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,7 +241,7 @@ impl LegacyRepeaterList {
 
 impl MapStore {
     pub fn new(db_path: impl AsRef<Path>) -> MapStore {
-        MapStore { path: db_path.as_ref().to_path_buf() }
+        MapStore { path: db_path.as_ref().to_path_buf(), search_db: Mutex::new(None) }
     }
 
     fn db(&self) -> Result<Connection> {
@@ -866,6 +881,71 @@ impl MapStore {
             }
         }
         Ok(out)
+    }
+
+    /// Scan user-sized lists, including hidden and local-private layers. Read a line or area's geometry only after a text match.
+    pub fn map_search(
+        &self, matches: impl Fn(&str) -> bool, score: impl Fn(bool, f64, f64) -> f64, limit: usize,
+    ) -> Result<Vec<MapItemMatch>> {
+        let mut db = self.search_db.lock().unwrap_or_else(|e| e.into_inner());
+        if db.is_none() {
+            *db = Some(self.db()?);
+        }
+        let c = db.as_ref().expect("opened above");
+        let mut items = c.prepare_cached(
+            "SELECT l.id, l.kind, l.name, l.visible, i.ord, i.name, i.notes, i.lat, i.lon
+             FROM map_items i JOIN map_lists l ON l.id=i.list_id
+             WHERE (l.notebook_id IS NULL OR i.lat IS NULL) AND (l.kind='layer' OR i.lat IS NOT NULL)",
+        )?;
+        let mut geometry = c.prepare_cached("SELECT geom FROM map_items WHERE list_id=?1 AND ord=?2")?;
+        let mut rows = items.query([])?;
+        let mut found: Vec<(f64, MapItemMatch)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let name = row.get_ref(5)?.as_str().unwrap_or_default();
+            let name_match = matches(name);
+            if !name_match && !matches(row.get_ref(6)?.as_str().unwrap_or_default()) {
+                continue;
+            }
+            let list: i64 = row.get(0)?;
+            let ord: u32 = row.get(4)?;
+            let repeater = row.get_ref(1)?.as_str().unwrap_or_default() == "repeaters";
+            let prefix = if repeater { 'l' } else { 'y' };
+            let (kind, lat, lon, bbox) = if let (Some(lat), Some(lon)) = (row.get(7)?, row.get(8)?) {
+                (if repeater { "repeater" } else { "layer_pin" }, lat, lon, None)
+            } else {
+                let raw: String = geometry.query_row(params![list, ord], |r| r.get(0))?;
+                let (kind, coords) = match serde_json::from_str::<Geom>(&raw) {
+                    Ok(Geom::Line(coords)) => ("line", coords),
+                    Ok(Geom::Area(coords)) => ("area", coords),
+                    _ => continue,
+                };
+                let Some(&(lat, lon)) = coords.first() else { continue };
+                let [south, west, north, east] = coords.iter().fold([lat, lon, lat, lon], |[s, w, n, e], &(lat, lon)| {
+                    [s.min(lat), w.min(lon), n.max(lat), e.max(lon)]
+                });
+                // Use a point on a route as the directions target, even when the box centre is far from it.
+                let (lat, lon) = if kind == "line" { coords[coords.len() / 2] } else { ((south + north) / 2.0, (west + east) / 2.0) };
+                (kind, lat, lon, Some([south, west, north, east]))
+            };
+            let score = score(name_match, lat, lon);
+            let i = found.partition_point(|(s, _)| *s >= score);
+            if i >= limit {
+                continue;
+            }
+            found.insert(i, (score, MapItemMatch {
+                key: format!("{prefix}{list}/{ord}"),
+                name: name.to_owned(),
+                detail: row.get(2)?,
+                kind,
+                hidden: !row.get::<_, bool>(3)?,
+                name_match,
+                lat,
+                lon,
+                bbox,
+            }));
+            found.truncate(limit);
+        }
+        Ok(found.into_iter().map(|(_, item)| item).collect())
     }
 }
 
