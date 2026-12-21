@@ -100,8 +100,8 @@ pub fn pick_targets_n(others: &[MemberTag], one_hop: &[MemberTag], pick: u64, cu
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
     pub share: ShareState,
-    /// The latest fix, if any.
-    pub fix: Option<Fix>,
+    /// The latest fix and its reading time (Unix seconds), if any.
+    pub fix: Option<(Fix, u64)>,
     pub precision: Precision,
     /// Members reachable one hop away.
     pub one_hop: &'a [MemberTag],
@@ -209,10 +209,12 @@ impl Beat {
         }
         // A member owed the own record: it is made anew (as when nothing was sent yet).
         let last = if self.owed.is_empty() { self.last.as_ref() } else { None };
-        let own: Option<Position> = own_record(share, fix.as_ref(), precision, last, now);
+        let own: Option<Position> = own_record(share, fix, precision, last, now);
         // Never two own records in one second: a record's time is in whole seconds and an equal time does not replace one already held,
         // so a change made just after a send (a pause right after a fix) waits for the next beat instead of being lost.
-        let own = own.filter(|_| self.last.is_none_or(|l| now > l.at));
+        let own = own.filter(|p| self.last.is_none_or(|l| {
+            now > l.at && (p.t > l.t || (p.t == l.t && p.state == l.state && precision == l.precision && !self.owed.is_empty()))
+        }));
         if own.is_none() && !table.has_news() {
             return Vec::new();
         }
@@ -221,7 +223,10 @@ impl Beat {
         }
         let mut targets = pick_targets_n(&others, one_hop, pick, &mut self.cursor, self.max_fanout);
         if let Some(p) = &own {
-            self.last = Some(LastSent::of(p, now));
+            // A member owed the cached record may get it again. Only a new reading starts a new heartbeat interval.
+            if self.last.is_none_or(|last| p.t > last.t) {
+                self.last = Some(LastSent::of(p, now));
+            }
             // The members owed it get it too.
             for t in std::mem::take(&mut self.owed) {
                 if !targets.contains(&t) {
@@ -349,7 +354,7 @@ mod tests {
 
     const NOW: u64 = EPOCH_2026 + 100_000;
     fn inp(share: ShareState, fix: Option<Fix>, now: u64) -> Inputs<'static> {
-        Inputs { share, fix, precision: Precision::Exact, one_hop: &[], pick: 0, now }
+        Inputs { share, fix: fix.map(|f| (f, now)), precision: Precision::Exact, one_hop: &[], pick: 0, now }
     }
     fn tg(n: u32) -> MemberTag {
         (n + 1).to_be_bytes()
@@ -434,6 +439,26 @@ mod tests {
         let out = b.run(&mut t, &inp(ShareState::Paused { until }, Some(fix), NOW + 1));
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].1[0].pos.state, SenderState::Paused);
+    }
+
+    #[test]
+    fn replaying_a_reading_to_a_returning_member_does_not_delay_a_fresh_heartbeat() {
+        let mut table = Table::new(tg(0), (0..3).map(tg));
+        let mut beat = Beat::new(0);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        let share = ShareState::Sharing;
+        assert!(!beat.run(&mut table, &inp(share, Some(fix), NOW)).is_empty());
+
+        beat.owe(tg(1));
+        let now = NOW + HEARTBEAT_S + 60;
+        let cached = Inputs { fix: Some((fix, NOW)), ..inp(share, None, now) };
+        let replay = beat.run(&mut table, &cached);
+        assert_eq!(replay[0].1[0].pos.t, rel_time(NOW).unwrap());
+        assert_eq!(beat.last.unwrap().at, NOW);
+
+        let fresh = Inputs { fix: Some((fix, now)), ..inp(share, None, now + 1) };
+        let out = beat.run(&mut table, &fresh);
+        assert_eq!(out[0].1[0].pos.t, rel_time(now).unwrap());
     }
 
     #[test]
@@ -555,7 +580,7 @@ mod tests {
             for (i, &fix_in) in fixes.iter().enumerate().take(self.n) {
                 let pick = self.rng.next();
                 let hop = self.hop[i].clone();
-                let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in, precision: Precision::Exact, one_hop: &hop, pick, now: self.now });
+                let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in.map(|f| (f, self.now)), precision: Precision::Exact, one_hop: &hop, pick, now: self.now });
                 for (target, recs) in out {
                     let h = Header { flags: 0, group: [0; 8], roster_version: 1, epoch: 0 };
                     let (_, back) = decode(&encode(&h, &recs).unwrap()).unwrap();

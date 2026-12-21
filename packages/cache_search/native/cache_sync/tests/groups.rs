@@ -1028,6 +1028,38 @@ fn close_all(es: Vec<SyncEngine>) {
 }
 
 #[test]
+fn stationary_heartbeat_keeps_the_location_reading_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    share_all(&es[..1], &g, "exact");
+    let sender = &es[0];
+    let reader = &es[1];
+    let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 20;
+    for e in &es {
+        skew(e, 20_000);
+    }
+    let report_at = |t: u64| {
+        call(sender, "group_report_position", json!({"lat": 43.6, "lon": -116.2, "acc": 8.0, "t": t * 1000}));
+    };
+    report_at(sec - 5);
+    wait("first fix on the receiver", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["t"] == sec - 5));
+
+    for e in &es {
+        skew(e, (20 + 16 * 60) * 1000);
+    }
+    report_at(sec - 5);
+    let beats = stats(sender)["beats"].as_u64().unwrap();
+    wait("a beat with only the cached fix", 30, || stats(sender)["beats"].as_u64().unwrap() > beats + 1);
+    assert_eq!(row_of(reader, &g, &ids[0]).unwrap()["t"], sec - 5);
+
+    // The one-shot request can return a fix taken before the beat and after the previous fix.
+    let taken = sec + 16 * 60 - 5;
+    report_at(taken);
+    wait("stationary heartbeat on the receiver", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["state"] == "live" && r["t"] == taken));
+    close_all(es);
+}
+
+#[test]
 fn five_engines_see_each_others_positions_within_two_beats() {
     let tmp = tempfile::tempdir().unwrap();
     let (es, g, ids) = five(tmp.path());
@@ -1169,6 +1201,9 @@ fn with_sharing_off_a_member_says_so_once_and_the_others_show_it_as_off() {
     }
     // A turns sharing on: B's row of A is replaced by the live one. Then off again: B is told it is off, once.
     call(&es[0], "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    // A fresh reading can supersede the Off notice without changing its real timestamp.
+    let (lat, lon) = place(0, 0.0);
+    report(&es[0], lat, lon);
     wait("B sees A live", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
     call(&es[0], "group_set_location", json!({"group": g, "on": false}));
     common::wait_dbg("B is told A is off", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "off"), || diag(&es, &g));
@@ -2740,6 +2775,10 @@ fn a_fix_taken_while_cache_is_closed_reaches_only_a_group_given_sharing_in_the_b
     report(&a, open.0, open.1);
     wait("B sees A where Cache was open", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && near(&r, open)));
     // Cache is closed: the background fix is not told to the group, and A's own row says what the group is shown.
+    // Use a later reading so the two locations have distinct timestamps on the seconds-resolution wire.
+    for e in [&a, &b, &c] {
+        skew(e, 40_000);
+    }
     call(&a, "group_report_position", json!({"lat": closed.0, "lon": closed.1, "acc": 6.0, "background": true}));
     std::thread::sleep(std::time::Duration::from_millis(5 * R_MS));
     assert!(row_of(&b, &g, &a_id).is_some_and(|r| near(&r, open)), "{:?}", row_of(&b, &g, &a_id));
@@ -3733,12 +3772,18 @@ fn a_beat_waiting_when_precision_drops_sends_only_the_approximate_place() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
     call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    for e in [&a, &b, &c] {
+        skew(e, 2_000);
+    }
     report(&a, 43.61, -116.20);
     wait("B sees A exactly", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && r["precision"] == "exact"));
     let dir = tmp.path().join("a");
     std::fs::write(dir.join("group-beat-delay"), "6000").unwrap();
     let _ = std::fs::remove_file(dir.join("group-beat-waiting"));
     let lat = 43.7123;
+    for e in [&a, &b, &c] {
+        skew(e, 40_000);
+    }
     report(&a, lat, -116.20);
     wait("a beat of A waits", 30, || dir.join("group-beat-waiting").exists());
     call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));

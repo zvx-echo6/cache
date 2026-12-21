@@ -3436,6 +3436,8 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let (catalogue, _, operation, _) = completed_group_hold(temp.path(), &root);
         catalogue.set_selection(Circle::group([9; 16], Kind::Models), Selection::default()).unwrap();
+        // The startup worker announces unannounced holds independently of the restore call.
+        catalogue.recovery_announced(&operation).unwrap();
         drop(catalogue);
         let config = serde_json::from_value(json!({"dir":temp.path(),"reticulum":false})).unwrap();
         let engine = crate::SyncEngine::open(config).unwrap();

@@ -205,8 +205,10 @@ pub struct Fix {
 /// What the device last sent of its own position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LastSent {
-    /// Unix seconds.
+    /// When the send was attempted, in Unix seconds.
     pub at: u64,
+    /// The timestamp on the wire (fix time for a shared position).
+    pub t: u32,
     /// As sent: snapped when Approximate.
     pub lat: i32,
     pub lon: i32,
@@ -245,7 +247,7 @@ pub fn fix_due(last: Option<&LastSent>, fix: &Fix, precision: Precision, now: u6
 /// - Paused: a record with state Paused (no fix, the end of the pause) on the heartbeat, and at once when the state has just changed
 ///   from sharing, so members see "Paused until ..." instead of a stale position.
 /// - Sharing: the fix (snapped when Approximate) if [`fix_due`].
-pub fn own_record(share: ShareState, fix: Option<&Fix>, precision: Precision, last: Option<&LastSent>, now: u64) -> Option<Position> {
+pub fn own_record(share: ShareState, fix: Option<(Fix, u64)>, precision: Precision, last: Option<&LastSent>, now: u64) -> Option<Position> {
     let t = rel_time(now)?;
     match share {
         ShareState::Off => None,
@@ -257,12 +259,12 @@ pub fn own_record(share: ShareState, fix: Option<&Fix>, precision: Precision, la
             due.then(|| Position::paused(t, until))
         }
         ShareState::Sharing => {
-            let fix = fix?;
-            if !fix_due(last, fix, precision, now) {
+            let (fix, taken) = fix?;
+            if !fix_due(last, &fix, precision, now) {
                 return None;
             }
             let (lat, lon) = if precision == Precision::Approx { snap(fix.lat, fix.lon) } else { (fix.lat, fix.lon) };
-            Some(Position::sharing(lat, lon, t, fix.accuracy, precision))
+            Some(Position::sharing(lat, lon, rel_time(taken)?, fix.accuracy, precision))
         }
     }
 }
@@ -270,7 +272,7 @@ pub fn own_record(share: ShareState, fix: Option<&Fix>, precision: Precision, la
 impl LastSent {
     /// Notes that `p` was sent at `now` (Unix seconds).
     pub fn of(p: &Position, now: u64) -> Self {
-        Self { at: now, lat: p.lat, lon: p.lon, precision: p.precision, state: p.state }
+        Self { at: now, t: p.t, lat: p.lat, lon: p.lon, precision: p.precision, state: p.state }
     }
 }
 
@@ -380,7 +382,7 @@ mod tests {
     fn send_rule_exact() {
         let t0 = EPOCH_2026 + 1000;
         let a = fix(43.6, -116.2);
-        let last = LastSent { at: t0, lat: a.lat, lon: a.lon, precision: Precision::Exact, state: SenderState::Sharing };
+        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), lat: a.lat, lon: a.lon, precision: Precision::Exact, state: SenderState::Sharing };
         let m150 = fix(43.6 + 150.0 / 111_000.0, -116.2);
         let m50 = fix(43.6 + 50.0 / 111_000.0, -116.2);
         let ex = Precision::Exact;
@@ -414,7 +416,7 @@ mod tests {
         let c = snap(fix(43.6005, -116.2005).lat, fix(43.6005, -116.2005).lon);
         let a = Fix { lat: c.0, lon: c.1, accuracy: 5 };
         let (sl, so) = c;
-        let last = LastSent { at: t0, lat: sl, lon: so, precision: ap, state: SenderState::Sharing };
+        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), lat: sl, lon: so, precision: ap, state: SenderState::Sharing };
         // 300 m away but in the same cell: not due before the heartbeat.
         let near = Fix { lat: c.0 + 27_000, lon: c.1, accuracy: 5 };
         assert_eq!(cell(near.lat, near.lon), cell(a.lat, a.lon));
@@ -434,27 +436,27 @@ mod tests {
         let now = EPOCH_2026 + 5000;
         let f = fix(43.6, -116.2);
         // Off: nothing, ever.
-        assert!(own_record(ShareState::Off, Some(&f), Precision::Exact, None, now).is_none());
+        assert!(own_record(ShareState::Off, Some((f, now)), Precision::Exact, None, now).is_none());
         // Sharing without a fix: nothing.
         assert!(own_record(ShareState::Sharing, None, Precision::Exact, None, now).is_none());
         // Sharing: the fix, snapped when Approximate, exact otherwise.
-        let p = own_record(ShareState::Sharing, Some(&f), Precision::Exact, None, now).unwrap();
+        let p = own_record(ShareState::Sharing, Some((f, now)), Precision::Exact, None, now).unwrap();
         assert_eq!((p.lat, p.lon, p.state, p.hops, p.t), (f.lat, f.lon, SenderState::Sharing, 0, 5000));
-        let p = own_record(ShareState::Sharing, Some(&f), Precision::Approx, None, now).unwrap();
+        let p = own_record(ShareState::Sharing, Some((f, now)), Precision::Approx, None, now).unwrap();
         assert_eq!((p.lat, p.lon), snap(f.lat, f.lon));
         // Paused: a Paused record, then silence until the heartbeat, no fix inside.
         let until = now + 3600;
-        let p = own_record(ShareState::Paused { until }, Some(&f), Precision::Exact, None, now).unwrap();
+        let p = own_record(ShareState::Paused { until }, Some((f, now)), Precision::Exact, None, now).unwrap();
         assert_eq!(p.state, SenderState::Paused);
         assert_eq!(p.pause_until(), Some(until));
         assert_eq!(p.fix(), None);
         let last = LastSent::of(&p, now);
-        assert!(own_record(ShareState::Paused { until }, Some(&f), Precision::Exact, Some(&last), now + 899).is_none());
-        assert!(own_record(ShareState::Paused { until }, Some(&f), Precision::Exact, Some(&last), now + 900).is_some());
+        assert!(own_record(ShareState::Paused { until }, Some((f, now)), Precision::Exact, Some(&last), now + 899).is_none());
+        assert!(own_record(ShareState::Paused { until }, Some((f, now)), Precision::Exact, Some(&last), now + 900).is_some());
         // Pausing right after a fix is told at once; resuming sends the fix at once (after the gap).
         let sent = LastSent::of(&Position::sharing(f.lat, f.lon, 1, 1, Precision::Exact), now - 40);
         assert!(own_record(ShareState::Paused { until }, None, Precision::Exact, Some(&sent), now).is_some());
-        assert!(own_record(ShareState::Sharing, Some(&f), Precision::Exact, Some(&last), now + 31).is_some());
+        assert!(own_record(ShareState::Sharing, Some((f, now)), Precision::Exact, Some(&last), now + 31).is_some());
         // Stopped until turned back on.
         let p = own_record(ShareState::Paused { until: u64::MAX }, None, Precision::Exact, None, now).unwrap();
         assert_eq!(p.pause_until(), Some(u64::MAX));

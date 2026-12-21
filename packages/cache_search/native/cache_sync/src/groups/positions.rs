@@ -27,8 +27,9 @@ use cache_groups::bundle::{self, member_tag, Header, MemberTag, Table, MAX_AGE_S
 use cache_groups::position::{accuracy_class, accuracy_m, approx_floor_class, unix_time, Fix, SenderState};
 use std::sync::atomic::AtomicU64;
 
-/// A fix older than this (seconds) is not sent: the app is expected to feed one at least every few minutes while sharing.
-pub(super) const FIX_MAX_AGE_S: u64 = 10 * 60;
+/// Holds the prior fix across the app's fifteen-minute refresh and the next normal beat.
+pub(super) const FIX_MAX_AGE_S: u64 = 20 * 60;
+const PLACE_FIX_MAX_AGE_S: u64 = 10 * 60;
 
 /// How long after a member joined this device sends its own place again (ms): the new member polls for the answer every 3 s, so it holds
 /// the group well before this.
@@ -411,12 +412,12 @@ impl Inner {
             let _ = std::fs::write(self.dir.join("group-beat-assemble-waiting"), "");
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
         }
-        let fix = self.groups.pos.fix_for(snap.background).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, _)| {
+        let fix = self.groups.pos.fix_for(snap.background).filter(|(_, t)| now_ms.saturating_sub(*t) <= FIX_MAX_AGE_S * 1000).map(|(mut f, t)| {
             if snap.precision == Precision::Approx {
                 // The cell is about 1.6 km across: no better accuracy is claimed.
                 f.accuracy = f.accuracy.max(approx_floor_class());
             }
-            f
+            (f, t / 1000)
         });
         let before;
         let sigs: HashMap<MemberTag, bundle::RecordSig>;
@@ -671,7 +672,7 @@ fn list_one(inner: &Arc<Inner>, gid: &GroupId) -> Value {
 /// now if left out; `background: true` when Cache is closed and the fix came from the background location service). A background fix
 /// is shared only with the groups that were given sharing while Cache is closed. With Groups turned off the fix is not taken at all
 /// (`{ok, ignored: "groups_off"}`). It is only held here: the beat decides at the device's slot whether it changes the position this device shares, and
-/// snaps it first when a group is Approximate. A fix older than ten minutes is not shared. `moving` is accepted and not used (the
+/// snaps it first when a group is Approximate. A fix older than twenty minutes is not shared. `moving` is accepted and not used (the
 /// movement rule works from the fixes themselves).
 pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let num = |k: &str| args.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| anyhow!("{k} is required (a number)"));
@@ -698,7 +699,7 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
     inner.groups.pos.bump();
     // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the fix was
     // taken, so a heartbeat that resends the last fix does not make a stay longer, and a fix too old to be shown makes no event.
-    if now.saturating_sub(t) <= FIX_MAX_AGE_S * 1000 {
+    if now.saturating_sub(t) <= PLACE_FIX_MAX_AGE_S * 1000 {
         inner.place_feed(lat, lon, acc, background, t / 1000);
     }
     Ok(json!({"ok": true}))

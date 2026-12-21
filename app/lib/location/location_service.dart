@@ -48,6 +48,23 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   StreamSubscription<Fix>? _sub;
   bool _foreground = true;
 
+  bool get phoneInFront => !_disposed && _foreground && _phoneScreen() == AppLifecycleState.resumed;
+
+  /// Requests a fresh foreground fix for group sharing without asking for permission.
+  Future<Fix?> refreshForGroupSharing() async {
+    final generation = _resumeGeneration;
+    if (!phoneInFront || !enabled || _held || permission != LocationPermissionState.granted) return null;
+    try {
+      final reading = await _source.current();
+      if (!phoneInFront || !_resumeIsCurrent(generation) || _held || !_plausible(reading)) return null;
+      _publish(reading);
+      final latest = fix;
+      return latest != null && takenInFront(latest) ? latest : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// A car screen (Android Auto) is attached ([carScreen]).
   bool _carScreen = false;
 

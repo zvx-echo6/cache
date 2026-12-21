@@ -20,9 +20,11 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     required this.access,
     required this.wanted,
     Stream<Position> Function(LocationSettings settings)? positions,
+    Future<Fix> Function()? current,
     bool? android,
     bool? ios,
   })  : _positions = positions ?? ((s) => Geolocator.getPositionStream(locationSettings: s)),
+        _current = current ?? GeolocatorSource().current,
         _android = android ?? plat.isAndroid,
         _ios = ios ?? plat.isIOS;
 
@@ -33,6 +35,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   final bool Function() wanted;
 
   final Stream<Position> Function(LocationSettings settings) _positions;
+  final Future<Fix> Function() _current;
   final bool _android, _ios;
 
   StreamSubscription<Position>? _sub;
@@ -43,6 +46,21 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   Fix? get fix => _fix;
 
   bool get running => _sub != null;
+
+  /// The stream filters out small movements. Re-read the position for a stationary heartbeat.
+  Future<Fix?> refresh() async {
+    final sub = _sub;
+    if (sub == null || !wanted()) return null;
+    try {
+      if (await access.read() != LocationAccess.always || !identical(_sub, sub) || !wanted()) return null;
+      final reading = await _current();
+      if (!identical(_sub, sub) || !wanted()) return null;
+      if (_fix == null || !reading.time.isBefore(_fix!.time)) _fix = reading;
+      return _fix;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Starts watching the app's lifecycle (a person may change the permission in the phone's settings while Cache is away).
   void attach() {

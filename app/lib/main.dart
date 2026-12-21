@@ -677,7 +677,7 @@ class _CacheAppState extends State<CacheApp> {
 
 
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
-  // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
+  // engine this phone's position while location is shared with any group.
   late final GroupsController groupsController = GroupsController(sharing);
   // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
@@ -751,11 +751,15 @@ class _CacheAppState extends State<CacheApp> {
     currentFix: () {
       final screen = location.enabled && location.fixIsCurrent() ? location.fix : null;
       final away = groupsBackground.fix;
+      if (screen != null && location.phoneInFront && location.takenInFront(screen)) return screen;
       return screen != null && (away == null || screen.time.isAfter(away.time)) ? screen : (away ?? screen);
     },
+    refreshFix: () => location.phoneInFront ? location.refreshForGroupSharing() : groupsBackground.refresh(),
     // Gated until the Groups switch and the engine's durable Off agree that Groups is on (at startup the engine may not have been
     // told yet of an Off made while it could not be): nothing goes to any group before that.
     sharingOn: () => groupsController.anySharing && _groupsMaySend(),
+    sharingPolicy: () => groupsController.groups.where((g) => g.sharing.isSharing)
+        .map((g) => '${g.id}:${g.sharing.precision.name}:${g.sharing.background}').join(','),
     // A reading from the background location service (or one taken while Cache is not in front) is a background one: the engine gives
     // it only to groups that chose to keep sharing then. See groupFixIsBackground.
     send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: groupFixIsBackground(f, backgroundFix: groupsBackground.fix, takenInFront: location.takenInFront(f))),
