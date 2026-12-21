@@ -23,10 +23,23 @@ void main() {
 
   for (final vector in vectors['invalid'] as List) {
     test('v1 rejects ${vector['label']}', () {
-      final url = vector['url'] ?? '$groupInvitePrefix${vector['suffix']}';
-      expect(() => groupInviteFrom(url as String), throwsA(isA<BadLinkCode>()));
+      final otherUrl = vector['url'] as String?;
+      final url = otherUrl ?? '$groupInvitePrefix${vector['suffix']}';
+      final message = otherUrl == null
+          ? 'This group invite link is damaged. Ask for a fresh invite.'
+          : kNotACode;
+      expect(() => groupInviteFrom(url), throwsA(isA<BadLinkCode>().having((e) => e.message, 'message', message)));
     });
   }
+
+  test('only the exact HTTPS invite path can report a damaged v1 payload', () {
+    expect(() => groupInviteFrom('https://cached.info/join'), throwsA(isA<BadLinkCode>()
+        .having((e) => e.message, 'message', contains('group invite link is damaged'))));
+    for (final url in ['https://cached.info/', 'https://example.org', 'ftp://cached.info/join', 'mailto:join@example.org']) {
+      expect(() => groupInviteFrom(url), throwsA(isA<BadLinkCode>().having((e) => e.message, 'message', kNotACode)));
+    }
+    expect(groupInviteFrom('ordinary text'), isNull);
+  });
 
   test('v1 accepts surrounding whitespace from paste', () {
     final vector = (vectors['valid'] as List).first;

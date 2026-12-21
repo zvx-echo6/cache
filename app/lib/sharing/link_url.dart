@@ -233,12 +233,14 @@ LinkCodeInfo decodeLinkCode(String code) {
   }
 }
 
-const groupInvitePrefix = 'https://cached.info/join#';
+const _groupInvitePath = 'https://cached.info/join';
+const groupInvitePrefix = '$_groupInvitePath#';
 const _inviteHeaderBytes = 3;
 const _inviteCodeBytes = 10;
 const _inviteAnchorBytes = 48;
 const _inviteRequiredBytes = _inviteHeaderBytes + _inviteCodeBytes + _inviteAnchorBytes;
 final _inviteFragment = RegExp(r'^[A-Za-z0-9_-]{82,167}$');
+final _urlScheme = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*:');
 final _groupCode = RegExp(r'^CACHE([A-Z2-7]{16}(?:[A-Z2-7]{4})?)$');
 final _displayControls = RegExp(r'[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+', unicode: true);
 
@@ -286,11 +288,9 @@ String? buildGroupInviteUrl(String code, {required String? anchor, String? group
   return '$groupInvitePrefix${_inviteBase64(bytes)}';
 }
 
-GroupInviteLink _decodeGroupInviteUrl(String input) {
+GroupInviteLink _decodeGroupInviteUrl(String text) {
   const bad = BadLinkCode('This group invite link is damaged. Ask for a fresh invite.');
-  final text = input.trim();
-  // Inspect the spelling before a URI parser can normalize the authority or path.
-  if (!text.startsWith(groupInvitePrefix) || text.length > groupInvitePrefix.length + 167) throw bad;
+  if (text == _groupInvitePath || text.length > groupInvitePrefix.length + 167) throw bad;
   final fragment = text.substring(groupInvitePrefix.length);
   if (!_inviteFragment.hasMatch(fragment)) throw bad;
   try {
@@ -330,12 +330,13 @@ GroupInviteLink _decodeGroupInviteUrl(String input) {
 
 /// Null for device links and ordinary text. A damaged, recognized group invite throws.
 GroupInviteLink? groupInviteFrom(String text) {
-  final input = text.trimLeft();
-  final scheme = (input.length > 6 ? input.substring(0, 6) : input).toLowerCase();
-  if (scheme.startsWith('https:') || scheme.startsWith('http:')) return _decodeGroupInviteUrl(text);
+  final input = text.trim();
+  // Match the spelling before a URI parser can normalize the authority or path.
+  if (input == _groupInvitePath || input.startsWith(groupInvitePrefix)) return _decodeGroupInviteUrl(input);
+  final legacy = isLinkUrl(text);
+  if (!legacy && _urlScheme.hasMatch(input)) throw const BadLinkCode(kNotACode);
   if (text.length > kLinkMaxPayload + kLinkPrefix.length) return null;
 
-  final legacy = isLinkUrl(text);
   final String code;
   try {
     code = legacy ? linkCodeFrom(text) : text;
