@@ -20,11 +20,10 @@ import io.flutter.embedding.engine.FlutterEngine
 import com.happylittlellc.cache.car.GeoView
 import com.happylittlellc.cache.car.NavIntent
 import com.happylittlellc.cache.car.SharedEngine
-import com.happylittlellc.cache.connection.ConnectionKeepChannel
 import com.happylittlellc.cache.connection.ConnectionKeepService
 import com.happylittlellc.cache.connection.MulticastHold
+import com.happylittlellc.cache.groups.GroupLocationService
 import com.happylittlellc.cache.fgs.FgsAddArm
-import com.happylittlellc.cache.reticulum.BlePlugin
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
@@ -202,7 +201,6 @@ class MainActivity : FlutterActivity() {
     // The map screen asks through this channel when that happens.
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (!flutterEngine.plugins.has(BlePlugin::class.java)) flutterEngine.plugins.add(BlePlugin())
         linkChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/link").also {
             it.setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -270,28 +268,6 @@ class MainActivity : FlutterActivity() {
                 }
             }
         FgsAddArm.attach(this, flutterEngine.dartExecutor.binaryMessenger)
-        // not detached with the screen: the service outlives it, and Dart still has to be able to stop it (application context only)
-        ConnectionKeepChannel.attach(this, flutterEngine.dartExecutor.binaryMessenger)
-        // The Wi-Fi multicast lock: Android drops multicast packets unless an app holds one, and Reticulum's local discovery
-        // (sharing_state.dart) needs them. Taken just before the sharing engine opens and let go when it stops.
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/multicast")
-            .setMethodCallHandler { call, result ->
-                when (call.method) {
-                    "acquire" -> {
-                        try {
-                            acquireMulticast()
-                            result.success(true)
-                        } catch (e: Exception) {
-                            result.success(false)
-                        }
-                    }
-                    "release" -> {
-                        releaseMulticast()
-                        result.success(true)
-                    }
-                    else -> result.notImplemented()
-                }
-            }
         CprBeat.attach(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/network_access")
             .setMethodCallHandler { call, result ->
@@ -373,7 +349,6 @@ class MainActivity : FlutterActivity() {
         openChannel = null
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "cache/bench").setMethodCallHandler(null)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/network_access").setMethodCallHandler(null)
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/multicast").setMethodCallHandler(null)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/device_lock").setMethodCallHandler(null)
         pendingLock?.success("cancelled")
         pendingLock = null
@@ -385,14 +360,13 @@ class MainActivity : FlutterActivity() {
         SharedEngine.activityEnded()
     }
 
-    private fun acquireMulticast() = MulticastHold.acquire(this)
 
     private fun releaseMulticast() = MulticastHold.release()
 
     // A backstop: the lock never outlives the screen that took it, unless the connection service keeps Reticulum running
     // without the screen (MulticastHold is the process's, so Dart's release still reaches it).
     override fun onDestroy() {
-        if (!ConnectionKeepService.running) releaseMulticast()
+        if (!ConnectionKeepService.running && !GroupLocationService.running) releaseMulticast()
         super.onDestroy()
     }
 

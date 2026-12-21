@@ -16,6 +16,7 @@ import android.content.pm.ServiceInfo
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
@@ -28,6 +29,7 @@ import androidx.core.location.LocationListenerCompat
 import androidx.core.location.LocationManagerCompat
 import androidx.core.location.LocationRequestCompat
 import com.happylittlellc.cache.R
+import com.happylittlellc.cache.car.SharedEngine
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -49,10 +51,18 @@ class GroupLocationService : Service(), LocationListenerCompat {
         )
     }
     private var provider: String? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val restoreDeadline = Runnable {
+        if (sink == null) {
+            if (GroupLocationRestartReceiver.wanted(this)) notifyResumeNeeded(this)
+            stopSelf()
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val restoring = intent?.action == GroupLocationRestartReceiver.RESTORE
         if (!hasAlwaysPermission(this)) {
             fail("Location permission changed")
             stopSelf()
@@ -61,10 +71,16 @@ class GroupLocationService : Service(), LocationListenerCompat {
         try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             active = this
+            if (restoring) {
+                SharedEngine.forBackgroundSharing(this)
+                main.removeCallbacks(restoreDeadline)
+                main.postDelayed(restoreDeadline, 90_000)
+            }
             startUpdates()
         } catch (e: RuntimeException) {
             Log.w(TAG, "Location foreground service could not start", e)
             fail("Android declined to start location sharing")
+            if (restoring) notifyResumeNeeded(this)
             stopSelf()
         }
         return START_NOT_STICKY
@@ -95,6 +111,7 @@ class GroupLocationService : Service(), LocationListenerCompat {
                 .build()
             LocationManagerCompat.requestLocationUpdates(locations, selected, request, this, Looper.getMainLooper())
             provider = selected
+            getSystemService(NotificationManager::class.java).cancel(RESUME_NOTIFICATION_ID)
             scheduleHeartbeat()
         } catch (e: RuntimeException) {
             Log.w(TAG, "Location updates could not start", e)
@@ -140,6 +157,7 @@ class GroupLocationService : Service(), LocationListenerCompat {
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(restoreDeadline)
         if (active === this) active = null
         stopUpdates()
         if (sendLock.isHeld) sendLock.release()
@@ -151,11 +169,13 @@ class GroupLocationService : Service(), LocationListenerCompat {
         private const val TAG = "CacheGroupLocation"
         private const val CHANNEL = "group-location"
         private const val NOTIFICATION_ID = 7427
+        private const val RESUME_NOTIFICATION_ID = 7428
         private const val FIX_INTERVAL_MS = 30_000L
         private const val SEND_WINDOW_MS = 8_000L
         private const val HEARTBEAT_MS = 15 * 60_000L
         private var sink: EventChannel.EventSink? = null
         private var active: GroupLocationService? = null
+        val running get() = active != null
 
         internal fun hasAlwaysPermission(context: Context): Boolean =
             (hasFinePermission(context) || granted(context, Manifest.permission.ACCESS_COARSE_LOCATION)) &&
@@ -207,7 +227,17 @@ class GroupLocationService : Service(), LocationListenerCompat {
             }
         }
 
-        private fun notification(context: Context): Notification {
+        internal fun notifyResumeNeeded(context: Context) {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            if (!manager.areNotificationsEnabled()) return
+            try {
+                manager.notify(RESUME_NOTIFICATION_ID, notification(context, resume = true))
+            } catch (e: SecurityException) {
+                Log.i(TAG, "Notification permission is unavailable for the sharing resume notice", e)
+            }
+        }
+
+        private fun notification(context: Context, resume: Boolean = false): Notification {
             val manager = context.getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Location sharing", NotificationManager.IMPORTANCE_LOW))
             val open = context.packageManager.getLaunchIntentForPackage(context.packageName)?.let {
@@ -215,9 +245,10 @@ class GroupLocationService : Service(), LocationListenerCompat {
             }
             return NotificationCompat.Builder(context, CHANNEL)
                 .setSmallIcon(R.drawable.ic_stat_cache)
-                .setContentTitle("Sharing your location")
-                .setContentText("Cache shares where you are with your groups. Turn it off in the group.")
-                .setOngoing(true)
+                .setContentTitle(if (resume) "Open Cache to resume location sharing" else "Sharing your location")
+                .setContentText(if (resume) "Android could not restart location sharing with your groups." else "Cache shares where you are with your groups. Turn it off in the group.")
+                .setOngoing(!resume)
+                .setAutoCancel(resume)
                 .setSilent(true)
                 .setContentIntent(open)
                 .build()
