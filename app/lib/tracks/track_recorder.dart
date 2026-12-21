@@ -73,7 +73,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   bool get busy => _busy;
   bool get recording => _fixes != null;
   bool get acquiring => _filter?.acquiring ?? false;
-  bool get weakGps => _filter?.weakAt(active) ?? false;
+  bool get weakGps => _filter?.weak ?? false;
   DateTime? get lastReliableFix => _filter?.lastReliableFix;
   Duration active = Duration.zero;
   int get geometryRevision => summary?.count ?? 0;

@@ -145,11 +145,27 @@ void main() {
     expect(add(fix(.0001, 9), 9).single.gap, isFalse);
     expect(add(fix(.1, 12), 12), isEmpty);
     expect(add(fix(.00015, 15, accuracy: 90), 15), isEmpty);
-    expect(filter.weakAt(const Duration(seconds: 40)), isTrue);
+    expect(filter.weak, isTrue);
     expect(add(fix(.003, 45), 45), isEmpty);
     expect(add(fix(.0031, 48), 48).single.gap, isTrue);
-    expect(filter.weakAt(const Duration(seconds: 48)), isFalse);
+    expect(filter.weak, isFalse);
   });
+
+  for (final preset in [TrackSampling.balanced, TrackSampling.saver]) {
+    test('${preset.name}: a stopped interval preserves the segment and average pace', () {
+      final filter = TrackFixFilter(preset, start, appleHeights: true);
+      List<RetainedFix> add(double lon, int seconds, {double speed = 1}) =>
+        filter.add(fix(lon, seconds, speed: speed), start.add(Duration(seconds: seconds)), Duration(seconds: seconds));
+      expect(add(0, 0).single.gap, isFalse);
+      expect(add(.001, 12).single.gap, isFalse);
+      expect(filter.weak, isFalse);
+      expect(filter.movingLossAt(const Duration(minutes: 3)), isFalse);
+      final next = add(.0012, 181);
+      expect(next.single.gap, isFalse);
+      expect(next.single.point.elapsed, const Duration(seconds: 181));
+      expect(filter.weak, isFalse);
+    });
+  }
 
   test('elevation keeps negative and zero heights and splits a reference change', () async {
     TrackPoint point(double lon, double? h, String? source) => TrackPoint(

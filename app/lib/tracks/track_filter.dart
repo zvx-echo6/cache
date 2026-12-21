@@ -39,10 +39,12 @@ class TrackFixFilter {
   bool get acquiring => _retained == null;
   Duration get gapAfter => Duration(seconds: math.max(30, 3 * sampling.interval.inSeconds));
 
-  bool weakAt(Duration elapsed) => _weak ||
-      elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter;
+  // A distance-filtered stream can be silent at rest. A warning requires
+  // bad fixes or an unconfirmed displacement, not the passage of time alone.
+  bool get weak => _weak;
 
-  bool movingLossAt(Duration elapsed) => _moving && weakAt(elapsed);
+  bool movingLossAt(Duration elapsed) => _moving && _weak &&
+      elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter;
 
   List<RetainedFix> add(Position fix, DateTime arrived, Duration elapsed) {
     final fixed = fix.timestamp;
@@ -60,7 +62,7 @@ class TrackFixFilter {
       _candidate = null;
       return const [];
     }
-    final warning = weakAt(elapsed);
+    final warning = weak;
     final hadGap = elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter;
     final previous = _retained;
     if (previous == null) {
@@ -80,7 +82,11 @@ class TrackFixFilter {
     ) * 0.55));
     final seconds = fixed.difference(previous.timestamp).inMilliseconds / 1000;
     final jump = metres > seconds * 75 + previous.accuracy + fix.accuracy;
-    final gap = hadGap && (_moving || metres > noise);
+    // The first filtered fix after a rest can arrive beyond the noise
+    // radius. Rejoin nearby fixes; a larger displacement after silence
+    // can hide intervening travel and needs confirmation.
+    final rejoinRadius = math.max(30.0, 2 * sampling.distanceFilter + noise);
+    final gap = hadGap && metres > rejoinRadius;
     if (jump || gap) {
       final first = _candidate;
       _candidate = fix;
