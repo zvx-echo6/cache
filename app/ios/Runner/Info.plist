@@ -30,6 +30,8 @@
 	<string>Cache uses the camera to add photos to your notebook entries and to read the code that links two devices.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Cache adds the photos you choose to your notebook entries.</string>
+	<key>NSMotionUsageDescription</key>
+	<string>Cache counts walking steps to calibrate paces and estimate distance when GPS is weak. Step counts stay on this phone.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Cache listens only while you search by voice on the car screen.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

@@ -24,11 +24,12 @@ extension TrackSamplingSettings on TrackSampling {
 /// Keep quality evidence from every delivered fix. Compare net movement with
 /// the last retained point so a series of short steps can cross the noise floor.
 class TrackFixFilter {
-  TrackFixFilter(this.sampling, this.started, {required this.appleHeights});
+  TrackFixFilter(this.sampling, this.started, {required this.appleHeights, this.elapsedAtStart = Duration.zero});
 
   final TrackSampling sampling;
   final DateTime started;
   final bool appleHeights;
+  final Duration elapsedAtStart;
 
   Position? _retained, _candidate;
   DateTime? _latest, _lastGood;
@@ -39,7 +40,7 @@ class TrackFixFilter {
   Duration get gapAfter => Duration(seconds: math.max(30, 3 * sampling.interval.inSeconds));
 
   bool weakAt(Duration elapsed) => _weak ||
-      (_lastGoodAt != null && elapsed - _lastGoodAt! > gapAfter);
+      elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter;
 
   bool movingLossAt(Duration elapsed) => _moving && weakAt(elapsed);
 

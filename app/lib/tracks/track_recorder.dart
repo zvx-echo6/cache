@@ -63,6 +63,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   TrackSummary? summary;
   NbEntry? lastSaved;
   String? problem;
+  DateTime? pauseCutoff;
   TrackSampling sampling = TrackSampling.balanced;
   bool walking = false;
   bool showScope = false, _scopeSeen = false;
@@ -194,6 +195,27 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     await _begin(started, boot);
   });
 
+  void setWalking(bool value) {
+    if (walking == value) return;
+    walking = value;
+    if (ios && recording && foreground()) {
+      unawaited(_run(() async {
+        final previous = _fixes;
+        if (previous == null || _closed) return;
+        _fixes = _listenFixes(_generation);
+        await previous.cancel();
+      }));
+    }
+    _changed();
+  }
+
+  StreamSubscription<Position> _listenFixes(int generation) => stream(_settings()).listen(
+    (p) => unawaited(_run(() => _sample(p, generation))),
+    onError: (Object e) => _interrupted(generation, e is PermissionDeniedException ? 'permission' :
+      e is LocationServiceDisabledException ? 'service' : 'stream'),
+    onDone: () => _interrupted(generation, 'stream'),
+  );
+
   LocationSettings _settings() {
     if (android) {
       return AndroidSettings(
@@ -221,19 +243,15 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _begin(DateTime started, int boot) async {
     _intervalStart = boot;
+    pauseCutoff = null;
     _intervalBase = summary!.active;
     active = _intervalBase;
-    _filter = TrackFixFilter(sampling, started, appleHeights: ios);
+    _filter = TrackFixFilter(sampling, started, appleHeights: ios, elapsedAtStart: _intervalBase);
     _climb.endRun();
     final generation = ++_generation;
     try {
-      _fixes = stream(_settings()).listen(
-      (p) => unawaited(_run(() => _sample(p, generation))),
-      onError: (Object e) => _interrupted(generation, e is PermissionDeniedException ? 'permission' :
-        e is LocationServiceDisabledException ? 'service' : 'stream'),
-      onDone: () => _interrupted(generation, 'stream'),
-    );
-    _services = serviceChanges().listen(
+      _fixes = _listenFixes(generation);
+      _services = serviceChanges().listen(
       (status) {
         if (status == ServiceStatus.disabled) _interrupted(generation, 'service');
       },
@@ -320,6 +338,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _writeFailed() async {
     _needsPause ??= 'write';
+    pauseCutoff ??= _now();
     await _release();
     _intervalStart = null;
     problem = 'Recording paused. Track storage could not write. Try again.';
@@ -349,8 +368,9 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> _pause(String reason) async {
     try {
-      await _release();
+      pauseCutoff ??= _now();
       await _readClock();
+      await _release();
       _intervalStart = null;
       if (summary?.recording == true) await _write(pause: reason);
       problem = switch (reason) {

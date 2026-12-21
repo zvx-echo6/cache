@@ -65,6 +65,8 @@ import 'location/position_owner.dart';
 import 'location/position_source.dart';
 import 'tracks/track_elevation.dart';
 import 'tracks/track_recorder.dart';
+import 'tracks/pace_counter.dart';
+import 'tracks/pace_model.dart';
 import 'package:geolocator/geolocator.dart' show Geolocator;
 import 'maps/layers/core_layer_engine.dart';
 import 'maps/layers/layer_def.dart' show AreaPhase;
@@ -1314,6 +1316,8 @@ class _CacheAppState extends State<CacheApp> {
     elevation: (segments) => trackElevation(maps.engine, segments),
   );
 
+  late final PaceCounter paces = PaceCounter(recorder: tracks, source: const PhoneSteps(), android: plat.isAndroid);
+
   late final Future<void> _notebookStartupRecovery = () async {
     await Future.wait([_layoutRead, _settingsRead, sources.whenCoreOpen()]);
     await notebooks.replayRecoveryEffects();
@@ -1560,7 +1564,10 @@ class _CacheAppState extends State<CacheApp> {
     WidgetsBinding.instance.addObserver(_noRoutePushes);
     _backupSweeper.start();
     positionOwner.attach();
-    if (plat.isAndroid || plat.isIOS) tracks.attach();
+    if (plat.isAndroid || plat.isIOS) {
+      tracks.attach();
+      paces.attach();
+    }
     ModelDownloads.shared = modelDownloads;
     // The route's elevation profile feeds the voice's crests and dips (Co-pilot and Rally): one reader of the elevation tiles.
     nav.addListener(_voiceElevation);
@@ -2273,7 +2280,10 @@ class _CacheAppState extends State<CacheApp> {
     groupsController.removeListener(_askBrowserForGroups);
     groupsFeed.detach();
     groupsBackground.dispose();
-    if (plat.isAndroid || plat.isIOS) tracks.dispose();
+    if (plat.isAndroid || plat.isIOS) {
+      paces.dispose();
+      tracks.dispose();
+    }
     unawaited(positionOwner.close());
     groupsMap.dispose();
     groupInviteNotices?.dispose();
@@ -2383,6 +2393,7 @@ class _CacheAppState extends State<CacheApp> {
           home: locked ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
             recording: _recording,
             tracks: tracks,
+            paces: (plat.isAndroid || plat.isIOS) ? paces : null,
             app: app,
             chat: chat,
             sources: sources,

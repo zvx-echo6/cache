@@ -29,11 +29,11 @@ String trackPace(Fmt fmt, TrackSummary summary, {Duration? active}) {
 }
 
 class TrackStrip extends StatefulWidget {
-  const TrackStrip({super.key, required this.recorder, required this.fmt, this.open, this.extra});
+  const TrackStrip({super.key, required this.recorder, required this.fmt, this.open, this.extra, this.paceStatus});
   final TrackRecorder recorder;
   final Fmt fmt;
   final ValueChanged<NbEntry>? open;
-  final Widget? extra;
+  final Widget? extra, paceStatus;
 
   @override
   State<TrackStrip> createState() => _TrackStripState();
@@ -78,7 +78,7 @@ class _TrackStripState extends State<TrackStrip> {
     final k = context.t;
     final fmt = widget.fmt;
     final status = problem ?? (track == null ? null : active ?
-        (recorder.acquiring ? 'Acquiring GPS' : recorder.weakGps ? 'GPS weak' : null) :
+        (recorder.weakGps ? 'GPS weak' : recorder.acquiring ? 'Acquiring GPS' : null) :
         track.reason == 'interrupted' ? 'Recording interrupted · paused at ${trackTime(track.active)}' : 'Paused');
     final buttons = Wrap(
       alignment: WrapAlignment.end,
@@ -148,6 +148,7 @@ class _TrackStripState extends State<TrackStrip> {
                           ),
                         ),
                         if (status != null) Semantics(liveRegion: true, child: Text(status)),
+                        if (widget.paceStatus != null) widget.paceStatus!,
                         if (recorder.showScope && recorder.active < const Duration(seconds: 20)) const Text(trackLocationDisclosure),
                         if (_expanded) ...[
                           DropdownButton<TrackSampling>(

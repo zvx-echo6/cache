@@ -22,6 +22,8 @@
          its notification (geolocator runs it). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH"/>
     <!-- Adding PDFs in the background after the person leaves Cache: a foreground service of type dataSync (local file processing),
          with its notification (FgsAddService; its type is the one constant FgsAddService.FGS_TYPE). If Play refuses dataSync the
          fallback is specialUse: this permission becomes FOREGROUND_SERVICE_SPECIAL_USE, the type below becomes specialUse, and a
@@ -81,6 +83,10 @@
                 <data android:scheme="cachelink"/>
             </intent-filter>
         </activity>
+        <service
+            android:name=".tracks.TrackMotionService"
+            android:exported="false"
+            android:foregroundServiceType="health" />
         <service
             android:name=".fgs.FgsAddService"
             android:exported="false"

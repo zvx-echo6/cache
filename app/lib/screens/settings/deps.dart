@@ -10,11 +10,13 @@ import '../../nav/notification_access.dart';
 import '../../settings/hub.dart';
 import '../../sources/sources_state.dart';
 import '../../video/video_state.dart';
+import '../../tracks/pace_counter.dart';
 
 /// Everything the Settings pages read and change, gathered once so a page takes one argument.
 class SettingsDeps {
   const SettingsDeps({
     this.recording,
+    this.paces,
     required this.app,
     required this.chat,
     required this.sources,
@@ -30,6 +32,7 @@ class SettingsDeps {
   });
 
   final AppRecording? recording;
+  final PaceCounter? paces;
   final AppState app;
   final ChatController chat;
   final SourcesState sources;

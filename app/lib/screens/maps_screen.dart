@@ -18,6 +18,8 @@ import '../location/location_service.dart';
 import '../tracks/track_map.dart';
 import '../tracks/track_model.dart';
 import '../tracks/track_recorder.dart';
+import '../tracks/pace_counter.dart';
+import '../tracks/pace_controls.dart';
 import '../tracks/track_strip.dart';
 import '../location/location_web_ui.dart';
 import '../location/position_source.dart';
@@ -349,7 +351,7 @@ const Duration kCreditsFoldAfter = Duration(seconds: 5);
 void resetCreditsLaunch() => _creditsShownThisLaunch = false;
 
 class MapsScreen extends StatefulWidget {
-  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.offerFirstArea = false, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings, this.tracks});
+  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.offerFirstArea = false, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings, this.tracks, this.paces});
 
   /// The screen's pixels per point, for the images drawn for the map (the pins: pinImageRatio); null: this screen's own. The
   /// guide's map pictures stand for another screen than the one their test draws on, and give that screen's.
@@ -392,6 +394,7 @@ class MapsScreen extends StatefulWidget {
   /// Where the groups' members are: drawn as dots and areas, with the sharing chip and the member sheet; null leaves them off the map.
   final GroupsMapState? groupsMap;
   final TrackRecorder? tracks;
+  final PaceCounter? paces;
 
   /// Opens Maps settings: the gear, the top round button above Layers (left out when null: the browser and the tests that have no Settings).
   final VoidCallback? onOpenSettings;
@@ -2359,7 +2362,13 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           constraints: BoxConstraints(maxHeight: c.maxHeight * .52),
           child: ListenableBuilder(
             listenable: tracks,
-            builder: (context, _) => TrackStrip(recorder: tracks, fmt: nav.fmt, open: widget.onOpenEntry),
+            builder: (context, _) {
+              final pace = widget.paces;
+              return TrackStrip(recorder: tracks, fmt: nav.fmt, open: widget.onOpenEntry,
+                extra: pace == null ? null : PaceControls(counter: pace),
+                paceStatus: pace == null ? null : PaceStatus(counter: pace),
+              );
+            },
           ),
         ),
       ],

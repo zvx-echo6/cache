@@ -128,7 +128,7 @@ fn migration_keeps_existing_notebooks_and_empty_recordings_remain_recoverable() 
     let book = journal_id(&nb);
     let entry = add(&nb, &book, "2026-12-20T18:00:00-07:00", json!({}));
     nb.raw_sql("DROP TRIGGER track_entry_purge; DROP TRIGGER track_recovery_purge;
-        DROP TABLE track_points; DROP TABLE track_segments; DROP TABLE tracks;
+        DROP TABLE track_walk; DROP TABLE track_calibration; DROP TABLE track_points; DROP TABLE track_segments; DROP TABLE tracks;
         UPDATE meta SET value='4' WHERE key='schema_version';").unwrap();
     drop(nb);
     let nb = Notebook::new(cfg(&temp.0));
@@ -140,4 +140,33 @@ fn migration_keeps_existing_notebooks_and_empty_recordings_remain_recoverable() 
     assert_eq!(call(&nb, "track_recover", json!({}))["count"], 1);
     call(&nb, "track_discard", json!({"id":id}));
     assert_eq!(call(&nb, "track_recover", json!({})), json!({}));
+}
+
+
+#[test]
+fn walking_checkpoints_replace_counts_and_never_enter_portable_geometry() {
+    let (nb, _temp) = notebook("track-walking");
+    let saved = saved(&nb);
+    let id = &saved["id"];
+    let original = call(&nb, "track_geometry", json!({"id":id}));
+    let calibration = call(&nb, "track_calibration", json!({"metres":100,"steps":130}));
+    assert_eq!(calibration["steps"], 130);
+    assert_eq!(err(&nb, "track_calibration", json!({"metres":0,"steps":130})).code, "bad_json");
+    assert_eq!(call(&nb, "track_calibration", json!({})), calibration);
+    let mut interval = json!({"id":id,"interval":"sensor-1","from_ms":1000,"to_ms":2000,"steps":80,"approximate":true});
+    assert_eq!(call(&nb, "track_walk", interval.clone())["steps"], 80);
+    interval["steps"] = json!(78);
+    interval["approximate"] = json!(false);
+    assert_eq!(call(&nb, "track_walk", interval.clone()), json!({"steps":78,"approximate":false}));
+    assert_eq!(call(&nb, "track_walk", interval)["steps"], 78);
+    assert_eq!(call(&nb, "track_geometry", json!({"id":id})), original);
+    let b = call(&nb, "entry_delete", json!({"id":id}));
+    call(&nb, "recovery_restore", json!({"id":b["batch"]["id"]}));
+    assert_eq!(call(&nb, "track_walk", json!({"id":id}))["steps"], 78);
+    call(&nb, "entry_delete_permanent", json!({"id":id}));
+    nb.with_conn(|c| {
+        let count: i64 = c.query_row("SELECT count(*) FROM track_walk", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
+        Ok(())
+    }).unwrap();
 }

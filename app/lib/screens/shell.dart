@@ -49,6 +49,7 @@ import '../layout/modules.dart';
 import '../layout/modules_screen.dart';
 import '../location/location_service.dart';
 import '../tracks/track_recorder.dart';
+import '../tracks/pace_counter.dart';
 import '../maps/maps_state.dart';
 import '../maps/user_layers.dart' show Repeater;
 import '../models/search_model.dart' show SearchModel;
@@ -135,6 +136,7 @@ class Shell extends StatefulWidget {
   const Shell({
     this.recording,
     this.tracks,
+    this.paces,
     super.key,
     required this.app,
     required this.chat,
@@ -159,6 +161,7 @@ class Shell extends StatefulWidget {
 
   final AppRecording? recording;
   final TrackRecorder? tracks;
+  final PaceCounter? paces;
 
   /// Ask became the screen shown (true) or stopped being it (false): the app lets the chat model go a while after Ask is left
   /// (AskIdleRelease).
@@ -1113,6 +1116,7 @@ class _ShellState extends State<Shell> {
   );
 
   SettingsDeps get _settingsDeps => SettingsDeps(
+    paces: widget.paces,
     recording: widget.recording,    app: widget.app,
     chat: widget.chat,
     sources: widget.sources,
@@ -1597,7 +1601,7 @@ class _ShellState extends State<Shell> {
             ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onEditQuestion: _firstQuestionEdited, onHold: _holdTyped, onOpenSettings: _openAskSettings),
           ),
         ModuleId.library => _coreFeature('Library', () => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub), libraries: widget.browse.libraries),
-        ModuleId.maps => MapsScreen(tracks: widget.tracks, offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
+        ModuleId.maps => MapsScreen(tracks: widget.tracks, paces: widget.paces, offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
         ModuleId.groups => GroupsScreen(env: widget.hub.groups),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).

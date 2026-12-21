@@ -15,7 +15,7 @@ pub(crate) mod recovery;
 pub(crate) mod share_inventory;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
-const SCHEMA_VERSION: &str = "5";
+const SCHEMA_VERSION: &str = "6";
 const LINKED_NOTEBOOK_ORIGIN: &str = "linked_notebook_origin:";
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_TITLE: usize = 200;
@@ -72,7 +72,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     let have: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
     match have.as_deref() {
         None | Some("2" | "3") => recovery::migrate(&c)?,
-        Some("4") | Some(SCHEMA_VERSION) => {}
+        Some("4" | "5") | Some(SCHEMA_VERSION) => {}
         // 1 -> 2: an entry's app properties (a place's marker colour and its map switch).
         Some("1") => {
             let tx = c.unchecked_transaction()?;

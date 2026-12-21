@@ -5,6 +5,8 @@ use super::*;
 use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
+mod walking;
+
 const BOOK_KEY: &str = "tracks_book:";
 const MAX_POINTS: i64 = 500_000;
 const MAX_BATCH: usize = 256;
@@ -34,6 +36,12 @@ pub(super) fn migrate(c: &mut Connection) -> Result<()> {
              PRIMARY KEY(track_id,seq),
              FOREIGN KEY(track_id,segment) REFERENCES track_segments(track_id,num) ON DELETE CASCADE);
          CREATE INDEX IF NOT EXISTS track_points_segment ON track_points(track_id,segment,seq);
+         CREATE TABLE IF NOT EXISTS track_calibration(
+             singleton INTEGER PRIMARY KEY CHECK(singleton=1), metres REAL NOT NULL, steps INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS track_walk(
+             track_id TEXT NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+             interval_id TEXT NOT NULL, from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL,
+             steps INTEGER NOT NULL, approximate INTEGER NOT NULL, PRIMARY KEY(track_id,interval_id));
          CREATE TRIGGER IF NOT EXISTS track_entry_purge AFTER DELETE ON entries BEGIN
              DELETE FROM tracks WHERE id=OLD.id AND batch_id IS NULL AND state='finished';
          END;
@@ -399,6 +407,8 @@ pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> 
     }
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = match op {
+        "track_calibration" => walking::calibration(&tx, args)?,
+        "track_walk" => walking::interval(&tx, args)?,
         "track_preferences" => {
             if args.get("sampling").is_some() {
                 tx.execute("INSERT OR REPLACE INTO meta VALUES('track_sampling',?1)", [sampling(args)?])?;
@@ -432,6 +442,7 @@ pub(super) fn copy(c: &Connection, from: &str, to: &str) -> Result<()> {
              count,metres,partial,ascent,descent,height_partial,NULL,last_write,timed,lines FROM tracks WHERE id=?1",
         params![from, to],
     )?;
+    c.execute("INSERT INTO track_walk SELECT ?2,interval_id,from_ms,to_ms,steps,approximate FROM track_walk WHERE track_id=?1", params![from, to])?;
     c.execute("INSERT INTO track_segments SELECT ?2,num,epoch,reason FROM track_segments WHERE track_id=?1", params![from, to])?;
     c.execute(
         "INSERT INTO track_points SELECT ?2,seq,segment,lat,lon,time_ms,elapsed_ms,accuracy,device_altitude,
