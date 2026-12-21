@@ -533,33 +533,44 @@ impl Catalogue {
             // Rooted imports already own a verified wire manifest across the final roots.
             // A local source plan only projects items discovered by the local scanner.
             if state.rooted_group_items.contains(id) { continue; }
-            let Location::Root { folder, unit } = &item.location else { continue };
-            if only.map_or(*folder == Folder::Maps, |only| only != *folder)
-                || !matches!(folder, Folder::Library | Folder::Libraries | Folder::Maps | Folder::Regions | Folder::Videos)
-            {
-                continue;
-            }
+            let Location::Root { folder, .. } = &item.location else { continue };
+            if only.map_or(*folder == Folder::Maps, |only| only != *folder) { continue; }
             let Some(root) = state.roots.get(folder).map(|root| root.path.as_path()) else { continue };
-            let mut files = self.project_files(item, root, *folder, unit, state.package_indexes.as_ref());
-            item.index_rejected = item.projection.as_ref().is_some_and(|prior| {
-                if !manifest_rejected(prior, &rejected) { return false; }
-                let owned = sources_for(&files, |folder, path| checked_file(root, folder, path));
-                let replacements: BTreeSet<_> = files.iter().filter_map(|file| snapshot_path(file.folder, &file.path))
-                    .map(|part| (part.kind, part.source)).collect();
-                prior.files.iter().filter_map(|file| snapshot_path(file.folder, &file.path)).any(|part| {
-                    rejected.contains(&snapshot_key(part)) && !replacements.contains(&(part.kind, part.source))
-                        && owned.iter().any(|(kind, source)| kind == part.kind && snapshot::encode_source_id(source) == part.source)
-                })
-            });
-            if item.index_rejected { continue; }
-            files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
-            let version = item.projection.as_ref().map_or(item.manifest.version, |prior| {
-                prior.version.saturating_add(u64::from(!same_files(&prior.files, &files)))
-            });
-            let mut projection = Manifest { version, files, dependencies: BTreeSet::new() };
-            projection.project_dependencies();
-            item.projection = Some(projection);
+            self.project_root_item(item, root, state.package_indexes.as_ref(), &rejected, None);
         }
+    }
+
+    /// Recovery previews use the held file in place of its live path and
+    /// compute generated entries without writing them into projection storage.
+    pub(super) fn project_root_item(
+        &self, item: &mut Item, root: &Path, indexes: Option<&Indexes>,
+        rejected: &BTreeSet<String>, restoring: Option<(&str, &Path)>,
+    ) {
+        let Location::Root { folder, .. } = &item.location else { return };
+        if !matches!(folder, Folder::Library | Folder::Libraries | Folder::Maps | Folder::Regions | Folder::Videos) {
+            return;
+        }
+        let locate = |folder, path: &str| restoring.filter(|(relative, _)| *relative == path)
+            .map(|(_, held)| held.to_owned()).or_else(|| checked_file(root, folder, path));
+        let mut files = self.project_files(item, root, indexes, &locate, restoring.is_none());
+        item.index_rejected = item.projection.as_ref().is_some_and(|prior| {
+            if !manifest_rejected(prior, rejected) { return false; }
+            let owned = sources_for(&files, &locate);
+            let replacements: BTreeSet<_> = files.iter().filter_map(|file| snapshot_path(file.folder, &file.path))
+                .map(|part| (part.kind, part.source)).collect();
+            prior.files.iter().filter_map(|file| snapshot_path(file.folder, &file.path)).any(|part| {
+                rejected.contains(&snapshot_key(part)) && !replacements.contains(&(part.kind, part.source))
+                    && owned.iter().any(|(kind, source)| kind == part.kind && snapshot::encode_source_id(source) == part.source)
+            })
+        });
+        if item.index_rejected { return; }
+        files.sort_by(|a, b| (a.folder, &a.path).cmp(&(b.folder, &b.path)));
+        let version = item.projection.as_ref().map_or(item.manifest.version, |prior| {
+            prior.version.saturating_add(u64::from(!same_files(&prior.files, &files)))
+        });
+        let mut projection = Manifest { version, files, dependencies: BTreeSet::new() };
+        projection.project_dependencies();
+        item.projection = Some(projection);
     }
 
     pub(super) fn clean_package_projections(&self) {
@@ -584,8 +595,11 @@ impl Catalogue {
     }
 
     fn project_files(
-        &self, item: &Item, root: &Path, folder: Folder, unit: &str, indexes: Option<&Indexes>,
+        &self, item: &Item, root: &Path, indexes: Option<&Indexes>,
+        locate: &impl Fn(Folder, &str) -> Option<PathBuf>, persist: bool,
     ) -> Vec<ManifestFile> {
+        let Location::Root { folder, unit } = &item.location else { return Vec::new() };
+        let folder = *folder;
         let device = if matches!(folder, Folder::Maps | Folder::Regions) {
             map_writer(root)
         } else {
@@ -606,16 +620,16 @@ impl Catalogue {
         if folder == Folder::Regions {
             for file in &mut files {
                 if !generated_projection(folder, &file.path) { continue; }
-                let record = checked_file(root, folder, &file.path).and_then(|path| metadata(&path));
+                let record = locate(folder, &file.path).and_then(|path| metadata(&path));
                 let Some(value) = record.and_then(|value| cache_regions::group_region_record(&value)) else {
                     return Vec::new();
                 };
-                let Ok(projected) = self.projected_json(folder, file.path.clone(), value) else { return Vec::new() };
+                let Ok(projected) = self.projected_json(folder, file.path.clone(), value, persist) else { return Vec::new() };
                 *file = projected;
             }
         }
         if folder == Folder::Videos {
-            let Some(video) = video_files(unit, |path| checked_file(root, folder, path)) else { return Vec::new() };
+            let Some(video) = video_files(unit, |path| locate(folder, path)) else { return Vec::new() };
             files.retain(|file| video.paths.contains(&file.path));
             if files.len() != video.paths.len() { return Vec::new(); }
         }
@@ -630,20 +644,20 @@ impl Catalogue {
             }
             if !files.is_empty() || metadata.iter().any(|(name, _)| name.ends_with(".deletes.json")) {
                 for (name, value) in metadata {
-                    let Ok(file) = self.projected_json(folder, format!("{unit}/{name}"), value) else {
+                    let Ok(file) = self.projected_json(folder, format!("{unit}/{name}"), value, persist) else {
                         return Vec::new();
                     };
                     files.push(file);
                 }
             }
         }
-        let owned = sources_for(&files, |folder, path| checked_file(root, folder, path));
+        let owned = sources_for(&files, locate);
         for (kind, source) in &owned {
             let encoded = snapshot::encode_source_id(source);
             let shared = indexes.and_then(|indexes| {
                 let source_dir = format!("{kind}/{encoded}");
                 let allowed = indexes.sources.iter().find(|allowed| {
-                    allowed.folder == folder && allowed.unit == unit && allowed.kind == *kind && allowed.source_id == *source
+                    allowed.folder == folder && allowed.unit == *unit && allowed.kind == *kind && allowed.source_id == *source
                 })?;
                 self.pick_snapshot(&indexes.root, Folder::Indexes, &source_dir, source,
                     allowed.build_id.as_deref(), Some(indexes))
@@ -699,6 +713,18 @@ impl Catalogue {
             }
         }
         cache.entries.remove(&key);
+        #[cfg(test)]
+        {
+            let device = self.private.parent().expect("device directory");
+            let marker = device.join("hold-linked-recovery-hash");
+            if marker.exists() {
+                fs::write(device.join("linked-recovery-hash-waiting"), b"").ok()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                while marker.exists() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
         let sealed = snapshot_files(root, folder, part, source)?;
         let rows = sealed.files.iter().map(|file| {
             let hash = hash_file(&file.full).ok()?;
@@ -717,16 +743,18 @@ impl Catalogue {
         Some(result)
     }
 
-    fn projected_json(&self, folder: Folder, path: String, value: Value) -> Result<ManifestFile> {
+    fn projected_json(&self, folder: Folder, path: String, value: Value, persist: bool) -> Result<ManifestFile> {
         let bytes = serde_json::to_vec(&value)?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
-        create_catalogue_dir(&self.private)?;
-        let dir = self.private.join("projections");
-        fs::create_dir_all(&dir)?;
-        ensure!(fs::symlink_metadata(&dir)?.is_dir(), "projection storage is not a directory");
-        let target = dir.join(&hash);
-        if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) {
-            replace_catalogue(&target, &bytes)?;
+        if persist {
+            create_catalogue_dir(&self.private)?;
+            let dir = self.private.join("projections");
+            fs::create_dir_all(&dir)?;
+            ensure!(fs::symlink_metadata(&dir)?.is_dir(), "projection storage is not a directory");
+            let target = dir.join(&hash);
+            if !fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file() && meta.len() == bytes.len() as u64) {
+                replace_catalogue(&target, &bytes)?;
+            }
         }
         let entry = Entry { hash, size: bytes.len() as u64, deleted: false,
             ver: Ver { at: 0, by: self.me.clone() }, hist: Vec::new(), ctr: 0 };

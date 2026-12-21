@@ -375,6 +375,91 @@ fn removal_stops_a_group_window_and_a_link_needs_its_own_request() {
 }
 
 #[test]
+fn removed_member_cannot_resume_group_data_after_restart_but_linked_item_keeps_updating() {
+    use cache_sync::circles::{Folder, Kind, Selection};
+    use cache_sync::group_serving::SUMMARY;
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let provider_dir = tmp.path().join("provider");
+    let receiver_dir = tmp.path().join("receiver");
+    let root = tmp.path().join("models");
+    let linked_root = tmp.path().join("linked");
+    let provider = scoped::configured_engine(&provider_dir, "Publisher", json!({
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+        "group_inventory_roots":{"models":root},
+    }));
+    let receiver = scoped::auto_engine(&receiver_dir, "Receiver", &hub);
+    scoped::link(&provider, &receiver);
+    let group = scoped::group(&provider, "Remove while downloading");
+    scoped::join(&provider, &receiver, group, false);
+    let request = scoped::scope(&provider, group, Kind::Models);
+    let bytes = common::random(32 * 1024 * 1024, 9942);
+    scoped::put(&root.join("model.gguf"), &bytes);
+    provider.register_circle_root(Folder::Models, &root).unwrap();
+    provider.rescan_circle_items().unwrap();
+    common::wait("the group inventory contains the test item", 10, || !provider.circles().items(Kind::Models).is_empty());
+    provider.circles().set_selection(request.circle, Selection { enabled:true, ..Default::default() }).unwrap();
+    receiver.circles().set_selection(request.circle, Selection { enabled:true, ..Default::default() }).unwrap();
+    let waiting = provider_dir.join("group-window-waiting");
+    let hold = provider_dir.join("hold-group-window");
+    std::fs::write(&hold, b"hold").unwrap();
+    scoped::negotiate(&provider, &receiver, group);
+    common::wait("the large group transfer is paused", 90, || waiting.exists());
+    let (old_view, old_rows) = scoped::list(&receiver, scoped::key(&provider), request, None, false).unwrap();
+    let old_window = scoped::window(&old_rows[0]);
+    std::thread::scope(|threads| {
+        let in_flight = threads.spawn(|| scoped::raw_window(&receiver, scoped::key(&provider), request, old_view, &old_window));
+        common::wait("the group file range is held", 20, || waiting.exists());
+        call(&provider, "share_add", json!({"id":"models","name":"Models","path":root}));
+        call(&receiver, "share_join", json!({"id":"models","name":"Models","path":linked_root}));
+        call(&provider, "test_group_remove_now", json!({
+            "group":data_encoding::HEXLOWER.encode(&group), "dev":scoped::key(&receiver)
+        }));
+        std::fs::remove_file(&hold).unwrap();
+        assert_eq!(in_flight.join().unwrap(), json!({"ok":false,"error":"group sync refused"}));
+    });
+    common::wait("the removed member loses its group scope", 90, || receiver.group_sync_status(group).is_none());
+    common::wait("the linked route completes the same item", 180, || {
+        std::fs::read(linked_root.join("model.gguf")).is_ok_and(|found| found == bytes)
+    });
+    assert_eq!(
+        scoped::raw_window(&receiver, scoped::key(&provider), request, old_view, &old_window),
+        json!({"ok":false,"error":"group sync refused"}),
+        "a subsequent window from the removed identity is refused at the provider",
+    );
+    assert_eq!(
+        scoped::raw(&receiver, scoped::key(&provider), SUMMARY, scoped::raw_scope(request))["error"],
+        "group sync refused",
+        "a later resume is refused before linked traffic is considered",
+    );
+
+    provider.close();
+    let provider = scoped::auto_engine(&provider_dir, "Publisher", &hub);
+    common::wait("the restarted provider reconnects while keeping the removal", 90, || {
+        scoped::raw(&receiver, scoped::key(&provider), SUMMARY, scoped::raw_scope(request))["error"] == "group sync refused"
+    });
+    assert_eq!(
+        scoped::raw(&receiver, scoped::key(&provider), SUMMARY, scoped::raw_scope(request))["error"],
+        "group sync refused",
+        "restart cannot restore the removed member's group access",
+    );
+    assert_eq!(
+        scoped::raw_window(&receiver, scoped::key(&provider), request, old_view, &old_window),
+        json!({"ok":false,"error":"group sync refused"}),
+        "the provider restart does not make a stale window valid again",
+    );
+    let later = b"the independent linked item keeps receiving edits";
+    scoped::put(&root.join("model.gguf"), later);
+    provider.rescan_circle_items().unwrap();
+    common::wait("a later linked edit still arrives after the group-provider restart", 90, || {
+        std::fs::read(linked_root.join("model.gguf")).is_ok_and(|found| found == later)
+    });
+    assert!(std::fs::read(linked_root.join("model.gguf")).is_ok_and(|found| found == later));
+    provider.close();
+    receiver.close();
+}
+
+#[test]
 fn group_updates_leave_the_formerly_shared_folder_intact() {
     use cache_sync::circles::{Folder, Kind, Selection};
     let tmp = tempfile::tempdir().unwrap();
@@ -491,7 +576,7 @@ fn an_active_replica_can_delete_the_version_it_received() {
     assert_eq!(std::fs::metadata(&held_file).unwrap().ino(), inode);
     assert_eq!(std::fs::read(&held_file).unwrap(), b"active group version");
     std::fs::rename(&held_file, held_file.with_extension("aside")).unwrap();
-    assert_eq!(call(&a, "group_recovery_restore", json!({"id":op}))["reason"], "missing_files");
+    assert_eq!(call(&a, "group_recovery_restore", json!({"id":op,"reshare":true}))["reason"], "missing_files");
     std::fs::rename(held_file.with_extension("aside"), &held_file).unwrap();
     let activity = || call(&a, "group_activity", json!({}))["activity"].as_array().unwrap().iter()
         .any(|event| event["kind"] == "item_deleted" && event["data"]["recoveryKey"] == row["key"]
@@ -508,12 +593,18 @@ fn an_active_replica_can_delete_the_version_it_received() {
     assert_eq!(held(&a)["items"][0]["expiresAt"], expires);
     assert_eq!(call(&a, "group_recovery_purge_expired", json!({"now":expires - 1}))["count"], 0);
     assert_eq!(call(&a, "group_recovery_list", json!({"key":row["key"]}))["items"][0]["id"], op);
-    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"]}))["ok"], true);
+    let activity_before = call(&a, "group_activity", json!({}));
+    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"]})),
+        json!({"ok":false,"error":"proof_required","reshares":true}));
+    assert_eq!(call(&a, "group_activity", json!({})), activity_before);
+    assert!(!file.exists());
+    assert_eq!(std::fs::metadata(&held_file).unwrap().ino(), inode);
+    assert_eq!(call(&a, "group_recovery_restore", json!({"key":row["key"],"reshare":true}))["ok"], true);
     common::wait_dbg("the re-add reaches the deleter and the third member", 90, || {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).iter().any(|(_, data)| data == b"active group version"))
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
-    assert_eq!(call(&c, "group_recovery_restore", json!({"id":op}))["reason"], "conflict");
-    assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":third_expiry})), json!({"count":1,"files_pending":false}));
+    assert_eq!(call(&c, "group_recovery_restore", json!({"id":op,"reshare":true}))["reason"], "conflict");
+    assert_eq!(call(&c, "group_recovery_purge_expired", json!({"now":third_expiry})), json!({"count":1,"files_pending":false,"files_failed":false}));
     assert_eq!(held(&c)["held_bytes"], 0);
     let id = copies(&b).remove(0).0;
     assert_eq!(call(&b, "group_delete_item", json!({"id":id})), json!({"ok":true}));
@@ -521,7 +612,7 @@ fn an_active_replica_can_delete_the_version_it_received() {
         [&a, &c].into_iter().all(|engine| held(engine)["items"].as_array().unwrap().len() == 1)
     });
     let later = held(&c)["items"][0]["id"].clone();
-    assert_eq!(call(&c, "group_recovery_restore", json!({"id":later}))["ok"], true);
+    assert_eq!(call(&c, "group_recovery_restore", json!({"id":later,"reshare":true}))["ok"], true);
     common::wait_dbg("a non-publisher's restore reaches all members", 90, || {
         [&a, &b, &c].into_iter().all(|engine| copies(engine).len() == 1)
     }, || format!("A: {}\nB: {}\nC: {}", common::brief(&a), common::brief(&b), common::brief(&c)));
@@ -632,7 +723,7 @@ fn interrupted_group_hold(interruption: HoldInterruption) {
     }, || format!("Recovery: {}\nReceiver: {}", held(&receiver), common::brief(&receiver)));
     if moved {
         assert_eq!(held(&receiver)["items"][0]["bytes"], 5);
-        assert_eq!(call(&receiver, "group_recovery_restore", json!({"key":format!("group:{op}")}))["ok"], true);
+        assert_eq!(call(&receiver, "group_recovery_restore", json!({"key":format!("group:{op}"),"reshare":true}))["ok"], true);
     }
     assert_eq!(std::fs::read(&first).unwrap(), b"first");
     let expected: &[u8] = if stale { b"second" } else { b"edited while the first file is held" };

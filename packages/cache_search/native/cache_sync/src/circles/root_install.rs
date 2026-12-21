@@ -399,6 +399,8 @@ impl Catalogue {
             return false;
         }
         let mut item = incoming.clone();
+        item.restored_locally = old.restored_locally;
+        item.released_restore_circles.clone_from(&old.released_restore_circles);
         item.location.clone_from(&old.location);
         item.directory = None;
         item.seen.clear();
@@ -609,6 +611,10 @@ impl Catalogue {
                 return Ok(None);
             }
             let available = item.available;
+            if let Some(previous) = state.items.get(id) {
+                item.restored_locally = previous.restored_locally;
+                item.released_restore_circles.clone_from(&previous.released_restore_circles);
+            }
             item.index_rejected = packages::manifest_rejected_at(item.group_manifest(), &packages::package_rejections(state),
                 install.files.as_ref().map(|plan| &plan.aliases));
             let old = state.items.insert(id.clone(), item);
@@ -854,7 +860,7 @@ pub(super) fn flush_stage(stage: &StagedItem, manifest: &Manifest) -> Result<()>
     Ok(())
 }
 
-fn rename_unit(source: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
+pub(super) fn rename_unit(source: &Path, target: &Path, replace: bool) -> std::io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};

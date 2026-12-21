@@ -1042,6 +1042,7 @@ struct ActivityNote {
     at: u64,
     text: String,
     recovery_key: Option<String>,
+    restored_locally: bool,
 }
 
 impl Run {
@@ -1050,7 +1051,11 @@ impl Run {
     }
 
     fn push_note(&mut self, text: String, recovery_key: Option<String>) {
-        self.log.push(ActivityNote { at: now_ms(), text, recovery_key });
+        self.push_activity(text, recovery_key, false);
+    }
+
+    fn push_activity(&mut self, text: String, recovery_key: Option<String>, restored_locally: bool) {
+        self.log.push(ActivityNote { at: now_ms(), text, recovery_key, restored_locally });
         if self.log.len() > 200 {
             self.log.drain(..self.log.len() - 200);
         }
@@ -6013,18 +6018,31 @@ impl SyncEngine {
             }
             "group_recovery_list" => {
                 let key = s("id").or_else(|| s("key"));
-                Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms(), key.as_deref()))
+                let attached = inner.canonical_shares();
+                Ok(inner.circles.recovery_list(args["includeExpired"].as_bool().unwrap_or(false), now_ms(), key.as_deref(), &attached))
             }
             "group_early_expiry_status" => Ok(inner.circles.early_expiry_status()),
             "group_early_expiry_mark_seen" => inner.circles.mark_early_expiry_seen(),
             "group_recovery_restore" => {
+                let reshare = match args.get("reshare") {
+                    None => false,
+                    Some(Value::Bool(reshare)) => *reshare,
+                    Some(_) => return Ok(json!({"ok":false,"error":"bad_args"})),
+                };
                 let id = s("id").or_else(|| s("key")).context("id is required")?;
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let _update = inner.linked_offer_updates.lock().unwrap();
                     let attached = inner.canonical_shares();
-                    let result = inner.circles.restore_held(&id, now_ms(), &attached)?;
+                    let key = inner.circles.held_recovery_key(&id);
+                    let result = inner.circles.restore_held(&id, now_ms(), &attached, reshare)?;
                     if result["ok"] == true {
+                        let text = if result["files_retained"] == true {
+                            "Restore rollback abandoned. Files were kept."
+                        } else { "Restored a retained item" };
+                        inner.run.lock().unwrap().push_activity(
+                            text.into(), key, result["restored_locally"] == true,
+                        );
                         inner.circles.group_wake.notify_one();
                         inner.wake.notify_one();
                     }
@@ -6038,7 +6056,8 @@ impl SyncEngine {
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let result = inner.circles.purge_held(id.as_deref(), now, expired)?;
-                    if result["count"].as_u64().unwrap_or_default() > 0 {
+                    inner.note_abandoned_recovery_rollbacks(&result);
+                    if result["count"].as_u64().unwrap_or_default() > 0 || result["rollback_abandoned"].as_u64().unwrap_or_default() > 0 {
                         inner.circles.group_wake.notify_one();
                         inner.wake.notify_one();
                     }
@@ -6971,6 +6990,7 @@ impl SyncEngine {
             "log": run.log.iter().rev().take(50).map(|note| {
                 let mut row = json!({"at": note.at, "text": note.text});
                 if let Some(key) = &note.recovery_key { row["recoveryKey"] = json!(key); }
+                if note.restored_locally { row["restored_locally"] = json!(true); }
                 row
             }).collect::<Vec<_>>(),
         });

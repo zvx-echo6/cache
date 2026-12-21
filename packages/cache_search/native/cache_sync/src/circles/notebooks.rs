@@ -240,8 +240,10 @@ impl Catalogue {
             state.items.insert(id.clone(), Item {
                 kind: Kind::Notebooks,
                 origin: Origin::Group(GroupPublication { circle, publisher: self.me.clone(), item: id.0.clone() }),
-                manifest, projection: None, index_rejected: false, location: Location::Private, available: true, deleted: false, automatic: false,
-                linked: BTreeSet::new(), incoming: false, directory: Some(stage.id.clone()), group_version: None,
+                manifest, projection: None, index_rejected: false, location: Location::Private, available: true, deleted: false, automatic: false, restored_locally: false,
+                released_restore_circles: BTreeSet::new(),
+                restored_linked_files: BTreeMap::new(), linked: BTreeSet::new(),
+                incoming: false, directory: Some(stage.id.clone()), group_version: None,
                 seen: BTreeMap::from([(Folder::Notebooks, seen)]),
             });
             state.refresh(None);

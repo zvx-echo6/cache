@@ -323,7 +323,7 @@ fn cursor_tracks_same_status_updates_holds_restores_and_selection_across_restart
     let recovery = call(&first_engine, "group_recovery_list", json!({}));
     assert_eq!(recovery["items"][0]["itemId"], id);
     let key = &recovery["items"][0]["key"];
-    assert_eq!(call(&first_engine, "group_recovery_restore", json!({"id":key}))["ok"], true);
+    assert_eq!(call(&first_engine, "group_recovery_restore", json!({"id":key,"reshare":true}))["ok"], true);
     assert_eq!(fs::read(&path).unwrap(), b"second version");
     let restored = changes(&first_engine, &held);
     let types: Vec<_> = restored["changes"].as_array().unwrap().iter().map(|row| row["type"].as_str().unwrap()).collect();

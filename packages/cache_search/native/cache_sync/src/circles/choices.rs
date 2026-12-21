@@ -147,6 +147,8 @@ struct Row {
     saved_places: bool,
     selected: bool,
     would_send: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    restored_locally: bool,
 }
 
 struct FileChoice {
@@ -154,6 +156,7 @@ struct FileChoice {
     size: u64,
     automatic: bool,
     sendable: bool,
+    restored_locally: bool,
     manifest: blake3::Hash,
 }
 
@@ -197,7 +200,7 @@ fn digest(value: &impl Serialize) -> blake3::Hash {
 }
 
 impl Inventory<'_> {
-    fn rows(&self, scope: &CircleState) -> Vec<Row> {
+    fn rows(&self, scope: &CircleState, restore_ticks: &BTreeSet<ItemId>) -> Vec<Row> {
         match self {
             Self::Files(items) => items
                 .iter()
@@ -212,7 +215,8 @@ impl Inventory<'_> {
                         private_included: false,
                         saved_places: false,
                         selected,
-                        would_send: selected && item.sendable,
+                        would_send: selected && item.sendable && (!item.restored_locally || restore_ticks.contains(id)),
+                        restored_locally: item.restored_locally,
                     }
                 })
                 .collect(),
@@ -253,6 +257,7 @@ impl Inventory<'_> {
                             saved_places: book.places,
                             selected,
                             would_send: selected,
+                            restored_locally: false,
                         }
                     })
                     .collect()
@@ -273,6 +278,7 @@ impl Inventory<'_> {
                             item.size,
                             item.automatic,
                             item.sendable,
+                            item.restored_locally,
                             item.manifest.as_bytes(),
                         )
                     })
@@ -286,7 +292,7 @@ impl Inventory<'_> {
     fn adds_selection(&self, before: &CircleState, after: &CircleState) -> bool {
         match self {
             Self::Files(items) => items.iter().any(|(id, item)| {
-                file_selected(after, id, item) && !file_selected(before, id, item)
+                !item.restored_locally && file_selected(after, id, item) && !file_selected(before, id, item)
             }),
             Self::Notebooks(inventory) => {
                 let Audience::Group(group) = before.circle.audience else {
@@ -301,6 +307,19 @@ impl Inventory<'_> {
             }
             Self::NotebooksOff => false,
         }
+    }
+
+    fn restore_ticks(&self, before: &CircleState, after: &CircleState) -> BTreeSet<ItemId> {
+        let Self::Files(items) = self else { return BTreeSet::new() };
+        if !after.selection.enabled || after.retired { return BTreeSet::new(); }
+        after.selection.items.iter()
+            .filter(|&(id, &on)| on && before.selection.items.get(id) != Some(&true)
+                && items.get(id).is_some_and(|item| item.restored_locally))
+            .map(|(id, _)| id.clone()).collect()
+    }
+
+    fn restored_item_is_held(&self, id: &ItemId) -> bool {
+        matches!(self, Self::Files(items) if items.get(id).is_some_and(|item| item.restored_locally))
     }
 }
 
@@ -496,8 +515,9 @@ impl Catalogue {
                     FileChoice {
                         name,
                         size,
-                        automatic: item.selected_by_default(circle),
+                        automatic: !item.restore_held_in(circle) && item.selected_by_default(circle),
                         sendable,
+                        restored_locally: item.restore_held_in(circle),
                         manifest: digest(manifest),
                     },
                 )
@@ -677,7 +697,7 @@ fn widens(before: &CircleState, after: &CircleState, inventory: &Inventory<'_>) 
         || prior
             .items
             .iter()
-            .any(|(id, on)| !*on && next.items.get(id) != Some(&false))
+            .any(|(id, on)| !*on && next.items.get(id) != Some(&false) && !inventory.restored_item_is_held(id))
         || before
             .notebook_choices
             .iter()
@@ -710,7 +730,7 @@ impl KindListing<'_> {
             .inventory
             .as_ref()
             .into_iter()
-            .flat_map(|inventory| inventory.rows(&scope))
+            .flat_map(|inventory| inventory.rows(&scope, &BTreeSet::new()))
             .filter(|row| row.selected)
             .collect();
         json!({
@@ -729,6 +749,7 @@ struct PreviewReply<'a> {
     generation: [u8; 16],
     proposed: CircleState,
     inventory: Inventory<'a>,
+    restore_ticks: BTreeSet<ItemId>,
 }
 
 enum ReplyBody<'a> {
@@ -751,7 +772,7 @@ impl ChoiceReply<'_> {
                 json!({"group": group, "roster_version": self.roster_version, "kinds": kinds})
             }
             ReplyBody::Preview(preview) => {
-                let mut rows = preview.inventory.rows(&preview.proposed);
+                let mut rows = preview.inventory.rows(&preview.proposed, &preview.restore_ticks);
                 rows.sort_by(|a, b| a.id.cmp(&b.id));
                 let total_bytes = rows
                     .iter()
@@ -864,6 +885,7 @@ pub(crate) fn call<'a>(
         let (selection, notebooks) = draft.policy(current, inventory)?;
         let mut proposed = CircleState::new(circle);
         proposed.selection = selection;
+        proposed.retired = current.retired;
         proposed
             .notebook_aliases
             .clone_from(&current.notebook_aliases);
@@ -871,7 +893,8 @@ pub(crate) fn call<'a>(
             proposed.notebook_choices.clone_from(&choices.choices);
             proposed.notebook_public_choices.clone_from(&choices.public);
         }
-        let widening = widens(current, &proposed, inventory);
+        let restore_ticks = inventory.restore_ticks(current, &proposed);
+        let widening = widens(current, &proposed, inventory) || !restore_ticks.is_empty();
         if widening && !previewing {
             if !committing {
                 return Err(ChoiceError::Widening);
@@ -880,12 +903,12 @@ pub(crate) fn call<'a>(
                 return Err(ChoiceError::ProofRequired);
             }
         }
-        Ok((proposed, notebooks, widening))
+        Ok((proposed, notebooks, widening, restore_ticks))
     };
     if previewing {
         let state = catalogue.state.lock().unwrap();
         let inventory = inventory(&state);
-        let (proposed, _, widening) = evaluate(&state, &inventory)?;
+        let (proposed, _, widening, restore_ticks) = evaluate(&state, &inventory)?;
         let generation = state
             .get(circle)
             .map_or([0; 16], |scope| scope.selection_generation);
@@ -903,12 +926,16 @@ pub(crate) fn call<'a>(
             generation,
             proposed,
             inventory,
+            restore_ticks,
         }))));
     }
     let (kinds, projection_changed) = catalogue
         .change(|state| {
             let inventory = inventory(state);
-            let (proposed, notebooks, _) = evaluate(state, &inventory)?;
+            let (proposed, notebooks, _, restore_ticks) = evaluate(state, &inventory)?;
+            for id in restore_ticks {
+                state.items.get_mut(&id).expect("restored item in inventory").released_restore_circles.insert(circle);
+            }
             let changed = state.set_selection(circle, proposed.selection, notebooks, committing)?;
             Ok((
                 catalogue.share_listing(state, group.id(), notebook_inventory),

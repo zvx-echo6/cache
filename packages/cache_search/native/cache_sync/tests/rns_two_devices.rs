@@ -83,6 +83,152 @@ fn link_sync_cut_and_resume_over_reticulum() {
 }
 
 #[test]
+fn group_partial_file_resumes_after_receiver_restart_without_a_partial_install() {
+    use cache_store::{Hash, Options, Status, Store};
+    use cache_sync::circles::{Folder, Kind};
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let provider_dir = tmp.path().join("provider");
+    let client_dir = tmp.path().join("client");
+    let root = tmp.path().join("models");
+    let bytes = random(96 * 1024 * 1024, 6120);
+    let hash = Hash::from(blake3::hash(&bytes));
+    scoped::put(&root.join("large.gguf"), &bytes);
+
+    let hub = common::hub();
+    let provider = scoped::configured_engine(&provider_dir, "Provider", json!({
+        "rns_interfaces":{"tcp_connect":hub,"ingress_control":false},
+        "group_inventory_roots":{"models":root},
+    }));
+    let client = scoped::auto_engine(&client_dir, "Client", &hub);
+    let group = scoped::group(&provider, "Partial package");
+    scoped::join(&provider, &client, group, false);
+    let request = scoped::scope(&provider, group, Kind::Models);
+    provider.register_circle_root(Folder::Models, &root).unwrap();
+    scoped::enable(&provider, request);
+    scoped::enable(&client, request);
+    scoped::negotiate(&provider, &client, group);
+
+    let store = Store::open(&client_dir.join("store"), Options::default()).unwrap();
+    wait("the receiver has verified only part of the group file", 180, || {
+        matches!(store.status(&hash), Ok(Status::Partial { .. }))
+    });
+    assert!(scoped::installed(&client, Kind::Models, Folder::Models, "large.gguf").is_empty(),
+        "verified chunks must not appear as an installed item");
+    drop(store);
+    client.close();
+
+    let store = Store::open(&client_dir.join("store"), Options::default()).unwrap();
+    assert!(matches!(store.status(&hash), Ok(Status::Partial { .. })), "the verified ranges survive engine close");
+    drop(store);
+    let client = scoped::auto_engine(&client_dir, "Client", &hub);
+    scoped::negotiate(&provider, &client, group);
+    assert!(scoped::installed(&client, Kind::Models, Folder::Models, "large.gguf").is_empty(),
+        "restart does not expose the incomplete package");
+    wait("the automatic group resume installs the complete file", 240, || {
+        scoped::installed(&client, Kind::Models, Folder::Models, "large.gguf").len() == 1
+    });
+    assert_eq!(scoped::installed(&client, Kind::Models, Folder::Models, "large.gguf")[0].1, bytes);
+    provider.close();
+    client.close();
+}
+
+#[test]
+fn overlapping_family_boys_and_friends_keep_lists_and_items_inside_each_circle() {
+    use cache_sync::circles::{Circle, Folder, Kind, Selection};
+    use cache_sync::group_serving::SUMMARY;
+
+    let _fixture = RETICULUM_FIXTURES.lock().unwrap_or_else(|p| p.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = common::hub();
+    let a_dir = tmp.path().join("a-family-and-boys");
+    let b_dir = tmp.path().join("b-boys-and-friends");
+    let c_dir = tmp.path().join("c-family-only");
+    let d_dir = tmp.path().join("d-friends-only");
+    let a = scoped::auto_engine(&a_dir, "A", &hub);
+    let b = scoped::auto_engine(&b_dir, "B", &hub);
+    let c = scoped::auto_engine(&c_dir, "C", &hub);
+    let d = scoped::auto_engine(&d_dir, "D", &hub);
+
+    let family = scoped::group(&a, "Family");
+    scoped::join(&a, &b, family, false);
+    scoped::join(&a, &c, family, false);
+    let boys = scoped::group(&a, "The Boys");
+    scoped::join(&a, &b, boys, false);
+    let friends = scoped::group(&d, "Friend's family");
+    scoped::join(&d, &b, friends, false);
+
+    let a_root = tmp.path().join("a-models");
+    let b_root = tmp.path().join("b-models");
+    let d_root = tmp.path().join("d-models");
+    scoped::put(&a_root.join("family.gguf"), b"Family only item");
+    scoped::put(&b_root.join("boys.gguf"), b"The Boys only item");
+    scoped::put(&d_root.join("friends.gguf"), b"Friend's family only item");
+    a.register_circle_root(Folder::Models, &a_root).unwrap();
+    b.register_circle_root(Folder::Models, &b_root).unwrap();
+    d.register_circle_root(Folder::Models, &d_root).unwrap();
+    for engine in [&a, &b, &c, &d] {
+        engine.rescan_circle_items().unwrap();
+    }
+    let item = |engine: &cache_sync::SyncEngine, file: &str| {
+        engine.circles().items(Kind::Models).into_iter().find(|(_, row)| {
+            row.manifest.files.iter().any(|entry| entry.path == file)
+        }).unwrap().0
+    };
+    let family_item = item(&a, "family.gguf");
+    let boys_item = item(&b, "boys.gguf");
+    let friends_item = item(&d, "friends.gguf");
+    let selected = |id| Selection {
+        enabled: true,
+        items: [(id, true)].into(),
+        ..Default::default()
+    };
+    let family_scope = Circle::group(family, Kind::Models);
+    let boys_scope = Circle::group(boys, Kind::Models);
+    let friends_scope = Circle::group(friends, Kind::Models);
+    a.circles().set_selection(family_scope, selected(family_item.clone())).unwrap();
+    b.circles().set_selection(family_scope, Selection { enabled: true, items: [(boys_item.clone(), false)].into(), ..Default::default() }).unwrap();
+    c.circles().set_selection(family_scope, Selection { enabled: true, ..Default::default() }).unwrap();
+    a.circles().set_selection(boys_scope, Selection { enabled: true, items: [(family_item.clone(), false)].into(), ..Default::default() }).unwrap();
+    b.circles().set_selection(boys_scope, selected(boys_item)).unwrap();
+    b.circles().set_selection(friends_scope, Selection { enabled: true, ..Default::default() }).unwrap();
+    d.circles().set_selection(friends_scope, selected(friends_item)).unwrap();
+
+    let family_from_a = scoped::scope(&a, family, Kind::Models);
+    let boys_from_b = scoped::scope(&b, boys, Kind::Models);
+    let friends_from_d = scoped::scope(&d, friends, Kind::Models);
+    scoped::negotiate(&a, &b, family);
+    scoped::negotiate(&a, &c, family);
+    scoped::negotiate(&a, &b, boys);
+    scoped::negotiate(&d, &b, friends);
+
+    let paths = |client: &cache_sync::SyncEngine, provider: &cache_sync::SyncEngine, request| {
+        scoped::list(client, scoped::key(provider), request, None, false).unwrap().1.into_iter()
+            .filter_map(|row| row.file.map(|file| file.relative_path))
+            .collect::<Vec<_>>()
+    };
+    wait("Family and The Boys items do not appear in Friend's family", 30, || {
+        paths(&b, &a, family_from_a).contains(&"family.gguf".to_owned())
+            && paths(&c, &a, family_from_a).contains(&"family.gguf".to_owned())
+            && paths(&a, &b, boys_from_b).contains(&"boys.gguf".to_owned())
+            && paths(&b, &d, friends_from_d).contains(&"friends.gguf".to_owned())
+    });
+    assert_eq!(paths(&b, &a, family_from_a), vec!["family.gguf"]);
+    assert_eq!(paths(&c, &a, family_from_a), vec!["family.gguf"]);
+    assert_eq!(paths(&a, &b, boys_from_b), vec!["boys.gguf"], "B does not relay Family's item into The Boys");
+    assert_eq!(paths(&b, &d, friends_from_d), vec!["friends.gguf"]);
+    assert_eq!(scoped::raw(&c, scoped::key(&b), SUMMARY, scoped::raw_scope(boys_from_b))["error"], "group sync refused", "C cannot read The Boys");
+    assert_eq!(scoped::raw(&a, scoped::key(&d), SUMMARY, scoped::raw_scope(friends_from_d))["error"], "not a group member", "A cannot read Friend's family");
+    assert_eq!(scoped::raw(&d, scoped::key(&a), SUMMARY, scoped::raw_scope(family_from_a))["error"], "not a group member", "D cannot read Family");
+    assert!(a.group_sync_status(friends).is_none());
+    assert!(c.group_sync_status(boys).is_none());
+    assert!(d.group_sync_status(family).is_none());
+
+    for engine in [a, b, c, d] { engine.close(); }
+}
+
+#[test]
 fn linked_windows_require_a_current_offer_on_fast_and_medium() {
     use cache_store::{Hash, Options, Store};
 

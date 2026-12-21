@@ -519,6 +519,7 @@ impl Catalogue {
                 (id, json!({
                     "id": id, "kind": kind_name(item.kind), "title": title, "private": private,
                     "managed": item.location == Location::Private, "unit": unit,
+                    "restored_locally": item.restored_locally,
                     "files": files, "active_circles": circle_refs(active_routes(&state, id)),
                 }))
             }).collect();
@@ -591,6 +592,7 @@ impl Catalogue {
                             "active_circles": circle_refs(active),
                         });
                         if let Some(reason) = reason { row["reason"] = json!(reason); }
+                        if item.is_some_and(|item| item.restored_locally) { row["restored_locally"] = json!(true); }
                         items.push(row);
                         status = status.max(item_status);
                         publication = publication.max(published);
@@ -701,7 +703,8 @@ impl Catalogue {
             ensure!(item.available, "catalogue item is unavailable");
             ensure!(unit.path.canonicalize()? == unit.path, "catalogue unit path changed");
             ensure!(found.is_none(), "item lookup is ambiguous");
-            found = Some(json!({"id": id, "kind": kind_name(item.kind), "active_circles": circle_refs(active_routes(state, id))}));
+            found = Some(json!({"id": id, "kind": kind_name(item.kind), "active_circles": circle_refs(active_routes(state, id)),
+                "restored_locally": item.restored_locally}));
         }
         Ok(found)
     }

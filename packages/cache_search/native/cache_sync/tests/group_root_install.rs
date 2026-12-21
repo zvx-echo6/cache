@@ -296,7 +296,7 @@ fn restoring_a_locally_deleted_linked_copy_offers_it_to_its_peer_again() {
     assert_eq!(common::call(&replica, "group_delete_item", json!({"id":id}))["ok"], true);
     assert!(!b.join(name).exists());
     let held = common::call(&replica, "group_recovery_list", json!({}));
-    assert_eq!(common::call(&replica, "group_recovery_restore", json!({"key":held["items"][0]["key"]}))["ok"], true);
+    assert_eq!(common::call(&replica, "group_recovery_restore", json!({"key":held["items"][0]["key"],"reshare":true}))["ok"], true);
     assert_eq!(replica.circles().items(Kind::Models)[&id].origin, Origin::Linked);
     settled(&b.join(name));
     common::call(&replica, "test_round", json!({}));

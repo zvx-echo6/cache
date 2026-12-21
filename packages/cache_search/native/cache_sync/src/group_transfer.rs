@@ -508,8 +508,11 @@ impl Inner {
         if let Some(free) = free {
             let available = free.saturating_sub(self.group_space.reserved(path));
             let need = required.saturating_add(space::GROUP_RESERVE).saturating_sub(available);
-            if let Ok(keys) = self.circles.expire_held_for_space(need, path, now_ms()) {
-                for key in keys { self.note(circles::early_expiry_log(&key)); }
+            if let Ok(result) = self.circles.expire_held_for_space(need, path, now_ms()) {
+                self.note_abandoned_recovery_rollbacks(&result);
+                for key in result["early_removed_keys"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    self.note(circles::early_expiry_log(key));
+                }
             }
             return self.group_space.reserve(path, required, self.group_free_bytes(path));
         }
@@ -614,12 +617,22 @@ impl Inner {
             if self.circles.held_expiry_due(now) {
                 let _one = self.round.lock().await;
                 match self.circles.purge_held(None, now, true) {
-                    Ok(result) if result["count"].as_u64().unwrap_or_default() > 0 => self.circles.group_wake.notify_one(),
-                    Ok(_) => (),
+                    Ok(result) => {
+                        self.note_abandoned_recovery_rollbacks(&result);
+                        if result["count"].as_u64().unwrap_or_default() > 0 || result["rollback_abandoned"].as_u64().unwrap_or_default() > 0 {
+                            self.circles.group_wake.notify_one();
+                        }
+                    }
                     Err(error) => self.note(format!("Could not expire held sync files: {error:#}")),
                 }
             }
             tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    pub(crate) fn note_abandoned_recovery_rollbacks(&self, result: &Value) {
+        for key in result["rollback_abandoned_keys"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            self.run.lock().unwrap().push_activity("Restore rollback abandoned. Files were kept.".into(), Some(key.into()), true);
         }
     }
 

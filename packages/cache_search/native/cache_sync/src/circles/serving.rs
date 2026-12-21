@@ -110,6 +110,12 @@ fn visible_in_scope(scope: &CircleState, id: &ItemId, item: &Item) -> bool {
     scope.selected(id, item) && (scope.circle.kind != Kind::Notebooks || scope.notebook_visible(item))
 }
 
+pub(super) fn serves_item(scope: &CircleState, id: &ItemId, item: &Item) -> bool {
+    item.kind == scope.circle.kind && item.group_available() && visible_in_scope(scope, id, item)
+        && !(item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == scope.circle))
+        && files(item).next().is_some()
+}
+
 pub(super) fn publication(id: &ItemId, item: &Item, circle: Circle, me: &str) -> Publication {
     match &item.origin {
         Origin::Group(source) if source.circle == circle => Publication {
@@ -129,11 +135,7 @@ impl CircleState {
         if !self.circle.is_group() || !crate::group_serving::serves_kind(self.circle.kind) {
             return;
         }
-        let visible: BTreeMap<_, _> = items.iter().filter(|(id, item)| {
-            item.kind == self.circle.kind && item.group_available() && visible_in_scope(self, id, item)
-                && !(item.incoming && matches!(&item.origin, Origin::Group(source) if source.circle == self.circle))
-                && files(item).next().is_some()
-        }).collect();
+        let visible: BTreeMap<_, _> = items.iter().filter(|(id, item)| serves_item(self, id, item)).collect();
         let same_selection = self.serving.selection == self.selection_generation;
         let mut projected: BTreeMap<_, _> = visible.iter().map(|(&id, &item)| {
             let mut hash = blake3::Hasher::new();
