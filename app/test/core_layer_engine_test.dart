@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:cache/maps/geo.dart';
 import 'package:cache/maps/layers/core_layer_engine.dart';
 import 'package:cache/maps/layers/layer_def.dart';
+import 'package:cache/platform/app_log.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -77,6 +78,27 @@ void main() {
     expect(e.ready, isFalse);
     expect(e.problem, 'Layers are not available on this device');
     e.dispose();
+  });
+
+  test('map readiness uses definitions while the storage inventory stays on demand', () async {
+    final quickCore = await SearchCore.open(const [], extra: {'test_definitions': true, 'test_initial_list_ms': 150}, native: makeLayersNative);
+    final quick = CoreLayerEngine(openCore: () async => quickCore, layersConfig: () => {}, connected: () async => false);
+    addTearDown(quickCore.close);
+    addTearDown(quick.dispose);
+    final clock = Stopwatch()..start();
+    await quick.start();
+    logInfo('Map-ready fixture: ${clock.elapsedMilliseconds} ms');
+    expect(quick.ready, isTrue);
+    expect(quick.layer('basemap')?.isBase, isTrue);
+    expect(quick.layer('hillshade')?.maxZoom, 12);
+    expect(quick.inventoryReady, isFalse);
+    final before = (await quickCore.layers('test_calls'))['calls'] as List;
+    expect(before.where((call) => '$call'.startsWith('list:')), isEmpty);
+    await Future.wait([quick.loadInventory(), quick.loadInventory()]);
+    expect(quick.storageTotal, 1000);
+    expect(quick.inventoryReady, isTrue);
+    final after = (await quickCore.layers('test_calls'))['calls'] as List;
+    expect(after.where((call) => '$call'.startsWith('list:')), hasLength(1));
   });
 
   test('the estimate is the plan: it steps down to the detail that fits the source, and shows what is already here', () async {

@@ -858,37 +858,56 @@ impl Inner {
 
     // ---- listing ----
 
+    /// Definitions for the first style. This deliberately does not open installed or linked stores.
+    pub fn definitions(&self) -> Value {
+        let latest = self.latest_versions();
+        json!(self.all().iter().map(|l| {
+            let base = self.base_of(&l.def.id).unwrap_or_else(|_| l.def.clone());
+            Self::definition_entry(l, &base, &latest)
+        }).collect::<Vec<_>>())
+    }
+
+    fn definition_entry(l: &Loaded, base: &LayerDef, latest: &HashMap<String, String>) -> Value {
+        let newest = latest.get(&base.id).map(|s| s.as_str()).unwrap_or_else(|| base.version());
+        json!({
+            "definition": l.def,
+            "origin": l.origin,
+            "download_layer": base.id,
+            "downloadable": base.offline_allowed(),
+            "needs_connection": l.def.transform == Transform::OnlineOnly,
+            "latest_version": if newest.is_empty() { Value::Null } else { json!(newest) },
+        })
+    }
+
     pub fn list(&self) -> Value {
         let latest = self.latest_versions();
+        let mut installed = HashMap::new();
+        let cache_bytes = self.cache.bytes_by_layer();
         let layers: Vec<Value> = self
             .all()
             .iter()
             .map(|l| {
                 let d = &l.def;
                 let base = self.base_of(&d.id).unwrap_or_else(|_| d.clone());
-                let areas = self.areas(&base.id);
-                let done: Vec<&AreaInfo> = areas.iter().filter(|a| a.state == "complete").collect();
-                let bytes: u64 = self.store_read(&base.id).map(|s| s.total_bytes()).unwrap_or(0);
-                let newest = latest.get(&base.id).map(|s| s.as_str()).unwrap_or_else(|| base.version());
-                let update_available = !newest.is_empty() && done.iter().any(|a| a.meta["version"].as_str().unwrap_or("") != newest);
-                let partial = self.partials(&base.id);
-                json!({
-                    "definition": serde_json::to_value(d).unwrap_or(Value::Null),
-                    "origin": l.origin,
-                    "download_layer": base.id,
-                    "downloadable": base.offline_allowed(),
-                    "needs_connection": d.transform == Transform::OnlineOnly,
-                    "installed": {
+                let (store, health, versions) = installed.entry(base.id.clone()).or_insert_with(|| {
+                    let areas = self.areas(&base.id);
+                    let done: Vec<_> = areas.iter().filter(|a| a.state == "complete").collect();
+                    let bytes = self.store_read(&base.id).map(|s| s.total_bytes()).unwrap_or(0);
+                    let versions = done.iter().map(|a| a.meta["version"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+                    (json!({
                         "downloaded": !done.is_empty(),
                         "bytes": bytes,
-                        "areas": done.iter().map(|a| a.meta.clone()).collect::<Vec<_>>(),
-                        "partial": partial,
-                    },
-                    "update_available": update_available,
-                    "latest_version": if newest.is_empty() { Value::Null } else { json!(newest) },
-                    "viewed_cache_bytes": self.cache.bytes_for(&d.id),
-                    "health": self.health(&base.id),
-                })
+                        "areas": done.iter().map(|a| &a.meta).collect::<Vec<_>>(),
+                        "partial": Self::partial_entries(&areas),
+                    }), self.health(&base.id), versions)
+                });
+                let newest = latest.get(&base.id).map(|s| s.as_str()).unwrap_or_else(|| base.version());
+                let mut row = Self::definition_entry(l, &base, &latest);
+                row["installed"] = store.clone();
+                row["health"] = health.clone();
+                row["update_available"] = json!(!newest.is_empty() && versions.iter().any(|v| v != newest));
+                row["viewed_cache_bytes"] = json!(cache_bytes.get(&d.id).copied().unwrap_or(0));
+                row
             })
             .collect();
         json!({
@@ -902,7 +921,11 @@ impl Inner {
 
     /// Unfinished downloads (resumable) of a layer.
     pub fn partials(&self, layer: &str) -> Vec<Value> {
-        self.areas(layer).iter().filter(|a| a.state == "partial").map(|a| json!({"area": a.id, "name": a.meta["name"], "tiles_total": a.meta["tiles_requested"], "version": a.meta["version"]})).collect()
+        Self::partial_entries(&self.areas(layer))
+    }
+
+    fn partial_entries(areas: &[AreaInfo]) -> Vec<Value> {
+        areas.iter().filter(|a| a.state == "partial").map(|a| json!({"area": a.id, "name": a.meta["name"], "tiles_total": a.meta["tiles_requested"], "version": a.meta["version"]})).collect()
     }
 }
 

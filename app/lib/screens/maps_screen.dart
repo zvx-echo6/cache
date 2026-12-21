@@ -43,7 +43,7 @@ import '../maps/ui/map_pointer_gate.dart';
 import '../maps/ui/vehicle_arrow.dart';
 import '../platform.dart' as plat;
 import '../maps/ui/map_widgets.dart';
-import '../platform/app_log.dart' show LogLevel, appLog;
+import '../platform/app_log.dart' show LogLevel, appLog, logError, logInfo;
 import '../platform/phone_window.dart';
 import '../maps/measure.dart';
 import '../maps/ui/ring_menu.dart';
@@ -736,6 +736,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   @override
   void initState() {
     super.initState();
+    if (widget.active) _beginMapTiming();
     if (_creditsShownThisLaunch) {
       _creditsFolded = true;
     } else {
@@ -797,6 +798,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       _reportDrive();
       widget.groupsMap?.setActive(widget.active);
     }
+    if (!old.active && widget.active) {
+      _beginMapTiming();
+      if (_controller != null) unawaited(_observeFirstBaseTile());
+      if (_mapSettled) unawaited(maps.loadInventory());
+    }
     if (!old.active && widget.active) _takeLayerAsk();
     if (old.active && !widget.active && _peek) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -807,6 +813,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   @override
   void dispose() {
+    _baseTilePoll?.cancel();
     final c = _controller;
     if (c != null) phoneMapRest.remove(c);
     _stopHover?.call();
@@ -847,24 +854,41 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     } catch (_) {
       _glyphs = null;
     }
-    _tryFirstStyle();
+    unawaited(_tryFirstStyle());
   }
 
+  Future<void>? _firstStyle;
   Future<void> _tryFirstStyle() async {
     if (_initialStyle != null || !maps.engine.ready || _glyphs == null) return;
-    final key = _key;
-    final json = await maps.styleJson(_palette, _glyphs!);
-    if (!mounted) return;
-    setState(() {
-      _initialStyle = json;
-      _styleJson = json;
-      _appliedKey = key;
-    });
+    await (_firstStyle ??= _buildFirstStyle().whenComplete(() => _firstStyle = null));
+  }
+
+  Future<void> _buildFirstStyle() async {
+    while (mounted && maps.engine.ready) {
+      final key = _key;
+      final String json;
+      try {
+        json = await maps.styleJson(_palette, _glyphs!);
+      } catch (e) {
+        if (mounted) logError('First map style', error: e);
+        return;
+      }
+      if (!mounted) return;
+      if (key != _key) continue;
+      _mapTiming('style built');
+      setState(() {
+        _initialStyle = json;
+        _styleJson = json;
+        _appliedKey = key;
+      });
+      return;
+    }
   }
 
   void _onMaps() {
     if (!mounted) return;
-    _tryFirstStyle();
+    if (maps.engine.ready) _mapTiming('layer list ready');
+    unawaited(_tryFirstStyle());
     if (_initialStyle != null && _key != _appliedKey) _scheduleRestyle();
     if (maps.drawRequest && !_drawing) {
       maps.clearDrawRequest();
@@ -886,7 +910,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     if (c == null || _glyphs == null || !maps.engine.ready) return;
     final key = _key;
     final json = await maps.styleJson(_palette, _glyphs!);
-    if (!mounted) return;
+    if (!mounted || key != _key || key == _appliedKey) return;
     _appliedKey = key;
     _styleReady = false;
     _styleJson = json;
@@ -896,10 +920,62 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   // ---- map events ---------------------------------------------------------------------------------------
 
+  Stopwatch? _mapTimingClock;
+  final _mapMilestones = <String>{};
+  Timer? _baseTilePoll;
+  bool _observingBaseTile = false;
+  bool _mapSettled = false;
+
+  void _beginMapTiming() {
+    if (_mapTimingClock != null) return;
+    _mapTimingClock = Stopwatch()..start();
+    _mapTiming('tab entry');
+    if (maps.engine.ready) _mapTiming('layer list ready');
+    if (_initialStyle != null) _mapTiming('style built');
+    if (_styleReady) _mapTiming('style loaded');
+  }
+
+  void _mapTiming(String point, {Duration? elapsed}) {
+    final clock = _mapTimingClock;
+    if (clock == null || !_mapMilestones.add(point)) return;
+    logInfo('Maps first open: $point ${(elapsed ?? clock.elapsed).inMilliseconds} ms');
+  }
+
+  Future<void> _observeFirstBaseTile() async {
+    final clock = _mapTimingClock;
+    if (clock == null || _observingBaseTile || _mapMilestones.contains('first base tile served') ||
+        !widget.active || plat.isWeb || maps.engine.port == 0 || clock.elapsed >= const Duration(seconds: 30)) {
+      return;
+    }
+    _baseTilePoll?.cancel();
+    _observingBaseTile = true;
+    try {
+      // The loopback response marker is independent of the search worker and
+      // excludes empty or failed tiles. MapLibre idle marks presentation separately.
+      final age = await maps.engine.firstBaseTileAge();
+      if (!mounted) return;
+      if (age != null) {
+        final elapsed = clock.elapsed - age;
+        if (!elapsed.isNegative) _mapTiming('first base tile served', elapsed: elapsed);
+      } else if (widget.active) {
+        _baseTilePoll = Timer(const Duration(milliseconds: 500), _observeFirstBaseTile);
+      }
+    } finally {
+      _observingBaseTile = false;
+    }
+  }
+
+  void _onMapIdle() {
+    _mapSettled = true;
+    _mapTiming('first map idle');
+    if (widget.active) unawaited(maps.loadInventory());
+  }
+
   void _onMapCreated(MapLibreMapController c) {
     final old = _controller;
     if (old != null) phoneMapRest.remove(old);
     _controller = c;
+    unawaited(_observeFirstBaseTile());
     // The map rests while the phone's window is not on its screen (an iPhone in a pocket with the car screen in use).
     phoneMapRest.add(c, pause: c.pauseMap, resume: c.resumeMap);
     _keepOnline(c);
@@ -918,6 +994,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final c = _controller;
     if (c == null) return;
     _styleReady = true;
+    _mapTiming('style loaded');
     _keepOnline(c);
     final tactical = widget.themeId == CacheThemeId.tactical;
     final screenRatio = widget.imagePixelRatio ?? (mounted ? MediaQuery.devicePixelRatioOf(context) : 1.0);
@@ -3538,6 +3615,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
                 onStyleLoadedCallback: _onStyleLoaded,
                 onCameraMove: _onCameraMove,
                 onCameraIdle: _onCameraIdle,
+                onMapIdle: _onMapIdle,
                 onMapClick: _onMapTap,
                 onMapLongClick: _onMapLongPress,
                 trackCameraPosition: true,

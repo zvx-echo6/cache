@@ -136,6 +136,33 @@ fn starter_definitions_all_load() {
 }
 
 #[test]
+fn definitions_omit_storage_and_inventory_totals_follow_store_writes() {
+    use cache_layers::store::{Store, Table};
+
+    let scratch = Scratch::new("definition-inventory");
+    let inner = engine(&scratch);
+    let source = json!({"type":"xyz","url":"http://127.0.0.1:1/{z}/{x}/{y}","tile_format":"png","encoding":"terrarium"});
+    inner.save_user_def(&xyz_def("elevation", 1, json!({"kind":"elevation","source":source}))).unwrap();
+    inner.save_user_def(&xyz_def("shade", 1, json!({"kind":"elevation","transform":"hillshade","derived_from":"elevation","source":null}))).unwrap();
+    let defs = inner.definitions();
+    assert_eq!(defs.as_array().unwrap().len(), 2);
+    assert!(defs.as_array().unwrap().iter().all(|row| row.get("installed").is_none()));
+    assert!(!inner.store_path("elevation").exists());
+
+    let store = inner.store_create("elevation").unwrap();
+    store.put_batch(Table::Tiles, &[(0, 0, 0, vec![1, 2])], "1").unwrap();
+    let sizes = || inner.list()["layers"].as_array().unwrap().iter().map(|row| row["installed"]["bytes"].as_u64().unwrap()).collect::<Vec<_>>();
+    assert_eq!(sizes(), [2, 2]);
+    assert_eq!(sizes(), [2, 2]);
+
+    let job = Store::open(&inner.store_path("elevation"), false).unwrap();
+    job.put_batch(Table::Tiles, &[(0, 0, 0, vec![1, 2, 3])], "1").unwrap();
+    assert_eq!(sizes(), [3, 3], "a separate download connection invalidates the previous total");
+    store.delete_tiles(&[(0, 0, 0)]).unwrap();
+    assert_eq!(sizes(), [0, 0]);
+}
+
+#[test]
 fn catalogue_user_definitions_and_validation() {
     let sc = Scratch::new("cat");
     let defs = sc.path("defs");
@@ -717,7 +744,7 @@ fn tile_server_over_http() {
     let sc = Scratch::new("srv");
     let host = tile_host(0);
     let layers = Layers::new(cache_layers::LayersCfg { dir: sc.path("l").to_string_lossy().into_owned(), defs_dirs: vec![], catalogue_urls: vec![], cache_max_bytes: 1 << 24, online: true }).unwrap();
-    layers.inner.save_user_def(&xyz_def("base", host.port, json!({"attribution": "OSM"}))).unwrap();
+    layers.inner.save_user_def(&xyz_def("base", host.port, json!({"attribution": "OSM", "layout": "openmaptiles"}))).unwrap();
     layers.inner.save_user_def(&xyz_def("sat", host.port, json!({"kind": "online-raster", "transform": "online_only", "offline": {"allowed": false}}))).unwrap();
     let s = layers.serve().unwrap();
     assert_eq!(layers.serve().unwrap()["port"], s["port"], "one server");
@@ -735,8 +762,17 @@ fn tile_server_over_http() {
             Err(e) => panic!("{e}"),
         }
     };
+    let first_base = || serde_json::from_slice::<Value>(&get("/health").1).unwrap()["first_base_tile_age_us"].as_u64();
+    assert_eq!(first_base(), None);
     let (st, b, h) = get("/layers/base/6/10/20");
     assert_eq!((st, b, h.as_deref()), (200, tile_body(6, 10, 20), Some("network")));
+    for _ in 0..10 {
+        if first_base().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(first_base().is_some());
     assert_eq!(get("/layers/base/6/10/20.pbf").2.as_deref(), Some("cache"));
     let (st, b, _) = get("/layers/base/tilejson.json");
     let tj: Value = serde_json::from_slice(&b).unwrap();

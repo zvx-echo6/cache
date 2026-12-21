@@ -40,6 +40,7 @@ class _MapsPageState extends State<MapsPage> {
   void initState() {
     super.initState();
     _regions?.addListener(_note);
+    unawaited(widget.deps.maps.loadInventory());
     unawaited(_regions?.init());
     WidgetsBinding.instance.addPostFrameCallback((_) => _note());
   }
@@ -161,7 +162,8 @@ class _MapsPageState extends State<MapsPage> {
                   status: [
                     Part(
                       maps.engine.problem ??
-                          '${layers.length} ${layers.length == 1 ? 'layer' : 'layers'} · $on on the map · ${formatBytes(maps.engine.storageTotal)} on this device',
+                          '${layers.length} ${layers.length == 1 ? 'layer' : 'layers'} · $on on the map'
+                          '${maps.engine.inventoryReady ? ' · ${formatBytes(maps.engine.storageTotal)} on this device' : ''}',
                       maps.engine.problem == null ? Tone.normal : Tone.warn,
                     ),
                   ],

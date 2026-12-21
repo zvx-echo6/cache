@@ -60,10 +60,10 @@ class LoadedCatalogue {
   final Map<String, String> skipped;
   final DateTime fetchedAt;
 
-  List<Connector> get connectors => [
+  late final List<Connector> connectors = List.unmodifiable([
     for (final e in catalogue.entries)
       if (definitions[e.id] != null) Connector.parse(definitions[e.id]!, entry: e, origin: Origin.catalogue(catalogue.id, catalogue.title)),
-  ];
+  ]);
 }
 
 /// Downloads a catalogue and its definitions, checking each definition before it is accepted.

@@ -226,6 +226,7 @@ class FakeLiveCore implements LiveCore {
 
   /// While set, cs_live_get waits for it: the core busy with something else (it answers one call at a time).
   Completer<void>? busy;
+  Future<Map<String, dynamic>> Function(Map<String, dynamic>)? getOverride;
 
   /// While set, a download waits for it (a slow provider): a test looks at the page meanwhile.
   Completer<void>? fetchGate;
@@ -277,6 +278,8 @@ class FakeLiveCore implements LiveCore {
 
   @override
   Future<Map<String, dynamic>> get(Map<String, dynamic> request) async {
+    final override = getOverride;
+    if (override != null) return override(request);
     await busy?.future;
     final place = request['place'];
     final s = (place is Map ? storedAt['${request['source']} ${place['key']}'] : null) ?? stored['${request['source']}'];

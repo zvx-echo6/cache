@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:cache/app_fs.dart';
 import 'package:cache/maps/geo.dart';
 import 'package:cache/maps/layers/layer_def.dart';
+import 'package:cache/platform/app_log.dart';
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/data_policy.dart';
 import 'package:cache/video/token_store.dart';
@@ -179,9 +180,106 @@ class FakeNotifier implements AlertNotifier {
 
 CuratedRow row(String title) => kCurated.firstWhere((r) => r.title == title);
 
+class _GatedWeatherKeys extends MemoryTokenStore {
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<String?> read(String key) async {
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+    return super.read(key);
+  }
+}
+
+class _GatedWeatherConnection extends FakeProbe {
+  _GatedWeatherConnection() : super(ConnectionKind.none);
+  final entered = Completer<void>();
+  final release = Completer<void>();
+
+  @override
+  Future<ConnectionKind> current() async {
+    if (!entered.isCompleted) entered.complete();
+    await release.future;
+    return super.current();
+  }
+}
+
+Map<String, dynamic> _startupForecast(DateTime fetched, String temperature) => {
+  'fetched_at': fetched.toIso8601String(),
+  'valid_until': fetched.add(const Duration(hours: 3)).toIso8601String(),
+  'items': [
+    {'address': 'live:openmeteo-forecast/test/now', 'label': 'Now', 'time': fetched.toIso8601String(), 'fields': {'Temperature': temperature}},
+  ],
+};
+
 void main() {
   late Harness h;
   tearDown(() => h.dispose());
+
+  test('saved forecast is usable before secure keys and connectivity, and survives a core miss', () async {
+    h = await Harness.create();
+    await h.only(['openmeteo-forecast']);
+    h.core.saved = [const SavedPlaceRecord(key: 'cabin', name: 'Cabin', lat: 42.5, lon: -113.8)];
+    h.settings.setWatched(kWatchHere, false);
+    final saved = (await h.weather.placeChoices()).firstWhere((p) => p.kind == PlaceKind.saved);
+    h.settings.setWatched(saved.id, true);
+    h.core.stored['openmeteo-forecast'] = _startupForecast(h.clock, '45 °F');
+    expect((await h.weather.homeCard()).temperature, '45 °F');
+    h.weather.dispose();
+
+    final keys = _GatedWeatherKeys();
+    final connection = _GatedWeatherConnection();
+    h = await Harness.create(again: h, start: false, serve: false, before: (next) async {
+      next.secrets = keys;
+      next.probe = connection;
+      next.policy = DataPolicy(settings: next.settings, probe: connection);
+    });
+    final clock = Stopwatch()..start();
+    final starting = h.weather.start();
+    try {
+      await keys.entered.future.timeout(const Duration(seconds: 5));
+      expect(connection.entered.isCompleted, isFalse);
+      expect(h.weather.homeCardNow()?.temperature, '45 °F');
+      logInfo('Weather-shown fixture (blocked keys): ${clock.elapsedMilliseconds} ms');
+      keys.release.complete();
+      await connection.entered.future.timeout(const Duration(seconds: 5));
+      expect(h.weather.homeCardNow()?.temperature, '45 °F');
+      // Transient core miss at the cached, selected saved place.
+      expect((await h.weather.homeCard()).temperature, '45 °F');
+      expect(h.weather.homePlaceNow()?.id, saved.id);
+    } finally {
+      if (!keys.release.isCompleted) keys.release.complete();
+      if (!connection.release.isCompleted) connection.release.complete();
+      await starting;
+    }
+  });
+
+  test('initial forecast reads coalesce and a late reply cannot replace the newer position', () async {
+    h = await Harness.create();
+    await h.only(['openmeteo-forecast']);
+    final older = Completer<Map<String, dynamic>>();
+    final newer = Completer<Map<String, dynamic>>();
+    final requests = <Object?>[];
+    final original = h.weather.watchedPlacesNow().single;
+    h.core.getOverride = (request) {
+      final key = (request['place'] as Map)['key'];
+      requests.add(key);
+      return key == original.key ? older.future : newer.future;
+    };
+    final a = h.weather.viewFor(original);
+    final joined = h.weather.viewFor(original);
+    expect(requests, [original.key]);
+    h.here = (lat: 44.0, lon: -113.8);
+    final moved = h.weather.watchedPlacesNow().single;
+    final b = h.weather.viewFor(moved);
+    expect(requests, [original.key, moved.key]);
+    newer.complete(_startupForecast(h.clock, '68 °F'));
+    await b;
+    older.complete(_startupForecast(h.clock, '43 °F'));
+    await Future.wait([a, joined]);
+    expect(h.weather.homeCardNow()?.temperature, '68 °F');
+  });
 
   // Weather always works (owner, 2026-11-15): whenever no source would be on, the default sources (Weather forecast, Weather alerts,
   // Wildfires, and the alert defaults) come back by themselves. The one state where weather does not work is an unwatched location.

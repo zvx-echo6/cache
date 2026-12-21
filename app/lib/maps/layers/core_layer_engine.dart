@@ -53,7 +53,7 @@ class CoreLayerEngine extends LayerEngine {
   @override
   Future<void> refreshInstalled() async {
     if (_core == null || _disposed) return;
-    await _reload();
+    await _reloadCatalogue();
     _dropPlanner();
     _generation++;
     notifyListeners();
@@ -127,6 +127,42 @@ class CoreLayerEngine extends LayerEngine {
   Timer? _poll;
   bool _disposed = false;
   double _cacheBytes = 0;
+  bool _inventoryReady = false;
+  Future<void>? _inventoryLoad;
+
+  @override
+  bool get inventoryReady => _inventoryReady;
+
+  @override
+  Future<void> loadInventory() async {
+    if (_disposed || _inventoryReady || _core == null) return;
+    await (_inventoryLoad ??= _loadInventory().whenComplete(() => _inventoryLoad = null));
+  }
+
+  Future<void> _loadInventory() async {
+    await _loadSaved();
+    final clock = Stopwatch()..start();
+    await _reload();
+    if (reattachJobs) await _reattach(_core!);
+    _inventoryReady = true;
+    logInfo('Maps inventory: ${clock.elapsedMilliseconds} ms (${_areas.length} area rows, ${_entries.values.map((e) => e['download_layer']).toSet().length} stores)');
+    notifyListeners();
+  }
+
+  @override
+  Future<Duration?> firstBaseTileAge() async {
+    if (_port == 0 || plat.isWeb) return null;
+    final client = http.Client();
+    try {
+      final reply = await client.get(Uri.parse('$_tileBase/health')).timeout(const Duration(seconds: 1));
+      final age = (jsonDecode(reply.body) as Map)['first_base_tile_age_us'];
+      return age is int ? Duration(microseconds: age) : null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close();
+    }
+  }
 
   static Future<bool> _platformConnected() async {
     try {
@@ -189,8 +225,13 @@ class CoreLayerEngine extends LayerEngine {
     }
   }
 
+  Future<void>? _starting;
+
   @override
-  Future<void> start() async {
+  Future<void> start() => _starting ??= _startEngine().whenComplete(() => _starting = null);
+
+  Future<void> _startEngine() async {
+    if (_ready || _disposed) return;
     _problem = null;
     _blocked = false;
     try {
@@ -201,15 +242,19 @@ class CoreLayerEngine extends LayerEngine {
         return;
       }
       _online = await _connected();
-      await _loadSaved();
-      final s = await core.layers('server', jsonEncode({'online': _online}));
+      final s = await core.layers('server', jsonEncode({'online': _online, 'definitions': true}));
       _port = (s['port'] as num).toInt();
       // The connection coming back is heard at once, not only when the map next moves: the map then loads its sources again.
       try {
         _connection ??= policy?.probe.changes.listen((_) => unawaited(refreshOnline(force: true)));
       } catch (_) {}
-      await _reload();
-      if (reattachJobs) await _reattach(core);
+      final defs = s['layers'];
+      if (defs is List) {
+        _readDefinitions(defs);
+      } else {
+        // Older cores only supply definitions as part of the inventory.
+        await loadInventory();
+      }
       _ready = true;
       notifyListeners();
       unawaited(refreshCatalogue());
@@ -246,11 +291,17 @@ class CoreLayerEngine extends LayerEngine {
 
   /// Reads the catalogue and what is installed from the core.
   Future<void> _reload() async {
-    final core = _core!;
-    final j = await core.layers('list');
+    final j = await _core!.layers('list');
+    _readDefinitions(j['layers'] as List? ?? const []);
+    final vc = j['viewed_cache'];
+    _cacheBytes = vc is Map ? ((vc['bytes'] as num?) ?? 0).toDouble() : 0;
+    _readAreas();
+  }
+
+  void _readDefinitions(List<dynamic> rows) {
     _entries.clear();
     final defs = <LayerDef>[];
-    for (final e in (j['layers'] as List? ?? const [])) {
+    for (final e in rows) {
       final entry = (e as Map).cast<String, dynamic>();
       try {
         final def = LayerDef.fromJson((entry['definition'] as Map).cast<String, dynamic>());
@@ -261,9 +312,18 @@ class CoreLayerEngine extends LayerEngine {
       }
     }
     _layers = _ordered(_withDerivedZooms(defs));
-    final vc = j['viewed_cache'];
-    _cacheBytes = vc is Map ? ((vc['bytes'] as num?) ?? 0).toDouble() : 0;
-    _readAreas();
+  }
+
+  Future<void> _reloadCatalogue() async {
+    await _inventoryLoad;
+    if (_inventoryReady) {
+      await _reload();
+      return;
+    }
+    final reply = await _core!.layers('server', '{"definitions":true}');
+    final defs = reply['layers'];
+    // Inventory may have been requested while the server reply was in flight.
+    if (defs is List && !_inventoryReady) _readDefinitions(defs);
   }
 
   /// Hillshade and contours have no source of their own: they take their zooms and tile size from the elevation layer
@@ -308,7 +368,7 @@ class CoreLayerEngine extends LayerEngine {
     try {
       await core.layers('refresh');
       _dropPlanner();
-      await _reload();
+      await _reloadCatalogue();
       notifyListeners();
     } catch (e) {
       logError('Layer catalog refresh', error: e);
@@ -324,7 +384,7 @@ class CoreLayerEngine extends LayerEngine {
       throw FormatException(e.message);
     }
     _dropPlanner();
-    await _reload();
+    await _reloadCatalogue();
     notifyListeners();
   }
 
@@ -335,7 +395,7 @@ class CoreLayerEngine extends LayerEngine {
   Future<void> removeDefinition(String id) async {
     await _core!.layers('remove', id);
     _dropPlanner();
-    await _reload();
+    await _reloadCatalogue();
     notifyListeners();
   }
 
@@ -755,6 +815,7 @@ class CoreLayerEngine extends LayerEngine {
   @override
   Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, ({double lat, double lon})? near, List<List<List<double>>>? outline}) async {
     await policy?.checkDownload(anyway: anyway);
+    await loadInventory();
     final def = layer(layerId) ?? (throw StateError('Unknown layer'));
     final est = await estimate(layerId, area, zoom: zoom, outline: outline);
     if (!est.allowed) throw StateError(est.problem ?? 'This area cannot be downloaded');
@@ -1057,6 +1118,7 @@ class CoreLayerEngine extends LayerEngine {
 
   @override
   Future<void> delete(String areaId) async {
+    await loadInventory();
     await _startingUpdates[areaId];
     final r = _running[areaId];
     if (r != null) {
@@ -1089,6 +1151,7 @@ class CoreLayerEngine extends LayerEngine {
       _startingUpdates[areaId] ??= _update(areaId, anyway: anyway).whenComplete(() { _startingUpdates.remove(areaId); });
 
   Future<void> _update(String areaId, {required bool anyway}) async {
+    await loadInventory();
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.values.where((x) => x.id == areaId).firstOrNull;
     if (a == null || _running.containsKey(areaId)) return;

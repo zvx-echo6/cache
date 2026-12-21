@@ -13,6 +13,7 @@ import '../theme.dart';
 import '../weather/alert_watch.dart' show sameAlert;
 import '../weather/connector.dart';
 import '../weather/live_view.dart';
+import '../weather/first_forecast_timing.dart';
 import '../weather/place_alerts.dart' show PlaceAlertRule;
 import '../weather/place_summary.dart';
 import '../weather/places.dart';
@@ -58,6 +59,8 @@ class _WeatherScreenState extends State<WeatherScreen> {
   /// What the core last answered for each place this screen asked about, by place id. Until it answers for a place, what the
   /// app kept of its last answer shows.
   final Map<String, List<SourceView>> _answers = {};
+  final Map<String, String?> _answerPositions = {};
+  late final FirstForecastTiming _timing;
 
   /// Counts the core's answers, so Places (a sheet over this screen) redraws when one comes.
   final ValueNotifier<int> _answered = ValueNotifier<int>(0);
@@ -72,6 +75,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
   @override
   void initState() {
     super.initState();
+    _timing = FirstForecastTiming('screen', w.clockNow);
     w.addListener(_changed);
     w.focus.addListener(_onFocus);
     logInfo('Weather: screen opened; ${w.sourcesLine()}');
@@ -103,7 +107,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
     w.focus.value = null;
     setState(() => _placeId = f.placeId);
     await _load();
-    if (!mounted) return;
+    if (!mounted || _placeId != f.placeId) return;
     // (a place that is no longer watched has nothing to open: it says the same)
     for (final v in _answers[f.placeId] ?? const <SourceView>[]) {
       for (final i in v.items) {
@@ -120,7 +124,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
 
   /// What the page was last read for: an update, a source switched, and the fetch made for "Where I am" alone after it moved
   /// (that one changes no update time; without it the page kept saying nothing was downloaded for the new position).
-  int get _revision => Object.hash(w.lastOkAt, w.enabledSources.length, w.updating, w.hereFetchedAt);
+  int get _revision => w.readRevision;
 
   void _changed() {
     if (_revision != _seenRevision && !w.updating) _load();
@@ -132,28 +136,43 @@ class _WeatherScreenState extends State<WeatherScreen> {
   Future<void> _load() async {
     _seenRevision = _revision;
     final load = ++_loads;
-    if (_places == null) {
-      final now = w.watchedPlacesNow();
-      if (now.isNotEmpty) {
-        setState(() {
-          _places = now;
-          _pick(now);
-        });
-      }
+    final now = w.watchedPlacesNow();
+    if (now.isNotEmpty) {
+      setState(() {
+        _places = now;
+        _pick(now);
+      });
     }
+    final selected = now.where((p) => p.id == _placeId).firstOrNull;
+    final early = selected == null ? null : _readPlace(load, selected);
     final places = await w.watchedPlaces();
-    if (!mounted) return;
+    if (!mounted || load != _loads) return;
     setState(() {
       _places = places;
       _pick(places);
     });
     final p = places.where((p) => p.id == _placeId).firstOrNull;
     if (p == null) return;
+    if (selected?.id == p.id && selected?.key == p.key) {
+      await early;
+    } else {
+      await _readPlace(load, p);
+    }
+    if (mounted && load == _loads) unawaited(_loadOthers(load, places, p.id));
+  }
+
+  Future<void> _readPlace(int load, WatchPlace p) async {
     final views = await w.viewFor(p);
-    if (!mounted) return;
-    setState(() => _answers[p.id] = views);
+    if (!mounted || load != _loads || _placeId != p.id) return;
+    _keepAnswer(p, views);
+  }
+
+  void _keepAnswer(WatchPlace p, List<SourceView> views) {
+    setState(() {
+      _answerPositions[p.id] = p.key;
+      _answers[p.id] = views;
+    });
     _answered.value++;
-    if (load == _loads) unawaited(_loadOthers(load, places, p.id));
   }
 
   /// The other watched places, after the one on screen: Places lists each one's temperature and worst event, and the top card
@@ -163,8 +182,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
       if (q.id == shown) continue;
       final views = await w.viewFor(q);
       if (!mounted || load != _loads) return;
-      setState(() => _answers[q.id] = views);
-      _answered.value++;
+      _keepAnswer(q, views);
     }
   }
 
@@ -190,12 +208,12 @@ class _WeatherScreenState extends State<WeatherScreen> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(r.words)));
-    _load();
+    if (_revision != _seenRevision) _load();
   }
 
   /// What the screen says about [p]: from the core's answer when it has come, else from what the app kept.
   PlaceSummary _summary(WatchPlace p) {
-    final answered = _answers[p.id];
+    final answered = _answerPositions[p.id] == p.key ? _answers[p.id] : null;
     return PlaceSummary.of(
       place: p,
       // a source switched off since the answer is not shown
@@ -209,6 +227,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _timing.shown(local: w.started, useful: false);
     final places = _places;
     return Scaffold(
       appBar: AppBar(
@@ -279,6 +298,11 @@ class _WeatherScreenState extends State<WeatherScreen> {
   Widget _page(BuildContext context, List<WatchPlace> places) {
     final p = places.where((p) => p.id == _placeId).firstOrNull ?? places.first;
     final s = _summary(p);
+    _timing.shown(
+      local: w.started,
+      useful: s.reading != null || s.days.isNotEmpty,
+      fetchedAt: DateTime.tryParse(s.forecast?.fetchedAt ?? ''),
+    );
     final plain = _plainLine(s);
     final nearby = _nearby(context, s);
     final forecast = _forecast(context, s);

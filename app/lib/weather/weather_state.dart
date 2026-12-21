@@ -37,6 +37,7 @@ export 'source_health.dart';
 
 /// Where the phone is, as far as weather is concerned.
 typedef Position = ({double lat, double lon});
+typedef _WeatherAnswers = List<(SourceView, Map<String, dynamic>?)>;
 
 /// What the one status line at the top of Weather and alerts says.
 class WeatherStatus {
@@ -75,6 +76,7 @@ class HomeWeather {
     this.alertsKnown = false,
     this.alertsExpired = false,
     this.checked,
+    this.forecastFetchedAt,
     this.answer,
   });
 
@@ -112,6 +114,7 @@ class HomeWeather {
 
   /// A forecast source is on but nothing is downloaded for the place yet.
   final bool forecastMissing;
+  final DateTime? forecastFetchedAt;
 
   /// Warnings first, then fires.
   final List<HomeAlert> alerts;
@@ -303,6 +306,8 @@ class WeatherState extends ChangeNotifier {
   final Set<String> _keys = {};
   Set<String> _registered = {};
   bool _started = false;
+  Future<void>? _starting;
+  bool _startupPolicyReady = false;
   bool _updating = false;
   bool _refreshing = false;
   final Map<String, String> _catalogueErrors = {};
@@ -728,11 +733,16 @@ class WeatherState extends ChangeNotifier {
 
   /// Reads what is kept on the phone, tells the core what it may fetch and holds, and (when due) looks for catalogue updates.
   /// Called once the core has opened.
-  Future<void> start({DiagnosticRecorderGetter? diagnostics}) async {
+  Future<void> start({DiagnosticRecorderGetter? diagnostics}) {
+    if (_started && _starting == null) return Future.value();
+    return _starting ??= _start(diagnostics: diagnostics).whenComplete(() => _starting = null);
+  }
+
+  Future<void> _start({DiagnosticRecorderGetter? diagnostics}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherStart);
+    final clock = Stopwatch()..start();
     try {
-      if (_started) { _weatherEnd(span, DiagnosticOutcome.skipped); return; }
       _store = catalogueFiles != null ? CatalogueStore.files(await catalogueFiles!()) : CatalogueStore((await catalogueDir!()));
       try {
         _builtIn = [for (final t in await builtIns()) Connector.parse(t)];
@@ -742,6 +752,13 @@ class WeatherState extends ChangeNotifier {
       }
       _catalogues = _store!.loadAll();
       _moveLinkedLists();
+      _readStatus();
+      _readHereData();
+      _readSaved();
+      await _readShown();
+      _started = true;
+      logInfo('Weather startup: local cache ready ${clock.elapsedMilliseconds} ms');
+      notifyListeners();
       try {
         await roads?.load();
         await roads?.migrateIdaho(secrets);
@@ -749,10 +766,6 @@ class WeatherState extends ChangeNotifier {
         _weatherFailure(span, e);
         logError('Road sources move', error: e);
       }
-      _readStatus();
-      _readShown();
-      _readHereData();
-      _readSaved();
       await _readKeys(diagnostics: () => recorder);
       _kind = await policy.probe.current();
       if (_kind != ConnectionKind.none) _lastOnlineAt = _now();
@@ -760,12 +773,10 @@ class WeatherState extends ChangeNotifier {
       try {
         _sub = policy.probe.changes.listen(_onConnection);
       } catch (_) {}
-      _started = true;
-      // What is kept on the phone (the sources that are on, the last data shown, the saved places) shows from here, before the core
-      // has answered anything: the rest of start waits for the core.
-      notifyListeners();
       await _keepDefaultsOn();
       await _applyAll(diagnostics: () => recorder);
+      _startupPolicyReady = true;
+      _dataRevision++;
       notifyListeners();
       if (_catalogueDue) {
         _startupRefresh = refreshCatalogues(diagnostics: () => recorder);
@@ -836,8 +847,10 @@ class WeatherState extends ChangeNotifier {
   }
 
   void _onSettings() {
-    unawaited(pushPolicy());
-    unawaited(publishPlan());
+    if (_startupPolicyReady) {
+      unawaited(pushPolicy());
+      unawaited(publishPlan());
+    }
     notifyListeners();
   }
 
@@ -950,25 +963,36 @@ class WeatherState extends ChangeNotifier {
   }
 
   String _lastPlan = '';
+  Future<void>? _publishingPlan;
+  bool _planChanged = false;
 
   /// What the server's own timer keeps fetching with no tab open (a browser; see [onPlan]): the sources that are on and ready, and the
   /// watched places with the request the core takes for each. Sent only when it changed.
   Future<void> publishPlan() async {
     final send = onPlan;
     if (send == null || !_started) return;
+    _planChanged = true;
+    await (_publishingPlan ??= _publishPlans(send).whenComplete(() => _publishingPlan = null));
+  }
+
+  Future<void> _publishPlans(Future<void> Function(Map<String, dynamic>) send) async {
     try {
-      final places = await watchedPlaces();
-      final plan = <String, dynamic>{
-        'sources': [
-          for (final c in enabledSources)
-            if (keyReady(c)) {'id': c.id, 'title': c.title, 'category': c.category, 'alerts': c.category == 'alerts' || c.category == 'fire' || c.id == 'alerts'},
-        ],
-        'places': [for (final p in places) {'id': p.id, 'name': p.name, 'request': placeRequest(p)}],
-      };
-      final text = jsonEncode(plan);
-      if (text == _lastPlan) return;
-      await send(plan);
-      _lastPlan = text;
+      while (_planChanged && !_disposed) {
+        _planChanged = false;
+        final places = await watchedPlaces();
+        if (_disposed) return;
+        final plan = <String, dynamic>{
+          'sources': [
+            for (final c in enabledSources)
+              if (keyReady(c)) {'id': c.id, 'title': c.title, 'category': c.category, 'alerts': c.category == 'alerts' || c.category == 'fire' || c.id == 'alerts'},
+          ],
+          'places': [for (final p in places) {'id': p.id, 'name': p.name, 'request': placeRequest(p)}],
+        };
+        final text = jsonEncode(plan);
+        if (text == _lastPlan) continue;
+        await send(plan);
+        _lastPlan = text;
+      }
     } catch (e) {
       logError('Live plan for the server', error: e);
     }
@@ -1459,21 +1483,33 @@ class WeatherState extends ChangeNotifier {
 
   /// Everything that can be watched: where the phone is, each saved place by name, and the downloaded regions. The saved places are
   /// the core's; when it cannot answer, the ones it last gave.
+  Future<List<SavedPlaceRecord>>? _readingPlaces;
+  int _placeRead = 0;
+  int _placeRevision = 0;
+
   Future<List<WatchPlace>> placeChoices() async {
+    final saved = await (_readingPlaces ??= _readPlaces(_placeRead));
+    return _choices(saved);
+  }
+
+  Future<List<SavedPlaceRecord>> _readPlaces(int revision) async {
     List<SavedPlaceRecord> saved;
     try {
       saved = await core.savedPlaces();
+      final held = await heldPlaceKeys?.call() ?? const <String>[];
+      if (revision != _placeRead || _disposed) return _savedKept ?? const [];
       _keepSaved(saved);
       // A newly saved place is watched (see AppSettings.noteSavedPlaces).
-      final held = await heldPlaceKeys?.call() ?? const <String>[];
       settings.noteSavedPlaces(
         [for (final s in saved) 'place:${s.key}'],
         held: [for (final key in held) 'place:$key'],
       );
     } catch (_) {
       saved = _savedKept ?? const [];
+    } finally {
+      if (revision == _placeRead) _readingPlaces = null;
     }
-    return _choices(saved);
+    return saved;
   }
 
   /// [placeChoices] at once, without the core: the saved places it last gave (kept in a file). At start the core can be busy for
@@ -1485,14 +1521,17 @@ class WeatherState extends ChangeNotifier {
   /// moment its place is here it is listed (the screens hear this) and its weather is fetched, with no tap and no restart.
   Future<void> savedPlacesChanged() async {
     if (_disposed) return;
-    final before = {for (final s in _savedKept ?? const <SavedPlaceRecord>[]) s.key};
+    final before = _savedKept;
+    _placeRead++;
+    _readingPlaces = null;
     await placeChoices();
+    if (identical(before, _savedKept)) return;
     final w = settings.watchedPlaces;
+    final previous = {for (final s in before ?? const <SavedPlaceRecord>[]) s.key};
     final after = {for (final s in _savedKept ?? const <SavedPlaceRecord>[]) s.key};
-    if (after.length == before.length && after.containsAll(before)) return;
     notifyListeners();
     onPlacesChanged?.call();
-    if (after.difference(before).any((k) => w.contains('place:$k'))) unawaited(updateNow());
+    if (after.difference(previous).any((k) => w.contains('place:$k'))) unawaited(updateNow());
   }
 
   /// [watchedPlaces] at once, without the core (see [placeChoicesNow]).
@@ -1631,6 +1670,7 @@ class WeatherState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics);
     final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherFetchHere);
     try {
+      if (!_startupPolicyReady) await _starting;
       if (_disposed || _updating || _updateRunning) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.policyHeld); return; }
       final srcs = [for (final c in enabledSources) if (keyReady(c)) c];
       final here = [for (final p in await watchedPlaces()) if (p.kind == PlaceKind.here) p];
@@ -1658,6 +1698,7 @@ class WeatherState extends ChangeNotifier {
             }
           }(),
       ]);
+      _dataRevision++;
       notifyListeners();
       await checkAlerts(diagnostics: () => recorder);
       _weatherEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
@@ -1732,8 +1773,9 @@ class WeatherState extends ChangeNotifier {
   void _keepSaved(List<SavedPlaceRecord> saved) {
     final text = jsonEncode([for (final s in saved) _savedJson(s)]);
     final before = _savedKept == null ? null : jsonEncode([for (final s in _savedKept!) _savedJson(s)]);
-    _savedKept = saved;
     if (text == before) return;
+    _savedKept = saved;
+    _placeRevision++;
     try {
       _store?.files.write(_savedFile, text);
     } catch (_) {}
@@ -1765,6 +1807,7 @@ class WeatherState extends ChangeNotifier {
     if (_updating || _updateRunning) { _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld); return const UpdateReport(nothingToDo: 'Already updating'); }
     _updateRunning = true;
     try {
+      if (!_startupPolicyReady) await _starting;
       final report = await _update(force, recorder, span);
       _weatherReport(span, report);
       return report;
@@ -1831,6 +1874,7 @@ class WeatherState extends ChangeNotifier {
     logInfo('Live update: ${outcomes.length} fetches at once in ${all.elapsedMilliseconds} ms ($fetched downloaded, $fresh still fresh, ${failures.length} failed)');
     _lastRunAt = _now();
     if (fetched + fresh > 0) _lastOkAt = _lastRunAt;
+    _dataRevision++;
     // Every source that failed, not only the first.
     _lastFailure = failures.isEmpty ? null : (failures.length == 1 ? failures.single : '${failures.length} updates failed: ${failures.join('; ')}');
     _saveStatus();
@@ -1954,6 +1998,7 @@ class WeatherState extends ChangeNotifier {
       }
       _lastRunAt = _now();
       if (fetched + fresh > 0) _lastOkAt = _lastRunAt;
+      _dataRevision++;
       _saveStatus();
       notifyListeners();
       await checkAlerts(diagnostics: () => recorder);
@@ -1973,7 +2018,7 @@ class WeatherState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherDueCheck);
     try {
-      if (!_started || _updating || _updateRunning || enabledSources.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unknown); return null; }
+      if (!_startupPolicyReady || _updating || _updateRunning || enabledSources.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unknown); return null; }
       // The server's own timer writes this file too (a browser); a phone has nothing to read again.
       if (catalogueFiles != null) await _store?.files.reload(_statusFile);
       _readStatus();
@@ -2086,20 +2131,65 @@ class WeatherState extends ChangeNotifier {
 
   /// [viewFor], with each source's answer as the core gave it beside its view (null where the source holds nothing). Home's
   /// card keeps the answers, to be worked out again at a later moment ([homeCardAsOfNow]).
-  Future<List<(SourceView, Map<String, dynamic>?)>> _answersFor(WatchPlace p, {DiagnosticRecorderGetter? diagnostics}) async {
+  int _dataRevision = 0;
+  int _readGeneration = 0;
+  List<Object?> _readInputs = const [];
+  final _answerReads = <String, ({String key, Object token, Future<_WeatherAnswers> read})>{};
+
+  int get readRevision {
+    final inputs = <Object?>[
+      _started, _dataRevision, _placeRevision, _kind, waitingForPosition, _lastOkAt, _lastRunAt,
+      ...(settings.watchedPlaces.toList()..sort()),
+      for (final c in enabledSources) (c.id, c.defText, keyReady(c)),
+    ];
+    if (!listEquals(inputs, _readInputs)) {
+      _readInputs = inputs;
+      _readGeneration++;
+    }
+    return _readGeneration;
+  }
+
+  Future<_WeatherAnswers> _answersFor(WatchPlace p, {DiagnosticRecorderGetter? diagnostics}) {
+    final revision = readRevision;
+    final key = jsonEncode([revision, placeRequest(p)]);
+    final running = _answerReads[p.id];
+    if (running != null && running.key == key) return running.read;
+    final token = Object();
+    bool current() => !_disposed && identical(_answerReads[p.id]?.token, token) && revision == readRevision;
+    final read = _readAnswers(p, enabledSources, current, diagnostics: diagnostics).whenComplete(() {
+      if (identical(_answerReads[p.id]?.token, token)) _answerReads.remove(p.id);
+    });
+    _answerReads[p.id] = (key: key, token: token, read: read);
+    return read;
+  }
+
+  Future<_WeatherAnswers> _readAnswers(WatchPlace p, List<Connector> sources, bool Function() current, {DiagnosticRecorderGetter? diagnostics}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     var kept = false;
     Future<(SourceView, Map<String, dynamic>?)> one(Connector c) async {
       final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherRead);
+      final key = '${c.id} ${p.id}';
+      (SourceView, Map<String, dynamic>)? lastForecast() {
+        final last = _shown[key];
+        if (last == null || groupOf(c) != LiveGroup.forecast || (last['items'] as List?)?.isNotEmpty != true || !_keptFits(last, p)) return null;
+        return (_viewOf(c, p, last, kept: true), last);
+      }
       try {
         final g = await _getFor(c, p, diagnostics: () => recorder);
         // A forecast's answer with no items must not wipe the last good one kept for Home at start. For everything that is
         // happening (warnings, fires and the rest) no items is the answer: the core leaves out what has ended and gives an
         // empty list when nothing is active (the "none active" entry is the assistant's tool's, not this call's), so it
         // replaces what was kept; else a warning that ended came back at every start until the core answered.
-        final key = '${c.id} ${p.id}';
-        final had = (_shown[key]?['items'] as List?)?.isNotEmpty ?? false;
-        if (!had || (g['items'] as List?)?.isNotEmpty == true || groupOf(c) == LiveGroup.alerts) {
+        final last = lastForecast();
+        final previous = DateTime.tryParse('${last?.$2['fetched_at']}');
+        final fetched = DateTime.tryParse('${g['fetched_at']}');
+        final empty = (g['items'] as List?)?.isNotEmpty != true;
+        final older = previous != null && fetched != null && fetched.isBefore(previous);
+        if (last != null && (older || !current())) {
+          _weatherEnd(span, DiagnosticOutcome.succeeded);
+          return last;
+        }
+        if (current() && (last == null || !empty || groupOf(c) == LiveGroup.alerts)) {
           _shown[key] = g;
           kept = true;
         }
@@ -2112,16 +2202,16 @@ class WeatherState extends ChangeNotifier {
         // never come true. It says why instead, in the words a failed update has for it.
         // Nothing downloaded because the last update failed for it: it says why, in that update's words, not that an update
         // will get it.
-        return (SourceView(source: c, place: p, missing: true, error: e.code == 'not_found' ? (keyReady(c) ? _sourceErrors[c.id] : null) : (_sourceErrors[c.id] ?? e.message)), null);
+        return lastForecast() ?? (SourceView(source: c, place: p, missing: true, error: e.code == 'not_found' ? (keyReady(c) ? _sourceErrors[c.id] : null) : (_sourceErrors[c.id] ?? e.message)), null);
       } catch (e) {
         _weatherFailure(span, e);
-        return (SourceView(source: c, place: p, missing: true, error: _sourceErrors[c.id]), null);
+        return lastForecast() ?? (SourceView(source: c, place: p, missing: true, error: _sourceErrors[c.id]), null);
       }
     }
 
     // asked all at once (the core answers them one after another, without a round trip between)
-    final out = await Future.wait([for (final c in enabledSources) one(c)]);
-    if (kept) _saveShown();
+    final out = await Future.wait([for (final c in sources) one(c)]);
+    if (kept) unawaited(_saveShown());
     return out;
   }
 
@@ -2270,11 +2360,11 @@ class WeatherState extends ChangeNotifier {
 
   static const String _shownFile = 'last-shown.json';
 
-  void _readShown() {
+  Future<void> _readShown() async {
     try {
-      final text = _store?.files.read(_shownFile);
+      final text = await _store?.files.readAsync(_shownFile);
       if (text == null) return;
-      final j = jsonDecode(text);
+      final j = text.length < 64 * 1024 ? jsonDecode(text) : await compute(jsonDecode, text);
       if (j is! Map) return;
       for (final e in j.entries) {
         if (e.value is Map) _shown.putIfAbsent(e.key as String, () => (e.value as Map).cast<String, dynamic>());
@@ -2282,10 +2372,21 @@ class WeatherState extends ChangeNotifier {
     } catch (_) {}
   }
 
-  void _saveShown() {
-    try {
-      _store?.files.write(_shownFile, jsonEncode(_shown));
-    } catch (_) {}
+  Future<void>? _writingShown;
+
+  Future<void> _saveShown() {
+    final snapshot = Map<String, Map<String, dynamic>>.of(_shown);
+    final before = _writingShown;
+    Future<void> write() async {
+      try {
+        await _store?.files.writeAsync(_shownFile, await compute(jsonEncode, snapshot));
+      } catch (_) {}
+    }
+    late final Future<void> next;
+    next = (before == null ? write() : before.then((_) => write())).whenComplete(() {
+      if (identical(_writingShown, next)) _writingShown = null;
+    });
+    return _writingShown = next;
   }
 
   /// Pops up what is new near the watched places (warnings and fires; see [pickNewAlerts]) as the person's "Pop up for" says, silent in
@@ -2377,7 +2478,7 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// The place Home talks about: "Where I am" when it is watched and known, else the first watched place.
-  Future<WatchPlace?> homePlace() async => _homeOf(await watchedPlaces());
+  Future<WatchPlace?> homePlace() async => homePlaceNow() ?? _homeOf(await watchedPlaces());
 
   /// [homePlace] at once, without the core (see [placeChoicesNow]).
   WatchPlace? homePlaceNow() => _homeOf(watchedPlacesNow());
@@ -2407,6 +2508,7 @@ class WeatherState extends ChangeNotifier {
     final p = await homePlace();
     if (p == null) return HomeWeather(message: _noPlaceWords);
     final answers = await _answersFor(p);
+    await _writingShown;
     return _homeFrom(p, [for (final (v, _) in answers) v], answer: HomeAnswer._(p, answers));
   }
 
@@ -2420,7 +2522,10 @@ class WeatherState extends ChangeNotifier {
     if (a == null) return h;
     final early = _homeEarly();
     if (early != null) return early;
-    return _homeFrom(a.place, [for (final (v, g) in a._answers) g == null ? v : _viewOf(v.source, a.place, g, kept: true)], answer: a);
+    return _homeFrom(a.place, [
+      for (final (v, g) in a._answers)
+        if (isOn(v.source.id)) g == null ? v : _viewOf(v.source, a.place, g, kept: true),
+    ], answer: a);
   }
 
   /// [homeCard] at once, without the core: what was last shown for the place Home talks about, with its age as of now; null while
@@ -2430,9 +2535,13 @@ class WeatherState extends ChangeNotifier {
     final early = _homeEarly();
     if (early != null) return early;
     final p = homePlaceNow();
-    final kept = p == null ? null : keptViewFor(p);
-    if (p == null || kept == null) return null;
-    return _homeFrom(p, kept);
+    if (p == null) return null;
+    final answers = [
+      for (final c in enabledSources)
+        if (_shown['${c.id} ${p.id}'] case final g? when _keptFits(g, p)) (_viewOf(c, p, g, kept: true), g),
+    ];
+    if (answers.isEmpty) return null;
+    return _homeFrom(p, [for (final (v, _) in answers) v], answer: HomeAnswer._(p, answers));
   }
 
   /// What the card says before it is about a place: getting ready, off, or not set up.
@@ -2453,6 +2562,7 @@ class WeatherState extends ChangeNotifier {
     final forecast = [for (final c in enabledSources) if (groupOf(c) == LiveGroup.forecast) c];
     final counted = [for (final c in enabledSources) if (c.category == 'alerts' || c.category == 'fire' || c.id == 'alerts') c];
     String? temperature, conditions, high, low, age;
+    DateTime? forecastFetchedAt;
     var forecastExpired = false;
     // Each forecast source gives its reading by the rule the Weather screen goes by ([readingOf]): a forecast's own /now item,
     // else (a weather station list, as NWS current conditions) the nearest station that reports a temperature. A source that
@@ -2477,8 +2587,12 @@ class WeatherState extends ChangeNotifier {
         temperature = i.fields['Temperature'];
         age = v.age;
         forecastExpired = v.expired;
+        forecastFetchedAt = DateTime.tryParse(v.fetchedAt ?? '');
       }
-      conditions ??= i.fields['Conditions'];
+      if (conditions == null && i.fields['Conditions'] != null) {
+        conditions = i.fields['Conditions'];
+        forecastFetchedAt ??= DateTime.tryParse(v.fetchedAt ?? '');
+      }
     }
     // A source's periods that have not passed, by the Weather screen's rule: in a copy the app kept, yesterday's day is still
     // listed, and its high and low are not today's. A list of stations has no periods.
@@ -2504,6 +2618,7 @@ class WeatherState extends ChangeNotifier {
         low = i.fields['Low (early morning)'] ?? i.fields['Low'];
         age = v.age;
         forecastExpired = v.expired;
+        forecastFetchedAt = DateTime.tryParse(v.fetchedAt ?? '');
         break;
       }
     }
@@ -2518,6 +2633,7 @@ class WeatherState extends ChangeNotifier {
         if (h == null && l == null) continue;
         high = h;
         low = l;
+        forecastFetchedAt ??= DateTime.tryParse(v.fetchedAt ?? '');
         break;
       }
       if (high != null || low != null) break;
@@ -2567,6 +2683,7 @@ class WeatherState extends ChangeNotifier {
       expired: forecastExpired,
       // "no forecast yet" only when there is nothing to show: never beside a high and low
       forecastMissing: forecast.isNotEmpty && temperature == null && conditions == null && high == null && low == null,
+      forecastFetchedAt: forecastFetchedAt,
       alerts: [...warnings, ...fires],
       alertsKnown: anyAlerts,
       alertsExpired: alertsExpired,

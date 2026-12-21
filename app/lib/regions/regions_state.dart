@@ -820,7 +820,7 @@ class RegionsState extends ChangeNotifier {
   }
 
   void _onMaps() {
-    if (!_migrated && maps.engine.ready && _restored) unawaited(migrateOldDownloads().catchError((_) {}));
+    if (!_migrated && maps.engine.inventoryReady && _restored) unawaited(migrateOldDownloads().catchError((_) {}));
     _inventoryChanged();
     notifyListeners();
   }
@@ -1046,7 +1046,7 @@ class RegionsState extends ChangeNotifier {
       _elevationEstimates.clear();
     }
     final key = jsonEncode([
-      heights, maps.engine.ready,
+      heights, maps.engine.inventoryReady,
       for (final area in allAreas)
         [area.id, area.phase.name, maps.engine.latestVersion(area.layerId), area.fetchedAt?.millisecondsSinceEpoch],
       for (final id in ids)
@@ -1232,7 +1232,7 @@ class RegionsState extends ChangeNotifier {
   /// something changed. Unversioned tile sources specify an interval instead.
   Future<void> _refreshInstalledMaps() async {
     final engine = maps.engine;
-    if (!_eligible || !engine.ready || !_kept.values.any((k) => k.areas.isNotEmpty || k.terrain.isNotEmpty)) return;
+    if (!_eligible || !engine.inventoryReady || !_kept.values.any((k) => k.areas.isNotEmpty || k.terrain.isNotEmpty)) return;
     await engine.refreshCatalogue();
     if (!_eligible || engine.allAreas.any((a) => a.phase == AreaPhase.running)) return;
     final now = _clock();
@@ -1271,6 +1271,7 @@ class RegionsState extends ChangeNotifier {
   }
 
   bool _needsElevation(String id) {
+    if (!maps.engine.inventoryReady) return false;
     final version = _elevation.version;
     if (version == null || !_hasLocalRoads(id) || _removing.contains(id)) return false;
     final kept = _kept[id];
@@ -2575,7 +2576,7 @@ class RegionsState extends ChangeNotifier {
   /// layers are read, and only once.
   @visibleForTesting
   Future<void> migrateOldDownloads() {
-    if (_migrated || !maps.engine.ready) return Future<void>.value();
+    if (_migrated || !maps.engine.inventoryReady) return Future<void>.value();
     return _migration ??= _migrateOldDownloads().whenComplete(() => _migration = null);
   }
 
@@ -2855,7 +2856,7 @@ class RegionsState extends ChangeNotifier {
       // landed in its live store) is the other device's: it is listed once, with the region that device shares; and one whose areas
       // are gone everywhere (a delete took them) is not left behind as "0 B".
       final shared = <String>{for (final p in _peers) ...[...p.areas, ...p.terrain, ...p.directionsTerrain]};
-      final known = maps.engine.ready ? {for (final a in maps.engine.allAreas) a.id} : null;
+      final known = maps.engine.inventoryReady ? {for (final a in maps.engine.allAreas) a.id} : null;
       final adopted = [
         for (final k in _kept.values)
           if (k.kind == kAreaRegionKind && k.areas.isNotEmpty && (k.areas.every(shared.contains) || (known != null && k.areas.every((a) => !known.contains(a)))))

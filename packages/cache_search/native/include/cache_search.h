@@ -1156,8 +1156,9 @@ char *cs_layers_save(cs_handle *h, const char *definition_json);
 char *cs_layers_remove(cs_handle *h, const char *id);
 
 /* Start the local tile server (once per handle; later calls return the same port) and optionally set whether the
- * engine may use the network: options_json NULL or {"online":bool}. Returns
+ * engine may use the network: options_json NULL or {"online"?:bool,"definitions"?:bool}. Returns
  * {"port":N,"base_url":"http://127.0.0.1:N","tilejson":"http://127.0.0.1:N/layers/{id}/tilejson.json","online":bool}.
+ * With definitions:true, "layers" contains definition and style metadata without reading installed areas or byte totals.
  * The server is the one place the map reads tiles from: GET /layers/{id}/{z}/{x}/{y} answers, in order, from tiles
  * downloaded for offline use, from the cache of tiles viewed before, then (online, if the definition allows) from the
  * source, which is cached. 200 with the tile (header X-Cache-Status: downloaded|cache|network|generated); 204 where

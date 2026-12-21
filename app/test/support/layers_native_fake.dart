@@ -19,6 +19,8 @@ class LayersNative implements CsNative {
 
   /// After a job has reported done, every list call takes this long (a call that queues behind a long one at the server).
   int listBlockMs = 0;
+  int initialListMs = 0;
+  bool supportsDefinitions = false;
   bool _jobDone = false;
   bool online = true;
   String? error;
@@ -53,7 +55,7 @@ class LayersNative implements CsNative {
   /// The areas kept in one layer's store (a basemap download lands in the basemap store; hillshade and contours share elevation's).
   List<Map<String, dynamic>> _storeOf(Object? store) => [for (final a in areas) if (a['layer'] == store) a];
 
-  Map<String, dynamic> _list() => {
+  Map<String, dynamic> _list({bool inventory = true}) => {
         'layers': [
           for (final d in _defs())
             {
@@ -61,7 +63,7 @@ class LayersNative implements CsNative {
               'origin': user.containsKey(d['id']) ? 'user' : 'folder',
               'download_layer': d['derived_from'] ?? d['id'],
               'downloadable': d['id'] != 'esri',
-              'installed': _storeOf(d['derived_from'] ?? d['id']).isNotEmpty
+              if (inventory) 'installed': _storeOf(d['derived_from'] ?? d['id']).isNotEmpty
                   ? {
                       'downloaded': _storeOf(d['derived_from'] ?? d['id']).isNotEmpty,
                       'bytes': _storeOf(d['derived_from'] ?? d['id']).fold<int>(0, (s, a) => s + (a['bytes'] as int)),
@@ -85,6 +87,8 @@ class LayersNative implements CsNative {
     scale = ((jsonDecode(configJson) as Map)['test_scale'] as num?)?.toInt() ?? 1;
     planMs = ((jsonDecode(configJson) as Map)['test_plan_ms'] as num?)?.toInt() ?? 0;
     listBlockMs = ((jsonDecode(configJson) as Map)['test_list_block_ms'] as num?)?.toInt() ?? 0;
+    initialListMs = ((jsonDecode(configJson) as Map)['test_initial_list_ms'] as num?)?.toInt() ?? 0;
+    supportsDefinitions = (jsonDecode(configJson) as Map)['test_definitions'] == true;
     return 7;
   }
 
@@ -100,8 +104,12 @@ class LayersNative implements CsNative {
     error = null;
     switch (op) {
       case 'server':
-        if (arg != null) online = (jsonDecode(arg) as Map)['online'] as bool;
-        return jsonEncode({'port': port, 'base_url': 'http://127.0.0.1:$port', 'online': online});
+        final options = arg == null ? const {} : jsonDecode(arg) as Map;
+        online = options['online'] as bool? ?? online;
+        return jsonEncode({
+          'port': port, 'base_url': 'http://127.0.0.1:$port', 'online': online,
+          if (supportsDefinitions && options['definitions'] == true) 'layers': _list(inventory: false)['layers'],
+        });
       case 'test_calls':
         // What the app asked of the core so far (the jobs with their requests).
         return jsonEncode({'calls': calls});
@@ -110,6 +118,7 @@ class LayersNative implements CsNative {
         port = int.parse(arg!);
         return jsonEncode({'port': port});
       case 'list':
+        if (initialListMs > 0) sleep(Duration(milliseconds: initialListMs));
         if (_jobDone && listBlockMs > 0) sleep(Duration(milliseconds: listBlockMs));
         return jsonEncode(_list());
       case 'refresh':

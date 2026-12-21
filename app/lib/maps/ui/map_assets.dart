@@ -8,9 +8,18 @@ import '../../platform.dart' as plat;
 class MapAssets {
   static const String _prefix = 'assets/map/fonts/';
   static const String _version = '1';
+  static Future<String>? _glyphs;
 
   /// The `glyphs` address for the style: a folder per font, files per range of characters.
-  static Future<String> glyphsUrl({Directory? dirOverride}) async {
+  static Future<String> glyphsUrl({Directory? dirOverride}) {
+    if (dirOverride != null) return _prepare(dirOverride);
+    return _glyphs ??= _prepare(null).catchError((Object e, StackTrace stack) {
+      _glyphs = null;
+      Error.throwWithStackTrace(e, stack);
+    });
+  }
+
+  static Future<String> _prepare(Directory? dirOverride) async {
     // In a browser the fonts are served with the app: Flutter publishes each asset at assets/<asset key> beside the page, and the
     // sign-in cookie goes with MapLibre's same-origin requests. The address is absolute because MapLibre's workers cannot resolve
     // a relative one. Nothing is copied.
@@ -19,11 +28,12 @@ class MapAssets {
     final marker = File('${base.path}/.version');
     final manifest = await AssetManifest.loadFromAssetBundle(rootBundle);
     final names = [for (final a in manifest.listAssets()) if (a.startsWith(_prefix)) a];
-    var ok = marker.existsSync() && marker.readAsStringSync() == _version;
+    var ok = await marker.exists() && await marker.readAsString() == _version;
     if (ok) {
-      for (final a in names) {
-        if (!File('${base.path}/${a.substring(_prefix.length)}').existsSync()) ok = false;
-      }
+      final present = await Future.wait([
+        for (final a in names) File('${base.path}/${a.substring(_prefix.length)}').exists(),
+      ]);
+      ok = present.every((exists) => exists);
     }
     if (!ok) {
       for (final a in names) {
