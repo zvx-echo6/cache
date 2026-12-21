@@ -345,7 +345,7 @@ fn an_identity_that_does_not_match_the_stored_address_is_refused() {
 
 // ---- G6: invites ----
 
-const MIN15: u64 = 15 * 60 * 1000;
+const DAY: u64 = 24 * 60 * 60 * 1000;
 
 /// A device uses an invite code. The device that made the code (`host`) asks the group's members; `host` says yes and the device is in:
 /// gives what a plain join once did (`group`).
@@ -415,10 +415,10 @@ fn a_joiner_that_hears_the_admin_only_through_a_hub_resolves_the_code() {
     let groups: Vec<&str> = code.strip_prefix("CACHE-").unwrap().split('-').collect();
     assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![4, 4, 4, 4, 4], "{code}");
     assert!(groups.concat().chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)), "{code}");
-    assert_eq!(shown["valid_secs"], 900);
-    println!("RESULT group_code {code} len={}", code.len());
+    assert_eq!(shown["valid_secs"], 24 * 60 * 60);
     // Case, spaces and dashes do not matter.
     let loose = format!("  {}\n", code.to_lowercase().replace('-', " "));
+    call(&a, "test_skew_code_clock", json!({"ms": DAY - 60_000}));
     let joined = join_by(&d, &a, &loose);
     assert_eq!(joined["group"], g.as_str());
     assert_eq!(group_of(&d, &g).unwrap()["members"], 2);
@@ -458,7 +458,7 @@ fn a_code_joins_a_device_linked_to_no_one_and_a_second_device_uses_the_same_code
     // D is a member to the others now: B (not linked to D) asks it for the roster and is answered.
     assert_eq!(call(&b, "test_group_fetch", json!({"group": g, "from": id_of(&d)}))["ok"], true);
     assert_eq!(call(&d, "test_group_fetch", json!({"group": g, "from": b_id}))["ok"], true);
-    // A second device uses the same code inside its 15 minutes.
+    // A second device uses the same code inside its lifetime.
     join_by(&e, &a, &code);
     for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C"), (&d, "D"), (&e, "E")] {
         wait(&format!("{who} holds five members"), 60, || group_of(x, &g).is_some_and(|y| y["members"] == 5 && y["version"] == 5));
@@ -491,11 +491,11 @@ fn a_joined_device_cannot_read_the_admins_folders_or_index() {
 }
 
 #[test]
-fn a_code_is_refused_after_fifteen_minutes() {
+fn a_code_is_refused_at_the_day_boundary() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, d, g, _hub) = admin_and_stranger(tmp.path());
     let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
-    call(&a, "test_skew_code_clock", json!({"ms": MIN15 + 1_000}));
+    call(&a, "test_skew_code_clock", json!({"ms": DAY}));
     let e = d.call("group_join_code", &json!({"code": code})).expect_err("an old code is refused");
     assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
     assert!(group_of(&d, &g).is_none());
@@ -621,6 +621,7 @@ fn a_nearby_invite_shows_the_same_words_and_joins_after_the_inviters_tap() {
     let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
     let phone = nearby_id(&a, "Phone");
     let sent = call(&a, "group_invite_nearby", json!({"group": g, "nearby_id": phone}));
+    assert_eq!(sent["valid_secs"], 15 * 60);
     let words: Vec<String> = sent["words"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert_eq!(words.len(), 3);
     let invite = sent["invite"].as_str().unwrap().to_string();

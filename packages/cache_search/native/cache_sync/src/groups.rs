@@ -187,8 +187,9 @@ fn tag_of_chars(s: &str) -> Option<u32> {
     s.bytes().try_fold(0u32, |acc, c| B32.iter().position(|&x| x == c.to_ascii_uppercase()).map(|v| (acc << 5) | v as u32))
 }
 
-/// How long a code or a Nearby invite lasts, and how many wrong proofs end it.
-const INVITE_WINDOW_MS: u64 = 15 * 60 * 1000;
+/// Group codes and Nearby exchanges have independent lifetimes.
+const CODE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+const NEARBY_INVITE_WINDOW_MS: u64 = 15 * 60 * 1000;
 const INVITE_STRIKES: u8 = 3;
 /// While a code is live, the device announces itself at creation, again after each of these waits (seconds: a joiner that starts
 /// listening a moment later, or a relay that is slow to pass it on, still hears one soon), and then every [`CODE_ANNOUNCE_SECS`].
@@ -2393,7 +2394,7 @@ impl Inner {
 
 // ---- invites (G6) ----
 
-/// `group_invite_code{group}`: a code for a group, good for 15 minutes for any number of devices; the device announces itself more
+/// `group_invite_code{group}`: a code for a group, good for 24 hours for any number of devices; the device announces itself more
 /// often while it is live so a joiner can hear it.
 fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let inner = &e.inner;
@@ -2410,12 +2411,12 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let (dest_hex, _) = inner.rns_info().ok_or_else(|| anyhow!(NO_RETICULUM))?;
     let dest = rns_dest_bytes(&dest_hex).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
     let secret: [u8; 3] = rand::Rng::random(&mut rand::rng());
-    let expires = inner.code_now() + INVITE_WINDOW_MS;
+    let expires = inner.code_now() + CODE_WINDOW_MS;
     let gen = inner.groups.code_gen.fetch_add(1, Ordering::Relaxed) + 1;
     *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, anchor, secret, expires_ms: expires, strikes: 0, gen });
     let i2 = inner.clone();
     inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
-    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Group(_) => None, Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": INVITE_WINDOW_MS / 1000}))
+    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Group(_) => None, Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": CODE_WINDOW_MS / 1000}))
 }
 
 /// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
@@ -2467,7 +2468,7 @@ fn invite_nearby(e: &SyncEngine, args: &Value) -> Result<Value> {
         {
             let outs = inner.groups.invites_out.lock().unwrap();
             if let Some(o) = outs.iter().find(|o| o.id == id) {
-                return Ok(json!({"invite": id, "words": o.words, "expires": o.expires_ms, "valid_secs": INVITE_WINDOW_MS / 1000}));
+                return Ok(json!({"invite": id, "words": o.words, "expires": o.expires_ms, "valid_secs": NEARBY_INVITE_WINDOW_MS / 1000}));
             }
         }
         let st = inner.net.nearby_state();
@@ -3002,7 +3003,7 @@ impl Inner {
 
     /// A Nearby invite's exchange finished: the inviter keeps what it needs to check the join; the invited device lists the invite.
     pub(crate) fn invite_ready(&self, r: GroupInviteReady) {
-        let expires = self.code_now() + INVITE_WINDOW_MS;
+        let expires = self.code_now() + NEARBY_INVITE_WINDOW_MS;
         let Ok(group) = unhex::<16>(&r.group) else { return };
         if r.inviter {
             let Ok(invitee) = r.peer.parse::<PublicKey>() else { return };
@@ -3794,10 +3795,10 @@ mod tests {
     #[test]
     fn invite_announces_on_slow_links_go_at_the_start_then_a_minute_later_then_every_five_minutes() {
         assert_eq!(announce_times(true, 5), [0, 60, 360, 660, 960]);
-        // Over the 15 minute life of a code: 4 on a slow link (now, 60 s, 360 s, 660 s), and the fast class has far more.
-        let within = |slow| announce_times(slow, 40).into_iter().filter(|t| *t < INVITE_WINDOW_MS / 1000).count();
-        assert_eq!(within(true), 4);
-        assert_eq!(within(false), 18);
+        // Count announcements that fall strictly within the 24-hour window.
+        let within = |slow| announce_times(slow, 1500).into_iter().filter(|t| *t < CODE_WINDOW_MS / 1000).count();
+        assert_eq!(within(true), 289);
+        assert_eq!(within(false), 1443);
     }
 
     #[test]
