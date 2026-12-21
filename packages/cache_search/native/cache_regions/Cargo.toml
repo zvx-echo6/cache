@@ -6,6 +6,8 @@ license = "AGPL-3.0-or-later"
 description = "Cache's regions: the Valhalla tiles and the places of downloaded regions, and of routes and searches online, one build at a time"
 
 [dependencies]
+bincode = "1.3"
+crc32fast = "1"
 cache_temp.workspace = true
 # Same HTTP stack as cache_layers and cache_live: blocking ureq with rustls and bundled roots (nothing from the platform).
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

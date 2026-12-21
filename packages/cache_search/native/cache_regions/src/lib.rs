@@ -25,6 +25,7 @@ pub mod index;
 mod snap;
 mod places;
 mod share;
+mod tile_manifest;
 pub use share::{group_package_file, group_region_record, group_routing_build, GroupPackageFile};
 pub use snap::group_index_compatible;
 pub use share::rescue_conflicts;
@@ -470,35 +471,6 @@ fn gunzip(gz: &[u8], limit: u64) -> std::io::Result<Vec<u8>> {
 
 fn sha256_hex(b: &[u8]) -> String {
     Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
-}
-
-/// Under a build's tile folder: the paths of the tiles there (without ".gph"); hidden files (temps a stopped write left) go.
-fn scan_tiles(root: &Path, dir: &Path, out: &mut HashSet<String>) {
-    let _ = cache_temp::recover_external(dir);
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for e in rd.flatten() {
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Ok(m) = std::fs::symlink_metadata(&p) else { continue };
-        if name.starts_with('.') {
-            // Locks are permanent inodes. New temporary writes are recovered
-            // above under that lock; legacy PID writes must exclude live owners.
-            if let Some((tile, _)) = name.strip_prefix('.').and_then(|n| n.split_once(".gph.")) {
-                let _ = cache_temp::recover_legacy(dir, &format!(".{tile}.gph."), ".tmp", true);
-            }
-            continue;
-        }
-        if m.is_dir() {
-            scan_tiles(root, &p, out);
-        } else if m.is_file() {
-            if let Some(rel) = p.strip_prefix(root).ok().and_then(|r| r.to_str()).and_then(|r| r.strip_suffix(".gph")) {
-                let rel = rel.replace('\\', "/");
-                if geo::parse_tile_path(&rel).is_some() {
-                    out.insert(rel);
-                }
-            }
-        }
-    }
 }
 
 /// The points of a `stream` call: [[lat, lon], ...].
@@ -1857,12 +1829,8 @@ impl Regions {
                 }
             }
         }
-        for b in &keep {
-            let root = cfg.dir.join("tiles").join(b);
-            let mut have = HashSet::new();
-            scan_tiles(&root, &root, &mut have);
-            st.present.insert(b.clone(), have);
-        }
+        let (present, manifest) = tile_manifest::load(&cfg.dir, &keep);
+        st.present = present;
         let mut base = cfg.base_url.trim().to_string();
         if !base.ends_with('/') {
             base.push('/');
@@ -1892,7 +1860,14 @@ impl Regions {
             still_there: Mutex::new(HashMap::new()),
         });
         let w = inner.clone();
-        let worker = std::thread::Builder::new().name("cache-regions".into()).spawn(move || w.work()).map_err(|e| Error::new("internal", format!("could not start the download thread: {e}")))?;
+        let worker = std::thread::Builder::new().name("cache-regions".into()).spawn(move || {
+            // Persist the optional inventory after open can return. Offline
+            // readers already have the reconciled inventory in memory.
+            if let Some(manifest) = manifest {
+                manifest.save(&w.dir);
+            }
+            w.work();
+        }).map_err(|e| Error::new("internal", format!("could not start the download thread: {e}")))?;
         // This device's places snapshot for the linked devices, on a thread that ends with the engine.
         let weak = Arc::downgrade(&inner);
         let _ = std::thread::Builder::new().name("cache-regions-share".into()).spawn(move || {
