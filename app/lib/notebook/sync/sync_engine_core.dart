@@ -480,10 +480,10 @@ class NotebookSyncCore {
   String get _nowWall => wallTime(_now().toIso8601String());
 
   bool _included(Notebook n, NbEntry e) =>
-      !e.draft && (kind != SyncKind.share || e.groupOrigin == null) && (includePrivate || !e.private || privateBooks.contains(n.id));
+      !n.tracksBook && e.track == null && !e.draft && (kind != SyncKind.share || e.groupOrigin == null) && (includePrivate || !e.private || privateBooks.contains(n.id));
 
   bool _bookIncluded(Notebook n) =>
-      (kind != SyncKind.share || n.groupOrigin == null) && (includePrivate || !n.private || privateBooks.contains(n.id));
+      !n.tracksBook && (kind != SyncKind.share || n.groupOrigin == null) && (includePrivate || !n.private || privateBooks.contains(n.id));
 
   // ---- the folder ----
 
@@ -1611,7 +1611,7 @@ class NotebookSyncCore {
     }
     _heldPhotoIds = reservations.attachments;
     _heldNotebookIds = reservations.notebooks;
-    final books = notebook.notebooks.where((book) => kind != SyncKind.share || book.groupOrigin == null).toList();
+    final books = notebook.notebooks.where((book) => !book.tracksBook && (kind != SyncKind.share || book.groupOrigin == null)).toList();
     if (reservationsRead && kind == SyncKind.share) {
       _bookDeletes.removeWhere((_, deletion) => deletion.pending && !reservations.notebooks.contains(deletion.localId));
       _bookDeletes.updateAll((_, deletion) => (

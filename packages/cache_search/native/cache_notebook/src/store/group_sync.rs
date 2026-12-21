@@ -202,6 +202,9 @@ pub(crate) fn save_entry(c: &mut Connection, media: &Path, args: &Value) -> Resu
     let id = str_arg(&entry, "id")?.to_owned();
     let parent = str_arg(&entry, "notebook_id")?.to_owned();
     let tx = c.transaction()?;
+    if tracks::is_book(&tx, &parent)? {
+        return Err(changed());
+    }
     let actual: Option<(String, i64)> = tx.query_row(
         "SELECT notebook_id,rev FROM entries WHERE id=?1", [&id], |r| Ok((r.get(0)?, r.get(1)?)),
     ).optional()?;

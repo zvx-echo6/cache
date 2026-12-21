@@ -231,7 +231,7 @@ class GroupNotebookSync {
       );
 
   Iterable<NbEntry> _visibleEntries(_Scope scope, GroupNotebookBinding binding, List<NbEntry> entries) => entries.where(
-    (entry) => !entry.draft && scope.admits(binding.aliases, private: entry.private, origin: entry.groupOrigin),
+    (entry) => entry.track == null && !entry.draft && scope.admits(binding.aliases, private: entry.private, origin: entry.groupOrigin),
   );
 
   void _markAbsent(GroupNotebookVersion version, String me, {required bool active, int after = 0}) {
@@ -267,7 +267,7 @@ class GroupNotebookSync {
       }
     }
     final live = <String>{};
-    for (final book in notebooks.notebooks) {
+    for (final book in notebooks.notebooks.where((book) => !book.tracksBook)) {
       live.add(book.id);
       final identity = identities[book.id]?['sync_id'];
       if (identity is! String) continue;

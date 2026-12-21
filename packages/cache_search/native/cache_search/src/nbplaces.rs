@@ -103,6 +103,9 @@ impl Ext {
     /// `cs_notebook`: one op of Notebooks (cache_search.h lists them), with the saved places and the map layers kept in step.
     pub fn notebook(&self, op: &str, args_json: Option<&str>) -> Result<String> {
         let nb = self.nb()?;
+        if op.starts_with("track_") {
+            return nb.call(op, args_json).map_err(nb_err);
+        }
         let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
         self.ready_places();
         self.migrate_repeaters_once();

@@ -1,3 +1,4 @@
+import '../tracks/track_model.dart';
 /// Notebooks as the core stores them (cs_notebook; cache_search.h documents the JSON): one kind of notebook, whose definition is
 /// data (a name, a shape from its template, fields of six types), and one kind of entry (title, text, date, place, photos, files
 /// and values by field id).
@@ -244,6 +245,7 @@ class NbEntry {
     this.props = const {},
     this.groupOrigin,
     this.syncExtras = const {},
+    this.track,
   });
 
   final String id;
@@ -257,6 +259,7 @@ class NbEntry {
   /// The values of the notebook's fields, by field id.
   final Map<String, dynamic> values;
   final NbPlace? place;
+  final TrackSummary? track;
   final List<NbPhoto> photos;
   final List<NbFile> files;
   final bool draft;
@@ -301,6 +304,7 @@ class NbEntry {
         rev: (j['rev'] as num?)?.toInt() ?? 0,
         props: j['props'] is Map ? (j['props'] as Map).cast<String, dynamic>() : const {},
         groupOrigin: j['group_origin'] as String?,
+        track: j['track'] is Map ? TrackSummary.fromJson(j['track'] as Map) : null,
         syncExtras: {
           for (final e in (j['sync_extras'] as Map? ?? const {}).entries)
             if (e.key is String && e.value is List) (e.key as String): (e.value as List).whereType<String>().toList(),
@@ -326,6 +330,7 @@ class Notebook {
     this.placeCount = 0,
     this.lastEntry,
     this.savedPlaces = false,
+    this.tracksBook = false,
     this.groupOrigin,
     this.linkedOrigin = false,
   });
@@ -356,6 +361,7 @@ class Notebook {
 
   /// The Places notebook that holds the saved places (each entry is a saved place, with weather and alerts).
   final bool savedPlaces;
+  final bool tracksBook;
 
   /// This device first received the notebook through Linked sharing.
   final bool linkedOrigin;
@@ -391,6 +397,7 @@ class Notebook {
         placeCount: (j['places'] as num?)?.toInt() ?? 0,
         lastEntry: j['last_entry'] is Map ? NbEntry.fromJson(j['last_entry'] as Map) : null,
         savedPlaces: j['saved_places'] == true,
+        tracksBook: j['tracks_book'] == true,
         groupOrigin: j['group_origin'] as String?,
         linkedOrigin: j['linked_origin'] == true,
       );

@@ -200,6 +200,7 @@ impl Notebook {
             "recovery_capture_effect" => store::recovery::capture_effect(c, &args)?,
             "search" => store::search(c, &args)?,
             "pins" => store::pins(c, &args)?,
+            op if op.starts_with("track_") => store::tracks::call(c, op, &args)?,
             "saved_places" => store::saved_places(c, &args)?,
             "group_sync_identities" => store::group_sync::identities(c)?,
             "group_sync_save_notebook" => store::group_sync::save_notebook(c, &args)?,
