@@ -781,9 +781,9 @@ class _WeatherCardState extends State<_WeatherCard> {
           final chosen = w.homePlaceNow();
           final answered = previous?.answer?.place;
           final earlier = chosen?.id == answered?.id && chosen?.key == answered?.key ? previous : null;
-          final h = earlier == null
-              ? (w.homeCardNow() ?? const HomeWeather(message: '…'))
-              : w.homeCardAsOfNow(earlier);
+          final h = w.homeCardNow() ?? (earlier == null
+              ? HomeWeather(message: w.firstForecastStatus)
+              : w.homeCardAsOfNow(earlier));
           (_timing ??= FirstForecastTiming('home', w.clockNow)).shown(
             local: w.started,
             useful: h.temperature != null || h.conditions != null || h.high != null || h.low != null,

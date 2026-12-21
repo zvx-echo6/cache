@@ -178,6 +178,18 @@ class FakeNotifier implements AlertNotifier {
   }
 }
 
+class _BlockedAlertNotifier extends FakeNotifier {
+  final started = Completer<void>();
+  final finish = Completer<void>();
+
+  @override
+  Future<bool> show(NewAlert a, AlertDelivery delivery) async {
+    if (!started.isCompleted) started.complete();
+    await finish.future;
+    return super.show(a, delivery);
+  }
+}
+
 CuratedRow row(String title) => kCurated.firstWhere((r) => r.title == title);
 
 class _GatedWeatherKeys extends MemoryTokenStore {
@@ -216,6 +228,103 @@ Map<String, dynamic> _startupForecast(DateTime fetched, String temperature) => {
 void main() {
   late Harness h;
   tearDown(() => h.dispose());
+
+  test('the selected place is fetched first and each completed forecast appears during the round', () async {
+    final notifier = FakeNotifier();
+    h = await Harness.create(notifier: notifier);
+    await h.only(['openmeteo-forecast', 'nws-alerts-point']);
+    h.core.saved = const [
+      SavedPlaceRecord(key: 'cabin', name: 'Cabin', lat: 42.5, lon: -113.8),
+      SavedPlaceRecord(key: 'trail', name: 'Trail', lat: 43, lon: -114),
+    ];
+    await h.weather.placeChoices();
+    h.settings.setWatched(kWatchHere, false);
+    h.settings.setWatched('place:cabin', true);
+    h.settings.setWatched('place:trail', true);
+    h.weather.preferredPlaceId = 'place:trail';
+    final places = h.weather.watchedPlacesNow();
+    final trail = places.firstWhere((p) => p.key == 'trail');
+    final cabin = places.firstWhere((p) => p.key == 'cabin');
+    final finishCabin = Completer<void>();
+    final selectedPublished = Completer<void>();
+    final anotherStarted = Completer<void>();
+    final alertsReady = Completer<void>();
+    final forecastRequests = <String>[];
+    h.weather.addListener(() {
+      if (!selectedPublished.isCompleted && h.weather.keptViewFor(trail)?.any((v) => v.source.id == 'openmeteo-forecast' && v.items.isNotEmpty) == true) {
+        selectedPublished.complete();
+      }
+    });
+    h.core.beforeFetch = (request) async {
+      final key = (request['place'] as Map)['key'] as String;
+      if (request['source'] == 'openmeteo-forecast') {
+        forecastRequests.add(key);
+        if (key == 'cabin') {
+          anotherStarted.complete();
+          await finishCabin.future;
+        }
+        h.core.storedAt['openmeteo-forecast $key'] = _startupForecast(h.clock, key == 'trail' ? '55 °F' : '45 °F');
+      } else {
+        h.core.stored['nws-alerts-point'] = {
+          'items': [
+            {'address': 'live:nws/x/early', 'label': 'Red Flag Warning', 'fields': {'Severity': 'severe'}},
+          ],
+        };
+        if (key == 'cabin') alertsReady.complete();
+      }
+    };
+    final round = h.weather.updateNow();
+    try {
+      await selectedPublished.future.timeout(const Duration(seconds: 5));
+      await anotherStarted.future.timeout(const Duration(seconds: 5));
+      expect(forecastRequests, ['trail', 'cabin']);
+      expect(h.weather.updating, isTrue);
+      expect(h.weather.lastOkAt, isNull);
+      expect(h.weather.keptViewFor(cabin)?.any((v) => v.source.id == 'openmeteo-forecast'), isNot(true));
+      await alertsReady.future.timeout(const Duration(seconds: 5));
+      for (var i = 0; i < 100 && notifier.shown.isEmpty; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+      expect(notifier.shown.map((a) => a.item.label), contains('Red Flag Warning'));
+    } finally {
+      finishCabin.complete();
+      await round;
+    }
+    expect(h.weather.updating, isFalse);
+    expect(h.weather.keptViewFor(cabin)?.any((v) => v.source.id == 'openmeteo-forecast'), isTrue);
+  });
+
+  test('the fetch summary finishes while alert delivery is still pending', () async {
+    final notifier = _BlockedAlertNotifier();
+    h = await Harness.create(notifier: notifier);
+    await h.only(['nws-alerts-point']);
+    h.core.stored['nws-alerts-point'] = {
+      'items': [
+        {'address': 'live:nws/x/pending', 'label': 'Red Flag Warning', 'fields': {'Severity': 'severe'}},
+      ],
+    };
+    try {
+      final report = await h.weather.updateNow(waitForAlerts: false).timeout(const Duration(seconds: 5));
+      expect(report.fetched, 1);
+      expect(h.weather.updating, isFalse);
+      await notifier.started.future.timeout(const Duration(seconds: 5));
+      expect(notifier.shown, isEmpty);
+    } finally {
+      notifier.finish.complete();
+      await h.weather.checkAlerts();
+    }
+    expect(notifier.shown.map((a) => a.item.label), ['Red Flag Warning']);
+  });
+
+  test('the uncached forecast gives up the initial refresh message and shows offline explicitly', () async {
+    h = await Harness.create();
+    expect(h.weather.firstForecastStatus, kWeatherStarting);
+    await Future<void>.delayed(WeatherState.firstForecastWait + const Duration(milliseconds: 50));
+    expect(h.weather.firstForecastStatus, 'No forecast saved yet');
+    h.probe.change(ConnectionKind.none);
+    await Future<void>.delayed(Duration.zero);
+    expect(h.weather.firstForecastStatus, contains('Offline'));
+  });
 
   test('saved forecast is usable before secure keys and connectivity, and survives a core miss', () async {
     h = await Harness.create();

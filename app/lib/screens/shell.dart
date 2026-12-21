@@ -1598,7 +1598,7 @@ class _ShellState extends State<Shell> {
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
         ModuleId.groups => GroupsScreen(env: widget.hub.groups),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).
-        ModuleId.weather => WeatherScreen(weather: widget.hub.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
+        ModuleId.weather => WeatherScreen(weather: widget.hub.weather, active: !_onModules && _module == ModuleId.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
         ModuleId.discover => DiscoverScreen(discover: _discover),
         ModuleId.notebooks => widget.notebooks == null ? const Scaffold(body: Center(child: Text('Notebooks are not available on this device'))) : _coreFeature('Notebooks', () => NotebooksScreen(deps: _notebookDeps!)),
         ModuleId.firstAid => _firstAid,
