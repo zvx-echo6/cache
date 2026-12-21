@@ -45,7 +45,7 @@ void main() {
         .cast<Map>().singleWhere((row) => row['local_id'] == id)['sync_id'] as String;
     Future<Map> save(String op, Map<String, Object?> args, {bool checked = false}) async => jsonDecode(await handleLine(
       jsonEncode({'id': 1, 'op': 'notebook', 'args': {'op': op, 'args': args, if (checked) 'fresh_ok': true}}),
-      core, notebookSave: (request, write) => saveNotebookFromBrowser(request, write, read: read, groupExchange: true, sharing: host),
+      core, notebookSave: (request, write) => saveNotebookFromBrowser(request, write, read: read, sharing: host),
     )) as Map;
     Future<Map<String, dynamic>> share(String method, Map<String, dynamic> args, {bool checked = false}) => host.call(method, args, fresh: checked);
 

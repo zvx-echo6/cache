@@ -15,8 +15,29 @@ use serde_json::{json, Value};
 mod upgrade;
 
 fn open(dir: &Path) -> SyncEngine {
-    let cfg: Config = serde_json::from_value(json!({"dir": dir, "reticulum": false})).unwrap();
+    open_with_inventory(dir, json!({}))
+}
+
+fn open_with_inventory(dir: &Path, roots: Value) -> SyncEngine {
+    let cfg: Config = serde_json::from_value(json!({
+        "dir": dir, "reticulum": false, "group_inventory_roots": roots
+    })).unwrap();
     SyncEngine::open(cfg).unwrap()
+}
+
+fn seed_groups(dir: &Path, groups: &[([u8; 16], &str)]) {
+    let (owner, _) = cache_sync::identity::load_or_create(dir).unwrap();
+    let saved = cache_groups::Saved {
+        groups: groups
+            .iter()
+            .map(|&(id, name)| {
+                let roster = cache_groups::Roster::create(id, name, &owner, [5; 64], 10);
+                cache_groups::GroupState::new(roster).unwrap()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    saved.save(&dir.join("groups.json")).unwrap();
 }
 
 fn call(e: &SyncEngine, method: &str, args: Value) -> Value {
@@ -68,20 +89,8 @@ fn upgrade_keeps_the_saved_links_and_starts_each_kind_of_each_group_empty() {
     let dir = tmp.path().join("sync");
     let root = tmp.path().join("libraries");
     let original = upgrade::seed(&dir, &root);
-    let (owner, _) = cache_sync::identity::load_or_create(&dir).unwrap();
     let groups = [[1; 16], [2; 16]];
-    let saved_groups = cache_groups::Saved {
-        groups: groups
-            .into_iter()
-            .zip(["Family", "Trip"])
-            .map(|(id, name)| {
-                let roster = cache_groups::Roster::create(id, name, &owner, [5; 64], 10);
-                cache_groups::GroupState::new(roster).unwrap()
-            })
-            .collect(),
-        ..Default::default()
-    };
-    saved_groups.save(&dir.join("groups.json")).unwrap();
+    seed_groups(&dir, &[(groups[0], "Family"), (groups[1], "Trip")]);
     let engine = open(&dir);
     call(&engine, "test_round", json!({}));
     assert_eq!(fs::read(dir.join("sync.json")).unwrap(), original);
@@ -141,7 +150,10 @@ fn two_groups_and_linked_point_at_the_same_item_and_version_on_disk() {
     put(&zims.join("Guide.ZIM.illustration.png"), b"local illustration");
     put(&root.join("my-books/pack.dat"), b"pack");
     put(&root.join("my-books/shard.sqlite"), b"local shard");
-    let engine = open(&dir);
+    seed_groups(&dir, &[([1; 16], "Family"), ([2; 16], "Trip")]);
+    let inventory = json!({"library": zims, "libraries": root});
+    let engine = open_with_inventory(&dir, inventory.clone());
+    engine.register_circle_root(Folder::Library, &zims).unwrap();
     call(&engine, "share_add", json!({"id":"library","path":zims}));
     call(&engine, "share_add", json!({"id":"libraries","path":root}));
     call(&engine, "test_round", json!({}));
@@ -183,7 +195,7 @@ fn two_groups_and_linked_point_at_the_same_item_and_version_on_disk() {
         assert_eq!(delta.changes[0].version, 2);
     }
     engine.close();
-    let engine = open(&dir);
+    let engine = open_with_inventory(&dir, inventory);
     call(&engine, "test_round", json!({}));
     assert_eq!(engine.circles().items(Kind::Library)[&id].manifest.version, 2);
     let group_counter = engine.circles().view(first).counter;
@@ -304,7 +316,7 @@ fn scans_without_links_use_the_map_region_video_and_model_item_units() {
             "store-share/roads/peer.sqlite",
             "store/roads.sqlite",
         ),
-        (Folder::Regions, Kind::Maps, "tiles/build/42.tile", "regions.sqlite"),
+        (Folder::Regions, Kind::Maps, "tiles/build/1/000/123.gph", "other/tile.gph"),
         (
             Folder::Videos,
             Kind::Videos,
@@ -320,15 +332,22 @@ fn scans_without_links_use_the_map_region_video_and_model_item_units() {
         engine.register_circle_root(folder, &root).unwrap();
         enable(&engine, Circle::group([1; 16], kind));
     }
+    let regions = tmp.path().join("regions/regions.sqlite");
+    rusqlite::Connection::open(regions).unwrap().execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO meta VALUES ('build', 'build');"
+    ).unwrap();
+    let video = tmp.path().join("videos/downloads/site/id");
+    put(&video.join("manifest.json"), br#"{"title":"Offline video","instance":"site","uuid":"id","file":"video.mp4","captions":[{"file":"captions.vtt"}]}"#);
+    put(&video.join("video.mp4"), b"video");
     engine.rescan_circle_items().unwrap();
-    for (kind, count) in [(Kind::Maps, 2), (Kind::Videos, 1), (Kind::Models, 1)] {
+    for (kind, count, files) in [(Kind::Maps, 2, 1), (Kind::Videos, 1, 3), (Kind::Models, 1, 1)] {
         let scope = Circle::group([1; 16], kind);
         let view = engine.circles().view(scope);
         assert_eq!(view.changes.len(), count);
         assert!(view
             .changes
             .iter()
-            .all(|item| item.manifest.as_ref().unwrap().files.len() == 1));
+            .all(|item| item.manifest.as_ref().unwrap().files.len() == files));
         assert!(engine.circles().view(Circle::linked(kind)).changes.is_empty());
     }
     engine.close();
@@ -390,6 +409,7 @@ fn a_bad_catalogue_is_kept_and_the_last_good_copy_is_restored() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("sync");
         upgrade::seed(&dir, &tmp.path().join("libraries"));
+        seed_groups(&dir, &[([1; 16], "Family"), ([2; 16], "Trip")]);
         let engine = open(&dir);
         call(&engine, "test_round", json!({}));
         let first = Circle::group([1; 16], Kind::Models);
@@ -404,25 +424,28 @@ fn a_bad_catalogue_is_kept_and_the_last_good_copy_is_restored() {
         let engine = open(&dir);
         assert!(engine.circles().selection(first).enabled);
         assert!(!engine.circles().selection(second).enabled);
-        let mut restored: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let restored_bytes = fs::read(&path).unwrap();
+        assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), restored_bytes);
+        let mut restored: Value = serde_json::from_slice(&restored_bytes).unwrap();
         let mut expected: Value = serde_json::from_slice(&good).unwrap();
+        let old_bridge = expected.as_object_mut().unwrap().remove("bridge").unwrap();
+        let new_bridge = restored.as_object_mut().unwrap().remove("bridge").unwrap();
+        assert!(new_bridge["cursor"].as_u64().unwrap() > old_bridge["cursor"].as_u64().unwrap());
         for (recovered, old) in restored["circles"]
             .as_array_mut()
             .unwrap()
             .iter_mut()
             .zip(expected["circles"].as_array_mut().unwrap())
         {
-            if let Some(old_generation) = old.as_object_mut().unwrap().remove("selection_generation") {
-                let new_generation = recovered
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("selection_generation")
-                    .unwrap();
-                assert_ne!(new_generation, old_generation);
+            if old["circle"]["audience"].get("Group").is_none() {
+                continue;
             }
+            let old_generation = old.as_object_mut().unwrap().remove("selection_generation");
+            let new_generation = recovered.as_object_mut().unwrap().remove("selection_generation");
+            assert!(new_generation.is_some());
+            assert_ne!(new_generation, old_generation);
         }
         assert_eq!(restored, expected);
-        assert_eq!(fs::read(path.with_extension("json.bak")).unwrap(), good);
         assert!(activity(&engine)
             .iter()
             .any(|n| n.contains("restored from the last good copy")));
@@ -575,7 +598,10 @@ fn foreign_current_and_historical_authors_make_local_items_stick_to_linked() {
     for name in ["current.gguf", "historical.gguf", "retained.gguf"] {
         put(&root.join(name), b"locally indexed");
     }
-    let engine = open(&dir);
+    seed_groups(&dir, &[([9; 16], "Family")]);
+    let inventory = json!({"models": root});
+    let engine = open_with_inventory(&dir, inventory.clone());
+    engine.register_circle_root(Folder::Models, &root).unwrap();
     let group = Circle::group([9; 16], Kind::Models);
     call(&engine, "share_add", json!({"id":"models","path":root}));
     enable(&engine, group);
@@ -594,7 +620,7 @@ fn foreign_current_and_historical_authors_make_local_items_stick_to_linked() {
     index["files"]["current.gguf"]["ver"]["by"] = json!("linked-writer");
     index["files"]["historical.gguf"]["hist"] = json!([{"at": 1, "by":"linked-writer"}]);
     fs::write(&index_path, serde_json::to_vec(&index).unwrap()).unwrap();
-    let engine = open(&dir);
+    let engine = open_with_inventory(&dir, inventory.clone());
     call(&engine, "test_round", json!({}));
     assert_eq!(engine.circles().view(group).changes.len(), 1);
     let withdrawals = engine.circles().changes_since(group, before.counter);
@@ -621,7 +647,7 @@ fn foreign_current_and_historical_authors_make_local_items_stick_to_linked() {
     let mut retained: Value = serde_json::from_slice(&old).unwrap();
     retained["files"]["retained.gguf"]["ver"]["by"] = json!("linked-writer");
     fs::write(&index_path, serde_json::to_vec(&retained).unwrap()).unwrap();
-    let engine = open(&dir);
+    let engine = open_with_inventory(&dir, inventory);
     engine.rescan_circle_items().unwrap();
     assert_eq!(engine.circles().view(group).counter, withdrawals.counter + 1);
     assert!(engine.circles().view(group).changes.is_empty());
@@ -699,17 +725,11 @@ fn two_bad_roots_are_reported_together_without_skipping_a_good_root_or_private_i
 }
 
 #[test]
-fn group_exchange_defaults_to_off_and_explicit_config_is_retained() {
+fn group_exchange_defaults_to_on_with_no_startup_setting() {
     let tmp = tempfile::tempdir().unwrap();
-    let engine = open(tmp.path());
-    assert_eq!(call(&engine, "test_group_exchange", json!({})), false);
-    engine.close();
-
-    let config: Config = serde_json::from_value(json!({
-        "dir":tmp.path(), "reticulum":false, "group_exchange":true
-    }))
-    .unwrap();
+    let config = serde_json::from_value(json!({"dir": tmp.path(), "reticulum": false})).unwrap();
     let engine = SyncEngine::open(config).unwrap();
     assert_eq!(call(&engine, "test_group_exchange", json!({})), true);
+    assert_eq!(call(&engine, "group_snapshot", json!({}))["enabled"], true);
     engine.close();
 }

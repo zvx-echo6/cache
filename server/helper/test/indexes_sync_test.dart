@@ -101,9 +101,11 @@ void main() {
     });
   });
 
-  test('group package indexes default off', () async {
+  test('group package indexes are sent by default', () async {
     await IndexesSync(host: host, dispatcher: d).update();
-    expect(opened.single.argsOf('group_set_package_indexes'), isEmpty);
+    expect(opened.single.argsOf('group_set_package_indexes'), [
+      {'path': '${support.path}/shared-indexes', 'sources': [], 'rejected': []},
+    ]);
   });
 
   test('a saved plan for a missing directory leaves linked sharing running and can be retried', () async {

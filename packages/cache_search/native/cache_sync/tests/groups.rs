@@ -4477,7 +4477,7 @@ fn an_unreadable_saved_groups_file_keeps_the_events_owed_for_its_groups() {
 include!("support/groups_removal_attribution.rs");
 
 #[test]
-fn group_exchange_off_keeps_private_items_and_choices_out_of_peer_traffic() {
+fn groups_module_off_keeps_private_items_and_choices_out_of_peer_traffic() {
     use cache_sync::{
         circles::{Circle, Folder, GroupPublication, Kind, Manifest, ManifestFile, Selection},
         index::{Entry, Ver},
@@ -4532,6 +4532,7 @@ fn group_exchange_off_keeps_private_items_and_choices_out_of_peer_traffic() {
         .unwrap();
     let library = Circle::group(gid, Kind::Library);
     let models = Circle::group(gid, Kind::Models);
+    assert_eq!(call(&b, "groups_set_enabled", json!({"on":false}))["off"], true);
     for circle in [library, models] {
         b.circles()
             .set_selection(
@@ -4594,8 +4595,8 @@ fn group_exchange_off_keeps_private_items_and_choices_out_of_peer_traffic() {
         )
         .unwrap();
     call(&b, "test_round", json!({}));
-    assert_eq!(b.circles().view(library).changes.len(), 1);
-    assert_eq!(b.circles().view(models).changes.len(), 1);
+    assert_eq!(b.circles().items(Kind::Library).len(), 1);
+    assert_eq!(b.circles().items(Kind::Models).len(), 1);
 
     let mut forbidden = vec![
         "local-group-only.zim".to_owned(),
@@ -4725,7 +4726,8 @@ fn group_exchange_off_keeps_private_items_and_choices_out_of_peer_traffic() {
         request(&a, "/cache/file/received-group-only.gguf", json!({}))["ok"],
         false
     );
-    assert_eq!(call(&b, "test_group_exchange", json!({})), false);
+    assert_eq!(call(&b, "test_group_exchange", json!({})), true);
+    assert_eq!(call(&b, "status", json!({}))["groups_off"], true);
     for engine in [a, b, c] {
         engine.close();
     }

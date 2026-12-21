@@ -529,7 +529,7 @@ class _CacheAppState extends State<CacheApp> {
     supportDir: () async => Directory(await appSupportPath()),
     // Ignored in a browser: Cache Server names itself.
     deviceName: plat.isAndroid ? kDefaultAndroidName : (plat.isIOS ? kDefaultIPhoneName : plat.hostName),
-    groupExchange: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
+    groupExchange: true,
     groupInventoryRoots: () => phoneGroupInventoryRoots(sources: sources, libraries: libraries, app: app, video: video),
     // In a browser the engine runs on Cache Server and this asks its sharing host; nothing else of the phone's driver applies there
     // (the network rule, the folders, background rounds).
@@ -1103,7 +1103,6 @@ class _CacheAppState extends State<CacheApp> {
   // tiles and the map layers' area downloads. When the ready regions change, the routing the search core opens with is built again.
   // When a region's places are merged or removed, the search core reads the places again and an open map search runs again.
   late final RegionsState regions = RegionsState(
-    groupPackages: const bool.fromEnvironment('CACHE_GROUP_EXCHANGE'),
     voice: _navVoice.manager,
     diagnostics: _diagnostics,
     policy: policy,

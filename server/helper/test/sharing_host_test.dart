@@ -556,10 +556,10 @@ void main() {
     final h = host();
     await h.setUp();
     final c = opened.single;
-    await h.invoke('sharing.set_kind', {'kind': 'regions', 'on': true});
+    await h.invoke('sharing.set_kind', {'kind': 'regions', 'on': true, 'fresh_ok': true});
     expect({for (final a in c.argsOf('share_add')) a['id']: a['name']}, containsPair('maps', 'Regions (maps)'));
     expect({for (final a in c.argsOf('share_add')) a['id']: a['path']}, containsPair('regions', '${support.path}/regions'));
-    await h.invoke('sharing.set_kind', {'kind': 'models', 'on': true});
+    await h.invoke('sharing.set_kind', {'kind': 'models', 'on': true, 'fresh_ok': true});
     expect({for (final a in c.argsOf('share_add')) a['id']: a['name']}, containsPair('models', 'Models'));
     File('${data.path}/models/a.gguf')
       ..createSync(recursive: true)
@@ -569,7 +569,8 @@ void main() {
       {'id': 'models', 'keep_history': true},
     ]);
     expect(File('${data.path}/models/a.gguf').existsSync(), isTrue);
-    await expectLater(h.invoke('sharing.set_kind', {'kind': 'nonsense', 'on': true}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')));
+    await expectLater(h.invoke('sharing.set_kind', {'kind': 'nonsense', 'on': true, 'fresh_ok': true}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')));
   });
 
   test('items switched off go to the engine as the share\'s off list, are kept in sharing.json, and are given again at every open', () async {
@@ -743,8 +744,10 @@ void main() {
     expect(names.intersection({'set_secrets', 'take_secrets', 'link', 'share_join', 'set_share_with', 'network_changed', 'nope'}), isEmpty);
     // only the host's own start-up share_add calls happened, none with the browser's path
     expect(c.argsOf('share_add').every((a) => a['path'] != '/etc'), isTrue);
-    expect(await h.invoke('sharing.call', {'method': 'link_code', 'args': {}}), containsPair('code', 'CACHE1-abc'));
-    for (final m in ['unlink', 'set_name', 'set_peer_name', 'set_link', 'sync_now', 'share_items', 'pairing_open', 'pairing_close', 'nearby_list', 'nearby_link', 'nearby_state', 'nearby_answer']) {
+    expect(await h.invoke('sharing.call', {
+      'method': 'link_code', 'args': {}, 'fresh_ok': true, 'browser_session': 'browser',
+    }), containsPair('code', 'CACHE1-abc'));
+    for (final m in ['unlink', 'set_name', 'set_peer_name', 'sync_now', 'share_items']) {
       await h.invoke('sharing.call', {'method': m, 'args': {'x': 1}, if (SharingHost.freshMethods.contains(m)) 'fresh_ok': true});
       expect(c.argsOf(m).last, {'x': 1}, reason: m);
     }
@@ -766,7 +769,7 @@ void main() {
     await h.setUp();
     final c = opened.single;
     expect(SharingHost.browserMethods, contains('set_include_keys'));
-    final r = await h.invoke('sharing.call', {'method': 'set_include_keys', 'args': {'peer': 'peer-1', 'on': true}});
+    final r = await h.invoke('sharing.call', {'method': 'set_include_keys', 'args': {'peer': 'peer-1', 'on': true}, 'fresh_ok': true});
     expect(r, containsPair('include', ['peer-1']));
     expect(await h.invoke('sharing.call', {'method': 'key_names', 'args': {}}), containsPair('include', ['peer-1']));
     expect(c.names('set_include_keys'), isEmpty, reason: 'answered by the host, never the engine');
@@ -801,7 +804,7 @@ void main() {
         {'name': 'live.key.owm', 'on': ['peer-1']},
       ],
     });
-    final set = await h.invoke('sharing.call', {'method': 'set_key_on', 'args': {'peer': 'peer-1', 'name': 'live.key.owm', 'on': true}});
+    final set = await h.invoke('sharing.call', {'method': 'set_key_on', 'args': {'peer': 'peer-1', 'name': 'live.key.owm', 'on': true}, 'fresh_ok': true});
     expect(asked, ['peer-1|live.key.owm|true']);
     expect(set, {
       'keys': [
@@ -825,7 +828,7 @@ void main() {
       {'peer': 'peer-1', 'name': 'live.key.owm'},
       {'peer': 'peer-1', 'name': 'live.key.owm', 'on': 'yes'},
     ]) {
-      await expectLater(h.invoke('sharing.call', {'method': 'set_key_on', 'args': bad}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')), reason: '$bad');
+      await expectLater(h.invoke('sharing.call', {'method': 'set_key_on', 'args': bad, 'fresh_ok': true}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')), reason: '$bad');
     }
     expect(asked, hasLength(2));
     // the keys themselves stay refused
@@ -844,8 +847,8 @@ void main() {
     expect(h.snapshot()['sharing_configured'], isTrue);
   });
 
-  test('the notebook editor can resolve one portable group ID only with exchange enabled', () async {
-    final h = host(engineConfig: {'group_exchange': true});
+  test('the notebook editor can resolve one portable group ID when Sharing is set up', () async {
+    final h = host();
     final resolved = <String>[];
     h.notebookShareIdentity = (id) async {
       resolved.add(id);
@@ -856,9 +859,9 @@ void main() {
     expect(await h.invoke('sharing.notebook_identity', {'notebook': 'unknown'}), {'sync_id': null});
     expect(resolved, ['local-notebook', 'unknown']);
 
-    final disabled = host()..notebookShareIdentity = (_) async => fail('exchange is disabled');
-    await expectLater(disabled.invoke('sharing.notebook_identity', {'notebook': 'local-notebook'}),
-        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'unavailable')));
+    final stopped = host()..notebookShareIdentity = (_) async => fail('Sharing is not set up');
+    await expectLater(stopped.invoke('sharing.notebook_identity', {'notebook': 'local-notebook'}),
+        throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'sync')));
   });
 
   test('a stopped sharing host reports whether it has stored groups', () async {
@@ -873,21 +876,23 @@ void main() {
     expect(await h.invoke('sharing.group_presence', {}), {'has_groups': null});
   });
 
-  test('exchange off reports host config and preserves legacy notebook signals', () async {
-    final h = host(engineConfig: {'group_exchange': false}, poll: const Duration(milliseconds: 20));
+  test('Groups off suppresses group notebook signals and catalogue reads', () async {
+    final h = host(opener: (cfg) async {
+      final core = FakeCore(disk, cfg)..groupsOff = true;
+      opened.add(core);
+      return core;
+    });
     final signals = <String>[];
     h.onShareChanged = signals.addAll;
     await h.setUp();
-    final core = opened.single
-      ..groupsOff = true
-      ..groupNotebookRevision = '1:1';
-    await until(() => signals.length == 1);
-    expect(h.snapshot()['group_exchange'], isFalse);
-    core.groupNotebookRevision = null;
-    await until(() => signals.length == 2);
-    expect(signals, ['group-notebooks', 'group-notebooks']);
+    final core = opened.single..groupNotebookRevision = '1:1';
+    await until(() => h.status['group_notebooks_rev'] == '1:1');
+    expect(h.snapshot()['group_exchange'], isTrue);
+    expect(signals, isNot(contains('group-notebooks')));
     expect(core.names('group_snapshot'), isEmpty);
     expect(core.names('group_changes_since'), isEmpty);
+    core.groupsOff = false;
+    await until(() => signals.contains('group-notebooks'));
   });
 
   test('the helper applies committed group changes without a browser or linked peer', () async {
@@ -1052,13 +1057,13 @@ void main() {
   });
 
   test('group inventory is registered by the host and browser calls can read, delete and recover files', () async {
-    final disabled = host(poll: const Duration(hours: 1));
-    await disabled.setUp();
-    expect(opened.single.argsOf('register_circle_root'), isEmpty);
+    final standard = host(poll: const Duration(hours: 1));
+    await standard.setUp();
+    expect(opened.single.argsOf('register_circle_root'), hasLength(6));
     expect(opened.single.config.containsKey('group_only'), isFalse);
-    await disabled.stop();
+    await standard.stop();
 
-    final h = host(engineConfig: {'group_exchange': true, 'group_only': true}, poll: const Duration(hours: 1));
+    final h = host(engineConfig: {'group_only': true}, poll: const Duration(hours: 1));
     await h.setUp();
     final core = opened.last;
     expect(core.config['group_only'], isTrue);
@@ -1306,7 +1311,7 @@ void main() {
     ];
     await h.invoke('sharing.call', {'method': 'sync_now', 'args': {}});
     expect(heard, isEmpty);
-    await h.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': 'peer-1', 'link': {'mode': 'match'}}});
+    await h.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': 'peer-1', 'link': {'mode': 'match'}}, 'fresh_ok': true});
     expect(heard, hasLength(1));
     expect(heard.single.$1, 'peer-1');
     expect(heard.single.$2, containsPair('link', {'mode': 'off'}));
@@ -1397,7 +1402,9 @@ void main() {
 
   test('before sharing is set up the engine ops say so', () async {
     final h = host();
-    await expectLater(h.invoke('sharing.call', {'method': 'link_code', 'args': {}}), throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', contains('not set up'))));
+    await expectLater(h.invoke('sharing.call', {
+      'method': 'link_code', 'args': {}, 'fresh_ok': true, 'browser_session': 'browser',
+    }), throwsA(isA<CacheSearchException>().having((e) => e.message, 'message', contains('not set up'))));
     await expectLater(h.invoke('sharing.link_start', {'code': 'x'}), throwsA(isA<CacheSearchException>()));
     await expectLater(h.invoke('sharing.bogus', {}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'unsupported')));
     await expectLater(h.invoke('sharing.link_start', {}), throwsA(isA<CacheSearchException>()));
@@ -1408,12 +1415,12 @@ void main() {
     await h.setUp();
     final c = opened.single;
     c.linkGate = Completer<void>();
-    final first = await h.invoke('sharing.link_start', {'code': 'CACHE1-zzz'}) as Map;
+    final first = await h.invoke('sharing.link_start', {'code': 'CACHE1-zzz', 'fresh_ok': true}) as Map;
     expect(first, {'state': 'linking'});
     expect((h.snapshot()['link'] as Map)['state'], 'linking');
     // the helper is not stuck behind the long call: other ops answer meanwhile
     expect((await h.invoke('sharing.state', {}) as Map)['running'], true);
-    await expectLater(h.invoke('sharing.link_start', {'code': 'again'}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'busy')));
+    await expectLater(h.invoke('sharing.link_start', {'code': 'again', 'fresh_ok': true}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'busy')));
     expect(c.argsOf('link').single, {'code': 'CACHE1-zzz'});
     c.linkGate!.complete();
     await until(() => (h.snapshot()['link'] as Map)['state'] == 'done');
@@ -1422,7 +1429,7 @@ void main() {
     c
       ..linkGate = null
       ..linkError = const CacheSearchException('link_no_reach', 'the other device did not answer');
-    await h.invoke('sharing.link_start', {'code': 'CACHE1-yyy'});
+    await h.invoke('sharing.link_start', {'code': 'CACHE1-yyy', 'fresh_ok': true});
     await until(() => (h.snapshot()['link'] as Map)['state'] == 'failed');
     expect(h.snapshot()['link'], {'state': 'failed', 'error': 'the other device did not answer', 'kind': 'link_no_reach'});
   });

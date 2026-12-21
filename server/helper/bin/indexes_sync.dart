@@ -50,27 +50,25 @@ class IndexesSync {
       await host.setOnly(kIndexesShareId, indexesFetchOnlyOf([for (final s in statuses) (kind: s.kind, sourceId: s.sourceId)], savedVideos: videos));
       final never = indexesNeverFetchOf([for (final r in rejected) (kind: r.kind, sourceId: r.sourceId, buildId: r.buildId, path: r.path)]);
       await host.setNeverFetch(kIndexesShareId, never);
-      if (host.engineConfig['group_exchange'] == true) {
-        final docs = host.docsDir.absolute.path;
-        final roots = <String, String>{for (final kind in host.table.kinds) ...kind.shares};
-        final indexes = '${host.supportDir.absolute.path}/$kIndexesDirName';
-        final regions = groupRegionIndexes(regionStatus?.call() ?? const {});
-        await host.setGroupPackageIndexes(groupPackageIndexArgs(indexes, [
-          ...groupSourceIndexes([
-            for (final s in statuses) (
-              kind: s.kind, path: s.path, sourceId: s.sourceId,
-              indexBuild: s.index?.location == 'snapshot' ? s.index?.snapshot : null,
-              pdfBuild: s.pdfIndex?.snapshot, captionsBuild: s.captionsIndex?.snapshot, epubBuild: s.epubIndex?.snapshot,
-            ),
-          ], zims: roots['library'], libraries: roots['libraries']),
-          for (final v in downloads)
-            if (v['instance'] case final String instance)
-              if (v['uuid'] case final String uuid)
-                ?groupVideoIndex(path: v['dir'] as String?, root: '$docs/videos', instance: instance, uuid: uuid,
-                    sourceId: _captionsSourceId(v)),
-          ...regions.sources,
-        ], [...never, ...regions.excluded]));
-      }
+      final docs = host.docsDir.absolute.path;
+      final roots = <String, String>{for (final kind in host.table.kinds) ...kind.shares};
+      final indexes = '${host.supportDir.absolute.path}/$kIndexesDirName';
+      final regions = groupRegionIndexes(regionStatus?.call() ?? const {});
+      await host.setGroupPackageIndexes(groupPackageIndexArgs(indexes, [
+        ...groupSourceIndexes([
+          for (final s in statuses) (
+            kind: s.kind, path: s.path, sourceId: s.sourceId,
+            indexBuild: s.index?.location == 'snapshot' ? s.index?.snapshot : null,
+            pdfBuild: s.pdfIndex?.snapshot, captionsBuild: s.captionsIndex?.snapshot, epubBuild: s.epubIndex?.snapshot,
+          ),
+        ], zims: roots['library'], libraries: roots['libraries']),
+        for (final v in downloads)
+          if (v['instance'] case final String instance)
+            if (v['uuid'] case final String uuid)
+              ?groupVideoIndex(path: v['dir'] as String?, root: '$docs/videos', instance: instance, uuid: uuid,
+                  sourceId: _captionsSourceId(v)),
+        ...regions.sources,
+      ], [...never, ...regions.excluded]));
     } catch (e) {
       log?.call('indexes share: the lists could not be sent: $e');
     }

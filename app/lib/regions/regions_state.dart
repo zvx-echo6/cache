@@ -608,7 +608,6 @@ class RegionsState extends ChangeNotifier {
     this.focus,
     this.spaceOf,
     this.syncedWithOtherDevice,
-    this.groupPackages = false,
     DateTime Function()? clock,
     RegionsShareStore? shareStore,
   }) : _ownsPackDownloader = packDownloader == null,
@@ -635,7 +634,6 @@ class RegionsState extends ChangeNotifier {
   /// Whether a region deleted here is deleted on other devices too: the Maps share is on and at least one device is linked. It
   /// decides whether the delete asks with the line "Deleting this will delete this from all synced devices." (null: not synced).
   final bool Function()? syncedWithOtherDevice;
-  final bool groupPackages;
 
   /// While Ask answers, the core starts no new region tile (set_policy hold); the tile in flight finishes and the downloads go on
   /// when the answer is done. Not the person's pause ([held]): that one stays as it is. Null: not observed.
@@ -962,7 +960,7 @@ class RegionsState extends ChangeNotifier {
       return;
     }
     try {
-      final next = groupPackages ? await c.call('status', {'group_packages': true}) : await c.call('status');
+      final next = await c.call('status', {'group_packages': true});
       if (_disposed) return;
       if (read < _appliedRefresh) {
         await _saving;

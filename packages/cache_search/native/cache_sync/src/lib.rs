@@ -277,15 +277,20 @@ impl SendGate {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+fn group_exchange_for_test_default() -> bool {
+    true
+}
+
 /// The `cs_sync_open` config.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     /// Where the identity, the store and the indexes live (the app's private storage).
     pub dir: PathBuf,
-    /// Defaults off. Every group sync network path introduced in E3 or later
-    /// must check this flag before accepting requests or sending group data.
-    #[serde(default)]
-    pub group_exchange: bool,
+    /// Lets protocol tests simulate a peer from before group exchange shipped.
+    #[cfg(feature = "test-hooks")]
+    #[serde(default = "group_exchange_for_test_default")]
+    group_exchange: bool,
     /// Run group sync without starting or serving Linked sync on this engine.
     #[serde(default)]
     pub group_only: bool,
@@ -5469,11 +5474,15 @@ impl SyncEngine {
         steps.step("links loaded");
         let (secret, _) = identity::load(&cfg.dir, cfg.identity_keep.as_deref(), cfg.make_identity)?;
         steps.step("identity loaded");
-        let (circles, mut catalogue_note) = circles::Catalogue::open(&cfg.dir, secret.public().to_string(), cfg.group_exchange);
+        #[cfg(feature = "test-hooks")]
+        let group_exchange = cfg.group_exchange;
+        #[cfg(not(feature = "test-hooks"))]
+        let group_exchange = true;
+        let (circles, mut catalogue_note) = circles::Catalogue::open(&cfg.dir, secret.public().to_string(), group_exchange);
         let mut inventory_notes = Vec::new();
         let mut group_inventory_roots = BTreeMap::new();
         let mut allowed_roots = BTreeMap::new();
-        if cfg.group_exchange {
+        if group_exchange {
             let device = cfg.dir.canonicalize()?;
             for (&folder, path) in &cfg.group_inventory_roots {
                 let checked = if circles::bridge::inventory_folder(folder) || folder == circles::Folder::Indexes {
@@ -5502,7 +5511,7 @@ impl SyncEngine {
         }
         let linked_roots = saved.shares.iter().filter_map(|share| {
             let folder = circles::Folder::from_share(&share.id)?;
-            let path = if cfg.group_exchange {
+            let path = if group_exchange {
                 share.path.canonicalize().unwrap_or_else(|_| share.path.clone())
             } else {
                 share.path.clone()
@@ -5578,7 +5587,7 @@ impl SyncEngine {
             groups: groups_state,
             circles,
             group_preferences: Default::default(),
-            group_exchange: cfg.group_exchange,
+            group_exchange,
             group_only: cfg.group_only,
             group_inventory_roots: Mutex::new(group_inventory_roots),
             net,

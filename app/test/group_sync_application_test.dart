@@ -195,12 +195,12 @@ void main() {
   setUp(() => dir = Directory.systemTemp.createTempSync('group-app-'));
   tearDown(() => dir.deleteSync(recursive: true));
 
-  Future<void> backgroundConfig({required bool exchange, bool linked = true, bool groupsOff = false}) async {
+  Future<void> backgroundConfig({bool linked = true, bool groupsOff = false}) async {
     File('${dir.path}/sharing.json').writeAsStringSync('{"enabled":true}');
     File('${dir.path}/sync/sync.json')
       ..createSync(recursive: true)
       ..writeAsStringSync(jsonEncode({'peers': [if (linked) {'id': 'peer'}]}));
-    await writeSyncConfig(dir.path, {'group_exchange': exchange, if (groupsOff) 'groups_off': true});
+    await writeSyncConfig(dir.path, {if (groupsOff) 'groups_off': true});
   }
 
   SharingState make(_Catalogue core, {bool native = true, bool? appFlag, void Function(String)? log}) => SharingState(
@@ -295,7 +295,7 @@ void main() {
       addTearDown(() => backgroundSyncAvailable = false);
       final core = _Catalogue()..kind = kind;
       final updates = <GroupSyncUpdate>[];
-      await backgroundConfig(exchange: true, linked: false);
+      await backgroundConfig(linked: false);
       var clock = DateTime(2026, 12, 18);
       final result = await syncBackgroundJob(
         support: dir.path, opener: (_) async => core, budget: const Duration(seconds: 3),
@@ -349,10 +349,10 @@ void main() {
     });
   }
 
-  for (final (exchange, groupsOff) in [(false, false), (true, true)]) {
-    test('unavailable Linked background skips engine startup with exchange=$exchange and Groups off=$groupsOff', () async {
-      await backgroundConfig(exchange: exchange, groupsOff: groupsOff);
-      final core = _Catalogue()..exchange = exchange;
+  for (final configured in [false, true]) {
+    test('unavailable Linked background skips startup when ${configured ? 'Groups are off' : 'Sharing is unconfigured'}', () async {
+      if (configured) await backgroundConfig(groupsOff: true);
+      final core = _Catalogue()..groupsOff = true;
       var opens = 0;
       final result = await syncBackgroundJob(
         support: dir.path, opener: (_) async { opens++; return core; },
@@ -378,7 +378,7 @@ void main() {
         ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 60)));
     }
     final config = <String, Object?>{
-      'dir': '${dir.path}/sync', 'group_exchange': true, 'group_inventory_roots': {'videos': videos.path},
+      'dir': '${dir.path}/sync', 'group_exchange': false, 'group_inventory_roots': {'videos': videos.path},
       'network': false, 'reticulum': true, 'interval_secs': 3600,
     };
     Future<SyncCore> open(Map<String, Object?> options) => SyncCore.open({
@@ -464,7 +464,7 @@ void main() {
       },
     );
     expect(opened, isNotNull, reason: 'the job must open the engine for Groups');
-    expect(opened, containsPair('group_exchange', true));
+    expect(opened!.containsKey('group_exchange'), isFalse);
     expect(opened, containsPair('group_only', true));
     expect(result, contains('out of time'));
     expect(background!.calls, containsAll(['group_changes_since', 'group_snapshot']));
@@ -477,7 +477,7 @@ void main() {
   }, skip: _skipNative);
 
   test('a throwing group callback leaves the admitted Linked round successful', () async {
-    await backgroundConfig(exchange: true);
+    await backgroundConfig();
     backgroundSyncAvailable = true;
     addTearDown(() => backgroundSyncAvailable = false);
     final core = _Catalogue()..peers = [{'id': 'peer', 'live': true}];
@@ -496,7 +496,7 @@ void main() {
   });
 
   test('a failing background apply retries from the last successful observation', () async {
-    await backgroundConfig(exchange: true);
+    await backgroundConfig();
     backgroundSyncAvailable = true;
     addTearDown(() => backgroundSyncAvailable = false);
     final core = _Catalogue()..shares.add({'id': 'models', 'pending_files': 1});
@@ -523,18 +523,18 @@ void main() {
     expect(applied, [1, 2]);
   });
 
-  test('a Linked background run with exchange off never asks for group data', () async {
-    await backgroundConfig(exchange: false);
+  test('a Linked background run with Groups off never asks for group data', () async {
+    await backgroundConfig(groupsOff: true);
     backgroundSyncAvailable = true;
     addTearDown(() => backgroundSyncAvailable = false);
     final core = _Catalogue()
-      ..exchange = false
+      ..groupsOff = true
       ..peers = [{'id': 'peer', 'live': true}];
     final result = await syncBackgroundJob(
       support: dir.path, opener: (_) async => core, budget: const Duration(seconds: 3),
       battery: () async => null, connection: () async => ConnectionKind.wifi, mobileData: false,
       sleep: (_) async {}, drainLog: () {},
-      applyGroups: (_, _) async => fail('Group file apply ran with exchange off'),
+      applyGroups: (_, _) async => fail('Group file apply ran with Groups off'),
     );
     expect(result, contains('synced with 1 of 1 devices'));
     expect(core.bridgeCalls, isEmpty);
@@ -898,7 +898,8 @@ void main() {
       await sources.init();
       final libraryRoot = Directory('${dir.path}/libraries');
       final library = Directory('${libraryRoot.path}/ordinary')..createSync(recursive: true);
-      final librarySettings = File('${library.path}/cache-library.json')..writeAsStringSync('{"title":"Ordinary library"}');
+      final librarySettings = File('${library.path}/cache-library.json')
+        ..writeAsStringSync('{"title":"Ordinary library","library_id":"ordinary"}');
       final libraries = LibrariesState(sources: sources)
         ..dir = libraryRoot
         ..holdGroupLibrary = (l) => sharing.groupDeletion.hold('libraries', l.folderName, path: l.path);

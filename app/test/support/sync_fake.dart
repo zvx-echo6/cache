@@ -139,6 +139,8 @@ class FakeSync implements SyncCoreLike {
         };
       case 'entry_points':
         return {'entries': [for (final e in entries) Map<String, Object?>.of(e)]};
+      case 'group_snapshot':
+        return {'enabled': true, 'state': 'unavailable'};
       case 'entry_point_set':
         // The engine's checks and its plain messages.
         final id = args['id'] as String?;

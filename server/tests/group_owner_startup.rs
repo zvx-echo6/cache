@@ -19,14 +19,14 @@ impl Drop for Dir {
 }
 
 #[tokio::test]
-async fn configured_group_exchange_reaches_the_real_helper() {
+async fn group_exchange_is_available_on_real_helper_startup() {
     let Some(core) = std::env::var_os("CACHE_CORE_LIB") else {
         assert_ne!(std::env::var("CACHE_REQUIRE_CORE").as_deref(), Ok("1"));
         return;
     };
     let dir = Dir(std::env::temp_dir().join(format!("cache-group-owner-startup-{}", std::process::id())));
     std::fs::create_dir(&dir.0).unwrap();
-    std::fs::write(dir.0.join("config.json"), r#"{"group_exchange":true}"#).unwrap();
+    std::fs::write(dir.0.join("config.json"), r#"{"group_exchange":false}"#).unwrap();
     let mut auth = AuthFile::default();
     auth.reset_with_password(StoredPassword::new("test-password").unwrap());
     auth.save(&dir.0.join("auth.json")).unwrap();
@@ -44,7 +44,6 @@ async fn configured_group_exchange_reaches_the_real_helper() {
         .arg("--no-tls")
         .arg("--core-lib").arg(core)
         .arg("--helper").arg(wrapper)
-        .env_remove("CACHE_GROUP_EXCHANGE")
         .env("CACHE_TEST_HELPER_SCRIPT", Path::new(env!("CARGO_MANIFEST_DIR")).join("helper/bin/cache_core_helper.dart"))
         .stderr(Stdio::inherit())
         .stdout(Stdio::null())
