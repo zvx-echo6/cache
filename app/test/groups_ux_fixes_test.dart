@@ -268,7 +268,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('Send a link sends the link with the code and until when it works', (tester) async {
+  testWidgets('the legacy share includes the code, expiry and a path available with Groups off', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     final sent = <String>[];
@@ -276,7 +276,7 @@ void main() {
     await show(tester, g, InviteCodePage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-link');
     expect(sent.single, startsWith('Join my group "Family" in Cache: '));
-    expect(sent.single, contains('Enter code and type CACHE-AAAA-BBBB-CCCC-DDDD'));
+    expect(sent.single, contains('Modules → Join a group and type CACHE-AAAA-BBBB-CCCC-DDDD'));
     expect(sent.single, contains('Works until '));
     await g.dispose(tester);
   });

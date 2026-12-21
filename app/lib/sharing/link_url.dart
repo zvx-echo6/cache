@@ -43,7 +43,7 @@ String? cleanAnchor(String? anchor) {
 
 /// [name] cut to at most [kLinkNameMaxBytes] bytes of UTF-8 on a character boundary, trimmed.
 String clipLinkName(String? name) {
-  final t = (name ?? '').trim();
+  final t = (name ?? '').replaceAll(_displayControls, ' ').trim();
   if (utf8.encode(t).length <= kLinkNameMaxBytes) return t;
   final out = StringBuffer();
   var bytes = 0;
@@ -260,7 +260,7 @@ String? _groupBody(String code) {
 }
 
 String? _inviteName(String? hint) {
-  final name = clipLinkName(hint?.replaceAll(_displayControls, ' '));
+  final name = clipLinkName(hint);
   return name.isEmpty ? null : name;
 }
 

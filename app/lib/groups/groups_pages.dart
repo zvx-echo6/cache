@@ -7,10 +7,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../app_fs.dart' show appTempPath;
 import '../location/position_source.dart' show LocationPermissionState;
 import '../platform.dart' as plat;
 import '../platform/owner_check.dart';
-import '../platform/share_or_copy.dart' show shareOrCopy;
+import '../platform/share_or_copy.dart' show shareOrCopy, systemShareAvailable;
 import '../screens/settings/link_scan_screen.dart';
 import '../screens/settings/sharing_page.dart' show LinkQr, peerStatus;
 import '../screens/settings/widgets.dart';
@@ -30,6 +31,7 @@ import 'group_sync_rows.dart';
 import 'groups_env.dart';
 import 'groups_sheets.dart';
 import 'groups_text.dart';
+import 'invite_share.dart';
 
 String _why(Object e) => e is CacheSearchException ? e.message : 'That did not work. Try again.';
 
@@ -1404,11 +1406,12 @@ class _AddDevicesPageState extends State<AddDevicesPage> {
 /// "Show a code or QR": a code good for a short time for any number of phones, as a QR and as text. [shareAtOnce] ("Send a link") opens
 /// the share sheet with the invite message as soon as the code is made.
 class InviteCodePage extends StatefulWidget {
-  const InviteCodePage({super.key, required this.env, required this.groupId, this.shareAtOnce = false});
+  const InviteCodePage({super.key, required this.env, required this.groupId, this.shareAtOnce = false, this.renderQr = renderInviteQr});
 
   final GroupsEnv env;
   final String groupId;
   final bool shareAtOnce;
+  final Future<Uint8List> Function(String link) renderQr;
 
   @override
   State<InviteCodePage> createState() => _InviteCodePageState();
@@ -1416,9 +1419,14 @@ class InviteCodePage extends StatefulWidget {
 
 class _InviteCodePageState extends State<InviteCodePage> {
   GroupInviteCode? _code;
+  DateTime? _endsAt;
+  String? _groupName;
+  String? _httpsLink;
   String? _problem;
   Timer? _expiry;
   bool _expired = false;
+  bool _sharing = false;
+  final _shareAnchor = GlobalKey();
 
   @override
   void initState() {
@@ -1432,9 +1440,8 @@ class _InviteCodePageState extends State<InviteCodePage> {
     super.dispose();
   }
 
-  DateTime _ends(GroupInviteCode c) => c.expires ?? widget.env.groups.now.add(c.validFor);
-
   Future<void> _make() async {
+    _expiry?.cancel();
     setState(() {
       _problem = null;
       _expired = false;
@@ -1443,24 +1450,92 @@ class _InviteCodePageState extends State<InviteCodePage> {
     try {
       final c = await widget.env.groups.sharing.groupInviteCode(widget.groupId);
       if (!mounted) return;
-      setState(() => _code = c);
-      _expiry?.cancel();
-      final left = _ends(c).difference(widget.env.groups.now);
+      final now = widget.env.groups.now;
+      final ends = c.expires ?? now.add(c.validFor);
+      final name = clipLinkName(widget.env.groups.byId(widget.groupId)?.name);
+      final left = ends.difference(now);
+      setState(() {
+        _code = c;
+        _endsAt = ends;
+        _groupName = name.isEmpty ? null : name;
+        _httpsLink = buildGroupInviteUrl(c.code, groupName: _groupName, anchor: c.anchor);
+        _expired = left <= Duration.zero;
+      });
       if (left > Duration.zero) _expiry = Timer(left, () => mounted ? setState(() => _expired = true) : null);
-      if (widget.shareAtOnce) unawaited(_share(c));
+      if (widget.shareAtOnce && !_expired) {
+        WidgetsBinding.instance.addPostFrameCallback((_) => unawaited(_share(c)));
+      }
     } catch (e) {
       if (mounted) setState(() => _problem = _why(e));
     }
   }
 
-  String? get _groupName => widget.env.groups.byId(widget.groupId)?.name;
+  bool _canShare(GroupInviteCode code) {
+    if (!mounted || !identical(_code, code) || ModalRoute.of(context)?.isCurrent == false) return false;
+    if (!_expired && !_endsAt!.isAfter(widget.env.groups.now)) setState(() => _expired = true);
+    return !_expired;
+  }
 
-  Future<void> _share(GroupInviteCode c) => shareOrCopy(
-    context,
-    inviteMessage(group: _groupName ?? 'the group', link: buildLinkUrl(c.code, groupName: _groupName, anchor: c.anchor), code: c.code, until: _ends(c), now: widget.env.groups.now),
-    share: widget.env.share ?? _systemShare,
-    copied: 'Invite copied',
-  );
+  Rect? _shareOrigin() {
+    final box = _shareAnchor.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.hasSize) return null;
+    final bounds = Offset.zero & MediaQuery.sizeOf(context);
+    final origin = (box.localToGlobal(Offset.zero) & box.size).intersect(bounds);
+    return origin.isEmpty ? null : origin;
+  }
+
+  Future<void> _dispatchShare(ShareParams params) async {
+    final share = widget.env.shareInvite;
+    if (share == null) {
+      await SharePlus.instance.share(params);
+    } else {
+      await share(params);
+    }
+  }
+
+  Future<void> _share(GroupInviteCode c) async {
+    if (_sharing || !_canShare(c)) return;
+    setState(() => _sharing = true);
+    final link = _httpsLink;
+    final name = _groupName ?? 'the group';
+    final message = link == null
+        ? inviteMessage(group: name, link: buildLinkUrl(c.code, groupName: _groupName, anchor: c.anchor), code: c.code, until: _endsAt!, now: widget.env.groups.now)
+        : 'Join $name in Cache.\n$link';
+    InviteShareFiles? storage;
+    XFile? file;
+    try {
+      final imagesSupported = plat.isAndroid || plat.isIOS || widget.env.shareInvite != null;
+      if (link == null || !imagesSupported || !systemShareAvailable()) {
+        await shareOrCopy(context, message, copied: 'Invite copied', share: widget.env.share ??
+            (text) => _dispatchShare(ShareParams(text: text, sharePositionOrigin: _shareOrigin())));
+        return;
+      }
+      try {
+        final bytes = await widget.renderQr(link);
+        if (!_canShare(c)) return;
+        if (widget.env.shareInvite != null) {
+          file = XFile.fromData(bytes, mimeType: 'image/png', name: 'Cache-invite.png');
+        } else {
+          storage = InviteShareFiles(await appTempPath(), android: plat.isAndroid);
+          file = await storage.write(bytes);
+        }
+      } catch (_) {
+        if (mounted && _canShare(c)) say(context, 'The QR picture could not be made. You can still send the link.');
+      }
+      if (!_canShare(c)) return;
+      await _dispatchShare(ShareParams(
+        text: message,
+        files: file == null ? null : [file],
+        fileNameOverrides: file == null ? null : [storage == null ? 'Cache-invite.png' : file.name],
+        sharePositionOrigin: _shareOrigin(),
+      ));
+    } catch (_) {
+      if (mounted) say(context, 'The share sheet could not open. Try again.');
+    } finally {
+      if (file != null) storage?.releaseLater(file);
+      if (mounted) setState(() => _sharing = false);
+    }
+  }
 
   static Future<void> _systemShare(String text) => SharePlus.instance.share(ShareParams(text: text)).then((_) {});
 
@@ -1477,9 +1552,10 @@ class _InviteCodePageState extends State<InviteCodePage> {
           const Center(child: Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator()))
         else if (_expired) ...[
           const NoteText('This code has expired.'),
-          FilledButton(key: const ValueKey('new-code'), onPressed: _make, child: const Text('Make a new code')),
+          FilledButton(key: const ValueKey('new-code'), onPressed: _sharing ? null : _make, child: const Text('Make a new code')),
         ] else ...[
           Container(
+            key: _shareAnchor,
             padding: const EdgeInsets.fromLTRB(16, 20, 16, 18),
             decoration: BoxDecoration(color: k.surface, borderRadius: BorderRadius.circular(20)),
             child: Column(
@@ -1491,10 +1567,11 @@ class _InviteCodePageState extends State<InviteCodePage> {
                   child: SelectableText(code.code, key: const ValueKey('invite-code'), textAlign: TextAlign.center, style: const TextStyle(fontFamily: 'monospace', fontSize: 26, fontWeight: FontWeight.w600, letterSpacing: 1)),
                 ),
                 const SizedBox(height: 6),
-                Text(inviteCodeNote(_ends(code), widget.env.groups.now, alone: (widget.env.groups.byId(widget.groupId)?.memberCount ?? 2) <= 1), key: const ValueKey('invite-note'), textAlign: TextAlign.center, style: TextStyle(color: k.secondary)),
+                Text(inviteCodeNote(_endsAt!, widget.env.groups.now, alone: (widget.env.groups.byId(widget.groupId)?.memberCount ?? 2) <= 1), key: const ValueKey('invite-note'), textAlign: TextAlign.center, style: TextStyle(color: k.secondary)),
               ],
             ),
           ),
+          if (_httpsLink == null) const NoteText('Update Cache to send a web link and QR picture. You can still send this invite to someone with Cache.'),
           Row(
             children: [
               Expanded(
@@ -1510,7 +1587,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
               ),
               const SizedBox(width: 12),
               Expanded(
-                child: OutlinedButton(key: const ValueKey('share-link'), style: pill, onPressed: () => _share(code), child: const Text('Send a link')),
+                child: OutlinedButton(key: const ValueKey('share-link'), style: pill, onPressed: _sharing ? null : () => _share(code), child: const Text('Send a link')),
               ),
             ],
           ),

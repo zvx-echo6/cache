@@ -653,12 +653,15 @@ void main() {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     g.fake.inviteAnchor = anchor;
+    g.fake.inviteCode = 'CACHE-AAAA-BBBB-CCCC-DDDD-EEEE';
     final sent = <String>[];
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: null, ios: false, share: (t) async => sent.add(t)));
     await show(tester, g, InviteCodePage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-link');
-    expect(sent.single, contains('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor'));
-    expect(sent.single, contains('type CACHE-AAAA-BBBB-CCCC-DDDD.'), reason: 'the typed code stays the plain code');
+    final link = buildGroupInviteUrl(g.fake.inviteCode, groupName: 'Family', anchor: anchor)!;
+    expect(sent.single, 'Join Family in Cache.\n$link');
+    expect(groupInviteFrom(sent.single.split('\n').last)!.anchor, anchor);
+    expect(find.text(g.fake.inviteCode), findsOneWidget);
     await g.dispose(tester);
   });
 

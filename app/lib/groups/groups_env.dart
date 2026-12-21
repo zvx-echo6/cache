@@ -1,4 +1,5 @@
 import 'package:flutter/widgets.dart' show BuildContext;
+import 'package:share_plus/share_plus.dart' show ShareParams;
 
 import '../location/location_service.dart';
 import '../nav/notification_access.dart' show NotificationPermission;
@@ -23,6 +24,7 @@ class GroupsEnv {
     this.access,
     this.scanner,
     this.share,
+    this.shareInvite,
     this.nearby,
     this.confirmLock,
     this.serverPassword,
@@ -49,6 +51,9 @@ class GroupsEnv {
 
   /// Sends text through the phone's share sheet; the real one when null.
   final Future<void> Function(String text)? share;
+
+  /// Sends a group invite with its QR picture through the existing share sheet.
+  final Future<void> Function(ShareParams params)? shareInvite;
 
   /// The Nearby list for "Add devices"; one on the sharing engine when null.
   final NearbyController Function()? nearby;

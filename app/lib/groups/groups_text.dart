@@ -465,9 +465,9 @@ String inviteCodeNote(DateTime until, DateTime now, {bool alone = false}) =>
 /// Who says yes to someone new: another member, or this device when it is the only one.
 String approverText(bool alone) => alone ? 'You say yes to each one, as you are the only member.' : 'Someone in the group says yes to each one.';
 
-/// What "Send a link" sends: the link, and the code with where to type it for someone whose app does not open links.
+/// The text-only legacy invite for an engine that cannot supply a full anchor and tag.
 String inviteMessage({required String group, required String link, required String code, required DateTime until, required DateTime now}) =>
-    'Join my group "$group" in Cache: $link\nNo link? Open Cache > Groups > Join a group > Enter code and type $code. Works until ${untilText(until, now)}, unless I make a new code before then.';
+    'Join my group "$group" in Cache: $link\nNo link? Open Cache → Modules → Join a group and type $code. Works until ${untilText(until, now)}, unless I make a new code before then.';
 
 /// The card of a request this device made, while it waits: who to ask, that the page need not stay open, and when it ends.
 String waitingText(String group, DateTime? expires, DateTime now) {
