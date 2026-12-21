@@ -140,6 +140,21 @@ class Shortcut {
   }
 }
 
+/// Membership and request IDs present before an invite temporarily enabled Groups.
+class InviteGroupsActivation {
+  const InviteGroupsActivation(this.groupsBefore, this.requestsBefore);
+
+  final Set<String> groupsBefore;
+  final Set<String> requestsBefore;
+
+  factory InviteGroupsActivation.fromJson(Map<String, dynamic> json) => InviteGroupsActivation(
+    (json['groupsBefore'] as List).cast<String>().toSet(),
+    (json['requestsBefore'] as List).cast<String>().toSet(),
+  );
+
+  Map<String, Object?> toJson() => {'groupsBefore': groupsBefore.toList(), 'requestsBefore': requestsBefore.toList()};
+}
+
 /// How the app is laid out, and what the person changed: which modules sit in the bottom bar, which blocks Home shows and in
 /// what order, and the Shortcuts. Saved on the phone (layout.json beside the app's settings) and read back at start.
 class LayoutState extends ChangeNotifier {
@@ -160,6 +175,9 @@ class LayoutState extends ChangeNotifier {
   final List<Shortcut> _shortcuts = [];
   AppFs? _fs;
   bool? _groupsReadFailed;
+  InviteGroupsActivation? _inviteGroupsActivation;
+
+  InviteGroupsActivation? get inviteGroupsActivation => _inviteGroupsActivation;
 
   /// Only an established On or a readable legacy layout may preserve the engine's previous setting.
   bool? get groupsOffAtStart => !ready || !optionalOn(OptionalModule.groups) ? true : null;
@@ -203,7 +221,10 @@ class LayoutState extends ChangeNotifier {
   /// Turns [o] on or off. Turning on puts its module in the free bar spot when there is one; otherwise it is only in the Modules
   /// list. Turning off hides it and takes it off the bar (its data stays).
   void setOptionalOn(OptionalModule o, bool on) {
-    if (_changeOptionalOn(o, on)) _save();
+    if (_changeOptionalOn(o, on)) {
+      if (o == OptionalModule.groups) _inviteGroupsActivation = null;
+      _save();
+    }
   }
 
   bool _changeOptionalOn(OptionalModule o, bool on) {
@@ -221,19 +242,35 @@ class LayoutState extends ChangeNotifier {
   }
 
   /// Joining requires a durable switch before the membership request is sent.
-  Future<void> persistOptionalOn(OptionalModule module, bool on) async {
+  Future<void> persistOptionalOn(OptionalModule module, bool on, {bool finishInviteActivation = false}) async {
     if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
     final savedModules = Set<OptionalModule>.of(_modulesOn!);
     final savedPinned = List<ModuleId>.of(_pinned);
-    if (!_changeOptionalOn(module, on)) return;
+    final savedActivation = _inviteGroupsActivation;
+    final changed = _changeOptionalOn(module, on);
+    if (finishInviteActivation) _inviteGroupsActivation = null;
+    if (!changed && identical(savedActivation, _inviteGroupsActivation)) return;
     try {
       await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
     } catch (_) {
       _modulesOn = savedModules;
       _pinned = savedPinned;
+      _inviteGroupsActivation = savedActivation;
       rethrow;
     }
     notifyListeners();
+  }
+
+  Future<void> persistInviteGroupsActivation(InviteGroupsActivation activation) async {
+    if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
+    final saved = _inviteGroupsActivation;
+    _inviteGroupsActivation = activation;
+    try {
+      await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
+    } catch (_) {
+      _inviteGroupsActivation = saved;
+      rethrow;
+    }
   }
 
   /// Every Home block, in the order Home shows them.
@@ -295,6 +332,8 @@ class LayoutState extends ChangeNotifier {
       final modules = j.containsKey('modulesOn')
           ? {for (final n in (j['modulesOn'] as List? ?? const [])) ?OptionalModule.byName(n as String?)}
           : _modulesOn;
+      final activation = j['inviteGroupsActivation'];
+      _inviteGroupsActivation = activation is Map<String, dynamic> ? InviteGroupsActivation.fromJson(activation) : null;
       final off = {for (final n in (j['off'] as List? ?? const [])) ?HomeBlock.byName(n as String?)};
       final shortcuts = <Shortcut>[];
       for (final s in (j['shortcuts'] as List? ?? const [])) {
@@ -329,6 +368,7 @@ class LayoutState extends ChangeNotifier {
   Map<String, dynamic> _layoutJson() => {
         'pinned': [for (final m in _pinned) m.name],
         if (_modulesOn != null) 'modulesOn': [for (final o in _modulesOn!) o.name],
+        if (_inviteGroupsActivation case final activation?) 'inviteGroupsActivation': activation.toJson(),
         'blocks': [for (final b in _order) b.name],
         'off': [for (final b in _off) b.name],
         'shortcuts': [for (final s in _shortcuts) s.toJson()],

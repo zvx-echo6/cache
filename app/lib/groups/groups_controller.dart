@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
 
+import '../layout/layout_state.dart';
+import '../layout/modules.dart';
 import '../sharing/groups_models.dart';
 import '../sharing/sharing_state.dart';
 import 'groups_text.dart' show isDefaultName;
@@ -12,7 +14,8 @@ import 'groups_text.dart' show isDefaultName;
 ///
 /// It only asks the engine; the engine (Reticulum) does the groups. Where there is none, [error] says why and the list stays empty.
 class GroupsController extends ChangeNotifier {
-  GroupsController(this.sharing, {DateTime Function()? clock}) : _clock = clock ?? DateTime.now {
+  GroupsController(this.sharing, {DateTime Function()? clock, this._inviteLayout})
+      : _clock = clock ?? DateTime.now {
     sharing.addListener(_onSharing);
     _onSharing();
   }
@@ -162,6 +165,7 @@ class GroupsController extends ChangeNotifier {
     final rev = sharing.groupsRev;
     final posMoved = sharing.positionsRev != _seenPosRev && groups.any((g) => g.sharing.isPaused);
     if (rev != _seenRev || posMoved || (!loaded && !_busy)) unawaited(refresh());
+    if (offError != null) unawaited(_settleInviteActivation());
   }
 
   /// Asks the engine for the groups and the invites again.
@@ -198,6 +202,7 @@ class GroupsController extends ChangeNotifier {
           error = e is CacheSearchException ? e.message : 'Groups are not available right now';
         }
         notifyListeners();
+        if (loaded) unawaited(_settleInviteActivation());
       } while (_again && !_disposed && sharing.running);
     } finally {
       _busy = false;
@@ -257,16 +262,103 @@ class GroupsController extends ChangeNotifier {
   Future<GroupJoin> join(String code, {String? anchor}) => _then(sharing.joinGroupWithCode(code.trim(), anchor: anchor));
 
   bool _joiningByCode = false;
+  bool _settlingInviteActivation = false;
+  LayoutState? _inviteLayout;
+
+  static const _joinSettingsUnavailable = CacheSearchException('sync', 'Groups settings could not be read. Try again.');
+
+  Future<void> prepareInviteJoin(LayoutState layout, {bool provisional = true}) async {
+    _inviteLayout = layout;
+    if (!layout.ready) await layout.reload();
+    if (!layout.ready) throw _joinSettingsUnavailable;
+    await setUpModule(enableForJoin: () async {
+      final settings = Listenable.merge([layout, sharing]);
+      bool ready() => layout.ready && layout.modulesSeeded && !sharing.groupsHeldForLayout;
+      if (!ready()) {
+        final done = Completer<void>();
+        void changed() {
+          if (ready() && !done.isCompleted) done.complete();
+        }
+        settings.addListener(changed);
+        try {
+          await done.future.timeout(kEngineWait, onTimeout: () => throw _joinSettingsUnavailable);
+        } finally {
+          settings.removeListener(changed);
+        }
+      }
+      if (layout.optionalOn(OptionalModule.groups) && sharing.groupsOff == false) return;
+      if (provisional && layout.inviteGroupsActivation == null) {
+        final held = await sharing.groups();
+        final waiting = await sharing.groupJoining();
+        await layout.persistInviteGroupsActivation(InviteGroupsActivation(
+          {for (final group in held) group.id},
+          {for (final request in waiting) if (request.state == JoinWait.waiting) request.request},
+        ));
+      }
+      await sharing.enableGroupsForJoin();
+      try {
+        await layout.persistOptionalOn(OptionalModule.groups, true);
+      } catch (_) {
+        await sharing.setGroupsEnabled(false);
+        throw const CacheSearchException('sync', 'The Groups setting could not be saved. Try again.');
+      }
+    });
+  }
+
+  /// A provisional switch is durable so an app restart can still resolve the request. Compare current engine state rather than
+  /// the card's lifetime. Existing memberships alone do not turn an unsuccessful invite into a permanent enable.
+  Future<void> _settleInviteActivation({bool joined = false}) async {
+    final layout = _inviteLayout;
+    final activation = layout?.inviteGroupsActivation;
+    if (layout == null || activation == null || !layout.ready || _disposed ||
+        _joiningByCode || _settlingInviteActivation || _moduleChanging || !sharing.running) {
+      return;
+    }
+    _settlingInviteActivation = true;
+    try {
+      final waiting = joined ? const <PendingJoin>[] : await sharing.groupJoining();
+      final held = joined ? const <Group>[] : await sharing.groups();
+      if (!identical(layout.inviteGroupsActivation, activation) || _joiningByCode || _moduleChanging || _disposed) return;
+      final gained = joined || held.any((group) => !activation.groupsBefore.contains(group.id));
+      if (!gained && waiting.any((r) => r.state == JoinWait.waiting && !activation.requestsBefore.contains(r.request))) return;
+
+      beginModuleChange();
+      try {
+        if (!gained && sharing.groupsOff != true) await sharing.setGroupsEnabled(false);
+        final keepOn = gained && layout.optionalOn(OptionalModule.groups);
+        await layout.persistOptionalOn(OptionalModule.groups, keepOn, finishInviteActivation: true);
+        offError = null;
+      } finally {
+        _moduleChanging = false;
+      }
+    } catch (e) {
+      // The marker survives an unavailable engine or disk. Recheck it on the next Groups refresh.
+      offError = e is CacheSearchException ? e.message : 'The Groups setting could not be saved';
+    } finally {
+      _settlingInviteActivation = false;
+    }
+  }
 
   Future<GroupJoin> joinWithName(String code, String name, {String? anchor, Future<void> Function()? beforeJoin}) async {
-    if (_joiningByCode) throw const CacheSearchException('sync', 'Another join is already in progress.');
+    if (_joiningByCode || _settlingInviteActivation) throw const CacheSearchException('sync', 'Another join is already in progress.');
     _joiningByCode = true;
+    GroupJoin? result;
     try {
       await beforeJoin?.call();
       await setMyName(name);
-      return await join(code, anchor: anchor);
+      result = await join(code, anchor: anchor);
+      final layout = _inviteLayout;
+      final activation = layout?.inviteGroupsActivation;
+      // A retry can return a request that was already waiting when the switch was turned on.
+      if (layout != null && activation != null && activation.requestsBefore.contains(result.request)) {
+        await layout.persistInviteGroupsActivation(InviteGroupsActivation(
+          activation.groupsBefore, {...activation.requestsBefore}..remove(result.request),
+        ));
+      }
+      return result;
     } finally {
       _joiningByCode = false;
+      if (result?.pending != true) await _settleInviteActivation(joined: result?.group != null);
     }
   }
 
@@ -278,6 +370,7 @@ class GroupsController extends ChangeNotifier {
     notifyListeners();
     try {
       await _then(sharing.dismissJoin(request));
+      await _settleInviteActivation();
     } catch (_) {
       _cancelled.remove(request);
       await refresh();
@@ -286,7 +379,13 @@ class GroupsController extends ChangeNotifier {
   }
 
   /// How the request this device made stands.
-  Future<JoinStatus> joinStatus(String request) => sharing.groupJoinStatus(request);
+  Future<JoinStatus> joinStatus(String request) async {
+    final status = await sharing.groupJoinStatus(request);
+    if (status.state != JoinWait.waiting) {
+      await _settleInviteActivation(joined: status.state == JoinWait.joined && status.group != null);
+    }
+    return status;
+  }
 
   /// This device's answer to a join request; the first answer anyone gives counts.
   /// A request this device answered already, waiting for the member that holds it, is not answered again (its card has no buttons,
@@ -457,7 +556,7 @@ class GroupsController extends ChangeNotifier {
       await enableForJoin();
       offError = null;
     } finally {
-      endModuleChange();
+      _moduleChanging = false;
     }
   }
 

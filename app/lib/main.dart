@@ -679,7 +679,7 @@ class _CacheAppState extends State<CacheApp> {
 
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
-  late final GroupsController groupsController = GroupsController(sharing);
+  late final GroupsController groupsController = GroupsController(sharing, inviteLayout: layout);
   // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
   late final GroupsEnv groupsEnv = GroupsEnv(

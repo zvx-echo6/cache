@@ -86,6 +86,65 @@ class _InviteRig {
 }
 
 void main() {
+  testWidgets('a failed invite restores Off even if this device already has an older group', (tester) async {
+    final fake = GroupsFake()..groupsOff = true;
+    fake.add('old', 'Old group', state: 'sharing', precision: 'exact');
+    fake.refuse['group_join_code'] = 'No device announcing that code was heard';
+    final rig = await _InviteRig.create(tester, fake: fake, seed: {});
+    await rig.launch(tester);
+    linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Unreachable group', anchor: _anchor)!);
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester, ms: 120);
+    expect(find.textContaining('could not reach the device'), findsOneWidget);
+    expect(fake.groupsOff, isTrue);
+    expect((fake.groups.single['location']! as Map)['state'], 'paused');
+    expect(rig.layout.optionalOn(OptionalModule.groups), isFalse);
+    final reopened = LayoutState(settingsDirOverride: rig.dir);
+    await tester.runAsync(reopened.init);
+    expect(reopened.optionalOn(OptionalModule.groups), isFalse);
+    expect(reopened.inviteGroupsActivation, isNull);
+    reopened.dispose();
+    await rig.close(tester);
+  });
+
+  for (final ending in ['cancelled', 'rejected', 'expired', 'joined']) {
+    testWidgets('a provisional Groups switch follows an invite that is $ending', (tester) async {
+      final fake = GroupsFake()..groupsOff = true;
+      fake.add('old', 'Old group', state: 'sharing', precision: 'exact');
+      final rig = await _InviteRig.create(tester, fake: fake, seed: {});
+      await rig.launch(tester);
+      linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Result $ending', anchor: _anchor)!);
+      await rig.g.settle(tester);
+      await tester.tap(find.byKey(_join));
+      await rig.g.settle(tester, ms: 120);
+      expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget);
+      final reopened = LayoutState(settingsDirOverride: rig.dir);
+      await tester.runAsync(reopened.init);
+      expect(reopened.inviteGroupsActivation?.groupsBefore, {'old'});
+      reopened.dispose();
+
+      if (ending == 'cancelled') {
+        await tester.tap(find.byKey(const ValueKey('join-cancel')));
+      } else if (ending == 'joined') {
+        fake.joinState = 'joined';
+        await tester.runAsync(() => rig.g.groups.joinStatus('req1'));
+      } else {
+        // Closing the card leaves the request pending. The controller still restores Off when the engine settles it.
+        rig.navigator.currentState!.pop();
+        fake.joining.single['state'] = ending;
+        fake.bump();
+        await tester.runAsync(rig.g.sharing.refresh);
+      }
+      await rig.g.settle(tester, ms: 120);
+      expect(fake.groupsOff, ending != 'joined');
+      expect(rig.layout.optionalOn(OptionalModule.groups), ending == 'joined');
+      expect(rig.layout.inviteGroupsActivation, isNull);
+      expect((fake.groups.first['location']! as Map)['state'], 'paused');
+      await rig.close(tester);
+    });
+  }
+
   testWidgets('cold invite waits for unlock, launches above first run, and Cancel changes nothing', (tester) async {
     final rig = await _InviteRig.create(tester, startSharing: false);
     await rig.launch(tester, locked: true);

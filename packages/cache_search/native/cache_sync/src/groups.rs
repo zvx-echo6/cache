@@ -1247,6 +1247,13 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
     if method == "groups" {
         return list(inner);
     }
+    // A device can read or cancel its own pending request even when the network identity is unavailable.
+    match method {
+        "group_join_status" => return requests::join_status(inner, args),
+        "group_joining" => return Ok(requests::joining(inner)),
+        "group_join_dismiss" => return requests::join_dismiss(inner, args),
+        _ => {}
+    }
     if method == "group_sync_status" {
         let (head, members) = e.group_sync_status(group_arg(args)?).ok_or_else(|| anyhow!("no such group"))?;
         return Ok(json!({"head": {"version": head.version, "hash": hex(&head.hash), "key_epoch": head.key_epoch}, "members": members}));
@@ -1297,10 +1304,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "group_make_admin" => make_admin(inner, args),
         "group_join_requests" => Ok(requests::requests(inner)),
         "group_join_answer" => requests::answer_request(inner, args),
-        "group_join_status" => requests::join_status(inner, args),
         "group_activity" => requests::activity(inner, args),
-        "group_joining" => Ok(requests::joining(inner)),
-        "group_join_dismiss" => requests::join_dismiss(inner, args),
         "group_set_location" => positions::set_location(inner, args),
         "group_pause_all" => positions::pause_all(inner, args),
         "group_report_position" => positions::report_position(inner, args),

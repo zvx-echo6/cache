@@ -213,7 +213,12 @@ class GroupsFake extends FakeSync {
         return {'code': inviteCode, 'anchor': ?inviteAnchor, 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
-        return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': clock().millisecondsSinceEpoch + 3600000};
+        final expires = clock().millisecondsSinceEpoch + 3600000;
+        if (!joining.any((r) => r['request'] == 'req1')) {
+          joining.add({'request': 'req1', 'group_name': 'Family', 'state': 'waiting', 'expires': expires});
+          bump();
+        }
+        return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': expires};
       case 'group_join_status':
         calls.add(method);
         if (joinState == 'joined' && joinedGroup == null) {

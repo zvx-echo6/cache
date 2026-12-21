@@ -269,12 +269,13 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
 /// "Join a group": scan a member's QR code or type the code; then a confirm, the wait while the engine finds a member, and the group
 /// page after a member approves.
 class JoinGroupPage extends StatefulWidget {
-  const JoinGroupPage({super.key, required this.env, this.invite, this.initialCode, this.groupName, this.initialAnchor, this.beforeJoin, this.turnsOnGroups});
+  const JoinGroupPage({super.key, required this.env, this.invite, this.initialCode, this.groupName, this.initialAnchor, this.beforeJoin, this.beforeNearby, this.turnsOnGroups});
 
   final GroupsEnv env;
   final GroupInviteLink? invite;
   final String? initialCode;
   final Future<void> Function()? beforeJoin;
+  final Future<void> Function()? beforeNearby;
   final bool Function()? turnsOnGroups;
 
   /// What the group is called, when the invite said (the code alone does not): the confirm names it. Null: "this group".
@@ -368,7 +369,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     if (_busy) return;
     setState(() => _busy = true);
     try {
-      await widget.beforeJoin?.call();
+      await (widget.beforeNearby ?? widget.beforeJoin)?.call();
       if (!mounted) return;
       await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinNearbyPage(env: widget.env)));
     } catch (e) {
