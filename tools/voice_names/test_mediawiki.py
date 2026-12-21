@@ -206,6 +206,38 @@ class MediaWikiTest(unittest.TestCase):
             self.assertEqual(len(server.calls), 2)
             self.assertEqual(server.errors, [])
 
+    def test_cirrussearch_busy_backoff_recovers_after_more_than_five_attempts(self):
+        def respond(_, query, number):
+            if number <= 7:
+                return 200, {}, {"error": {"code": "cirrussearch-too-busy-error"}}
+            return response(search=[{"title": "Baie-Saint-Paul", "ns": 0}])
+
+        errors = io.StringIO()
+        with LoopbackWiki(respond, self.clock) as server, contextlib.redirect_stderr(errors):
+            answer = server.api().query("wikipedia", list="search", srnamespace=0,
+                                        srsearch='"Baie-Saint-Paul" "Québec"')
+        self.assertEqual(answer["query"]["search"][0]["title"], "Baie-Saint-Paul")
+        self.assertEqual(len(server.calls), 8)
+        self.assertGreater(server.calls[-1][2], 120)
+        lines = errors.getvalue().splitlines()
+        self.assertEqual(len(lines), 7)
+        self.assertTrue(all("error=cirrussearch-too-busy-error" in line and "delay=" in line for line in lines))
+        self.assertEqual(server.errors, [])
+
+    def test_sustained_retryable_failure_stops_after_one_hour_budget(self):
+        def respond(_, __, ___):
+            return 429, {}, {"error": {"code": "ratelimited"}}
+
+        errors = io.StringIO()
+        with LoopbackWiki(respond, self.clock) as server, contextlib.redirect_stderr(errors):
+            with self.assertRaisesRegex(Stop, "over an hour of consecutive retryable failures"):
+                server.api().query("wikipedia", list="search", srnamespace=0, srsearch='"Boise"')
+        self.assertGreaterEqual(self.clock.elapsed, 3601)
+        self.assertLess(self.clock.elapsed, 3603)
+        self.assertGreater(len(server.calls), 20)
+        self.assertTrue(all("error=ratelimited" in line for line in errors.getvalue().splitlines()))
+        self.assertEqual(server.errors, [])
+
     def test_wiktionary_uses_only_exact_place_sense_in_own_language_section(self):
         quebec = place("Sainte-Rose", 47344, "ca-quebec", ("Canada", "Québec"), ("fr",))
         wiki = page("Sainte-Rose", """

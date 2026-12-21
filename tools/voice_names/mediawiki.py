@@ -28,8 +28,9 @@ from wiki_pronunciation import IPAC_PATH, LANGUAGES, wikipedia_reading, wiktiona
 USER_AGENT = "CacheResearch/1.0 (offline navigation app pronunciation study)"
 MAX_TITLES = 50
 MAX_REPLY_BYTES = 32 * 1024 * 1024
-ATTEMPTS = 5
-RETRYABLE_API_ERRORS = {"maxlag", "ratelimited", "readonly"}
+MAX_RETRY_SECONDS = 60 * 60
+MAX_BACKOFF_SECONDS = 180
+RETRYABLE_API_ERRORS = {"cirrussearch-too-busy-error", "maxlag", "ratelimited", "readonly"}
 SEARCH_CACHE_VERSION = 2
 
 
@@ -72,7 +73,11 @@ class ActionAPI:
             "User-Agent": USER_AGENT, "Accept": "application/json",
             "Content-Type": "application/x-www-form-urlencoded", "Promise-Non-Write-API-Action": "true",
         })
-        for attempt in range(ATTEMPTS):
+        first_failure = None
+        attempt = 0
+        while True:
+            if first_failure is not None and self.clock() - first_failure >= MAX_RETRY_SECONDS:
+                raise Stop(f"{host} Action API stopped after over an hour of consecutive retryable failures.")
             self.sleep(max(0, self.next_request - self.clock()))
             try:
                 try:
@@ -98,9 +103,21 @@ class ActionAPI:
                 return data
             if (status in (429, 500, 502, 503, 504) or api_error in RETRYABLE_API_ERRORS
                     or status == 200 and delay > 0):
-                self.next_request = max(self.next_request, self.clock() + max(delay, 2 ** attempt))
-                if attempt + 1 < ATTEMPTS:
-                    continue
+                now = self.clock()
+                if first_failure is None:
+                    first_failure = now
+                elapsed = now - first_failure
+                if elapsed >= MAX_RETRY_SECONDS:
+                    raise Stop(f"{host} Action API stopped after over an hour of consecutive retryable failures.")
+                backoff = min(MAX_BACKOFF_SECONDS, 2 ** min(attempt, 8))
+                wait = max(delay, backoff)
+                wait = min(wait, max(0, MAX_RETRY_SECONDS - elapsed))
+                code = api_error or f"http-{status}"
+                timestamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.wall()))
+                print(f"{timestamp} MediaWiki backoff error={code} delay={wait}s", file=sys.stderr, flush=True)
+                self.next_request = max(self.next_request, now + wait)
+                attempt += 1
+                continue
             raise Stop(f"{host} Action API stopped (HTTP {status}, error {api_error or 'none'}).")
 
 
