@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:cache/layout/layout_state.dart';
+import 'package:cache/platform/device_lock.dart';
 import 'package:cache/screens/settings/settings_link_pages.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/app_settings.dart';
@@ -933,7 +934,10 @@ void main() {
     tall(tester);
     final a = Dev('me', 'peer1', linked: false);
     await tester.runAsync(a.start);
-    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: SharingPage(sharing: a.sharing, settingsSync: a.sync)));
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.dark),
+      home: SharingPage(sharing: a.sharing, settingsSync: a.sync, confirmLock: (_, _) async => DeviceLockResult.ok),
+    ));
     await tester.pump();
     await tester.tap(find.text('Enter a link code'));
     await tester.pumpAndSettle();
@@ -1020,7 +1024,10 @@ void main() {
     tall(tester);
     final a = Dev('me', 'B', linked: false);
     await tester.runAsync(a.start);
-    await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: SharingPage(sharing: a.sharing, settingsSync: a.sync)));
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.dark),
+      home: SharingPage(sharing: a.sharing, settingsSync: a.sync, confirmLock: (_, _) async => DeviceLockResult.ok),
+    ));
     await tester.pump();
     await tapReal(tester, 'show-code');
     expect(find.text('Copy code'), findsOneWidget);

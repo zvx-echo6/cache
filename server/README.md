@@ -20,8 +20,7 @@ The program is `target/release/cache`. It also needs the helper and the core lib
 below), whose paths are the `--helper` and `--core-lib` options; by default they are `helper/cache-core-helper` and
 `lib/libcache_search.so` beside the program.
 
-Set `"group_exchange": true` in `<data>/config.json` to opt in to group exchange. Cache Server passes that
-setting to every helper it launches. With the field absent, the existing `CACHE_GROUP_EXCHANGE=1` environment opt-in applies.
+Group sync is available whenever Sharing is set up.
 
 ### Road routing and places
 

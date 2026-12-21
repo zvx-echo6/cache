@@ -65,9 +65,8 @@ Future<void> main() async {
   void log(String m) => stderr.writeln('cache_core_helper: $m');
   // The keystore file is outside both fs.* roots: CACHE_KEYSTORE, else beside them in <support>/../keystore.json.
   final keystorePath = Platform.environment['CACHE_KEYSTORE'];
-  final groupExchange = Platform.environment['CACHE_GROUP_EXCHANGE'] == '1';
   final keys = KeyStore(File(keystorePath != null && keystorePath.isNotEmpty ? keystorePath : '${dirs.support.parent.path}/keystore.json'),
-      log: log, trackGroupKeys: groupExchange);
+      log: log, trackGroupKeys: true);
   final extras = serverCoreExtras(dirs);
   // The starter map layers, put in place before the core opens and reads them (the phone does this at every start).
   final starter = Platform.environment['CACHE_STARTER_LAYERS'];
@@ -132,7 +131,6 @@ Future<void> main() async {
       ? null
       : SharingHost(dataDir: data, supportDir: dirs.support, docsDir: dirs.docs, deviceName: Platform.localHostname, libraryPath: path, log: log,
           engineConfig: {
-            if (groupExchange) 'group_exchange': true,
             if (Platform.environment['CACHE_GROUP_ONLY'] == '1') 'group_only': true,
           },
           // the engine's own lines go to the server's app log (cache.log): the server reads this prefix on the helper's stderr
@@ -158,11 +156,11 @@ Future<void> main() async {
     );
     settingsSync = ServerSettingsSync(support: dirs.support, running: () => host.running, myId: () => host.myId, peers: () => host.peers, askSince: () => host.askSince,
         log: log, keys: keys, setSecrets: host.setSecrets, takeSecrets: host.takeSecrets,
-        groupCall: groupExchange ? host.groupPreferenceCall : null,
-        groupPlaceReferences: groupExchange ? (group) => GroupPlaceReferences.read(
+        groupCall: host.groupPreferenceCall,
+        groupPlaceReferences: (group) => GroupPlaceReferences.read(
           directory: Directory('${dirs.support.path}/notebook-sync'),
           group: group, entries: groupPlaces.entries, exchange: host.groupNotebookCall,
-        ) : null,
+        ),
         onGroupKeyChanged: (name) => keys.applyGroupKey(name, dispatcher),
         onWebKeyKept: () => keys.replay(dispatcher));
     host.settingsApplied = () => settingsSync!.applied;
@@ -222,7 +220,7 @@ Future<void> main() async {
   // the folder are kept the same by the phone's engine (`nbfolders.*`), with no tab open. It needs no sharing.
   folders = FolderConnections(
     support: dirs.support,
-    protectNotebookStorage: groupExchange,
+    protectNotebookStorage: true,
     store: CoreNotebookStore(
       call: (op, args) => notebookRecovery.syncWrite(sharing, op, args),
       mediaDir: Directory('${dirs.support.path}/notebook'),
@@ -323,7 +321,7 @@ Future<void> main() async {
       IndexPauseOp(indexer),
       IndexRetryOp(indexer),
       FeaturesOp(dirs),
-      FsOps(support: dirs.support, docs: dirs.docs, protectNotebookSharing: groupExchange,
+      FsOps(support: dirs.support, docs: dirs.docs, protectNotebookSharing: true,
           onWritten: (p) => unawaited(settingsSync?.fileChanged(p) ?? Future<void>.value())),
       regionsOps,
       videoOps,
@@ -341,7 +339,7 @@ Future<void> main() async {
       folders.changed();
     }, then: keys, recovery: notebookRecovery, recoveryPurged: nbSync?.changed),
     notebookSave: (request, save) => saveNotebookFromBrowser(
-      request, save, groupExchange: groupExchange, sharing: sharing, read: notebookRecovery.dispatch,
+      request, save, sharing: sharing, read: notebookRecovery.dispatch,
     ),
     onEnd: () async {
       history.stopExpiry();

@@ -352,7 +352,7 @@ Future<String> syncBackgroundJob({
   final recorder = diagnosticRecorder(diagnostics);
   final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
   final config = readSyncConfig(support, diagnostics: () => recorder);
-  final groupEnabled = config?['group_exchange'] == true && config?['groups_off'] != true;
+  final groupEnabled = config != null && config['groups_off'] != true;
   final groupOnly = !backgroundSyncAvailable;
   if (groupOnly && !groupEnabled) {
     if (!_loggedBackgroundOff) {
@@ -422,8 +422,10 @@ Future<String> syncBackgroundJob({
     try {
       openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
       final opening = opener({
-        ...config!,
-        if (groupOnly) ...{'group_exchange': true, 'group_only': true},
+        // A snapshot written by an older build can still contain its retired flag.
+        for (final entry in config!.entries)
+          if (entry.key != 'group_exchange') entry.key: entry.value,
+        if (groupOnly) 'group_only': true,
         // The stored entry points only: no Wi-Fi discovery, as the Wi-Fi multicast lock is held by the app and a round has none, so no
         // multicast runs without it. Bluetooth is not started here either.
         'reticulum': 'entries',

@@ -93,10 +93,13 @@ void main() {
   tearDown(() => support.deleteSync(recursive: true));
 
   /// What the app leaves for a run: sharing on, its settings, a linked device and a shared folder that can be read.
-  void appLeaves({bool linked = true, bool folder = true, bool enabled = true}) {
+  void appLeaves({bool linked = true, bool folder = true, bool enabled = true, bool groupsOff = false}) {
     File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': enabled}));
     Directory('${support.path}/background').createSync(recursive: true);
-    File('${support.path}/background/sync-config.json').writeAsStringSync(jsonEncode({'dir': '/old/place/sync', 'name': 'Phone', 'reticulum': true, 'only': {'indexes': <String>[]}}));
+    File('${support.path}/background/sync-config.json').writeAsStringSync(jsonEncode({
+      'dir': '/old/place/sync', 'name': 'Phone', 'reticulum': true, 'only': {'indexes': <String>[]},
+      if (groupsOff) 'groups_off': true,
+    }));
     final shared = Directory('${support.path}/models')..createSync();
     if (folder) File('${shared.path}/a.gguf').writeAsStringSync('x');
     Directory('${support.path}/sync').createSync();
@@ -377,9 +380,9 @@ void main() {
       expect(await run(RoundCore(), opener: opener), contains('not set up'));
       appLeaves(enabled: false);
       expect(await run(RoundCore(), opener: opener), contains('not set up'));
-      appLeaves(linked: false);
+      appLeaves(linked: false, groupsOff: true);
       expect(await run(RoundCore(), opener: opener), contains('no linked devices'));
-      appLeaves(folder: false);
+      appLeaves(folder: false, groupsOff: true);
       expect(await run(RoundCore(), opener: opener), contains('cannot be read yet'));
       appLeaves();
       expect(await run(RoundCore(), opener: opener, battery: () async => const BatteryReading(percent: 9, charging: false)), 'held: battery low (9%)');

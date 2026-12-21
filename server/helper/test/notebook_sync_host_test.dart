@@ -806,11 +806,11 @@ void main() {
       final health = await r.server.book('Health', private: true);
       await r.sharing.setUp();
       expect(r.sharing.snapshot()['private_included'], <String>[]);
-      final snap = await r.sharing.invoke('sharing.set_private', {'notebook': health.id, 'on': true}) as Map;
+      final snap = await r.sharing.invoke('sharing.set_private', {'notebook': health.id, 'on': true, 'fresh_ok': true}) as Map;
       expect(snap['private_included'], [health.id]);
       expect(r.nb.included(health.id), isTrue);
       await expectLater(r.sharing.invoke('sharing.set_private', {'notebook': health.id}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')));
-      await expectLater(r.sharing.invoke('sharing.set_private', {'on': true}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')));
+      await expectLater(r.sharing.invoke('sharing.set_private', {'on': true, 'fresh_ok': true}), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'bad_args')));
     });
   });
 

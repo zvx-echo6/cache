@@ -436,7 +436,7 @@ class NotebookRecoveryHost implements OpHandler {
 
   /// The import writes locally. Any new Group exposure becomes an exclusion.
   Future<Map<String, dynamic>> syncWrite(SharingHost? sharing, String op, Map<String, dynamic> args) async {
-    if (sharing?.groupExchange != true || !notebookPrivacyWrites.contains(op)) return call(op, args);
+    if (sharing == null || !notebookPrivacyWrites.contains(op)) return call(op, args);
     NotebookExposureChange? exposure() {
       try {
         return _notebookExposure(op, args, dispatch);
@@ -448,7 +448,7 @@ class NotebookRecoveryHost implements OpHandler {
       }
     }
     if (exposure() == null) return call(op, args);
-    return sharing!.saveImportedNotebook(exposure, () => call(op, args));
+    return sharing.saveImportedNotebook(exposure, () => call(op, args));
   }
 
   @override
@@ -467,7 +467,6 @@ Future<Object?> saveNotebookFromBrowser(
   Map<String, dynamic> request,
   Object? Function(Map<String, dynamic>) save, {
   required Map<String, dynamic> Function(String, Map<String, dynamic>) read,
-  required bool groupExchange,
   required SharingHost? sharing,
 }) async {
   final raw = request['args'];
@@ -480,7 +479,7 @@ Future<Object?> saveNotebookFromBrowser(
   final op = request['op'];
   Object? write() => save({'op': op, 'args': clean});
   if (op == 'source_merge' && clean['notebook'] is Map) clean['notebook'] = withoutProof(clean['notebook'] as Map);
-  if (!groupExchange || request['fresh_ok'] == true || op is! String) return write();
+  if (request['fresh_ok'] == true || op is! String) return write();
   NotebookExposureChange? exposure() => _notebookExposure(op, clean, read);
   bool touchesPrivacy;
   try {

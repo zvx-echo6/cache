@@ -292,7 +292,7 @@ void main() {
     expect(item, containsPair('kind', 'models'));
     expect(item, containsPair('active_circles', []));
     expect((await call('group_item_for_path', {'path': path}))['item'], {
-      'id': item['id'], 'kind': 'models', 'active_circles': [],
+      'id': item['id'], 'kind': 'models', 'active_circles': [], 'restored_locally': false,
     });
     final changes = await call('group_changes_since', {'epoch': before['epoch'], 'cursor': before['cursor']});
     expect((changes['changes'] as List).single, allOf(containsPair('id', item['id']), containsPair('type', 'install')));
@@ -425,7 +425,7 @@ void main() {
 
       // Linked through the host: the second device shows its code, the host's link_start takes it and the snapshot reports it.
       final code = (await b.call('link_code'))['code'] as String;
-      final first = await host.invoke('sharing.link_start', {'code': code}) as Map;
+      final first = await host.invoke('sharing.link_start', {'code': code, 'fresh_ok': true}) as Map;
       expect(first['state'], 'linking');
       await until(() => (host.snapshot()['link'] as Map)['state'] != 'linking', 'the link');
       expect(host.snapshot()['link'], containsPair('state', 'done'));
@@ -541,7 +541,7 @@ void main() {
       b = await SyncCore.open({'dir': bDir.path, 'name': 'Phone', ...net.peer}, libraryPath: lib);
       await b.call('share_add', {'id': 'models', 'name': 'Models', 'path': bModels.path});
       final code = (await b.call('link_code'))['code'] as String;
-      await host.invoke('sharing.link_start', {'code': code});
+      await host.invoke('sharing.link_start', {'code': code, 'fresh_ok': true});
       await until(() => (host.snapshot()['link'] as Map)['state'] != 'linking', 'the link');
       final onB = File('${bModels.path}/note.md');
       Future<void> round() async {
@@ -611,13 +611,13 @@ void main() {
       await b.call('share_add', {'id': 'bookshelves', 'name': 'Bookshelves', 'path': bBook.path});
 
       final code = (await b.call('link_code'))['code'] as String;
-      await host.invoke('sharing.link_start', {'code': code});
+      await host.invoke('sharing.link_start', {'code': code, 'fresh_ok': true});
       await until(() => (host.snapshot()['link'] as Map)['state'] != 'linking', 'the link');
       expect(host.snapshot()['link'], containsPair('state', 'done'));
       await until(() => ((host.snapshot()['status'] as Map)['peers'] as List).isNotEmpty, 'the peer in the status');
       // A new link starts Off; the Bookshelves log goes to Match devices only.
       final peerOnServer = ((host.snapshot()['status'] as Map)['peers'] as List).map((p) => (p as Map)['id'] as String).single;
-      await host.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': peerOnServer, 'link': {'mode': 'match'}}});
+      await host.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': peerOnServer, 'link': {'mode': 'match'}}, 'fresh_ok': true});
       final peerOnPhone = (((await b.call('status'))['peers']) as List).map((p) => (p as Map)['id'] as String).single;
       await b.call('set_link', {'peer': peerOnPhone, 'link': {'mode': 'match'}});
 
@@ -712,11 +712,11 @@ void main() {
       final phoneId = (await b.call('status'))['id'] as String;
       await b.call('share_add', {'id': 'settings', 'name': 'Settings', 'path': bSettings.path});
       final code = (await b.call('link_code'))['code'] as String;
-      await host.invoke('sharing.link_start', {'code': code});
+      await host.invoke('sharing.link_start', {'code': code, 'fresh_ok': true});
       await until(() => (host.snapshot()['link'] as Map)['state'] != 'linking', 'the link');
       await until(() => ((host.snapshot()['status'] as Map)['peers'] as List).isNotEmpty, 'the peer in the status');
       final peerOnServer = ((host.snapshot()['status'] as Map)['peers'] as List).map((p) => (p as Map)['id'] as String).single;
-      await host.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': peerOnServer, 'link': {'mode': 'match'}}});
+      await host.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': peerOnServer, 'link': {'mode': 'match'}}, 'fresh_ok': true});
       final peerOnPhone = (((await b.call('status'))['peers']) as List).map((p) => (p as Map)['id'] as String).single;
       await b.call('set_link', {'peer': peerOnPhone, 'link': {'mode': 'match'}});
 
@@ -799,11 +799,11 @@ void main() {
 
       b = await SyncCore.open({'dir': '${tmp.path}/b/sync', 'name': 'Phone', ...net.peer}, libraryPath: lib);
       final code = (await b.call('link_code'))['code'] as String;
-      await host.invoke('sharing.link_start', {'code': code});
+      await host.invoke('sharing.link_start', {'code': code, 'fresh_ok': true});
       await until(() => (host.snapshot()['link'] as Map)['state'] != 'linking', 'the link');
       await until(() => ((host.snapshot()['status'] as Map)['peers'] as List).isNotEmpty, 'the peer in the status');
       final peerOnServer = ((host.snapshot()['status'] as Map)['peers'] as List).map((p) => (p as Map)['id'] as String).single;
-      await host.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': peerOnServer, 'link': {'mode': 'match'}}});
+      await host.invoke('sharing.call', {'method': 'set_link', 'args': {'peer': peerOnServer, 'link': {'mode': 'match'}}, 'fresh_ok': true});
       final phoneStatus = await b.call('status');
       final peerOnPhone = (phoneStatus['peers'] as List).map((p) => (p as Map)['id'] as String).single;
       await b.call('set_link', {'peer': peerOnPhone, 'link': {'mode': 'match'}});

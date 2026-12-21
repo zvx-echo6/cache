@@ -70,7 +70,7 @@ void main(){
     File('${dir.path}/sync/sync.json').writeAsStringSync(jsonEncode({'peers':[{'id':'PRIVATE_PEER'}],
       'shares':[{'path':folder.path,'id':'PRIVATE_SHARE'}]}));
     final config=syncConfigFile(dir.path);config.parent.createSync(recursive:true);
-    config.writeAsStringSync(jsonEncode({'name':'PRIVATE_NAME','dir':'/PRIVATE_PATH','reticulum':true}));
+    config.writeAsStringSync(jsonEncode({'name':'PRIVATE_NAME','dir':'/PRIVATE_PATH','reticulum':true,'groups_off':true}));
   }
   Future<String> job(_Core core,{DiagnosticRecorderGetter? diagnostics,_Lock? lock,
       Future<SyncCoreLike> Function(Map<String,Object?>)? opener,Duration openLimit=const Duration(seconds:60),
@@ -132,7 +132,7 @@ void main(){
       expect(await tasks.run(kSyncTask,null),isTrue);expect(calls,1);
     }
   });
-  test('normal job preserves probe order, native config, status and lock calls',()async{
+  test('Linked job with Groups off preserves probe order, native config, status and lock calls',()async{
     configured();final traces=<List<String>>[];
     for(final recorder in <DiagnosticRecorder?>[null,componentRecording()]){
       final lock=_Lock(Directory(syncBackgroundDir(dir.path)));final core=_Core();var batteries=0,connections=0;
