@@ -353,7 +353,7 @@ class _SharingPageState extends State<SharingPage> {
   }
 
   bool _isFullGroupInvite(String text) {
-    if (!isLinkUrl(text) && !text.startsWith(groupInvitePrefix)) return false;
+    if (!isLinkUrl(text) && !text.trim().startsWith(groupInvitePrefix)) return false;
     try {
       return groupInviteFrom(text) != null;
     } on BadLinkCode {

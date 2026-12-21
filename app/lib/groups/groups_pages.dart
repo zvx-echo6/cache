@@ -355,7 +355,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
           return;
         }
         _candidate = invite;
-        _inviteOnly = scanned || isLinkUrl(text) || text.startsWith(groupInvitePrefix);
+        _inviteOnly = scanned || isLinkUrl(text) || text.trim().startsWith(groupInvitePrefix);
         if (_inviteOnly && _me.text.trim().isEmpty) {
           _me.text = widget.env.groups.hasOwnName ? widget.env.groups.myName : _suggestName();
         }

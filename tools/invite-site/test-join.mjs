@@ -82,6 +82,11 @@ test('missing fragments and hash changes do not retain earlier codes in the docu
   assert.deepEqual(page.changes, ['/join', '/join', '/join']);
 });
 
+test('the fallback checks the browser URL as supplied', () => {
+  const url = ' ' + prefix + fixtures.valid[0].fragment;
+  assert.equal(loadPage(url).nodes.invite.hidden, true);
+});
+
 test('the page permits only hashed inline code and fixed store links with no referrer', () => {
   const policy = html.match(/Content-Security-Policy" content="([^"]+)"/)[1];
   for (const [directive, body] of [['script-src', script], ['style-src', style]]) {

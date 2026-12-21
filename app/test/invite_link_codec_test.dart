@@ -28,6 +28,12 @@ void main() {
     });
   }
 
+  test('v1 accepts surrounding whitespace from paste', () {
+    final vector = (vectors['valid'] as List).first;
+    final url = '$groupInvitePrefix${vector['fragment']}';
+    expect(groupInviteFrom(' \t$url \r\n')!.code, vector['code']);
+  });
+
   test('legacy full and opaque links and typed codes keep their existing meanings', () {
     const old = 'CACHE-AAAA-BBBB-CCCC-DDDD';
     final anchor = '0123456789AbCdEf' * 6;

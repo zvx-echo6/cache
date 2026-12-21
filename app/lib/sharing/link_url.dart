@@ -286,9 +286,10 @@ String? buildGroupInviteUrl(String code, {required String? anchor, String? group
   return '$groupInvitePrefix${_inviteBase64(bytes)}';
 }
 
-GroupInviteLink _decodeGroupInviteUrl(String text) {
+GroupInviteLink _decodeGroupInviteUrl(String input) {
   const bad = BadLinkCode('This group invite link is damaged. Ask for a fresh invite.');
-  // Inspect the original spelling before a URI parser can normalize the authority or path.
+  final text = input.trim();
+  // Inspect the spelling before a URI parser can normalize the authority or path.
   if (!text.startsWith(groupInvitePrefix) || text.length > groupInvitePrefix.length + 167) throw bad;
   final fragment = text.substring(groupInvitePrefix.length);
   if (!_inviteFragment.hasMatch(fragment)) throw bad;

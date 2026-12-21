@@ -293,7 +293,7 @@ void main() {
     await rig.g.settle(tester);
     await tester.tap(find.byKey(const ValueKey('join-group')));
     await rig.g.settle(tester);
-    await tester.enterText(find.byKey(const ValueKey('join-code')), _https);
+    await tester.enterText(find.byKey(const ValueKey('join-code')), '  $_https  ');
     await rig.g.settle(tester);
     expect(find.text('Join Family?'), findsOneWidget);
     expect(find.byKey(const ValueKey('join-code')), findsNothing);
