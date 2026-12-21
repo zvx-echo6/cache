@@ -37,7 +37,8 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
 
   StreamSubscription<Position>? _sub;
   Fix? _fix;
-  bool _busy = false, _again = false, _observing = false;
+  bool _busy = false, _again = false, _observing = false, _disposed = false;
+  int _generation = 0;
 
   /// The latest fix the background service gave, or null.
   Fix? get fix => _fix;
@@ -66,7 +67,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   /// Starts or stops the service to match: running while sharing is on and the phone has given "all the time". Call it when sharing
   /// changes and after a permission is asked.
   Future<void> apply() async {
-    if (!_android && !_ios) return;
+    if (_disposed || !_android && !_ios) return;
     if (_busy) {
       _again = true;
       return;
@@ -76,6 +77,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
       do {
         _again = false;
         final should = wanted() && await access.read() == LocationAccess.always;
+        if (_disposed) return;
         if (should && _sub == null) {
           _start();
         } else if (!should && _sub != null) {
@@ -109,16 +111,25 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             showBackgroundLocationIndicator: true,
             allowBackgroundLocationUpdates: true,
           );
+    final generation = ++_generation;
+    void ended() {
+      if (_disposed || generation != _generation) return;
+      unawaited(_stop());
+      notifyListeners();
+    }
     _sub = _positions(settings).listen(
       (p) {
+        if (generation != _generation) return;
         _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
         notifyListeners();
       },
-      onError: (Object _) {},
+      onError: (Object _) => ended(),
+      onDone: ended,
     );
   }
 
   Future<void> _stop() async {
+    _generation++;
     final sub = _sub;
     _sub = null;
     _fix = null;
@@ -127,6 +138,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
 
   @override
   void dispose() {
+    _disposed = true;
     detach();
     super.dispose();
   }

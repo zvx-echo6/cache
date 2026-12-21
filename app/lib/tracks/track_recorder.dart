@@ -1,0 +1,441 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:geolocator/geolocator.dart';
+
+import '../location/position_source.dart';
+import '../notebook/notebook_model.dart';
+import '../notebook/notebook_state.dart';
+import '../notebook/notebook_text.dart' show isoLocal;
+import 'track_elevation.dart';
+import 'track_filter.dart';
+import 'track_model.dart';
+
+/// An app-owned recorder independent of the Maps widget and phone Activity.
+class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
+  TrackRecorder({
+    required this.backend,
+    required this.position,
+    required this.stream,
+    required this.serviceChanges,
+    required this.foreground,
+    required this.android,
+    required this.ios,
+    this.saved,
+    this.elevation,
+    DateTime Function()? now,
+    Future<int> Function()? elapsedMs,
+  }) : _now = now ?? DateTime.now,
+       _elapsedMs = elapsedMs ?? _bootMilliseconds;
+
+  final NotebookBackend backend;
+  final PositionSource position;
+  final Stream<Position> Function(LocationSettings) stream;
+  final Stream<ServiceStatus> Function() serviceChanges;
+  final bool Function() foreground;
+  final bool android, ios;
+  final Future<void> Function()? saved;
+  final Future<TrackElevation> Function(List<TrackSegment>)? elevation;
+  final DateTime Function() _now;
+  final Future<int> Function() _elapsedMs;
+
+  static Future<int> _bootMilliseconds() async {
+    const channel = MethodChannel('co.cache/track_clock');
+    return (await channel.invokeMethod<int>('elapsed'))!;
+  }
+
+  static const checkpointEvery = Duration(seconds: 4);
+  Future<void> _tail = Future.value();
+  Future<void>? _loading;
+  StreamSubscription<Position>? _fixes;
+  StreamSubscription<ServiceStatus>? _services;
+  Timer? _timer;
+  int _generation = 0, _writeNumber = 0;
+  int? _intervalStart;
+  TrackFixFilter? _filter;
+  List<RetainedFix> _points = [];
+  Map<String, dynamic>? _pendingWrite;
+  String? _pendingOp;
+  String? _needsPause;
+  bool _attached = false, _closed = false, _busy = false, _ticking = false;
+
+  TrackSummary? summary;
+  NbEntry? lastSaved;
+  String? problem;
+  TrackSampling sampling = TrackSampling.balanced;
+  bool walking = false;
+
+  bool get busy => _busy;
+  bool get recording => _fixes != null;
+  bool get acquiring => _filter?.acquiring ?? false;
+  bool get weakGps => _filter?.weakAt(active) ?? false;
+  DateTime? get lastReliableFix => _filter?.lastReliableFix;
+  Duration active = Duration.zero;
+  int get geometryRevision => summary?.count ?? 0;
+
+  void attach() {
+    if (_attached) return;
+    _attached = true;
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(load());
+  }
+
+  Future<void> load() => _loading ??= _run(() async {
+    try {
+      final json = await backend.call('track_recover');
+      if (json.isNotEmpty) {
+        _update(json);
+        active = summary!.active;
+        sampling = summary!.sampling;
+      } else {
+        final preferences = await backend.call('track_preferences');
+        sampling = TrackSampling.values.byName(preferences['sampling'] as String);
+      }
+    } catch (_) {
+      problem = 'Track storage could not open. Try again.';
+      _loading = null;
+    }
+    _changed();
+  });
+
+  Future<T> _run<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  Future<void> _action(Future<void> Function() action) async {
+    if (_closed || _busy) return;
+    _busy = true;
+    _changed();
+    try {
+      await load();
+      await _run(action);
+    } catch (_) {
+      problem = 'Track storage could not write. Try again.';
+    } finally {
+      _busy = false;
+      _changed();
+    }
+  }
+
+  Future<void> chooseSampling(TrackSampling value) => _action(() async {
+    await backend.call('track_preferences', {'sampling': value.name});
+    sampling = value;
+  });
+
+  Future<bool> _access({Future<bool> Function()? explain, bool ask = true}) async {
+    try {
+      var access = await position.permission();
+      if (access == LocationPermissionState.deniedForever) {
+        problem = 'Allow location in Settings to record.';
+        return false;
+      }
+      if (access != LocationPermissionState.granted && ask) {
+        if (explain != null && !await explain()) return false;
+        access = await position.requestPermission();
+      }
+      if (access != LocationPermissionState.granted) {
+        problem = access == LocationPermissionState.deniedForever ?
+          'Allow location in Settings to record.' : 'Location access is needed to record.';
+        return false;
+      }
+      if (!await position.serviceEnabled()) {
+        problem = 'Turn on Location Services to record.';
+        return false;
+      }
+      return true;
+    } catch (_) {
+      problem = 'Location access could not be checked.';
+      return false;
+    }
+  }
+
+  Future<void> start({Future<bool> Function()? explain}) => _action(() async {
+    if (summary != null || !foreground()) return;
+    problem = null;
+    if (!await _access(explain: explain) || !foreground()) return;
+    final started = _now();
+    final boot = await _elapsedMs();
+    _update(await backend.call('track_start', {
+      'started_local': isoLocal(started.toLocal()),
+      'checkpoint_ms': started.millisecondsSinceEpoch,
+      'sampling': sampling.name,
+    }));
+    lastSaved = null;
+    walking = false;
+    if (summary!.recording) await _begin(started, boot);
+  });
+
+  Future<void> resume({Future<bool> Function()? explain}) => _action(() async {
+    if (summary == null || recording || !foreground()) return;
+    problem = null;
+    if (!await _retryPause() || !await _access(explain: explain) || !foreground()) return;
+    final track = summary!;
+    final boot = await _elapsedMs();
+    final started = _now();
+    _update(await backend.call('track_resume', {
+      'id': track.id, 'epoch': track.epoch, 'sampling': sampling.name,
+    }));
+    await _begin(started, boot);
+  });
+
+  LocationSettings _settings() {
+    if (android) {
+      return AndroidSettings(
+        accuracy: sampling == TrackSampling.detail ? LocationAccuracy.best : LocationAccuracy.high,
+        distanceFilter: sampling.distanceFilter,
+        intervalDuration: sampling.interval,
+        foregroundNotificationConfig: const ForegroundNotificationConfig(
+          notificationTitle: 'Recording track',
+          notificationText: 'Open Cache to pause or stop',
+          notificationChannelName: 'Track recording',
+          notificationIcon: AndroidResource(name: 'ic_stat_cache', defType: 'drawable'),
+          setOngoing: true,
+        ),
+      );
+    }
+    return AppleSettings(
+      accuracy: sampling == TrackSampling.detail ? LocationAccuracy.best : LocationAccuracy.high,
+      distanceFilter: sampling.distanceFilter,
+      activityType: walking ? ActivityType.fitness : ActivityType.other,
+      pauseLocationUpdatesAutomatically: false,
+      allowBackgroundLocationUpdates: true,
+      showBackgroundLocationIndicator: true,
+    );
+  }
+
+  Future<void> _begin(DateTime started, int boot) async {
+    _intervalStart = boot;
+    _intervalBase = summary!.active;
+    active = _intervalBase;
+    _filter = TrackFixFilter(sampling, started, appleHeights: ios);
+    final generation = ++_generation;
+    try {
+      _fixes = stream(_settings()).listen(
+      (p) => unawaited(_run(() => _sample(p, generation))),
+      onError: (Object e) => _interrupted(generation, e is PermissionDeniedException ? 'permission' :
+        e is LocationServiceDisabledException ? 'service' : 'stream'),
+      onDone: () => _interrupted(generation, 'stream'),
+    );
+    _services = serviceChanges().listen(
+      (status) {
+        if (status == ServiceStatus.disabled) _interrupted(generation, 'service');
+      },
+      onError: (Object _) {},
+    );
+      _timer = Timer.periodic(checkpointEvery, (_) => _tick());
+    } catch (_) {
+      await _pause('stream');
+    }
+  }
+
+  Duration _intervalBase = Duration.zero;
+  Future<void> _readClock() async {
+    final start = _intervalStart;
+    if (start == null) return;
+    final boot = await _elapsedMs();
+    final measured = _intervalBase + Duration(milliseconds: boot - start);
+    if (measured > active) active = measured;
+  }
+
+  Future<void> _sample(Position position, int generation) async {
+    if (_generation != generation || _closed) return;
+    try {
+      await _readClock();
+      if (_generation != generation || _closed) return;
+      _points.addAll(_filter!.add(position, _now(), active));
+      if (_points.length >= 64) await _write();
+    } catch (_) {
+      await _writeFailed();
+    }
+  }
+
+  void _tick() {
+    if (_ticking || !recording) return;
+    _ticking = true;
+    unawaited(_run(() async {
+      try {
+        if (!recording) return;
+        await _readClock();
+        await _write();
+      } catch (_) {
+        await _writeFailed();
+      } finally {
+        _ticking = false;
+      }
+    }));
+  }
+
+  Future<void> _release() async {
+    _generation++;
+    final fixes = _fixes, services = _services;
+    _fixes = null;
+    _services = null;
+    _timer?.cancel();
+    _timer = null;
+    await Future.wait([if (fixes != null) fixes.cancel(), if (services != null) services.cancel()]);
+  }
+
+  Future<void> _write({String? pause}) async {
+    final track = summary!;
+    final op = pause == null ? 'track_checkpoint' : 'track_pause';
+    final args = _pendingWrite ?? {
+      'id': track.id, 'epoch': track.epoch, 'count': track.count, 'write': '${track.epoch}-${++_writeNumber}',
+      'active_ms': active.inMilliseconds, 'checkpoint_ms': _now().millisecondsSinceEpoch,
+      'reason': ?pause,
+      if (pause != null && (pause != 'paused' || _filter?.movingLossAt(active) == true)) 'partial': true,
+      'points': [for (final fix in _points) {
+        ...fix.point.toJson(), if (fix.gap) 'break_before': 'gap',
+      }],
+    };
+    _pendingWrite = args;
+    _pendingOp ??= op;
+    final json = await backend.call(_pendingOp!, args);
+    _pendingWrite = null;
+    _pendingOp = null;
+    _points = [];
+    _update(json);
+    if (foreground() || pause != null) _changed();
+  }
+
+  Future<void> _writeFailed() async {
+    _needsPause ??= 'write';
+    await _release();
+    _intervalStart = null;
+    problem = 'Recording paused. Track storage could not write. Try again.';
+    _changed();
+  }
+
+  Future<bool> _retryPause() async {
+    try {
+      if (_pendingWrite != null) await _write();
+      final reason = _needsPause;
+      if (reason != null && summary!.recording) await _write(pause: reason);
+      _needsPause = null;
+      _intervalStart = null;
+      return true;
+    } catch (_) {
+      await _writeFailed();
+      return false;
+    }
+  }
+
+  void _interrupted(int generation, String reason) {
+    unawaited(_run(() async {
+      if (_generation != generation || !recording) return;
+      await _pause(reason);
+    }));
+  }
+
+  Future<void> _pause(String reason) async {
+    try {
+      await _release();
+      await _readClock();
+      _intervalStart = null;
+      if (summary?.recording == true) await _write(pause: reason);
+      problem = switch (reason) {
+        'permission' => 'Location permission changed. Allow location in Settings to resume.',
+        'service' => 'Location Services are off. Turn them on to resume.',
+        'stream' => 'Location stopped. Resume when ready.',
+        _ => null,
+      };
+    } catch (_) {
+      _needsPause = reason;
+      await _writeFailed();
+    }
+    _changed();
+  }
+
+  Future<void> pause() => _action(() async {
+    if (recording) await _pause('paused');
+  });
+
+  Future<void> stop() => _action(() async {
+    if (summary == null) return;
+    if (recording) await _pause('paused');
+    if (!await _retryPause()) return;
+    final track = summary!;
+    if (!track.hasLine) {
+      problem = 'No path recorded. Resume or discard this recording.';
+      return;
+    }
+    final geometry = await readGeometry(track.id);
+    final heights = await (elevation?.call(geometry.segments) ?? trackElevationTotals(geometry.segments));
+    lastSaved = NbEntry.fromJson(await backend.call('track_finalize', {
+      'id': track.id,
+      'ascent': heights.ascent,
+      'descent': heights.descent,
+      'height_partial': heights.partial,
+      'terrain': [for (final p in heights.terrain) {'seq': p.seq, 'metres': p.metres}],
+    }));
+    _clearSession();
+    await saved?.call();
+  });
+
+  void dismissSaved() {
+    lastSaved = null;
+    _changed();
+  }
+
+  Future<void> discard() => _action(() async {
+    final track = summary;
+    if (track == null) return;
+    await _release();
+    await backend.call('track_discard', {'id': track.id});
+    _clearSession();
+  });
+
+  void _clearSession() {
+    summary = null;
+    _filter = null;
+    _intervalStart = null;
+    _points = [];
+    _pendingWrite = null;
+    _pendingOp = null;
+    _needsPause = null;
+    active = Duration.zero;
+    walking = false;
+    problem = null;
+  }
+
+  Future<TrackGeometry> readGeometry(String id) async =>
+      TrackGeometry.fromJson(await backend.call('track_geometry', {'id': id}));
+
+  Future<List<NbEntry>> visible() async {
+    final r = await backend.call('track_visible');
+    return [for (final entry in r['entries'] as List) NbEntry.fromJson(entry as Map)];
+  }
+
+  void _update(Map json) => summary = TrackSummary.fromJson(json);
+
+  void _changed() {
+    if (!_closed) notifyListeners();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _tick();
+    if (state == AppLifecycleState.resumed && recording) {
+      final generation = _generation;
+      unawaited(_run(() async {
+        if (generation != _generation || !recording || _closed) return;
+        if (!await _access(ask: false)) {
+          await _pause(problem?.startsWith('Turn on') == true ? 'service' : 'permission');
+        }
+      }));
+    }
+    if (state == AppLifecycleState.resumed) _changed();
+  }
+
+  @override
+  void dispose() {
+    if (_attached) WidgetsBinding.instance.removeObserver(this);
+    _closed = true;
+    if (recording) {
+      unawaited(_run(() => _pause('stream')));
+    }
+    super.dispose();
+  }
+}

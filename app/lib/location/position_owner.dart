@@ -1,0 +1,227 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:flutter/widgets.dart';
+import 'package:geolocator/geolocator.dart';
+
+import '../notebook/places.dart' show distanceM;
+
+enum PositionUse { screen, groups, recording, guidance }
+
+/// Geolocator caches its position stream on both phones. Manage exactly one
+/// subscription and await its cancellation before asking for different settings.
+class PositionOwner with WidgetsBindingObserver {
+  PositionOwner({
+    Stream<Position> Function(LocationSettings)? source,
+    this.phoneVisible,
+  }) : _source = source ?? _geolocator;
+
+  static Stream<Position> _geolocator(LocationSettings s) =>
+      Geolocator.getPositionStream(locationSettings: s);
+
+  final Stream<Position> Function(LocationSettings) _source;
+  final ValueNotifier<bool>? phoneVisible;
+  final Set<_Demand> _demands = {};
+  Future<void> _tail = Future.value();
+  StreamSubscription<Position>? _upstream;
+  LocationSettings? _applied;
+  int _generation = 0;
+  bool _foreground = true, _attached = false, _closed = false;
+  bool get foreground => _foreground && (phoneVisible?.value ?? true);
+
+  void attach() {
+    if (_attached) return;
+    _attached = true;
+    final state = WidgetsBinding.instance.lifecycleState;
+    _foreground = state == null || state == AppLifecycleState.resumed;
+    WidgetsBinding.instance.addObserver(this);
+    phoneVisible?.addListener(_queue);
+  }
+
+  Stream<Position> positions(PositionUse use, LocationSettings settings) =>
+      Stream.multi((out) {
+        if (_closed) {
+          out.close();
+          return;
+        }
+        final demand = _Demand(use, settings, out);
+        _demands.add(demand);
+        _queue();
+        out.onCancel = () {
+          _demands.remove(demand);
+          _queue();
+          return _tail;
+        };
+      });
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    setForeground(state == AppLifecycleState.resumed);
+  }
+
+  void setForeground(bool value) {
+    _foreground = value;
+    _queue();
+  }
+
+  void _queue() {
+    _tail = _tail.then((_) => _apply());
+  }
+
+  LocationSettings? _select() {
+    if (_demands.isEmpty) return null;
+    final demands = _demands.toList()..sort((a, b) => b.use.index.compareTo(a.use.index));
+    final best = demands.first;
+    final groups = demands.any((d) => d.use == PositionUse.groups);
+    final recording = demands.any((d) => d.use == PositionUse.recording);
+    final guiding = demands.any((d) => d.use == PositionUse.guidance);
+    final filter = demands.map((d) => d.settings.distanceFilter).reduce(math.min);
+    final provided = best.settings;
+    if (provided is AndroidSettings) {
+      final screen = demands.any((d) => d.use == PositionUse.screen);
+      final interval = provided.intervalDuration ?? const Duration(seconds: 1);
+      final notice = provided.foregroundNotificationConfig;
+      final purposes = [if (guiding) 'Guiding', if (recording) 'Recording track', if (groups) 'Sharing location'];
+      return AndroidSettings(
+        accuracy: best.use == PositionUse.groups && screen ? LocationAccuracy.best : provided.accuracy,
+        distanceFilter: filter,
+        intervalDuration: interval,
+        foregroundNotificationConfig: notice == null || purposes.length == 1 ? notice :
+            ForegroundNotificationConfig(
+              notificationTitle: purposes.join(' · '),
+              notificationText: [
+                if (guiding) notice.notificationText,
+                if (recording) 'Open Cache to pause or stop recording.',
+                if (groups) 'Location is shared with your groups.',
+              ].join(' '),
+              notificationChannelName: notice.notificationChannelName,
+              notificationIcon: notice.notificationIcon,
+              enableWakeLock: guiding,
+              setOngoing: true,
+            ),
+      );
+    }
+    if (provided is AppleSettings) {
+      final screen = demands.any((d) => d.use == PositionUse.screen);
+      return AppleSettings(
+        accuracy: best.use == PositionUse.groups && screen ? LocationAccuracy.best : provided.accuracy,
+        distanceFilter: filter,
+        activityType: provided.activityType,
+        pauseLocationUpdatesAutomatically: provided.pauseLocationUpdatesAutomatically,
+        allowBackgroundLocationUpdates: provided.allowBackgroundLocationUpdates,
+        showBackgroundLocationIndicator: provided.showBackgroundLocationIndicator,
+      );
+    }
+    return LocationSettings(accuracy: provided.accuracy, distanceFilter: filter);
+  }
+
+  bool _same(LocationSettings a, LocationSettings? b) {
+    if (a.runtimeType != b.runtimeType || a.accuracy != b?.accuracy || a.distanceFilter != b?.distanceFilter) {
+      return false;
+    }
+    if (a is AndroidSettings && b is AndroidSettings) {
+      final x = a.foregroundNotificationConfig, y = b.foregroundNotificationConfig;
+      return a.intervalDuration == b.intervalDuration && x?.notificationTitle == y?.notificationTitle
+          && x?.notificationText == y?.notificationText && x?.enableWakeLock == y?.enableWakeLock;
+    }
+    return a is! AppleSettings || b is AppleSettings &&
+        a.activityType == b.activityType &&
+        a.pauseLocationUpdatesAutomatically == b.pauseLocationUpdatesAutomatically &&
+        a.allowBackgroundLocationUpdates == b.allowBackgroundLocationUpdates &&
+        a.showBackgroundLocationIndicator == b.showBackgroundLocationIndicator;
+  }
+
+  bool _background(LocationSettings? s) => switch (s) {
+    AndroidSettings() => s.foregroundNotificationConfig != null,
+    AppleSettings() => s.allowBackgroundLocationUpdates,
+    _ => false,
+  };
+
+  Future<void> _apply() async {
+    try {
+      var next = _select();
+      if (next != null && _upstream != null) {
+        if (_same(next, _applied)) return;
+        // Keep the working service while the phone is locked. Removed
+        // consumers stop receiving immediately. Reconfigure on return.
+        if (!foreground && _background(next) && _background(_applied)) return;
+      }
+      await _cancel();
+      next = _select();
+      if (next == null || _closed) return;
+      final generation = _generation;
+      _applied = next;
+      _upstream = _source(next).listen(
+        (p) {
+          if (generation != _generation) return;
+          for (final demand in _demands.toList()) {
+            if (demand.accept(p)) demand.out.add(p);
+          }
+        },
+        onError: (Object e, StackTrace st) {
+          if (generation == _generation) _ended(e, st);
+        },
+        onDone: () {
+          if (generation == _generation) _ended(StateError('Location stream ended'), StackTrace.current);
+        },
+      );
+    } catch (e, st) {
+      _ended(e, st);
+    }
+  }
+
+  Future<void> _cancel() async {
+    _generation++;
+    final stream = _upstream;
+    _upstream = null;
+    _applied = null;
+    await stream?.cancel();
+  }
+
+  void _ended(Object e, StackTrace st) {
+    final active = _demands.toList();
+    _demands.clear();
+    for (final demand in active) {
+      demand.out.addError(e, st);
+      unawaited(demand.out.close());
+    }
+    _queue();
+  }
+
+  Future<void> close() async {
+    if (_attached) {
+      WidgetsBinding.instance.removeObserver(this);
+      phoneVisible?.removeListener(_queue);
+    }
+    _closed = true;
+    final active = _demands.toList();
+    _demands.clear();
+    for (final d in active) {
+      unawaited(d.out.close());
+    }
+    _queue();
+    await _tail;
+  }
+}
+
+class _Demand {
+  _Demand(this.use, this.settings, this.out);
+  final PositionUse use;
+  final LocationSettings settings;
+  final MultiStreamController<Position> out;
+  Position? _last;
+
+  bool accept(Position p) {
+    final previous = _last;
+    if (previous != null) {
+      if (use == PositionUse.groups || use == PositionUse.screen) {
+        final moved = distanceM(previous.latitude, previous.longitude, p.latitude, p.longitude);
+        if (moved < settings.distanceFilter) return false;
+      }
+      // Recorder filtering uses the last *retained* point, plus the quality
+      // and timing of intervening fixes. It receives all sampling evidence.
+    }
+    _last = p;
+    return true;
+  }
+}

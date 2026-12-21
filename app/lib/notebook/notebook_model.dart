@@ -1,8 +1,9 @@
-import '../tracks/track_model.dart';
 /// Notebooks as the core stores them (cs_notebook; cache_search.h documents the JSON): one kind of notebook, whose definition is
 /// data (a name, a shape from its template, fields of six types), and one kind of entry (title, text, date, place, photos, files
 /// and values by field id).
 library;
+
+import '../tracks/track_model.dart';
 
 /// The six field types (When, text, place, photos and files are on every entry and are not fields).
 enum FieldType {

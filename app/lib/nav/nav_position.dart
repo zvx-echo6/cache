@@ -70,6 +70,7 @@ class GeolocatorNavSource implements NavPositionSource {
     _sub = _positions(settings).listen(
       (p) => out.add(_fix(p)),
       onError: out.addError,
+      onDone: out.close,
     );
     return out.stream;
   }

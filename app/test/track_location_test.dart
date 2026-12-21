@@ -1,0 +1,159 @@
+import 'dart:async';
+
+import 'package:cache/location/position_owner.dart';
+import 'package:cache/tracks/track_elevation.dart';
+import 'package:cache/tracks/track_filter.dart';
+import 'package:cache/tracks/track_model.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:geolocator/geolocator.dart';
+
+final start = DateTime.utc(2026, 12, 21);
+Position fix(double lon, int seconds, {double accuracy = 5, double speed = 3}) => Position(
+  latitude: 0, longitude: lon, timestamp: start.add(Duration(seconds: seconds)),
+  accuracy: accuracy, altitude: 0, altitudeAccuracy: 4,
+  speed: speed, speedAccuracy: 1, heading: 0, headingAccuracy: 0,
+);
+
+AndroidSettings demand(PositionUse use) => AndroidSettings(
+  distanceFilter: switch (use) { PositionUse.groups => 100, PositionUse.screen => 25, PositionUse.recording => 5, _ => 0 },
+  intervalDuration: Duration(seconds: switch (use) { PositionUse.groups => 30, PositionUse.recording => 3, _ => 1 }),
+  foregroundNotificationConfig: use == PositionUse.screen ? null : ForegroundNotificationConfig(
+    notificationTitle: use.name, notificationText: 'Open Cache',
+    enableWakeLock: use == PositionUse.guidance, setOngoing: true,
+  ),
+);
+
+Iterable<List<PositionUse>> permutations(List<PositionUse> values) sync* {
+  if (values.isEmpty) yield [];
+  for (final value in values) {
+    for (final rest in permutations(values.where((v) => v != value).toList())) {
+      yield [value, ...rest];
+    }
+  }
+}
+
+void main() {
+  const uses = [PositionUse.groups, PositionUse.recording, PositionUse.guidance];
+  final orders = permutations(uses).toList();
+
+  test('all guidance, Groups and recorder transitions own one stream', () async {
+    for (final on in orders) {
+      for (final off in orders) {
+        final settings = <AndroidSettings>[];
+        var active = 0, high = 0;
+        final owner = PositionOwner(source: (s) {
+          settings.add(s as AndroidSettings);
+          final wire = StreamController<Position>(
+            onListen: () {
+              active++;
+              if (active > high) high = active;
+            },
+            onCancel: () async {
+              await Future<void>.delayed(Duration.zero);
+              active--;
+            },
+          );
+          return wire.stream;
+        });
+        final subscriptions = <PositionUse, StreamSubscription<Position>>{};
+        for (final use in on) {
+          subscriptions[use] = owner.positions(use, demand(use)).listen((_) {});
+          await Future<void>.delayed(Duration.zero);
+          await Future<void>.delayed(Duration.zero);
+        }
+        final running = settings.last;
+        expect(running.distanceFilter, 0);
+        expect(running.foregroundNotificationConfig!.notificationTitle, contains('Recording track'));
+        expect(running.foregroundNotificationConfig!.notificationTitle, contains('Sharing location'));
+        for (final use in off) {
+          await subscriptions.remove(use)!.cancel();
+        }
+        expect(active, 0, reason: 'start $on and stop $off');
+        expect(high, 1, reason: 'start $on and stop $off');
+        await owner.close();
+      }
+    }
+  });
+
+  test('locked downgrade preserves delivery to remaining consumers and resets in front', () async {
+    final streams = <StreamController<Position>>[];
+    final owner = PositionOwner(source: (_) {
+      final wire = StreamController<Position>();
+      streams.add(wire);
+      return wire.stream;
+    });
+    final received = <PositionUse, List<double>>{for (final use in uses) use: []};
+    final subscribed = {
+      for (final use in uses)
+        use: owner.positions(use, demand(use)).listen((p) => received[use]!.add(p.longitude)),
+    };
+    await Future<void>.delayed(Duration.zero);
+    expect(streams, hasLength(1));
+    owner.setForeground(false);
+    await subscribed[PositionUse.guidance]!.cancel();
+    streams.single.add(fix(0, 0));
+    streams.single.add(fix(.0001, 3));
+    await Future<void>.delayed(Duration.zero);
+    expect(received[PositionUse.guidance], isEmpty);
+    expect(received[PositionUse.recording], [0, .0001]);
+    expect(received[PositionUse.groups], [0]);
+    owner.setForeground(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(streams, hasLength(2));
+    expect(streams.first.hasListener, isFalse);
+    await owner.close();
+  });
+
+  test('stream end notifies dependents and retries via a new subscription', () async {
+    final streams = <StreamController<Position>>[];
+    final owner = PositionOwner(source: (_) {
+      final wire = StreamController<Position>();
+      streams.add(wire);
+      return wire.stream;
+    });
+    final closed = Completer<void>();
+    final errors = <Object>[];
+    owner.positions(PositionUse.groups, demand(PositionUse.groups)).listen((_) {},
+      onError: errors.add, onDone: closed.complete,
+    );
+    await Future<void>.delayed(Duration.zero);
+    await streams.single.close();
+    await closed.future;
+    expect(errors, hasLength(1));
+    final subscription = owner.positions(PositionUse.groups, demand(PositionUse.groups)).listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(streams, hasLength(2));
+    await subscription.cancel();
+    await owner.close();
+  });
+
+  test('filter rejects cached fixes, stationary drift and isolated jumps, then breaks a dropout', () {
+    final filter = TrackFixFilter(TrackSampling.balanced, start, appleHeights: true);
+    List<RetainedFix> add(Position p, int seconds) =>
+      filter.add(p, start.add(Duration(seconds: seconds)), Duration(seconds: seconds));
+    expect(add(fix(0, -15), 0), isEmpty);
+    expect(add(fix(0, 0), 0).single.point.elevation, 0);
+    expect(add(fix(.00001, 3, speed: 0), 3), isEmpty);
+    expect(add(fix(.00002, 6, speed: 0), 6), isEmpty);
+    expect(add(fix(.0001, 9), 9).single.gap, isFalse);
+    expect(add(fix(.1, 12), 12), isEmpty);
+    expect(add(fix(.00015, 15, accuracy: 90), 15), isEmpty);
+    expect(filter.weakAt(const Duration(seconds: 40)), isTrue);
+    expect(add(fix(.003, 45), 45), isEmpty);
+    expect(add(fix(.0031, 48), 48).single.gap, isTrue);
+    expect(filter.weakAt(const Duration(seconds: 48)), isFalse);
+  });
+
+  test('elevation keeps negative and zero heights and splits a reference change', () async {
+    TrackPoint point(double lon, double? h, String? source) => TrackPoint(
+      latitude: 0, longitude: lon, elevation: h, heightSource: source, heightReference: 'msl',
+    );
+    final result = await trackElevationTotals([(reason: 'start', points: [
+      point(0, -10, 'device'), point(.001, 0, 'device'),
+      point(.002, 200, 'terrain'), point(.003, 205, 'terrain'), point(.004, null, null),
+    ])]);
+    expect(result.ascent, closeTo(10.43, .05));
+    expect(result.descent, 0);
+    expect(result.partial, isTrue);
+  });
+}

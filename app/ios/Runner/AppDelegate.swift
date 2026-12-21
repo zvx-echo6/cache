@@ -306,6 +306,17 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
       }
     }
     // Whether this build has the car screen, for Dart (lib/car/car_support.dart), which makes its car bridge only then.
+    let trackClock = FlutterMethodChannel(name: "co.cache/track_clock", binaryMessenger: messenger)
+    trackClock.setMethodCallHandler { call, result in
+      guard call.method == "elapsed" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      var timebase = mach_timebase_info_data_t()
+      mach_timebase_info(&timebase)
+      let milliseconds = Double(mach_continuous_time()) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000
+      result(Int64(milliseconds))
+    }
     let build = FlutterMethodChannel(name: "cache/build", binaryMessenger: messenger)
     build.setMethodCallHandler { call, result in
       guard call.method == "get" else {

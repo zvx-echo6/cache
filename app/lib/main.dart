@@ -61,6 +61,11 @@ import 'layout/modules.dart' show OptionalModule;
 import 'layout/layout_state.dart';
 import 'layout/modal_watch.dart';
 import 'location/location_service.dart';
+import 'location/position_owner.dart';
+import 'location/position_source.dart';
+import 'tracks/track_elevation.dart';
+import 'tracks/track_recorder.dart';
+import 'package:geolocator/geolocator.dart' show Geolocator;
 import 'maps/layers/core_layer_engine.dart';
 import 'maps/layers/layer_def.dart' show AreaPhase;
 import 'maps/maps_state.dart';
@@ -297,7 +302,12 @@ class _CacheAppState extends State<CacheApp> {
       }
     },
   );
+  late final PositionOwner positionOwner = PositionOwner(phoneVisible: plat.isIOS ? phoneWindow.visible : null);
+  late final GeolocatorSource positionSource = GeolocatorSource(
+    positions: (settings) => positionOwner.positions(PositionUse.screen, settings),
+  );
   late final LocationService location = LocationService(
+    source: positionSource,
     diagnostics: _diagnostics,
     onFix: (f) => chatLocation.update(f),
   );
@@ -680,7 +690,11 @@ class _CacheAppState extends State<CacheApp> {
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
   late final GroupsController groupsController = GroupsController(sharing);
   // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
-  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
+  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(
+    access: GeolocatorAccessProbe(),
+    wanted: () => groupsController.anyBackground,
+    positions: (settings) => positionOwner.positions(PositionUse.groups, settings),
+  );
   late final GroupsEnv groupsEnv = GroupsEnv(
     groups: groupsController,
     settingsSync: settingsSync,
@@ -1288,6 +1302,18 @@ class _CacheAppState extends State<CacheApp> {
     reloadRecoveryLayers: () => userLayers.reload(),
   );
 
+  late final TrackRecorder tracks = TrackRecorder(
+    backend: notebooks.backend,
+    position: positionSource,
+    stream: (settings) => positionOwner.positions(PositionUse.recording, settings),
+    serviceChanges: Geolocator.getServiceStatusStream,
+    foreground: () => positionOwner.foreground,
+    android: plat.isAndroid,
+    ios: plat.isIOS,
+    saved: notebooks.refreshFromSync,
+    elevation: (segments) => trackElevation(maps.engine, segments),
+  );
+
   late final Future<void> _notebookStartupRecovery = () async {
     await Future.wait([_layoutRead, _settingsRead, sources.whenCoreOpen()]);
     await notebooks.replayRecoveryEffects();
@@ -1505,7 +1531,10 @@ class _CacheAppState extends State<CacheApp> {
   // Guidance's position: the phone's GPS, or the car's test drive along the route (Android Auto's onAutoDriveEnabled).
   // The elevation of the route shown: one for the phone's Maps screen and the car's climb card.
   late final RouteElevation routeElevation = RouteElevation(start: tileServerElevationJobs(maps.engine, along: (r) => nav.progress?.routeId == r.routeId ? nav.progress!.distanceAlongM : 0));
-  late final CarDriveSource carDrive = CarDriveSource(GeolocatorNavSource(), route: () => nav.route);
+  late final CarDriveSource carDrive = CarDriveSource(
+    GeolocatorNavSource(positions: (settings) => positionOwner.positions(PositionUse.guidance, settings)),
+    route: () => nav.route,
+  );
   // Android Auto's car screen (lib/car): it shows and drives the guidance above; there is no second guidance.
   CarBridge? _car;
   // Whether the phone's drive screen is showing to a person; the car is told (car/phone_drive.dart).
@@ -1529,6 +1558,8 @@ class _CacheAppState extends State<CacheApp> {
     // Before the app's own navigator starts listening: a page address from the platform is never pushed as a route.
     WidgetsBinding.instance.addObserver(_noRoutePushes);
     _backupSweeper.start();
+    positionOwner.attach();
+    if (plat.isAndroid || plat.isIOS) tracks.attach();
     ModelDownloads.shared = modelDownloads;
     // The route's elevation profile feeds the voice's crests and dips (Co-pilot and Rally): one reader of the elevation tiles.
     nav.addListener(_voiceElevation);
@@ -2241,6 +2272,8 @@ class _CacheAppState extends State<CacheApp> {
     groupsController.removeListener(_askBrowserForGroups);
     groupsFeed.detach();
     groupsBackground.dispose();
+    if (plat.isAndroid || plat.isIOS) tracks.dispose();
+    unawaited(positionOwner.close());
     groupsMap.dispose();
     groupInviteNotices?.dispose();
     groupChangeNotices?.dispose();

@@ -356,6 +356,21 @@ fn finalize(c: &Connection, args: &Value) -> Result<Value> {
     let start = str_arg(&previous, "started_local")?;
     let title = opt_text(args, "title", MAX_TITLE)?.unwrap_or_else(|| format!("Track {} {}", &start[..10], &start[11..16]));
     let climb = |key: &str| args[key].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
+    if let Some(terrain) = args["terrain"].as_array() {
+        if terrain.len() > previous["count"].as_i64().unwrap_or(0) as usize {
+            return Err(Error::bad("too many terrain samples"));
+        }
+        let mut update = c.prepare("UPDATE track_points SET elevation=?3,height_source='terrain',height_reference='msl'
+             WHERE track_id=?1 AND seq=?2 AND elevation IS NULL")?;
+        for height in terrain {
+            let seq = integer(height, "seq")?;
+            let value = height["metres"].as_f64().filter(|v| (-20_000.0..=100_000.0).contains(v))
+                .ok_or_else(|| Error::bad("invalid terrain elevation"))?;
+            if update.execute(params![id, seq, value])? == 0 {
+                return Err(Error::bad("terrain sample has no matching empty point"));
+            }
+        }
+    }
     c.execute(
         "UPDATE tracks SET state='finished',ended_ms=checkpoint_ms,reason=NULL,last_write=NULL,ascent=?2,descent=?3,height_partial=?4 WHERE id=?1",
         params![id, climb("ascent"), climb("descent"), args["height_partial"] == true],
@@ -380,6 +395,13 @@ pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> 
     }
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let result = match op {
+        "track_preferences" => {
+            if args.get("sampling").is_some() {
+                tx.execute("INSERT OR REPLACE INTO meta VALUES('track_sampling',?1)", [sampling(args)?])?;
+            }
+            let name: Option<String> = tx.query_row("SELECT value FROM meta WHERE key='track_sampling'", [], |r| r.get(0)).optional()?;
+            json!({"sampling": name.as_deref().unwrap_or("balanced")})
+        }
         "track_start" => start(&tx, args)?,
         "track_recover" => recover(&tx)?,
         "track_checkpoint" => checkpoint(&tx, args, false)?,
