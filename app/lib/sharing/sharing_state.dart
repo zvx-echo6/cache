@@ -1140,7 +1140,8 @@ class SharingState extends ChangeNotifier {
   /// Joins with a code someone showed; waits while the engine listens for the member that made it (up to about a minute). The members
   /// are asked then: the answer is a request that waits ([GroupJoin.pending], then [groupJoinStatus]), or the group when it is in.
   /// [anchor]: what the link or QR carried (see link_url.dart kLinkAnchorKey), so the engine takes only the group it names.
-  Future<GroupJoin> joinGroupWithCode(String code, {String? anchor}) async => GroupJoin.fromJson(await _call('group_join_code', {'code': code, 'anchor': ?anchor}));
+  Future<GroupJoin> joinGroupWithCode(String code, {String? anchor, String? name}) async =>
+      GroupJoin.fromJson(await _call('group_join_code', {'code': code, 'anchor': ?anchor, 'name': ?name}));
 
   /// The join requests this device holds: open ones, and answered ones for an hour.
   Future<List<JoinRequest>> groupJoinRequests() async => JoinRequest.listFrom(await _driver.callQuiet('group_join_requests'));

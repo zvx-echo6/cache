@@ -539,6 +539,27 @@ fn two_wrong_secrets_do_not_end_a_code() {
 }
 
 #[test]
+fn a_name_in_the_join_request_does_not_rename_the_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, joiner, group, _hub) = admin_and_stranger(tmp.path());
+    let invite = call(&host, "group_invite_code", json!({"group": group}));
+    let bad = wrong_code(invite["code"].as_str().unwrap());
+    let args = json!({"code": bad, "anchor": invite["anchor"], "name": "Edited Name"});
+    assert!(joiner.call("group_join_code", &args).is_err());
+    assert_eq!(call(&joiner, "status", json!({}))["name"], "Dancer");
+
+    let r = call(&joiner, "group_join_code", json!({"code": invite["code"], "anchor": invite["anchor"], "name": "  Edited Name  "}));
+    assert_eq!(r["pending"], true);
+    let id = r["request"].as_str().unwrap();
+    wait("the selected name is visible in the host's request", 30, || {
+        request_in(&host, id).is_some_and(|r| r["name"] == "Edited Name")
+    });
+    assert_eq!(call(&joiner, "status", json!({}))["name"], "Dancer");
+    host.close();
+    joiner.close();
+}
+
+#[test]
 fn live_codes_restart_and_replacing_one_group_keeps_the_other() {
     let tmp = tempfile::tempdir().unwrap();
     let port = common::free_port();

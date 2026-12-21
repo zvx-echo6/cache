@@ -37,6 +37,7 @@ class GroupsFake extends FakeSync {
   /// While set, a join from an invite answers with this group (one the device holds already), with `already_member` when the flag is set.
   String? joinGivesGroup;
   bool? joinAlreadyFlag;
+  String? codeJoinGivesGroup;
 
   /// The `admission` a join answer carries (null: an engine that does not say), and the group's latest admission as the engine holds it
   /// (null: the same as the answer's). A `group_leave` with an `admission` other than the latest keeps the group and answers `kept`.
@@ -213,6 +214,7 @@ class GroupsFake extends FakeSync {
         return {'code': inviteCode, 'anchor': ?inviteAnchor, 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
+        if (codeJoinGivesGroup != null) return {'ok': true, 'group': codeJoinGivesGroup, 'already_member': true};
         final expires = clock().millisecondsSinceEpoch + 3600000;
         if (!joining.any((r) => r['request'] == 'req1')) {
           joining.add({'request': 'req1', 'group_name': 'Family', 'state': 'waiting', 'expires': expires});

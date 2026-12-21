@@ -259,7 +259,8 @@ class GroupsController extends ChangeNotifier {
   Future<String> create(String name) => _then(sharing.createGroup(name.trim()));
 
   /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
-  Future<GroupJoin> join(String code, {String? anchor}) => _then(sharing.joinGroupWithCode(code.trim(), anchor: anchor));
+  Future<GroupJoin> join(String code, {String? anchor, String? name}) =>
+      _then(sharing.joinGroupWithCode(code.trim(), anchor: anchor, name: name));
 
   bool _joiningByCode = false;
   bool _settlingInviteActivation = false;
@@ -339,14 +340,26 @@ class GroupsController extends ChangeNotifier {
     }
   }
 
-  Future<GroupJoin> joinWithName(String code, String name, {String? anchor, Future<void> Function()? beforeJoin}) async {
+  Future<GroupJoin> joinWithName(String code, String name, {
+    String? anchor,
+    Future<void> Function()? beforeJoin,
+    VoidCallback? onNameSaveFailed,
+  }) async {
     if (_joiningByCode || _settlingInviteActivation) throw const CacheSearchException('sync', 'Another join is already in progress.');
     _joiningByCode = true;
     GroupJoin? result;
     try {
       await beforeJoin?.call();
-      await setMyName(name);
-      result = await join(code, anchor: anchor);
+      final n = name.trim();
+      final newName = n.isEmpty || n == myName ? null : n;
+      result = await join(code, anchor: anchor, name: newName);
+      if (newName != null && (result.pending || result.group != null)) {
+        try {
+          await setMyName(newName);
+        } catch (_) {
+          onNameSaveFailed?.call();
+        }
+      }
       final layout = _inviteLayout;
       final activation = layout?.inviteGroupsActivation;
       // A retry can return a request that was already waiting when the switch was turned on.

@@ -1289,7 +1289,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             let dest = args.get("dest").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("dest is required"))?.to_string();
             let req = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?.to_string();
             let i2 = inner.clone();
-            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false, None).await })?;
+            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false, None, None).await })?;
             Ok(serde_json::from_slice(&reply).unwrap_or_else(|_| json!({"bytes": reply.len()})))
         }
         "group_make_admin" => make_admin(inner, args),
@@ -2412,12 +2412,13 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     Ok(json!({"code": encode_code(&dest, &code.secret, Some(code.tag())), "anchor": code.anchor().text(), "expires": code.expires_ms, "valid_secs": CODE_WINDOW_MS / 1000, "per_group": true}))
 }
 
-/// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
-/// minute), then asks it to join.
+/// `group_join_code{code, anchor?, name?}`: finds the admin by listening for an announce whose destination starts with the code's
+/// prefix, then asks it to join. The request may carry a chosen name without renaming this device.
 fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let inner = &e.inner;
     let code = args.get("code").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("code is required"))?;
     let (prefix, secret, tag) = decode_code(code)?;
+    let name = args.get("name").map(|_| name_arg(args)).transpose()?;
     // The link or QR the code came in carries the group and its roster (`group_invite_code`'s `anchor`); a typed code carries their tag
     // (one from an older Cache, nothing).
     let anchor = match args.get("anchor").and_then(|v| v.as_str()).filter(|a| !a.trim().is_empty()) {
@@ -2434,7 +2435,7 @@ fn join_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let wait = code_listen_secs(inner.net.group_links_all_slow(), args.get("wait_secs").and_then(|v| v.as_u64()));
     let my_dest = inner.rns_info().map(|r| r.0);
     let i2 = inner.clone();
-    e.rt.block_on(async move { i2.join_by_code(prefix, secret, my_dest, wait, anchor).await })
+    e.rt.block_on(async move { i2.join_by_code(prefix, secret, my_dest, wait, anchor, name.as_deref()).await })
 }
 
 /// `group_invite_nearby{group, nearby_id}`: the exchange with the listed device; answers when both hold the same three words.
@@ -2529,7 +2530,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         inner.groups.bump();
         let (i2, id2) = (inner.clone(), id);
         inner.runtime.spawn(async move {
-            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false, None).await;
+            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false, None, None).await;
         });
         return Ok(json!({"ok": true}));
     }
@@ -2540,7 +2541,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     let got = e.rt.block_on(async move {
         let start = std::time::Instant::now();
         loop {
-            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false, anchor).await?;
+            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false, anchor, None).await?;
             if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
                 if let Some(req) = v.get("request").and_then(|x| x.as_str()) {
                     let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
@@ -2738,12 +2739,12 @@ impl Inner {
     /// Asks the admin at `dest_hex` (an open path) to take this device in, or to drop an invite.
     /// With `withdraw` (and `request`): withdraws that request instead (a host that does not know withdrawals reads it as a poll).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool, anchor: Option<Anchor>) -> Result<Vec<u8>> {
+    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool, anchor: Option<Anchor>, name: Option<&str>) -> Result<Vec<u8>> {
         let dest = rns_dest_bytes(dest_hex).ok_or_else(|| anyhow!("bad destination"))?;
         let rid = self.group_rid()?;
         let vouch = self.device.sign(&rid).to_bytes();
         let dev = self.device.public();
-        let name = self.saved.lock().unwrap().name.clone();
+        let name = name.map(str::to_owned).unwrap_or_else(|| self.saved.lock().unwrap().name.clone());
         let fields = JoinFields { dev: &dev, rid: &rid, vouch: &vouch, name: &name, invite, decline };
         let proof = join_proof(&mac_key, &dest, &fields);
         #[allow(unused_mut)]
@@ -2767,7 +2768,7 @@ impl Inner {
     }
 
     /// Listens for announces that match a code's prefix and asks each (newest first) to take this device in.
-    async fn join_by_code(self: &Arc<Self>, prefix: [u8; CODE_DEST_BYTES], secret: [u8; 3], my_dest: Option<String>, wait: u64, anchor: Option<Anchor>) -> Result<Value> {
+    async fn join_by_code(self: &Arc<Self>, prefix: [u8; CODE_DEST_BYTES], secret: [u8; 3], my_dest: Option<String>, wait: u64, anchor: Option<Anchor>, name: Option<&str>) -> Result<Value> {
         let key = code_mac_key(&secret);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
         let mut refused: HashSet<String> = HashSet::new();
@@ -2776,7 +2777,7 @@ impl Inner {
             let heard: Vec<String> = self.net.group_heard(&prefix).into_iter().filter(|d| my_dest.as_deref() != Some(d.as_str())).collect();
             let todo: Vec<&String> = heard.iter().filter(|d| !refused.contains(*d)).collect();
             for dest in todo {
-                match self.join_request(dest, key, None, false, None, false, anchor).await {
+                match self.join_request(dest, key, None, false, None, false, anchor, name).await {
                     Ok(reply) => {
                         // "Wait": the members are asked; this device is polled for an answer in the background.
                         if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {

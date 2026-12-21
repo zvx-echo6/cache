@@ -94,9 +94,12 @@ void main() {
     await rig.launch(tester);
     linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Unreachable group', anchor: _anchor)!);
     await rig.g.settle(tester);
+    await tester.enterText(find.byKey(_name), 'Edited Name');
     await tester.tap(find.byKey(_join));
     await rig.g.settle(tester, ms: 120);
     expect(find.textContaining('could not reach the device'), findsOneWidget);
+    expect(fake.name, 'Test phone');
+    expect(fake.argsOf['set_name'], isNull);
     expect(fake.groupsOff, isTrue);
     expect((fake.groups.single['location']! as Map)['state'], 'paused');
     expect(rig.layout.optionalOn(OptionalModule.groups), isFalse);
@@ -172,10 +175,16 @@ void main() {
 
   testWidgets('one Join starts Sharing, seeds only Groups on, saves the edited name and sends one anchored request', (tester) async {
     final starting = Completer<void>.sync();
+    final replying = Completer<void>.sync();
+    Map<String, Object?>? request;
     final fake = GroupsFake()
       ..name = 'Cache device'
-      ..before = (method, _) async {
+      ..before = (method, args) async {
         if (method == 'status') await starting.future;
+        if (method == 'group_join_code') {
+          request = args;
+          await replying.future;
+        }
       };
     final rig = await _InviteRig.create(tester, startSharing: false, fake: fake);
     await rig.launch(tester);
@@ -195,14 +204,22 @@ void main() {
     expect(fake.argsOf['set_name'], isNull);
     expect(rig.layout.modulesSeeded && rig.layout.optionalOn(OptionalModule.groups), isFalse);
     starting.complete();
-    for (var attempt = 0; attempt < 12 && fake.argsOf['group_join_code'] == null; attempt++) {
+    for (var attempt = 0; attempt < 12 && request == null; attempt++) {
+      await rig.g.settle(tester, ms: 80);
+    }
+    expect(request, {'code': _group, 'anchor': _anchor, 'name': 'Trail Member'});
+    expect(fake.name, 'Cache device');
+    expect(fake.argsOf['set_name'], isNull);
+    await tester.runAsync(() async => replying.complete());
+    for (var attempt = 0; attempt < 12 && fake.argsOf['set_name'] == null; attempt++) {
       await rig.g.settle(tester, ms: 80);
     }
     expect(rig.layout.optionalOnCount, 1);
     expect(rig.layout.optionalOn(OptionalModule.groups), isTrue);
     expect(rig.g.fake.argsOf['groups_enable_for_join'], hasLength(1));
-    expect(rig.g.fake.argsOf['set_name']!.single['name'], 'Trail Member');
-    expect(rig.g.fake.argsOf['group_join_code']!.single, {'code': _group, 'anchor': _anchor});
+    expect(rig.g.fake.argsOf['set_name'], [{'name': 'Trail Member'}]);
+    expect(rig.g.fake.argsOf['group_join_code']!.single, request);
+    expect(fake.calls.indexOf('group_join_code'), lessThan(fake.calls.indexOf('set_name')));
     expect(rig.g.fake.argsOf['link'], isNull);
     expect(rig.g.fake.argsOf['group_set_location'], isNull);
     expect(rig.g.fake.argsOf['group_report_position'], isNull);
@@ -211,6 +228,27 @@ void main() {
     expect(reopened.optionalOnCount, 1);
     expect(reopened.optionalOn(OptionalModule.groups), isTrue);
     reopened.dispose();
+    await rig.close(tester);
+  });
+
+  testWidgets('an immediate join keeps the membership when the device name cannot be saved', (tester) async {
+    final fake = GroupsFake()
+      ..groupsOff = true
+      ..codeJoinGivesGroup = 'old'
+      ..refuse['set_name'] = 'could not save';
+    fake.add('old', 'Old group');
+    final rig = await _InviteRig.create(tester, fake: fake, seed: {});
+    await rig.launch(tester);
+    linkInbox.offer(_https);
+    await rig.g.settle(tester);
+    await tester.enterText(find.byKey(_name), 'New Name');
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester);
+    expect(find.text('Old group'), findsWidgets);
+    expect(find.text('Your device name could not be saved.'), findsOneWidget);
+    expect(rig.layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(fake.name, 'Test phone');
+    expect(fake.argsOf['group_join_code']!.single['name'], 'New Name');
     await rig.close(tester);
   });
 

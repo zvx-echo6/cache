@@ -1095,7 +1095,7 @@ impl Inner {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
                 let withdrawing = following() == Some(true);
-                let reply = match inner.join_request(&dest, key, None, false, Some(&id), withdrawing, anchor()).await {
+                let reply = match inner.join_request(&dest, key, None, false, Some(&id), withdrawing, anchor(), None).await {
                     Ok(reply) => reply,
                     Err(e) if !withdrawing && e.to_string() == STALE_INVITE => {
                         inner.note(format!("The group could not be taken in: {e:#}"));

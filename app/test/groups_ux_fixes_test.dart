@@ -115,8 +115,9 @@ void main() {
     await tester.enterText(find.byKey(const ValueKey('your-name')), 'Sam');
     await tester.pump();
     await tapKey(tester, g, 'join-go');
-    expect(g.fake.argsOf['set_name']!.last, {'name': 'Sam'});
-    expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
+    expect(g.fake.argsOf['group_join_code']!.single, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'name': 'Sam'});
+    expect(g.fake.argsOf['set_name']!.single, {'name': 'Sam'});
+    expect(g.fake.calls.indexOf('group_join_code'), lessThan(g.fake.calls.indexOf('set_name')));
     await g.dispose(tester);
   });
 

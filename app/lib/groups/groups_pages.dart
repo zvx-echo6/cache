@@ -388,7 +388,15 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
       _askFresh = false;
     });
     try {
-      final r = await widget.env.groups.joinWithName(candidate.code, _me.text, anchor: candidate.anchor, beforeJoin: widget.beforeJoin);
+      final r = await widget.env.groups.joinWithName(
+        candidate.code,
+        _me.text,
+        anchor: candidate.anchor,
+        beforeJoin: widget.beforeJoin,
+        onNameSaveFailed: () {
+          if (mounted) say(context, 'Your device name could not be saved.');
+        },
+      );
       if (!mounted) return;
       if (r.pending) {
         setState(() {
