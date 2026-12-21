@@ -28,7 +28,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
         // Keep this lock through the catalogue transaction. Roster changes,
         // leave and the device's Groups switch take the same lock.
         let saved = inner.groups.saved.lock().unwrap();
-        if saved.off {
+        if saved.sharing_off() {
             return Err(ChoiceError::GroupsOff);
         }
         if inner.stop.load(Ordering::Relaxed) {

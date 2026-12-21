@@ -77,6 +77,7 @@ class SharingState extends ChangeNotifier {
     this.beforeSync,
     this.announceLocation,
     this.groupsOffAtStart,
+    this.groupsLayoutHold,
     bool groupExchange = true,
     this.groupInventoryRoots,
   }) : _phoneGroupExchange = groupExchange,
@@ -113,6 +114,14 @@ class SharingState extends ChangeNotifier {
   /// known yet. Given to the engine when it opens (`groups_off`, here and in the background round), which applies it before anything
   /// goes out.
   final bool? Function()? groupsOffAtStart;
+  final bool Function()? groupsLayoutHold;
+
+  /// An unread layout temporarily holds outgoing sharing without changing the saved switch.
+  bool get groupsHeldForLayout {
+    final driver = _driver;
+    return groupsLayoutHold?.call() == true ||
+        (driver is _PhoneDriver && (driver._groupsHeld || driver._updatingGroupsHold));
+  }
 
   final bool _phoneGroupExchange;
   bool? _hostGroupExchange;
@@ -155,7 +164,8 @@ class SharingState extends ChangeNotifier {
   GroupMemberCompatibility? groupMemberCompatibility(String group, String member) =>
       _groupSyncAllowed && status['id'] == _groupDevice ? (_groupCompatibility[group]?[member]) : null;
 
-  bool get _groupSyncAllowed => !_disposed && groupExchange && groupsOff != true && groupsOffAtStart?.call() != true;
+  bool get _groupSyncAllowed => !_disposed && groupExchange && !groupsHeldForLayout &&
+      groupsOff != true && groupsOffAtStart?.call() != true;
 
   Future<void>? _readingGroupSync;
   bool _groupSyncReadAgain = false;
@@ -183,6 +193,9 @@ class SharingState extends ChangeNotifier {
   }
 
   Future<void> _refreshGroupSync() async {
+    final driver = _driver;
+    if (driver is _PhoneDriver) await driver._groupPackagePreparation;
+    if (!running || !_groupSyncAllowed) return;
     final device = status['id'];
     final groupRevision = groupsRev;
     bool stillCurrent() => running && _groupSyncAllowed && status['id'] == device;
@@ -309,7 +322,10 @@ class SharingState extends ChangeNotifier {
   /// The Groups switch moved: the background round's settings are written again, so its engine starts with the same choice.
   void groupsSwitchChanged() {
     final d = _driver;
-    if (d is _PhoneDriver && d._lastConfig != null) unawaited(d._writeSnapshot());
+    if (d is _PhoneDriver && d._lastConfig != null) {
+      unawaited(d._updateGroupsHold());
+      unawaited(d._writeSnapshot());
+    }
   }
 
   Future<void> _prepare() async {
@@ -902,7 +918,13 @@ class SharingState extends ChangeNotifier {
   static const kPositionsEvery = Duration(seconds: 2);
 
   /// The groups this device is in.
-  Future<List<Group>> groups() async => Group.listFrom(await _driver.callQuiet('groups'));
+  Future<List<Group>> groups() async {
+    final reply = await _driver.callQuiet('groups');
+    if (reply['groups'] is! List) throw const FormatException('Invalid group list');
+    final groups = Group.listFrom(reply);
+    if (groups.any((group) => group.id.isEmpty)) throw const FormatException('Invalid group list');
+    return groups;
+  }
 
   Future<GroupShareChoices> groupShareChoices(String group) async {
     _requireGroupChoices();
@@ -1490,6 +1512,7 @@ class _PhoneDriver implements SharingDriver {
   final Map<String, String> _groupRoots = {};
   Map<String, String> _configuredGroupRoots = const {};
   Future<void>? _sendingGroupIndexes;
+  Future<void>? _groupPackagePreparation;
 
   Future<void> _sendGroupPackageIndexes() => _sendingGroupIndexes ??= _sendLatestGroupIndexes()
       .whenComplete(() { _sendingGroupIndexes = null; });
@@ -1527,16 +1550,45 @@ class _PhoneDriver implements SharingDriver {
     }
   }
 
-  Future<void> _prepareGroupPackages(SyncCoreLike core) async {
+  Future<void> _prepareGroupPackages() async {
     if (!s.groupExchange) return;
     _sentGroupPackageIndexes = null;
     _groupRoots.clear();
-    await _registerGroupRoots(core);
     try {
       await _sendGroupPackageIndexes();
     } catch (error) {
       s._log('Group package index selection could not be sent (${error.runtimeType})');
     }
+  }
+
+  bool _groupsHeld = false, _updatingGroupsHold = false;
+  bool get _holdGroups => s.groupsLayoutHold?.call() == true;
+  Map<String, Object?> get _groupsConfig => {
+    if (_holdGroups) 'groups_hold': true else 'groups_off': ?s.groupsOffAtStart?.call(),
+  };
+
+  Future<void> _updateGroupsHold() async {
+    final core = _core;
+    if (core == null || _disposed || _updatingGroupsHold || _groupsHeld == _holdGroups) return;
+    _updatingGroupsHold = true;
+    try {
+      while (!_disposed && _groupsHeld != _holdGroups) {
+        final hold = _holdGroups;
+        if (!hold && s.groupsOffAtStart?.call() == true) {
+          await core.call('groups_set_enabled', {'on': false});
+          if (_disposed || _holdGroups) continue;
+        }
+        await core.call('groups_set_hold', {'hold': hold});
+        _groupsHeld = hold;
+        await _refreshStatus();
+      }
+    } catch (error) {
+      s._log('Group sharing hold could not be updated (${error.runtimeType})');
+    } finally {
+      _updatingGroupsHold = false;
+      s._changed();
+    }
+    unawaited(s.refreshGroupSync());
   }
 
   Future<void> _start() async {
@@ -1596,10 +1648,9 @@ class _PhoneDriver implements SharingDriver {
         'name': s.deviceName,
         // No outgoing round starts before the current per-carrier policy has been applied.
         'network': false,
-        // On mobile data with downloads not allowed the engine starts metered, not after the first set_policy.
-        'metered': reticulumMetered(await policy.probe.current(), policy.settings.mobileForDownloads),
-        // The Groups switch, applied by the engine before anything is shared (an Off made while it was not running included).
-        'groups_off': ?s.groupsOffAtStart?.call(),
+        // Until the first carrier policy arrives, start with the most restrictive download policy.
+        'metered': true,
+        ..._groupsConfig,
         if (s.groupExchange) 'group_inventory_roots': _configuredGroupRoots,
         if (s.groupExchange) 'group_notebook_db': '${dir.parent.path}/notebook/notebook.sqlite',
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
@@ -1632,10 +1683,18 @@ class _PhoneDriver implements SharingDriver {
         _holdsMulticast = true;
         if (!await s._multicast!.acquire()) logInfo('Sharing: the multicast lock was not held; Wi-Fi discovery will be quiet');
       }
-      _core = await s._opener(config);
-      await _prepareGroupPackages(_core!);
+      final core = await s._opener(config);
+      if (_disposed) {
+        await core.close();
+        return;
+      }
+      _core = core;
+      _groupsHeld = config['groups_hold'] == true;
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
       lock.engineStarted(kSyncWork);
+      _groupPackagePreparation = _prepareGroupPackages();
+      s._changed(); // Membership can read as soon as the core opens.
+      unawaited(_updateGroupsHold());
       // A key the engine has just made (every copy was gone) is kept now; a copy that cannot be written is tried at the next start.
       if (marker != null && keep != null) {
         try {
@@ -1645,9 +1704,9 @@ class _PhoneDriver implements SharingDriver {
         }
       }
       await _writeSnapshot();
+      await _refreshStatus();
       await _applyPolicy();
       await _feedAnnounceLocation();
-      await refresh();
       await _retire();
       await _repointAll();
       await _addAlways();
@@ -1663,7 +1722,7 @@ class _PhoneDriver implements SharingDriver {
       // Switching mobile data for downloads on or off applies at once, mid-transfer too.
       policy.settings.addListener(_onSettings);
       _poll = Timer.periodic(const Duration(seconds: 2), (_) => _tick());
-      await refresh();
+      await _refreshStatus();
       s._log('Sharing: started in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');
     } catch (e) {
       s.error = 'Sharing could not start: ${e is CacheSearchException ? e.message : e}';
@@ -1701,7 +1760,7 @@ class _PhoneDriver implements SharingDriver {
         logError('Could not point a shared folder at its new place', error: e2, detail: '${sh['name']}');
       }
     }
-    await refresh();
+    await _refreshStatus();
   }
 
   /// What each always-shared folder may fetch, as last set (see [setOnly]).
@@ -1863,6 +1922,11 @@ class _PhoneDriver implements SharingDriver {
 
   @override
   Future<void> refresh() async {
+    await _refreshStatus(refreshInventory: false);
+    await s.refreshGroupSync();
+  }
+
+  Future<void> _refreshStatus({bool refreshInventory = true}) async {
     final c = _core;
     if (c == null) return;
     final trace = _diagnostics.beginStatus();
@@ -1873,8 +1937,8 @@ class _PhoneDriver implements SharingDriver {
       if (!_disposed && dir is String) _diagnostics.observe(s.status, storePath: dir);
       s._drainNow();
       s._noteShareChanges();
-      await s.refreshGroupSync();
       s._changed();
+      if (refreshInventory) unawaited(s.refreshGroupSync());
     } catch (e) {
       _diagnostics.endStatus(trace, error: e);
     }
@@ -1900,7 +1964,8 @@ class _PhoneDriver implements SharingDriver {
       // The engine's lines said since the last look (the one-time store move's summary, left-out files and dropped tags) go to
       // the app's log (cache.log) as well as the Activity.
       s._drainNow();
-      await refresh();
+      await _refreshStatus();
+      await _updateGroupsHold();
       if (++_ticks % 5 == 0) {
         await refreshItems();
         await _applyOff();
@@ -1946,8 +2011,8 @@ class _PhoneDriver implements SharingDriver {
     if (c == null) return;
     final snap = jsonEncode({
       // The Groups switch as it is now, not as it was when the engine opened (left out when it gives none).
-      for (final e in c.entries) if (e.key != 'groups_off') e.key: e.value,
-      'groups_off': ?s.groupsOffAtStart?.call(),
+      for (final e in c.entries) if (e.key != 'groups_off' && e.key != 'groups_hold') e.key: e.value,
+      ..._groupsConfig,
       'only': {for (final a in always) a.id: _only[a.id] ?? const <String>[]},
       'never_fetch': {for (final e in _neverFetch.entries) e.key: e.value},
       'off': {for (final e in _sentOff.entries) e.key: e.value},
@@ -2103,7 +2168,7 @@ class _PhoneDriver implements SharingDriver {
     final c = _core;
     if (c == null) throw const CacheSearchException('sync', 'Sharing is not set up');
     final r = await c.call(m, a);
-    await refresh();
+    await _refreshStatus();
     return r;
   }
 

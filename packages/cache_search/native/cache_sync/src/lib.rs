@@ -380,6 +380,9 @@ pub struct Config {
     /// before the app reconciles). Absent: the engine keeps what it saved.
     #[serde(default)]
     pub groups_off: Option<bool>,
+    /// Temporarily holds group sharing while the app's layout is unreadable.
+    #[serde(default)]
+    pub groups_hold: bool,
     /// The device starts on mobile data with downloads over it not allowed (the person's "Mobile data downloads" is off): the same as
     /// `set_policy` `metered` true, but in effect from the start (the app and the background run), not after the first `set_policy`.
     #[serde(default)]
@@ -5576,6 +5579,7 @@ impl SyncEngine {
         steps.step("blob store opened");
 
         let (groups_state, groups_note) = groups::Groups::open(&cfg.dir);
+        groups_state.hold_at_start(cfg.groups_hold);
         // The Groups switch the app holds, in effect before any loop that shares starts below.
         let off_note = cfg.groups_off.and_then(|off| groups_state.apply_off(off));
         let inner = Arc::new(Inner {
@@ -6096,7 +6100,7 @@ impl SyncEngine {
                 inner.save()?;
                 Ok(json!({"ok": true}))
             }
-            "group_create" | "groups" | "groups_set_enabled" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_make_admin" | "group_join_requests" | "group_join_answer" | "group_join_status" | "group_activity" | "group_joining" | "group_join_dismiss" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_clear_position" | "group_positions" | "group_place_events" | "group_place_settings" | "group_sync_status" | "group_sync_probe" => groups::call(self, method, args),
+            "group_create" | "groups" | "groups_set_enabled" | "groups_set_hold" | "group_members" | "group_rename" | "group_add_linked" | "group_invite_code" | "group_join_code" | "group_invite_nearby" | "group_invite_confirm" | "group_invites" | "group_answer" | "group_leave" | "group_remove" | "group_make_admin" | "group_join_requests" | "group_join_answer" | "group_join_status" | "group_activity" | "group_joining" | "group_join_dismiss" | "group_set_location" | "group_pause_all" | "group_report_position" | "group_clear_position" | "group_positions" | "group_place_events" | "group_place_settings" | "group_sync_status" | "group_sync_probe" => groups::call(self, method, args),
             #[cfg(feature = "test-hooks")]
             "test_group_add_plain" | "test_group_signed_record" | "test_group_farewell" | "test_group_dest" | "test_group_join_poll" | "test_group_add_linked_now" | "test_group_remove_now" | "test_group_rename_now" | "test_group_fetch" | "test_group_raw" | "test_group_chain" | "test_group_state" | "test_group_heard" | "test_group_notices" | "test_group_beat" | "test_group_positions_stats" | "test_group_take" => groups::call(self, method, args),
             "link_code" if inner.rns_info().is_some() => {

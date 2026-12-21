@@ -687,7 +687,7 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
     let fix = Some((Fix { lat: e7(lat), lon: e7(lon), accuracy: accuracy_class(acc) }, t));
     {
         let settings = inner.groups.saved.lock().unwrap();
-        if settings.off {
+        if settings.sharing_off() {
             return Ok(json!({"ok": true, "ignored": "groups_off"}));
         }
         *inner.groups.pos.fix.lock().unwrap() = fix;
@@ -796,11 +796,37 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         inner.groups.save(&next)?;
         *s = next;
         if !on {
-            inner.groups.pos.off_generation.fetch_add(1, Ordering::Relaxed);
-            *inner.groups.pos.fix.lock().unwrap() = None;
-            *inner.groups.pos.fg.lock().unwrap() = None;
+            clear_outgoing(inner);
         }
     }
+    sharing_switch_changed(inner);
+    Ok(json!({"ok": true, "off": !on}))
+}
+
+pub(super) fn set_hold(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
+    let hold = args.get("hold").and_then(Value::as_bool).ok_or_else(|| anyhow!("hold must be true or false"))?;
+    {
+        let mut saved = inner.groups.saved.lock().unwrap();
+        if saved.held == hold {
+            return Ok(json!({"ok": true}));
+        }
+        saved.set_hold(hold);
+        inner.groups.bump();
+        if hold {
+            clear_outgoing(inner);
+        }
+    }
+    sharing_switch_changed(inner);
+    Ok(json!({"ok": true}))
+}
+
+fn clear_outgoing(inner: &Inner) {
+    inner.groups.pos.off_generation.fetch_add(1, Ordering::Relaxed);
+    *inner.groups.pos.fix.lock().unwrap() = None;
+    *inner.groups.pos.fg.lock().unwrap() = None;
+}
+
+fn sharing_switch_changed(inner: &Inner) {
     inner.place_unshared();
     inner.groups.pos.bump();
     inner.groups.pos.wake.notify_one();
@@ -810,7 +836,6 @@ pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
         }
         inner.circles.group_wake.notify_one();
     }
-    Ok(json!({"ok": true, "off": !on}))
 }
 
 // ---- test hooks ----

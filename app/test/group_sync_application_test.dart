@@ -209,6 +209,11 @@ void main() {
     log: log ?? (_) {},
   );
 
+  Future<void> startWithInventory(SharingState sharing) async {
+    await sharing.setUp();
+    await sharing.refreshGroupSync();
+  }
+
   for (final kind in GroupSyncKind.values) {
     test('${kind.name}: native and web cold start, sleep, rescan, unreadable, Groups off and converge without links', () async {
       final core = _Catalogue()
@@ -223,7 +228,7 @@ void main() {
       local.onGroupSyncApplied = (u) async => nativeApplied.add(u);
       web.onGroupSyncApplied = (u) async => browserApplied.add(u);
 
-      await local.setUp();
+      await startWithInventory(local);
       await web.init();
       final left = local.groupSync!.groups['weekend']!.kinds[kind]!;
       final right = web.groupSync!.groups['weekend']!.kinds[kind]!;
@@ -378,7 +383,7 @@ void main() {
         ..setLastModifiedSync(DateTime.now().subtract(const Duration(seconds: 60)));
     }
     final config = <String, Object?>{
-      'dir': '${dir.path}/sync', 'group_exchange': false, 'group_inventory_roots': {'videos': videos.path},
+      'dir': '${dir.path}/sync', 'group_inventory_roots': {'videos': videos.path},
       'network': false, 'reticulum': true, 'interval_secs': 3600,
     };
     Future<SyncCore> open(Map<String, Object?> options) => SyncCore.open({
@@ -433,7 +438,7 @@ void main() {
     links['peers'] = [{'id': peerId, 'name': 'Linked fixture', 'linked': 0}];
     savedLinks.writeAsStringSync(jsonEncode(links));
     File('${dir.path}/sharing.json').writeAsStringSync('{"enabled":true}');
-    await writeSyncConfig(dir.path, config);
+    await writeSyncConfig(dir.path, {...config, 'group_exchange': false});
     groupAppCheckpointFile(dir.path).writeAsStringSync(jsonEncode({
       'device': device, 'epoch': checkpoint['epoch'], 'cursor': checkpoint['cursor'],
     }));
@@ -546,7 +551,7 @@ void main() {
     addTearDown(sharing.dispose);
     var scans = 0;
     sharing.onGroupSyncApplied = (_) async { scans++; };
-    await sharing.setUp();
+    await startWithInventory(sharing);
     final first = sharing.groupSync;
     var notices = 0;
     sharing.addListener(() => notices++);
@@ -562,7 +567,7 @@ void main() {
     final core = _Catalogue();
     final sharing = make(core);
     addTearDown(sharing.dispose);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     final reading = Completer<void>();
     final release = Completer<void>();
     final held = Completer<void>();
@@ -596,7 +601,7 @@ void main() {
     addTearDown(sharing.dispose);
     final applied = <GroupSyncUpdate>[];
     sharing.onGroupSyncApplied = (u) async => applied.add(u);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     core.bridgeCalls.clear();
     core.groupsRevision++;
     core.groupName = 'Trail group';
@@ -613,7 +618,7 @@ void main() {
     addTearDown(sharing.dispose);
     final applied = <GroupSyncUpdate>[];
     sharing.onGroupSyncApplied = (u) async => applied.add(u);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     final prior = sharing.groupSync;
     expect(sharing.groupMemberCompatibility('weekend', 'old-peer'), GroupMemberCompatibility.unknown);
     core.bridgeCalls.clear();
@@ -635,7 +640,7 @@ void main() {
     addTearDown(sharing.dispose);
     final applied = <GroupSyncUpdate>[];
     sharing.onGroupSyncApplied = (u) async => applied.add(u);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     core
       ..cursor = 2
       ..nextSnapshotCursor = 3;
@@ -656,7 +661,7 @@ void main() {
     addTearDown(sharing.dispose);
     final applied = <GroupSyncUpdate>[];
     sharing.onGroupSyncApplied = (u) async => applied.add(u);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     core.wireKind = 'future_kind';
     core.cursor++;
     await sharing.onFront();
@@ -678,7 +683,7 @@ void main() {
     final core = _Catalogue();
     final sharing = make(core);
     addTearDown(sharing.dispose);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     core.cursor++;
     var attempts = 0;
     sharing.onGroupSyncApplied = (_) async {
@@ -695,7 +700,7 @@ void main() {
     final core = _Catalogue()..unreadable = true;
     final sharing = make(core);
     addTearDown(sharing.dispose);
-    await sharing.setUp();
+    await startWithInventory(sharing);
     expect(sharing.groupSync?.available, isFalse);
     core.unreadable = false;
     await sharing.refresh();

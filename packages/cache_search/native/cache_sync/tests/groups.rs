@@ -211,14 +211,13 @@ fn a_rename_reaches_the_other_members_and_any_member_may_make_one() {
 }
 
 #[test]
-fn without_reticulum_every_group_call_says_so() {
+fn without_reticulum_group_actions_are_unavailable_but_membership_is_readable() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg: Config = serde_json::from_value(json!({"dir": tmp.path(), "name": "Offline", "reticulum": false, "interval_secs": 5, "reserve_bytes": 0})).unwrap();
     let e = SyncEngine::open(cfg).unwrap();
     let g = "00".repeat(16);
     for (m, a) in [
         ("group_create", json!({"name": "Family"})),
-        ("groups", json!({})),
         ("group_members", json!({"group": g})),
         ("test_group_rename_now", json!({"group": g, "name": "x"})),
         ("group_add_linked", json!({"group": g, "peer": "nobody"})),
@@ -226,6 +225,49 @@ fn without_reticulum_every_group_call_says_so() {
         let err = e.call(m, &a).unwrap_err().to_string();
         assert!(err.contains(NO_RETICULUM), "{m}: {err}");
     }
+    assert_eq!(call(&e, "groups", json!({}))["groups"], json!([]));
+    e.close();
+}
+
+#[test]
+fn unread_groups_are_not_a_verified_empty_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let roster = tmp.path().join("groups.json");
+    std::fs::write(&roster, b"{").unwrap();
+    for _ in 0..2 {
+        let cfg = serde_json::from_value(json!({
+            "dir": tmp.path(), "network": false, "reticulum": false, "groups_off": true,
+        })).unwrap();
+        let e = SyncEngine::open(cfg).unwrap();
+        let error = e.call("groups", &json!({})).unwrap_err();
+        assert!(error.to_string().contains("The saved groups could not be read"));
+        assert!(!roster.exists());
+        assert_eq!(std::fs::read(roster.with_extension("json.damaged")).unwrap(), b"{");
+        e.close();
+    }
+}
+
+#[test]
+fn a_layout_hold_keeps_the_roster_visible_without_reticulum_or_saving_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), "Phone");
+    let group = call(&e, "group_create", json!({"name": "Family"}))["group"].clone();
+    call(&e, "group_set_location", json!({"group": group, "on": true}));
+    e.close();
+    let roster = tmp.path().join("groups.json");
+    let saved = std::fs::read(&roster).unwrap();
+    let cfg = serde_json::from_value(json!({
+        "dir": tmp.path(), "network": false, "reticulum": false, "groups_hold": true,
+    })).unwrap();
+    let e = SyncEngine::open(cfg).unwrap();
+    let row = || call(&e, "groups", json!({}))["groups"][0].clone();
+    assert_eq!(row()["group"], group);
+    assert_eq!(row()["location"]["state"], "off");
+    assert_eq!(call(&e, "status", json!({}))["groups_off"], true);
+    call(&e, "groups_set_hold", json!({"hold": false}));
+    assert_eq!(row()["location"]["state"], "sharing");
+    assert_eq!(call(&e, "status", json!({}))["groups_off"], false);
+    assert_eq!(std::fs::read(&roster).unwrap(), saved);
     e.close();
 }
 
@@ -4443,7 +4485,7 @@ fn a_leave_naming_an_older_admission_keeps_the_group() {
 }
 
 /// Saved groups that do not read at start do not erase what is owed for them: A's stop owed to C stays in the outbox file across a
-/// restart in which A's `groups.json` is garbled (A holds no group then).
+/// restart in which A's `groups.json` is unreadable.
 #[test]
 fn an_unreadable_saved_groups_file_keeps_the_events_owed_for_its_groups() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4459,7 +4501,8 @@ fn an_unreadable_saved_groups_file_keeps_the_events_owed_for_its_groups() {
     std::fs::write(&roster, b"{").unwrap();
     for _ in 0..2 {
         let a = engine(&dir, "Desk");
-        assert!(group_of(&a, &g).is_none());
+        let error = a.call("groups", &json!({})).unwrap_err();
+        assert!(error.to_string().contains("The saved groups could not be read"));
         std::thread::sleep(std::time::Duration::from_secs(2));
         a.close();
         assert_eq!(queued(), before, "future deliveries must survive until the roster is restored");

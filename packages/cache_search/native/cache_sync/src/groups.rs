@@ -544,9 +544,13 @@ impl Groups {
         self.rev.load(Ordering::Relaxed)
     }
 
-    /// Groups is turned off on this device (`groups_set_enabled`; shown in `status` as `groups_off`).
+    /// Whether outgoing group sharing is disabled or temporarily held (shown in `status` as `groups_off`).
     pub(crate) fn is_off(&self) -> bool {
-        self.saved.lock().unwrap().off
+        self.saved.lock().unwrap().sharing_off()
+    }
+
+    pub(crate) fn hold_at_start(&self, hold: bool) {
+        self.saved.lock().unwrap().set_hold(hold);
     }
 
     /// The Groups switch as the app holds it, given at start ([`crate::Config::groups_off`]): in effect before anything is shared, and
@@ -557,6 +561,9 @@ impl Groups {
             return None;
         }
         s.set_off(off);
+        if self.roster_unread && s.groups.is_empty() {
+            return None;
+        }
         self.save(&s).err().map(|e| format!("Could not save the Groups switch: {e:#}"))
     }
 
@@ -1230,6 +1237,12 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
     if method == "groups_set_enabled" {
         return positions::set_enabled(inner, args);
     }
+    if method == "groups_set_hold" {
+        return positions::set_hold(inner, args);
+    }
+    if method == "groups" {
+        return list(inner);
+    }
     if method == "group_sync_status" {
         let (head, members) = e.group_sync_status(group_arg(args)?).ok_or_else(|| anyhow!("no such group"))?;
         return Ok(json!({"head": {"version": head.version, "hash": hex(&head.hash), "key_epoch": head.key_epoch}, "members": members}));
@@ -1240,11 +1253,10 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         let peer = peer.parse::<PublicKey>().map_err(|_| anyhow!("that is not a device id"))?;
         return Ok(serde_json::to_value(e.probe_group_sync(group, peer))?);
     }
-    // Every group call needs Reticulum.
+    // Group operations that use the network identity need Reticulum.
     inner.net.group_rid().ok_or_else(|| anyhow!(NO_RETICULUM))?;
     match method {
         "group_create" => create(inner, args),
-        "groups" => Ok(list(inner)),
         "group_members" => members(inner, args),
         "group_rename" => change_rename(inner, args),
         // A linked device is invited: it says yes on its own screen, then another member approves (an add request).
@@ -1377,11 +1389,14 @@ fn create(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     Ok(json!({"group": hex(&id)}))
 }
 
-fn list(inner: &Arc<Inner>) -> Value {
+fn list(inner: &Arc<Inner>) -> Result<Value> {
     let me = inner.device.public();
     let now = inner.code_now() / 1000;
     let events = inner.groups.events.lock().unwrap().clone();
     let s = inner.groups.saved.lock().unwrap();
+    if inner.groups.roster_unread && s.groups.is_empty() {
+        bail!("The saved groups could not be read");
+    }
     let groups: Vec<Value> = s
         .groups
         .iter()
@@ -1407,7 +1422,7 @@ fn list(inner: &Arc<Inner>) -> Value {
             })
         })
         .collect();
-    json!({"groups": groups, "off": s.off})
+    Ok(json!({"groups": groups, "off": s.sharing_off()}))
 }
 
 fn members(inner: &Arc<Inner>, args: &Value) -> Result<Value> {

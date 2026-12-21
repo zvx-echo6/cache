@@ -122,7 +122,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     if method == "group_notebook_status" {
         let saved = inner.groups.saved.lock().unwrap();
         let me = inner.device.public();
-        let circles: Vec<_> = saved.groups.iter().filter(|g| !saved.off && g.chain.head().member(&me).is_some())
+        let circles: Vec<_> = saved.groups.iter().filter(|g| !saved.sharing_off() && g.chain.head().member(&me).is_some())
             .filter_map(|g| {
                 let policy = inner.circles.notebook_policy(Circle::group(g.id(), Kind::Notebooks))?;
                 let member = g.chain.head().member(&me)?;
@@ -191,7 +191,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
     }
     let saved = inner.groups.saved.lock().unwrap();
     let me = inner.device.public();
-    let g = saved.get(&group).filter(|g| !saved.off && g.chain.head().member(&me).is_some()).ok_or(Refused)?;
+    let g = saved.get(&group).filter(|g| !saved.sharing_off() && g.chain.head().member(&me).is_some()).ok_or(Refused)?;
     #[cfg(all(feature = "test-hooks", debug_assertions))]
     if method == "group_notebook_select" {
         let choices: BTreeMap<String, bool> = serde_json::from_value(args["choices"].clone())?;

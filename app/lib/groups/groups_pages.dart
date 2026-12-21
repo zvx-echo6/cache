@@ -76,7 +76,9 @@ class _GroupsSectionState extends State<GroupsSection> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (none && g.joining.isEmpty) const Padding(padding: EdgeInsets.only(bottom: 12), child: NoteText(kGroupsIntro, key: ValueKey('groups-intro'))),
+            if (none && !g.loaded)
+              Padding(padding: const EdgeInsets.only(bottom: 12), child: NoteText(g.error ?? 'Loading…')),
+            if (none && g.loaded && g.joining.isEmpty) const Padding(padding: EdgeInsets.only(bottom: 12), child: NoteText(kGroupsIntro, key: ValueKey('groups-intro'))),
             for (final p in g.joining) Padding(
               padding: const EdgeInsets.only(bottom: 12),
               child: JoinWaitingCard(key: ValueKey('joining-${p.request}'), env: env, request: p.request, groupName: p.groupName, initial: p.state, expires: p.expires, onJoined: (_) => g.refresh(), onBack: () => g.dismissJoining(p.request)),
@@ -112,7 +114,6 @@ class _GroupsSectionState extends State<GroupsSection> {
                 ),
               ],
             ),
-            if (g.error != null && g.groups.isEmpty) Padding(padding: const EdgeInsets.only(top: 6), child: NoteText(g.error!)),
           ],
         );
       },
@@ -837,7 +838,7 @@ class _GroupPageState extends State<GroupPage> {
   /// The group is gone from this device's list: it was removed (or left on another screen). The page names the group, says what that
   /// means, and leads back to Groups.
   Widget _gone() {
-    if (!_g.loaded) return const SettingsPage(title: 'Group', children: [NoteText('Loading…')]);
+    if (!_g.loaded) return SettingsPage(title: 'Group', children: [NoteText(_g.error ?? 'Loading…')]);
     final name = _lastName ?? _g.byIdEver(widget.groupId) ?? 'this group';
     if (!_removedRead) unawaited(_readRemoval());
     return SettingsPage(
