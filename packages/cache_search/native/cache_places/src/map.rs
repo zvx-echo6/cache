@@ -399,6 +399,10 @@ pub fn coordinates_json(core: &PlacesCore, lat: f64, lon: f64, near: Option<(f64
     let mut formats = Map::new();
     formats.insert("decimal".into(), json!(format!("{:.5}, {:.5}", lat, lon)));
     formats.insert("dms".into(), json!(dms(lat, lon)));
+    formats.insert("ddm".into(), json!(coord::ddm(lat, lon)));
+    if let Some(u) = coord::utm(lat, lon) {
+        formats.insert("utm".into(), json!(u));
+    }
     if let Some(u) = coord::usng(lat, lon) {
         formats.insert("usng".into(), json!(u));
     }
