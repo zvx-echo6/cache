@@ -1158,6 +1158,55 @@ pub unsafe extern "C" fn cs_layers_tile(h: *mut Handle, layer: *const c_char, z:
 /// `config_json` NULL or NUL-terminated.
 #[no_mangle]
 pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut cache_sync::SyncEngine {
+    cs_sync_open_reserved(config_json, ptr::null_mut())
+}
+
+type SyncReservation = Option<cache_sync::SyncFolderLease>;
+
+fn sync_open_error(kind: Option<&str>, message: String) -> Error {
+    if kind == Some("sync_busy") {
+        Error::busy(message)
+    } else {
+        Error::internal(message)
+    }
+}
+
+/// Reserves ownership while the caller checks the install and restores identity.
+///
+/// # Safety
+/// `dir` is NULL or NUL-terminated.
+#[no_mangle]
+pub unsafe extern "C" fn cs_sync_reserve(dir: *const c_char) -> *mut SyncReservation {
+    match guarded(|| {
+        let dir = std::path::Path::new(arg_str(dir, "sync directory")?);
+        cache_sync::SyncFolderLease::acquire(dir).map_err(|e| sync_open_error(cache_sync::error_kind(&e), format!("{e:#}")))
+    }) {
+        Ok(lease) => Box::into_raw(Box::new(Some(lease))),
+        Err(e) => {
+            set_thread_error(e);
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Releases a reservation that has not been passed to an engine and frees the handle.
+///
+/// # Safety
+/// `reservation` is NULL or a live handle from `cs_sync_reserve`, with no concurrent use.
+#[no_mangle]
+pub unsafe extern "C" fn cs_sync_release(reservation: *mut SyncReservation) {
+    if !reservation.is_null() {
+        drop(Box::from_raw(reservation));
+    }
+}
+
+/// Opens sync using the caller's reservation. The caller frees the reservation handle afterward.
+///
+/// # Safety
+/// `config_json` is NULL or NUL-terminated. `reservation` is NULL or a live handle
+/// from `cs_sync_reserve` that has not been consumed, with no concurrent use.
+#[no_mangle]
+pub unsafe extern "C" fn cs_sync_open_reserved(config_json: *const c_char, reservation: *mut SyncReservation) -> *mut cache_sync::SyncEngine {
     match guarded(|| {
         #[derive(serde::Deserialize)]
         struct SyncOpen {
@@ -1166,8 +1215,9 @@ pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut cache_
             group_notebook_db: Option<std::path::PathBuf>,
         }
         let cfg: SyncOpen = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
-        cache_sync::SyncEngine::open(cfg.engine).map(|engine| engine.with_group_notebook_db(cfg.group_notebook_db))
-            .map_err(|e| Error::internal(format!("{e:#}")))
+        let lease = reservation.as_mut().map(|slot| slot.take().ok_or_else(|| Error::bad_json("sync reservation already used"))).transpose()?;
+        cache_sync::SyncEngine::open_with_lease(cfg.engine, lease).map(|engine| engine.with_group_notebook_db(cfg.group_notebook_db))
+            .map_err(|e| sync_open_error(cache_sync::error_kind(&e), format!("{e:#}")))
     }) {
         Ok(e) => Box::into_raw(Box::new(e)),
         Err(e) => {

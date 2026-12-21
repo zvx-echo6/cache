@@ -10,6 +10,7 @@ import 'errors.dart';
 import 'sync_core_lifetime.dart';
 
 typedef _OpenC = Pointer<Void> Function(Pointer<Utf8>);
+typedef _OpenReservedC = Pointer<Void> Function(Pointer<Utf8>, Pointer<Void>);
 typedef _CallC =
     Pointer<Utf8> Function(Pointer<Void>, Pointer<Utf8>, Pointer<Utf8>);
 typedef _CloseC = Void Function(Pointer<Void>);
@@ -98,22 +99,18 @@ class SyncCore {
   static Future<SyncCore> open(
     Map<String, Object?> config, {
     String? libraryPath,
+    Future<Map<String, Object?>> Function()? prepare,
   }) async {
-    final cfg = jsonEncode(config);
-    final address = await Isolate.run(() {
-      final lib = _openLib(libraryPath);
-      final open = lib.lookupFunction<_OpenC, _OpenC>('cs_sync_open');
-      final p = using((a) => open(cfg.toNativeUtf8(allocator: a)));
-      if (p == nullptr) {
-        final err = _take(
-          lib,
-          lib.lookupFunction<_ErrC, _ErrC>('cs_last_error')(nullptr),
-        );
-        throw CacheSearchException.fromJson(err);
+    final reservation = prepare == null ? 0 : await _reserveFolder(config['dir'] as String, libraryPath);
+    try {
+      final cfg = jsonEncode(prepare == null ? config : await prepare());
+      final address = await _openSyncNative(cfg, reservation, libraryPath);
+      return SyncCore._(address, libraryPath);
+    } finally {
+      if (reservation != 0) {
+        _openLib(libraryPath).lookupFunction<_CloseC, _Close>('cs_sync_release')(Pointer<Void>.fromAddress(reservation));
       }
-      return p.address;
-    });
-    return SyncCore._(address, libraryPath);
+    }
   }
 
   /// One method with [args]; the answer, or a [CacheSearchException] with the engine's reason.
@@ -143,6 +140,29 @@ class SyncCore {
     return _lifetime.close(() => _closeNative(address, path));
   }
 }
+
+int _requireHandle(DynamicLibrary lib, Pointer<Void> handle) {
+  if (handle != nullptr) return handle.address;
+  final err = _take(lib, lib.lookupFunction<_ErrC, _ErrC>('cs_last_error')(nullptr));
+  throw CacheSearchException.fromJson(err);
+}
+
+Future<int> _reserveFolder(String dir, String? path) => Isolate.run(() {
+  final lib = _openLib(path);
+  final reserve = lib.lookupFunction<_OpenC, _OpenC>('cs_sync_reserve');
+  return _requireHandle(lib, using((a) => reserve(dir.toNativeUtf8(allocator: a))));
+});
+
+Future<int> _openSyncNative(String cfg, int reservation, String? path) => Isolate.run(() {
+  final lib = _openLib(path);
+  final handle = using((a) {
+    final json = cfg.toNativeUtf8(allocator: a);
+    if (reservation == 0) return lib.lookupFunction<_OpenC, _OpenC>('cs_sync_open')(json);
+    final open = lib.lookupFunction<_OpenReservedC, _OpenReservedC>('cs_sync_open_reserved');
+    return open(json, Pointer<Void>.fromAddress(reservation));
+  });
+  return _requireHandle(lib, handle);
+});
 
 Future<void> _closeNative(int address, String? path) => Isolate.run(() {
   final lib = _openLib(path);

@@ -2,7 +2,7 @@
 //! never came back): it answers at once with an error, says so in the open's log lines, and the folder is free again once the first is
 //! closed.
 
-use cache_sync::{take_log, Config, SyncEngine};
+use cache_sync::{error_kind, take_log, Config, SyncEngine};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,9 @@ fn a_second_open_on_the_same_folder_fails_at_once_and_the_folder_is_free_after_t
     let first = SyncEngine::open(cfg(&dir)).unwrap();
     let t = Instant::now();
     let second = SyncEngine::open(cfg(&dir));
-    assert!(second.is_err(), "the folder is already open in this process");
+    assert_eq!(second.as_ref().err().and_then(error_kind), Some("sync_busy"));
     assert!(t.elapsed() < Duration::from_secs(2), "answered at once, not after waiting");
-    assert!(take_log().iter().any(|l| l.contains("folder already open in this process")), "the open's log says why");
+    assert!(take_log().iter().any(|l| l.contains("folder already open by another engine")), "the open's log says why");
     first.close();
     let again = SyncEngine::open(cfg(&dir)).unwrap();
     again.close();

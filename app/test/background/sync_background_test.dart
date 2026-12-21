@@ -14,6 +14,7 @@ import 'package:cache/screens/settings/sharing_page.dart' show syncBackgroundNot
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/data_policy.dart';
 import 'package:cache/sharing/sharing_state.dart';
+import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:workmanager/workmanager.dart';
 
@@ -535,6 +536,7 @@ void main() {
       var asked = false;
       Timer(const Duration(milliseconds: 300), () {
         asked = lock.stopAsked(kSyncWork);
+        expect(lock.engineRuns(kSyncWork), isTrue, reason: 'foreground intent is already reserved');
         lock.release(kSyncWork);
       });
       await sharing.init();
@@ -542,7 +544,56 @@ void main() {
       expect(sharing.running, isTrue);
       expect(sharing.error, isNull);
     });
+
+    test('a busy folder is retried while the foreground admits no new background round', () async {
+      File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
+      var attempts = 0;
+      final first = Completer<void>();
+      final s = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        opener: (_) async {
+          if (++attempts == 1) {
+            first.complete();
+            throw CacheSearchException('busy', 'sync folder is still owned');
+          }
+          return core;
+        },
+      );
+      addTearDown(s.dispose);
+      final init = s.init();
+      await first.future;
+      expect(s.starting, isTrue);
+      expect(s.running, isFalse);
+      expect(lock.hold(kSyncWork, bump: false), isFalse);
+      await init;
+      expect(attempts, 2);
+      expect(s.running, isTrue);
+    });
   });
+
+  test('the native lease covers install preparation and transfers to the engine', () async {
+    final library = Platform.environment['CACHE_CORE_LIB'];
+    final dir = '${support.path}/sync';
+    final config = <String, Object?>{'dir': dir, 'reticulum': false, 'network': false};
+    Future<void> expectBusy() async {
+      await expectLater(SyncCore.open(config, libraryPath: library), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'busy')));
+    }
+    final core = await SyncCore.open(config, libraryPath: library, prepare: () async {
+      expect(Directory(dir).existsSync(), isFalse);
+      await expectBusy();
+      Directory(dir).createSync();
+      return config;
+    });
+    try {
+      await expectBusy();
+      expect((await core.call('groups'))['groups'], isA<List>());
+    } finally {
+      await core.close();
+    }
+    await (await SyncCore.open(config, libraryPath: library)).close();
+  }, skip: Platform.environment['CACHE_CORE_LIB'] == null);
 
   group('the words on the Sharing page', () {
     test('Android and iPhone get their own sentence, any other platform none', () {

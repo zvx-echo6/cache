@@ -1298,35 +1298,13 @@ type Settling = ((u64, i64), Instant);
 pub struct SyncEngine {
     rt: tokio::runtime::Runtime,
     inner: Arc<Inner>,
-    /// Held while this engine lives: the folder is not opened a second time in this process.
-    _folder: FolderGuard,
+    /// Drop after the runtime and its workers have finished with the store.
+    _folder: SyncFolderLease,
     _diagnostic: diagnostics::EngineGuard,
 }
 
-/// The folders engines of this process run on. A second `open` on one of them (the app's own engine is running and a background
-/// round opens another on the same folder, in the same process) answers at once with an error instead of waiting on the first
-/// one's store, which a background round did without ever coming back (found on a Pixel).
-static OPEN_FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-struct FolderGuard(PathBuf);
-
-impl FolderGuard {
-    fn take(dir: &Path) -> Result<FolderGuard> {
-        let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let mut open = OPEN_FOLDERS.lock().unwrap_or_else(|l| l.into_inner());
-        if open.contains(&key) {
-            bail!("another engine of this app already runs on this folder");
-        }
-        open.push(key.clone());
-        Ok(FolderGuard(key))
-    }
-}
-
-impl Drop for FolderGuard {
-    fn drop(&mut self) {
-        OPEN_FOLDERS.lock().unwrap_or_else(|l| l.into_inner()).retain(|p| p != &self.0);
-    }
-}
+mod folder_lease;
+pub use folder_lease::SyncFolderLease;
 
 /// Why a link code cannot be read. The text is what the person may be shown; [`LinkCodeError::kind`] is the stable name the app
 /// tells the cases apart by (the answer's `kind`, never the text).
@@ -1407,7 +1385,9 @@ impl std::error::Error for LinkFailure {}
 
 /// The kind of a failure that is a [`LinkCodeError`], for the answer to the app.
 pub fn error_kind(e: &anyhow::Error) -> Option<&'static str> {
-    e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind).or_else(|| e.downcast_ref::<LinkFailure>().map(LinkFailure::kind))
+    e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind)
+        .or_else(|| e.downcast_ref::<LinkFailure>().map(LinkFailure::kind))
+        .or_else(|| e.is::<folder_lease::Busy>().then_some("sync_busy"))
 }
 
 /// The short code's prefix, and how long its base32 body is (21 bytes: the 16 byte destination, the 5 byte secret).
@@ -1612,12 +1592,16 @@ fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> 
 ///
 /// `complete` is cleared when anything could not be read (a folder that cannot be listed, a file whose details cannot be
 /// read): what is missing from `out` then may only be unreadable, so a scan must not take it as gone.
-fn walk(root: &Path, dir: &Path, skip: &[String], hidden: &[String], out: &mut Vec<(String, PathBuf, std::fs::Metadata)>, complete: &mut bool) {
+fn walk(root: &Path, dir: &Path, skip: &[String], hidden: &[String], stop: &AtomicBool, out: &mut Vec<(String, PathBuf, std::fs::Metadata)>, complete: &mut bool) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         *complete = false;
         return;
     };
     for e in rd {
+        if stop.load(Ordering::Relaxed) {
+            *complete = false;
+            return;
+        }
         let Ok(e) = e else {
             *complete = false;
             continue;
@@ -1635,7 +1619,7 @@ fn walk(root: &Path, dir: &Path, skip: &[String], hidden: &[String], out: &mut V
             continue;
         }
         if m.is_dir() {
-            walk(root, &p, skip, hidden, out, complete);
+            walk(root, &p, skip, hidden, stop, out, complete);
         } else if m.is_file() {
             out.push((rel, p, m));
         }
@@ -2523,6 +2507,9 @@ impl Inner {
     /// Brings a shared folder's index up to date with what is on disk: new and changed files are hashed (and referenced by the
     /// store, not copied), vanished files become deletes. Returns whether the scan finished with no files held back.
     async fn rescan(self: &Arc<Self>, share: &Share) -> Result<bool> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let mut idx = self.load_index(&share.id);
         let mut seen = self.load_seen(&share.id);
         // Deletes made fetchable again since the last round ([`Inner::refetch`]): forgotten, so the merge below fetches them.
@@ -2563,13 +2550,17 @@ impl Inner {
         }
         let skip = self.skip(&share.id).to_vec();
         let hidden = self.hidden_ok(&share.id).to_vec();
-        let (files, complete) = tokio::task::spawn_blocking(move || {
+        let engine = self.clone();
+        let (files, mut complete) = tokio::task::spawn_blocking(move || {
             let mut v = Vec::new();
             let mut complete = true;
-            walk(&root, &root, &skip, &hidden, &mut v, &mut complete);
+            walk(&root, &root, &skip, &hidden, &engine.stop, &mut v, &mut complete);
             (v, complete)
         })
         .await?;
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         if let Some(before) = &roots {
             if *before != library_roots(&share.path)? {
                 bail!("library directories changed during the scan");
@@ -2614,6 +2605,12 @@ impl Inner {
         let mut stale: Vec<String> = Vec::new();
         let mut present = HashSet::new();
         for (rel, full, m) in files {
+            if self.stop.load(Ordering::Relaxed) {
+                // Commit only the completed files. Unvisited paths cannot
+                // imply a delete or finish reconciling a moved share.
+                complete = false;
+                break;
+            }
             if linked_group_path(group_units.as_ref(), &rel) {
                 continue;
             }
@@ -3889,7 +3886,7 @@ impl Inner {
     }
 
     async fn rescan_circle_items(self: &Arc<Self>) -> Result<()> {
-        if !self.group_inventory_ready.load(Ordering::Acquire) {
+        if !self.group_inventory_ready.load(Ordering::Acquire) || self.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let active = if self.group_only {
@@ -3905,7 +3902,7 @@ impl Inner {
                 inner.circles.recover_root_installs();
                 inner.circles.migrate_root_installs(&inner.group_space);
             }
-            let result = inner.circles.rescan(&active, &inner.exclude, |folder| inner.load_index(folder.name()));
+            let result = inner.circles.rescan(&active, &inner.exclude, &inner.stop, |folder| inner.load_index(folder.name()));
             for note in inner.circles.take_root_notes() { inner.note(note); }
             result
         }).await?
@@ -5335,21 +5332,38 @@ fn add_peer(inner: &Inner, id: &str, name: &str, unconfirmed: bool) {
 impl SyncEngine {
     /// Opens (or creates) the identity, store and settings in `cfg.dir`, binds the endpoint and starts the sync rounds.
     pub fn open(cfg: Config) -> Result<SyncEngine> {
-        Self::open_using(cfg,||Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?))
+        Self::open_with_lease(cfg, None)
     }
-    fn open_using(cfg:Config,runtime:impl FnOnce()->Result<tokio::runtime::Runtime>)->Result<SyncEngine>{
+
+    /// A caller preparing an install marker or restoring an identity can acquire
+    /// the lease before touching the folder and transfer it here for the round.
+    pub fn open_with_lease(cfg: Config, lease: Option<SyncFolderLease>) -> Result<SyncEngine> {
+        Self::open_using(cfg, lease, || {
+            Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?)
+        })
+    }
+
+    fn open_using(cfg: Config, lease: Option<SyncFolderLease>, runtime: impl FnOnce() -> Result<tokio::runtime::Runtime>) -> Result<SyncEngine> {
         let diagnostic = diagnostics::EngineGuard::new();
         let steps = OpenSteps(Instant::now());
         steps.step("started");
-        std::fs::create_dir_all(&cfg.dir)?;
-        let folder = match FolderGuard::take(&cfg.dir) {
-            Ok(g) => g,
-            Err(e) => {
-                steps.step("folder already open in this process");
-                return Err(e);
+        let folder = match lease {
+            Some(lease) => {
+                lease.check(&cfg.dir)?;
+                lease
             }
+            None => match SyncFolderLease::acquire(&cfg.dir) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if error.is::<folder_lease::Busy>() {
+                        steps.step("folder already open by another engine");
+                    }
+                    return Err(error);
+                }
+            },
         };
-        let rt=runtime()?;
+        std::fs::create_dir_all(&cfg.dir)?;
+        let rt = runtime()?;
         let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation())) {
             Ok(v) => v,
             Err(e) => {
@@ -5978,19 +5992,24 @@ impl SyncEngine {
                 let device = inner.dir.canonicalize()?;
                 anyhow::ensure!(!root.starts_with(&device) && !device.starts_with(&root),
                     "sync storage cannot be a package index root");
-                if let Some(configured) = inner.group_inventory_roots.lock().unwrap().get(&circles::Folder::Indexes) {
-                    anyhow::ensure!(configured.canonical.as_ref() == Some(&root),
-                        "package indexes must use the app's configured root");
-                }
-                if let Some(share) = inner.canonical_shares().get("indexes") {
-                    anyhow::ensure!(*share == root, "package and linked indexes use different roots");
-                }
                 let sources = serde_json::from_value(args["sources"].clone())?;
                 let rejected = serde_json::from_value(args["rejected"].clone())?;
+                let worker = inner.clone();
+                // Root validation shares the linked-offer fence with share_add.
+                // The catalogue serializes projection publication independently
+                // of a round's scans, peer contact, and transfers.
                 self.rt.block_on(async {
-                    let _guard = inner.round.lock().await;
-                    let worker = inner.clone();
-                    tokio::task::spawn_blocking(move || worker.circles.set_package_indexes(&root, sources, rejected)).await??;
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let _update = worker.linked_offer_updates.lock().unwrap();
+                        if let Some(configured) = worker.group_inventory_roots.lock().unwrap().get(&circles::Folder::Indexes) {
+                            anyhow::ensure!(configured.canonical.as_ref() == Some(&root),
+                                "package indexes must use the app's configured root");
+                        }
+                        if let Some(share) = worker.canonical_shares().get("indexes") {
+                            anyhow::ensure!(*share == root, "package and linked indexes use different roots");
+                        }
+                        worker.circles.set_package_indexes(&root, sources, rejected)
+                    }).await??;
                     Ok(json!({"enabled": true, "ok": true}))
                 })
             }
@@ -7300,6 +7319,33 @@ mod startup_inventory_tests {
         assert!(engine.call("groups", &json!({})).unwrap()["groups"].is_array());
         engine.call("start_group_inventory", &json!({})).unwrap();
         assert!(engine.inner.group_inventory_ready.load(Ordering::Acquire));
+        engine.close();
+    }
+
+    #[test]
+    fn package_index_registration_does_not_wait_for_the_linked_round() {
+        let tmp = tempfile::tempdir().unwrap();
+        let indexes = tmp.path().join("indexes");
+        std::fs::create_dir(&indexes).unwrap();
+        let engine = SyncEngine::open(serde_json::from_value(json!({
+            "dir": tmp.path().join("sync"), "reticulum": false, "network": false,
+            "group_only": true, "defer_group_inventory": true
+        })).unwrap()).unwrap();
+        let round = engine.rt.block_on(engine.inner.round.lock());
+        let (sent, result) = std::sync::mpsc::channel();
+        let response = std::thread::scope(|scope| {
+            let engine = &engine;
+            scope.spawn(move || {
+                let reply = engine.call("group_set_package_indexes", &json!({"path": indexes, "sources": [], "rejected": []}));
+                sent.send(reply).unwrap();
+            });
+            let response = result.recv_timeout(Duration::from_secs(5));
+            drop(round);
+            response
+        });
+        assert_eq!(response.unwrap().unwrap(), json!({"enabled": true, "ok": true}));
+        assert!(!engine.inner.group_inventory_ready.load(Ordering::Acquire));
+        assert!(engine.call("groups", &json!({})).unwrap()["groups"].is_array());
         engine.close();
     }
 }

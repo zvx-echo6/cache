@@ -240,6 +240,7 @@ Future<RoundResult> runBoundedRound({
         if (why != null) return finish('held', 'stopped: $why');
       }
       await nap(look);
+      if (stopAsked?.call() ?? false) return finish('asked', 'stopped: Cache needs the engine');
       st = await core.call('status');
       alive?.call();
       if (await groupActive?.call(st) == true) continue;
@@ -508,7 +509,7 @@ Future<String> syncBackgroundJob({
       budget: budget,
       look: look,
       clock: clock,
-      sleep: sleep,
+      sleep: sleep ?? l.waitForSyncStop,
       diagnostics: () => recorder,
       stopAsked: () => l.stopAsked(kSyncWork) || l.runs(kAddPdfWork),
       held: () async => syncHeld(await battery()),
