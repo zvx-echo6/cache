@@ -176,6 +176,7 @@ import 'search/core_index_calls.dart';
 import 'platform/app_log.dart';
 import 'platform/backup_scope.dart';
 import 'platform/launch_clock.dart';
+import 'platform/startup_maintenance.dart';
 import 'platform/app_log_io.dart';
 import 'platform/memory.dart';
 import 'platform/model_release.dart';
@@ -253,7 +254,8 @@ class _CacheAppState extends State<CacheApp> {
 
   // The chat model is never loaded at start, by the car or with the phone's screen: it loads when Ask opens (AppState.init).
   late final AppState app = AppState(diagnostics: _diagnostics);
-  late final SourcesState sources = SourcesState(diagnostics: _diagnostics);
+  final _startupMaintenance = StartupMaintenance();
+  late final SourcesState sources = SourcesState(diagnostics: _diagnostics, indexAtStartup: plat.isWeb);
   late final BrowseState browse = BrowseState(sources: sources, policy: policy, libraries: libraries, device: device, downloader: ZimDownloader(freeSpace: usableBytesOnDisk, diagnostics: _diagnostics));
   // In a browser the Library lives on the device the browser is signed in to: what is installed, the downloads it runs (they go on
   // with the tab closed) and the uploads from this computer. Null on a phone.
@@ -523,6 +525,7 @@ class _CacheAppState extends State<CacheApp> {
 
   // Sharing and sync: Cache's own folders, by kind.
   late final SharingState sharing = SharingState(
+    groupMaintenanceReady: () => _startupMaintenance.ready,
     // Groups switched off here: the engine starts with Groups off, before anything goes out. Switched on: nothing is given, and the
     // engine keeps what it saved (an Off it took but the switch had not shown yet is then brought to the switch, never undone here).
     groupsOffAtStart: () => layout.groupsOffAtStart,
@@ -945,9 +948,9 @@ class _CacheAppState extends State<CacheApp> {
     // a background add that failed or ended before it was done is said in the app (the service's own notifications are silent)
     _fgsNotice.load();
     _onAddsForFgs();
-    indexing.setOpen(true);
+    if (_startupMaintenance.released) indexing.setOpen(true);
     // watched folders are checked each time Cache comes back to the front (not again within a minute)
-    unawaited(watchFolders.checkAll(minGap: const Duration(minutes: 1)));
+    if (_startupMaintenance.released) unawaited(watchFolders.checkAll(minGap: const Duration(minutes: 1)));
   }
 
   /// Cache is at the front (false from going to the back until it comes back).
@@ -1057,7 +1060,7 @@ class _CacheAppState extends State<CacheApp> {
   );
 
   void _kickIndexing() {
-    if (!plat.isWeb) unawaited(indexing.kick());
+    if (!plat.isWeb && _startupMaintenance.released) unawaited(indexing.kick());
   }
 
   bool _modelRunning = false;
@@ -1092,7 +1095,7 @@ class _CacheAppState extends State<CacheApp> {
   String? _groupIndexPlan;
 
   void _syncGroupPackageIndexes() {
-    if (plat.isWeb || !sharing.groupExchange) return;
+    if (plat.isWeb || !sharing.groupExchange || !_startupMaintenance.released) return;
     final root = _support(kIndexesDirName);
     if (root == null || !root.existsSync()) return;
     final regionIndexes = groupRegionIndexes(regions.status);
@@ -1613,7 +1616,13 @@ class _CacheAppState extends State<CacheApp> {
         _foregroundUpdates.front();
       },
     );
-    if (!plat.isWeb) indexing.setOpen(true);
+    unawaited(_startupMaintenance.ready.then((released) {
+      if (!released || !mounted || plat.isWeb) return;
+      sources.startIndexMaintenance();
+      if (_atFront) indexing.setOpen(true);
+      _kickIndexing();
+      _syncGroupPackageIndexes();
+    }));
     indexThrottleShared = indexThrottle;
     askFocusShared = askFocus;
     // The workers that hold off while Ask answers (named in the log). Indexing follows the throttle (chat.busy, _onChatForIndexing).
@@ -1707,7 +1716,9 @@ class _CacheAppState extends State<CacheApp> {
         await watchFolders.load();
         _onWatchFolders();
         await _writeBackgroundContext();
-      }).then((_) => sources.whenCoreReady()).then((_) => watchFolders.checkAll()).catchError((Object e) {
+      }).then((_) => sources.whenCoreReady()).then((_) async {
+        if (await _startupMaintenance.ready && mounted) await watchFolders.checkAll();
+      }).catchError((Object e) {
         logError('Watch a folder: the check at start', error: e);
       }));
       // the startup self-check of Add PDF's engines, logged at Standard once Cache has settled
@@ -1897,11 +1908,17 @@ class _CacheAppState extends State<CacheApp> {
     // Regions are the server's in a browser (its engine downloads with no tab open), so they start on both.
     _regionsRead = settingsRead.then((_) => regions.init());
     final librarySourcesRead = sources.init();
-    if (!plat.isWeb) unawaited(pdfIndex.init());
+    if (!plat.isWeb) {
+      unawaited(_startupMaintenance.ready.then((released) async {
+        if (released && mounted) await pdfIndex.init();
+      }));
+    }
     if (device != null) unawaited(device!.start());
-    _librariesRead = libraries.init();
+    _librariesRead = libraries.init(maintenance: plat.isWeb ? null : _startupMaintenance.ready);
     unawaited(Future.wait([settingsRead, librarySourcesRead, browse.init()]).then((_) => browse.startInstalledUpdates()));
-    _videoRead = video.init();
+    _videoRead = _startupMaintenance.ready.then((released) async {
+      if (released && mounted) await video.init();
+    });
     location.init();
     _mapsRead = maps.init();
     if (plat.isAndroid) {
@@ -2144,6 +2161,7 @@ class _CacheAppState extends State<CacheApp> {
 
   @override
   void dispose() {
+    _startupMaintenance.dispose();
     nav.removeListener(_voiceElevation);
     routeElevation.removeListener(_voiceElevation);
     _recordingOwnerAlive = false;
@@ -2294,7 +2312,9 @@ class _CacheAppState extends State<CacheApp> {
               if (!locked && !_firstShellFrameScheduled) {
                 _firstShellFrameScheduled = true;
                 WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted) launchClock.firstShellFrame();
+                  if (!mounted) return;
+                  launchClock.firstShellFrame();
+                  _startupMaintenance.shellDrawn();
                 });
               }
             }

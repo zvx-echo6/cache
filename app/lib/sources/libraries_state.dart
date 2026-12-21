@@ -205,7 +205,29 @@ class LibrariesState extends ChangeNotifier {
     }
   }
 
-  Future<void> init() async {
+  bool loading = false;
+  String? startupError;
+
+  Future<void> init({Future<bool>? maintenance}) async {
+    loading = true;
+    startupError = null;
+    try {
+      await _init(maintenance);
+    } catch (error, stack) {
+      if (loading) startupError = 'The library inventory could not be read';
+      logError('Library startup', error: error, stack: stack);
+    } finally {
+      _initialInventoryRead();
+    }
+  }
+
+  void _initialInventoryRead() {
+    if (!loading) return;
+    loading = false;
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _init(Future<bool>? maintenance) async {
     if (plat.isWeb || _dev != null) {
       // In a browser the device owns the libraries' folders: nothing is scanned or created here, and there is no guide to copy out.
       if (_dev != null) {
@@ -229,16 +251,37 @@ class LibrariesState extends ChangeNotifier {
         );
     await base.create(recursive: true);
     dir = base;
-    _recoverLeftovers();
-    await _scan();
+    final stale = _recoverLeftovers(clean: maintenance == null);
+    await _scan(measure: maintenance == null);
     notifyListeners();
+    Future<void> afterStartup() async {
+      if (maintenance != null) {
+        if (!await maintenance || _disposed) return;
+        for (final (folder, stamp) in stale) {
+          final now = await folder.stat();
+          if (now.type == stamp.type && now.changed == stamp.changed && now.modified == stamp.modified) {
+            await _removeStartupLeftover(folder);
+          }
+        }
+        for (final library in List.of(libraries)) {
+          if (_disposed) return;
+          final size = await _treeSize(library.dir);
+          if (libraries.contains(library)) library.size = size;
+        }
+        if (!_disposed) notifyListeners();
+      }
+      if (!_disposed) await _afterCore();
+    }
     final core = await sources.whenCoreReady();
     if (core == null) {
       // A core started again later (Try again in Ask) picks up the libraries then.
-      unawaited(sources.whenCoreOpen().then((_) => _afterCore()));
+      unawaited(sources.whenCoreOpen().then((_) => afterStartup()));
       return;
     }
-    await _afterCore();
+    // Attach the lightweight inventory before sizing, guide installation or cleanup.
+    if (maintenance != null) await sources.refresh();
+    _initialInventoryRead();
+    await afterStartup();
   }
 
   /// Reads the libraries folder (and the ZIM folder, through [SourcesState.refresh]) again after something outside an add or a
@@ -448,16 +491,24 @@ class LibrariesState extends ChangeNotifier {
 
   /// What an add or a swap that was cut off (the app closed or crashed) left in the folder: a half-made new library is
   /// deleted; the old copy of a library being swapped comes back if the new one did not get into place, else it is deleted.
-  void _recoverLeftovers() {
+  List<(Directory, FileStat)> _recoverLeftovers({bool clean = true}) {
+    final stale = <(Directory, FileStat)>[];
+    void remove(Directory folder) {
+      if (clean) {
+        _deleteQuietly(folder);
+      } else {
+        stale.add((folder, folder.statSync()));
+      }
+    }
     try {
       for (final d in dir!.listSync().whereType<Directory>()) {
         final name = d.path.split(RegExp(r'[\\/]')).last;
         if (name.startsWith('.add-')) {
-          _deleteQuietly(d);
+          remove(d);
         } else if (name.startsWith('.') && name.endsWith('.old')) {
           final real = Directory(_child(name.substring(1, name.length - 4)));
           if (real.existsSync()) {
-            _deleteQuietly(d);
+            remove(d);
           } else {
             try {
               d.renameSync(real.path);
@@ -470,6 +521,15 @@ class LibrariesState extends ChangeNotifier {
     } catch (e) {
       logError('Libraries folder', error: e);
     }
+    return stale;
+  }
+
+  static Future<void> _removeStartupLeftover(Directory folder) async {
+    try {
+      await folder.delete(recursive: true);
+    } on FileSystemException catch (error) {
+      logError('Could not remove a library folder', error: error, detail: folder.path);
+    }
   }
 
   static void _deleteQuietly(FileSystemEntity e) {
@@ -480,7 +540,7 @@ class LibrariesState extends ChangeNotifier {
     }
   }
 
-  Future<void> _scan() async {
+  Future<void> _scan({bool measure = true}) async {
     final found = <LibraryItem>[];
     for (final d in dir!.listSync().whereType<Directory>()) {
       final name = d.path.split(RegExp(r'[\\/]')).last;
@@ -492,7 +552,7 @@ class LibrariesState extends ChangeNotifier {
       } catch (e) {
         logError('Library settings', error: e, detail: name);
       }
-      found.add(LibraryItem(dir: d, settings: settings, size: await _treeSize(d)));
+      found.add(LibraryItem(dir: d, settings: settings, size: measure ? await _treeSize(d) : 0));
     }
     found.sort((a, b) => titleOf(a).toLowerCase().compareTo(titleOf(b).toLowerCase()));
     libraries = found;

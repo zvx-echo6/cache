@@ -64,6 +64,7 @@ import '../settings/data_kinds.dart' show DataKind, ShareItem;
 import '../notebook/sync/sync_engine.dart' show NotebookSync;
 import '../settings/hub.dart';
 import '../sources/sources_state.dart';
+import '../sources/libraries_state.dart';
 import '../update/app_update.dart' show ReleaseFileSource;
 import '../update/update_ui.dart';
 import '../video/video_state.dart';
@@ -1560,20 +1561,21 @@ class _ShellState extends State<Shell> {
 
   FirstAidScreen get _firstAid => FirstAidScreen(prefs: _cprPrefs, diagnostics: () => widget.recording?.currentRecorder);
 
-  Widget _coreFeature(String title, Widget Function() ready) => ListenableBuilder(
-    listenable: widget.sources,
+  Widget _coreFeature(String title, Widget Function() ready, {LibrariesState? libraries}) => ListenableBuilder(
+    listenable: Listenable.merge([widget.sources, ?libraries]),
     builder: (context, _) {
       final sources = widget.sources;
-      final opening = sources.coreOpening;
-      if (!opening && sources.unavailable == null) return ready();
+      final opening = sources.coreOpening || libraries?.loading == true;
+      final error = sources.unavailable != null ? '$title could not open' : libraries?.startupError;
+      if (!opening && error == null) return ready();
       return Scaffold(
         appBar: AppBar(title: Text(title)),
         body: Center(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Text(opening ? 'Loading ${title.toLowerCase()}…' : '$title could not open'),
-              if (!opening)
+              Text(opening ? 'Loading ${title.toLowerCase()}…' : error!),
+              if (!opening && sources.unavailable != null)
                 TextButton(onPressed: sources.retryCore, child: const Text('Try again')),
             ],
           ),
@@ -1591,7 +1593,7 @@ class _ShellState extends State<Shell> {
             onLeave: _goHome,
             ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onEditQuestion: _firstQuestionEdited, onHold: _holdTyped, onOpenSettings: _openAskSettings),
           ),
-        ModuleId.library => _coreFeature('Library', () => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub)),
+        ModuleId.library => _coreFeature('Library', () => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub), libraries: widget.browse.libraries),
         ModuleId.maps => MapsScreen(offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
         ModuleId.groups => GroupsScreen(env: widget.hub.groups),

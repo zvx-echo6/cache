@@ -355,7 +355,7 @@ void main() {
   var disposedBoth = false;
   final saved = <String, Uint8List>{};
 
-  Future<void> setUpLibs({bool wifi = true, Future<File?> Function()? guide, String? indexesDir, Duration ownBusyRetry = const Duration(seconds: 30)}) async {
+  Future<void> setUpLibs({bool wifi = true, Future<File?> Function()? guide, String? indexesDir, Duration ownBusyRetry = const Duration(seconds: 30), Future<bool>? maintenance}) async {
     sources = SourcesState(
       zimsDirOverride: Directory('${tmp.path}/zims'),
       indexesDirOverride: Directory('${tmp.path}/indexes'),
@@ -379,7 +379,7 @@ void main() {
       bundledGuide: guide,
     );
     await sources.init();
-    await libs.init();
+    await libs.init(maintenance: maintenance);
   }
 
   setUp(() {
@@ -401,6 +401,33 @@ void main() {
     try {
       tmp.deleteSync(recursive: true);
     } catch (_) {}
+  });
+
+  test('inventory recovery precedes library sizing, cleanup and guide setup', () async {
+    final maintenance = Completer<bool>();
+    final root = Directory('${tmp.path}/libraries');
+    final shard = Directory('${root.path}/.manuals.old/shard')..createSync(recursive: true);
+    File('${shard.path}/fake.json').writeAsStringSync(_lib());
+    final stale = Directory('${root.path}/.add-leftover')..createSync();
+    var guideCalls = 0;
+    final starting = setUpLibs(maintenance: maintenance.future, guide: () async {
+      guideCalls++;
+      return null;
+    });
+    final ready = Completer<void>();
+    libs.addListener(() {
+      if (!libs.loading && libs.libraries.isNotEmpty && !ready.isCompleted) ready.complete();
+    });
+    await ready.future.timeout(const Duration(seconds: 5));
+    expect(libs.libraries.single.folderName, 'manuals');
+    expect(libs.libraries.single.size, 0);
+    expect(stale.existsSync(), isTrue);
+    expect(guideCalls, 0);
+    maintenance.complete(true);
+    await starting;
+    expect(libs.libraries.single.size, greaterThan(0));
+    expect(stale.existsSync(), isFalse);
+    expect(guideCalls, 1);
   });
 
   group('installed index lifetime', () {

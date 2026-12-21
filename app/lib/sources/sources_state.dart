@@ -62,7 +62,8 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     this.indexesDirOverride,
     this.nativeFactory,
     this.coreExtras,
-  });
+    bool indexAtStartup = true,
+  }) : _indexMaintenanceAllowed = indexAtStartup;
 
   final DiagnosticRecorderGetter? diagnostics;
 
@@ -129,6 +130,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
 
   bool get coreReady => _core != null;
   bool _opening = false;
+  bool _indexMaintenanceAllowed;
   bool get coreOpening => _opening && !coreReady && unavailable == null;
 
   final Completer<SearchCore?> _coreOpened = Completer<SearchCore?>();
@@ -774,6 +776,11 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     return refresh();
   }
 
+  void startIndexMaintenance() {
+    _indexMaintenanceAllowed = true;
+    if (coreReady && !_closed) unawaited(refresh());
+  }
+
   Future<void> refresh() {
     final running = _refreshing;
     if (running != null) {
@@ -802,6 +809,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
       }
       await _applySources(core);
       await _readStatus(core);
+      if (!_indexMaintenanceAllowed) return;
       _dropOrphanIndexes();
       for (final z in zims) {
         final s = _status[z.path];

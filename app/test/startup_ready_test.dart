@@ -7,6 +7,7 @@ import 'package:cache/layout/layout_state.dart';
 import 'package:cache/maps/layers/core_layer_engine.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
+import 'package:cache/platform/startup_maintenance.dart';
 import 'package:cache/screens/shell.dart';
 import 'package:cache/sources/sources_state.dart';
 import 'package:cache/theme.dart';
@@ -37,6 +38,20 @@ class OpeningSources extends SourcesState {
 }
 
 void main() {
+  testWidgets('maintenance gives the first usable frame time to handle input', (tester) async {
+    final maintenance = StartupMaintenance();
+    bool? ready;
+    unawaited(maintenance.ready.then((value) => ready = value));
+    await tester.pump(const Duration(seconds: 10));
+    expect(ready, isNull);
+    maintenance.shellDrawn();
+    await tester.pump(const Duration(milliseconds: 749));
+    expect(ready, isNull);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(ready, isTrue);
+    maintenance.dispose();
+  });
+
   testWidgets('Home accepts taps when UI preferences and PIN are read while search still opens', (tester) async {
     final r = await SettingsRig.create(tester);
     final sources = OpeningSources();

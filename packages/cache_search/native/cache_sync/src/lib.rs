@@ -297,6 +297,9 @@ pub struct Config {
     /// The app's own inventory directories, fixed when this engine opens.
     #[serde(default)]
     pub group_inventory_roots: BTreeMap<circles::Folder, PathBuf>,
+    /// Foreground UI bootstrap can hold package work while the authenticated roster opens.
+    #[serde(default)]
+    defer_group_inventory: bool,
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
@@ -1101,6 +1104,8 @@ struct Inner {
     group_exchange: bool,
     group_only: bool,
     group_inventory_roots: Mutex<BTreeMap<circles::Folder, InventoryRoot>>,
+    group_inventory_ready: AtomicBool,
+    group_inventory_start: tokio::sync::Notify,
     /// The network: Reticulum ([`transport`]).
     net: Arc<dyn Transport>,
     store: Blobs,
@@ -3884,6 +3889,9 @@ impl Inner {
     }
 
     async fn rescan_circle_items(self: &Arc<Self>) -> Result<()> {
+        if !self.group_inventory_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let active = if self.group_only {
             BTreeSet::new()
         } else {
@@ -5011,7 +5019,10 @@ impl Serve for Inner {
         self.group_exchange
     }
     fn group_data(self: Arc<Self>, asker: cache_rns::Asker, route: cache_rns::GroupRoute, path: String, body: Vec<u8>) -> transport::BoxFut<'static, Result<cache_rns::GroupReply>> {
-        Box::pin(async move { self.serve_group_data(asker, route, &path, &body).await })
+        Box::pin(async move {
+            anyhow::ensure!(self.group_inventory_ready.load(Ordering::Acquire), group_sync::Refused);
+            self.serve_group_data(asker, route, &path, &body).await
+        })
     }
     #[cfg(feature = "test-hooks")]
     fn test_serve_speed(&self, speed: cache_rns::Speed) -> cache_rns::Speed {
@@ -5594,6 +5605,8 @@ impl SyncEngine {
             group_exchange,
             group_only: cfg.group_only,
             group_inventory_roots: Mutex::new(group_inventory_roots),
+            group_inventory_ready: AtomicBool::new(!cfg.defer_group_inventory),
+            group_inventory_start: Default::default(),
             net,
             store: store.clone(),
             saved: Mutex::new(saved),
@@ -5946,6 +5959,13 @@ impl SyncEngine {
         let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
         match method {
             "status" => Ok(self.status()),
+            "start_group_inventory" => {
+                if !inner.group_inventory_ready.swap(true, Ordering::AcqRel) {
+                    inner.group_inventory_start.notify_one();
+                    inner.wake.notify_one();
+                }
+                Ok(json!({"ok": true}))
+            }
             "group_share_state" | "group_share_preview" | "group_share_commit" | "group_share_narrow" =>
                 groups::share_choices::call(inner, method, args),
             "group_notebook_exclude_import" => groups::share_choices::exclude_notebook_import(inner, args),
@@ -7262,6 +7282,25 @@ mod link_code_tests {
             assert_eq!(kind(s), Some("link_code_not_a_code"), "{s}");
         }
         assert_eq!(decode_any("HELLO").unwrap_err().to_string(), "this is not a Cache link code");
+    }
+}
+
+#[cfg(test)]
+mod startup_inventory_tests {
+    use super::*;
+
+    #[test]
+    fn package_inventory_is_admitted_separately_from_the_roster() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::from_value(json!({
+            "dir": dir.path(), "reticulum": false, "network": false, "defer_group_inventory": true
+        })).unwrap();
+        let engine = SyncEngine::open(cfg).unwrap();
+        assert!(!engine.inner.group_inventory_ready.load(Ordering::Acquire));
+        assert!(engine.call("groups", &json!({})).unwrap()["groups"].is_array());
+        engine.call("start_group_inventory", &json!({})).unwrap();
+        assert!(engine.inner.group_inventory_ready.load(Ordering::Acquire));
+        engine.close();
     }
 }
 
