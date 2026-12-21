@@ -85,7 +85,6 @@
                 <category android:name="android.intent.category.DEFAULT"/>
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="https"/>
-                <data android:scheme="http"/>
                 <data android:host="cached.info" android:path="/join"/>
             </intent-filter>
         </activity>

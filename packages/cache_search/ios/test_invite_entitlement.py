@@ -69,7 +69,7 @@ class InviteAssociationTest(unittest.TestCase):
         })
         settings = {key.removeprefix(ns): {d.attrib[key] for d in verified.findall("data") if key in d.attrib}
                     for key in {key for d in verified.findall("data") for key in d.attrib}}
-        self.assertEqual(settings, {"scheme": {"http", "https"}, "host": {"cached.info"}, "path": {"/join"}})
+        self.assertEqual(settings, {"scheme": {"https"}, "host": {"cached.info"}, "path": {"/join"}})
         self.assertTrue(any(f.find("data").attrib.get(ns + "scheme") == "cachelink"
                             for f in filters if f.find("data") is not None and f is not verified))
 
