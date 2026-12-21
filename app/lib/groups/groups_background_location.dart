@@ -22,6 +22,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     this._positions,
     Future<Fix> Function()? current,
     this.onHeartbeat,
+    this._retryTimer = Timer.new,
     bool? android,
     bool? ios,
   })  : _current = current ?? ((android ?? plat.isAndroid)
@@ -44,6 +45,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   final Future<Fix> Function() _current;
   final bool _android, _ios;
   final Future<void> Function()? onHeartbeat;
+  final Timer Function(Duration, void Function()) _retryTimer;
 
   static const _androidControl = MethodChannel('co.cache/group_location');
   static const _androidEvents = EventChannel('co.cache/group_location_events');
@@ -62,6 +64,10 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
 
   StreamSubscription<Position>? _sub;
   Fix? _fix;
+  Future<void>? _cancelling;
+  Timer? _retry;
+  int _retrySeconds = 1, _streamGeneration = 0;
+  bool _enabled = true, _androidRequested = false;
   bool _busy = false, _again = false, _observing = false;
 
   /// The latest fix the background service gave, or null.
@@ -87,6 +93,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   /// Starts watching the app's lifecycle (a person may change the permission in the phone's settings while Cache is away).
   void attach() {
     if (_observing) return;
+    _enabled = true;
     _observing = true;
     WidgetsBinding.instance.addObserver(this);
     unawaited(apply());
@@ -95,6 +102,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   void detach() {
     if (_observing) WidgetsBinding.instance.removeObserver(this);
     _observing = false;
+    _enabled = false;
     unawaited(_stop());
   }
 
@@ -115,10 +123,13 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     try {
       do {
         _again = false;
-        final should = wanted() && await access.read() == LocationAccess.always;
-        if (should && _sub == null) {
-          _start();
-        } else if (!should && _sub != null) {
+        final should = _enabled && wanted() && await access.read() == LocationAccess.always;
+        if (should && _enabled && wanted()) {
+          if (_sub == null && _retry == null) {
+            await _cancelling;
+            if (_enabled && wanted()) _start();
+          }
+        } else {
           await _stop();
         }
       } while (_again);
@@ -142,23 +153,58 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             showBackgroundLocationIndicator: true,
             allowBackgroundLocationUpdates: true,
           );
-    final positions = _positions?.call(settings) ?? (_android ? _androidPositions() :
-        _iosEvents.receiveBroadcastStream(settings.toJson()).map(Position.fromMap));
-    _sub = positions.listen(
-      (p) {
-        _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
-        notifyListeners();
-      },
-      onError: (Object _) {},
-    );
+    final generation = ++_streamGeneration;
+    try {
+      final positions = _positions?.call(settings) ?? (_android ? _androidPositions() :
+          _iosEvents.receiveBroadcastStream(settings.toJson()).map(Position.fromMap));
+      _androidRequested = _nativeAndroid;
+      _sub = positions.listen(
+        (p) {
+          if (generation != _streamGeneration || !_enabled) return;
+          _retrySeconds = 1;
+          _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
+          notifyListeners();
+        },
+        onError: (Object _) => _streamEnded(generation),
+        onDone: () => _streamEnded(generation),
+      );
+    } catch (_) {
+      _streamEnded(generation);
+    }
   }
 
-  Future<void> _stop() async {
+  void _streamEnded(int generation) {
+    if (!_enabled || generation != _streamGeneration) return;
+    _retry = _retryTimer(Duration(seconds: _retrySeconds), () {
+      _retry = null;
+      unawaited(apply());
+    });
+    _retrySeconds = (_retrySeconds * 2).clamp(1, 60);
+    _cancelling = _cancelStream();
+  }
+
+  Future<void> _cancelStream() async {
+    _streamGeneration++;
     final sub = _sub;
     _sub = null;
     _fix = null;
-    await sub?.cancel();
-    if (sub != null && _nativeAndroid) {
+    try {
+      await sub?.cancel();
+    } catch (_) {
+      // The stream may have failed while releasing its provider.
+    }
+  }
+
+  Future<void> _stop() async {
+    _retry?.cancel();
+    _retry = null;
+    _retrySeconds = 1;
+    final stopAndroid = _androidRequested;
+    _androidRequested = false;
+    await _cancelStream();
+    await _cancelling;
+    _cancelling = null;
+    if (stopAndroid) {
       try {
         await _androidControl.invokeMethod<void>('stop');
       } on PlatformException {
