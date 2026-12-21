@@ -463,7 +463,11 @@ void main() {
       final engine = FileRecoveryFake(DateTime.now)
         ..hold('linked:local', 'Held file', 'Deleted by Tablet')
         ..restoreReplyFields = fields;
-      final r = await SettingsRig.create(tester, recoveryNotebooks: fakeNotebook(FakeNotebookBackend()), fileRecovery: engine.call);
+      late SettingsRig r;
+      r = await SettingsRig.create(tester, recoveryNotebooks: fakeNotebook(FakeNotebookBackend()), groupExchange: true,
+        groupsOffAtStart: () => true, fileRecovery: (method, args) => r.sharing.fileRecoveryCall(method, args));
+      r.sync.fileRecovery = engine.call;
+      await tester.runAsync(r.sharing.setUp);
       await r.show(tester, StoragePage(deps: r.deps));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Restore'));
