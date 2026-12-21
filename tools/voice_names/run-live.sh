@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Run one daytime Batch session using the same feed, ledger and output paths each time.
+# Batch uses the fixed $110 overall cap, including a $3 held reserve ($107 dispatch).
+# Stage caps are $71 blind, $36 judge and $3.50 Haiku.
 # Supply --na-feed /path/to/na-feed.json, --ledger and --out.
 # If the lookup is already available, supply --published-readings and --kokoro-tokens together
 # for published-first dispatch. Keep that input choice fixed for every session on the ledger.

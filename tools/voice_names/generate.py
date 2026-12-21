@@ -593,7 +593,14 @@ PRE_SELECTION_SOURCE = {
     "spend.py": "8f17a49879a59d364203d38212d9ad093ec248e112eb81dc968af1c7847ff450",
     "ipa.py": "491dfa6739a88010f48a916ace8ad159e5d71ccb2cf969602cc960a301e51132",
 }
-LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE)
+# aa070273 and 77357174 have the same request and ledger sources.
+PRE_CAP_RAISE_SOURCE = {
+    "generate.py": "2f1b95611a61c7902dac8d8ff6e5e54dd25512aa8629d0e4fdabe8dbce500e8e",
+    "pipeline.py": "9340703e823f8e2fcaad5926de4a6a7d0706acd2ab736950df799955f4a0cfcf",
+    "spend.py": "70860d91c3c2b5c2d1c7fc311cf818f27ae3d9660afe1eece5973c1a55ebd3e3",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
+LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE)
 SEQUENTIAL_SOURCE = {
     "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
     "pipeline.py": "1eec5042a8011f295011e0a22fdb99a08ea03a2ecb8611eaeca2db5413da63b9",
@@ -739,17 +746,7 @@ def finish_batch_session(ledger, out_path, items, selection):
     print("Spend " + encode(summary), flush=True)
 
 
-def batch_live(args):
-    if args.cap_usd is not None or args.workers != 1 or args.sol_selection != DEFAULT_SOL_SELECTION:
-        raise Stop("Batch mode uses the fixed NA budget, both blind readers and one in-flight job.", 2)
-    if not 1 <= args.batch_requests <= 100:
-        raise Stop("Batch requests per job must be 1..100.", 2)
-    if pathlib.Path(args.items).name != NA_FEED_NAME:
-        raise Stop(f"Batch mode requires the North America feed named {NA_FEED_NAME}.", 2)
-    items_path, ledger_path, out_path = live_paths(args)
-    raw_items = items_path.read_bytes()
-    items = live_items(raw_items)
-    pricing = BatchPricing.load()
+def batch_contract(raw_items, args):
     contract = live_contract(raw_items, args.batch_size, args.max_output_tokens)
     del contract["rates_nusd"]
     contract.update(
@@ -763,6 +760,26 @@ def batch_live(args):
     )
     for name in ("batch.py", "haiku.py", "language_context.py", "na_feed.py"):
         contract["source_sha256"][name] = digest(pathlib.Path(__file__).with_name(name).read_bytes())
+    return contract
+
+
+def open_batch_ledger(path, contract, pricing):
+    predecessor = contract["source_sha256"] | PRE_CAP_RAISE_SOURCE
+    return BatchLedger(path, contract, pricing, budget_predecessor=predecessor)
+
+
+def batch_live(args):
+    if args.cap_usd is not None or args.workers != 1 or args.sol_selection != DEFAULT_SOL_SELECTION:
+        raise Stop("Batch mode uses the fixed NA budget, both blind readers and one in-flight job.", 2)
+    if not 1 <= args.batch_requests <= 100:
+        raise Stop("Batch requests per job must be 1..100.", 2)
+    if pathlib.Path(args.items).name != NA_FEED_NAME:
+        raise Stop(f"Batch mode requires the North America feed named {NA_FEED_NAME}.", 2)
+    items_path, ledger_path, out_path = live_paths(args)
+    raw_items = items_path.read_bytes()
+    items = live_items(raw_items)
+    pricing = BatchPricing.load()
+    contract = batch_contract(raw_items, args)
     selection = None
     if bool(args.published_readings) != bool(args.kokoro_tokens):
         raise Stop("Batch requires both the published readings and Kokoro v1.0 vocabulary.", 2)
@@ -791,7 +808,7 @@ def batch_live(args):
     if approved_path.resolve() in (items_path, ledger_path, out_path):
         raise Stop("The Haiku approval file must use a separate path.", 2)
     haiku_enabled = bool(args.haiku_key_env or args.haiku_loopback_port)
-    with BatchLedger(ledger_path, contract, pricing) as ledger:
+    with open_batch_ledger(ledger_path, contract, pricing) as ledger:
         if ledger.halted and ledger.pending_batch is None and not args.collect_and_cancel:
             raise Stop("ledger halted because previous response accounting failed")
         session = BatchSession(

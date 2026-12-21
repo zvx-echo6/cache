@@ -10,6 +10,7 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import batch
@@ -584,10 +585,10 @@ class BatchTest(unittest.TestCase):
                     "custom_id": f"request-{item_number}", "ids": [f"test-{item_number}"]}
 
         cases = [
-            ("full/sol", SOL, (6_000_000, 6_000_000), ["blind"]),
-            ("full/judge", SOL, (6_601_000,), ["judge"]),
-            ("full/judge", SOL, (19_000_000,), ["held_reserve", "judge"]),
-            ("full/judge", SOL, (20_000_000,), ["overall", "held_reserve", "judge"]),
+            ("full/sol", SOL, (7_100_000, 7_100_000), ["blind"]),
+            ("full/judge", SOL, (7_200_000,), ["judge"]),
+            ("full/judge", SOL, (21_400_000,), ["held_reserve", "judge"]),
+            ("full/judge", SOL, (22_000_000,), ["overall", "held_reserve", "judge"]),
             ("full/tie-breaker", HAIKU, (14_000_000,), ["tie-breaker", "anthropic"]),
         ]
         with self.ledger() as ledger:
@@ -618,7 +619,7 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.actual, actual)
             self.assertEqual(ledger.provider_spend["anthropic"], actual)
             self.assertEqual(ledger.stage_spend["tie-breaker"], actual)
-            self.assertEqual(ledger.cap - ledger.dispatch_cap, 6 * NANODOLLARS)
+            self.assertEqual(ledger.cap - ledger.dispatch_cap, 3 * NANODOLLARS)
             # This request fits on its own. The previous session's receipt
             # leaves insufficient headroom when the ledger is reopened.
             second = spec | {
@@ -760,6 +761,87 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.collected_batches, 2)
             self.assertEqual(len(ledger.attempts), 2)
 
+    def test_old_budget_calibration_and_cap_stop_resume_under_new_caps(self):
+        items = rows(2)
+        feed = self.root / "na-feed.json"
+        feed.write_text(encode(items), encoding="utf-8")
+        contract = generate.batch_contract(feed.read_bytes(), SimpleNamespace(
+            batch_size=50, max_output_tokens=128, batch_requests=100,
+            loopback_port=None, published_readings=None,
+        ))
+        old_contract = contract | {
+            "source_sha256": contract["source_sha256"] | generate.PRE_CAP_RAISE_SOURCE,
+        }
+        for trend, blind, limits in (
+            (105_740_000_000, 69_620_000_000, []),
+            (107_010_000_000, 70_400_000_000, ["dispatch"]),
+            (105_740_000_000, 71_010_000_000, ["blind"]),
+        ):
+            with self.subTest(trend=trend, limits=limits):
+                self.path = self.root / f"run-{trend}-{blind}.jsonl"
+                self.api = FakeBatch()
+                old_allowances = {"blind": 59, "judge": 33, "tie-breaker": 3.5}
+
+                def forecast(ledger, *_):
+                    totals = {"blind": blind, "judge": trend - blind - NANODOLLARS,
+                              "tie-breaker": NANODOLLARS}
+                    stages = {
+                        stage: {"cap_nusd": int(cap * NANODOLLARS),
+                                "accounted_nusd": ledger.stage_spend[stage],
+                                "trend_remaining_nusd": totals[stage] - ledger.stage_spend[stage],
+                                "high_remaining_nusd": totals[stage] - ledger.stage_spend[stage]}
+                        for stage, cap in ledger.contract["allowances_usd"].items()
+                    }
+                    return {"dispatch_cap_nusd": ledger.dispatch_cap, "trend_total_nusd": trend,
+                            "high_total_nusd": trend, "stages": stages}, {"luna": ["test-1"]}, []
+
+                with patch.multiple("spend", OVERALL_USD=100, HELD_USD=6, STAGE_ALLOWANCES=old_allowances):
+                    with BatchLedger(self.path, old_contract, self.pricing) as ledger:
+                        self.make_calibrated_fixture(ledger, items[:1])
+                        spend = ledger.spent
+                        with self.assertRaises(Stop) as stopped, patch("pipeline.batch_projection", forecast):
+                            check_batch_projection(ledger, items, {"test-0"}, calibrated=True)
+                        self.assertEqual(stopped.exception.code, 3)
+                        stop_id = ledger.cap_stop["stop_id"]
+
+                different = contract | {"source_sha256": contract["source_sha256"] | {"batch.py": "changed"}}
+                with self.assertRaisesRegex(Stop, "does not match"):
+                    with generate.open_batch_ledger(self.path, different, self.pricing):
+                        self.fail("unapproved Batch source reopened predecessor ledger")
+                with generate.open_batch_ledger(self.path, contract, self.pricing) as ledger:
+                    self.assertEqual(ledger.cap_stop["stop_id"], stop_id)
+                    self.assertEqual(ledger.spent, spend)
+                    self.assertEqual(ledger.notes["batch_calibration"]["ids"], ["test-0"])
+                    self.assertEqual(ledger.stage_progress("cal/sol")[0].keys(), {"test-0"})
+                    self.assertEqual((ledger.cap, ledger.dispatch_cap), (110 * NANODOLLARS, 107 * NANODOLLARS))
+                    with self.assertRaises(Stop):
+                        ledger.require_dispatch()
+
+                args = ["generate.py", "--mode", "batch", "--items", str(feed),
+                        "--ledger", str(self.path), "--out", str(self.root / "out.jsonl"),
+                        "--resume-cap-stop", stop_id]
+                with patch.object(generate.sys, "argv", args), \
+                        patch.object(generate, "BatchAPI", return_value=self.api), \
+                        patch.object(generate, "stdin_key", return_value=TEST_BEARER), \
+                        patch.object(batch.BatchSession, "now", return_value=boise(10)), \
+                        patch("pipeline.calibration_sample", return_value=items[:1]), \
+                        patch("pipeline.batch_projection", forecast), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(generate.main(), 3 if limits else 0)
+
+                with generate.open_batch_ledger(self.path, contract, self.pricing) as ledger:
+                    self.assertEqual(ledger.notes["cap_resume"]["stop_id"], stop_id)
+                    self.assertTrue(ledger.notes["cap_resume"]["reforecast"])
+                    if limits:
+                        self.assertEqual(ledger.cap_stop["trend_limits"], limits)
+                        self.assertIsNone(ledger.pending_batch)
+                        self.assertEqual(len(ledger.attempts), 2)
+                    else:
+                        self.assertIsNone(ledger.cap_stop)
+                        self.assertEqual(ledger.pending_batch["stage"], "full/luna")
+                        self.assertEqual(ledger.pending_batch["requests"][0]["ids"], ["test-1"])
+                self.assertEqual(len(self.events("source_update")), 1)
+
     def test_full_na_fallback_projects_priced_high_case_over_real_dispatch_limit(self):
         items = [
             {"id": f"{unit}-{number}", "unit": "phrase" if unit == "locality" else unit,
@@ -770,7 +852,7 @@ class BatchTest(unittest.TestCase):
         with self.ledger() as ledger:
             stats, remaining, _ = batch_projection(ledger, items, set())
             self.assertEqual(len(remaining["luna"]), 163931)
-            self.assertEqual(ledger.dispatch_cap, 94 * NANODOLLARS)
+            self.assertEqual(ledger.dispatch_cap, 107 * NANODOLLARS)
             self.assertLess(stats["trend_total_nusd"], ledger.dispatch_cap)
             self.assertGreater(stats["high_total_nusd"], ledger.dispatch_cap)
             self.assertGreater(stats["strata"]["word/25+"]["tie-breaker"]["high_remaining_nusd"], 0)

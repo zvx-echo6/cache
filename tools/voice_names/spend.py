@@ -26,10 +26,10 @@ PICODOLLARS_PER_NANODOLLAR = 1000
 FRAMING_TOKENS = 4096
 BOISE = ZoneInfo("America/Boise")
 BATCH_MODELS = {"luna": LUNA, "sol": SOL, "judge": SOL, "tie-breaker": HAIKU}
-STAGE_ALLOWANCES = {"blind": 59, "judge": 33, "tie-breaker": 3.5}
+STAGE_ALLOWANCES = {"blind": 71, "judge": 36, "tie-breaker": 3.5}
 STAGE_CAP_NUSD = {stage: int(cap * NANODOLLARS) for stage, cap in STAGE_ALLOWANCES.items()}
-OVERALL_USD = 100
-HELD_USD = 6
+OVERALL_USD = 110
+HELD_USD = 3
 ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
@@ -251,10 +251,7 @@ class Ledger:
             if head.get("event") != "run" or not isinstance(head.get("contract"), dict):
                 raise Stop("ledger does not match this feed or request contract")
             self.active_contract = head["contract"]
-            if self.active_contract.keys() != self.contract.keys() or any(
-                self.active_contract[key] != value for key, value in self.contract.items()
-                if key != "source_sha256"
-            ):
+            if not self.matches_run_contract(head):
                 raise Stop("ledger does not match this feed or request contract")
             torn_offset = None
             while line := self.file.readline():
@@ -277,6 +274,12 @@ class Ledger:
 
     def __exit__(self, *_):
         self.file.close()
+
+    def matches_run_contract(self, head):
+        previous = head["contract"]
+        return previous.keys() == self.contract.keys() and all(
+            previous[key] == value for key, value in self.contract.items() if key != "source_sha256"
+        )
 
     def compatible_source_update(self):
         previous = self.active_contract.get("source_sha256")
@@ -388,14 +391,23 @@ class Ledger:
 class BatchLedger(Ledger):
     """One cumulative budget and at most one unsettled provider job per slate."""
 
-    def __init__(self, path, contract, pricing):
-        super().__init__(path, contract | {
-            "pricing": pricing.record,
+    def __init__(self, path, contract, pricing, *, budget_predecessor=None):
+        self.budget = {
             "allowances_usd": STAGE_ALLOWANCES,
             "anthropic_cap_usd": ANTHROPIC_USD,
             "held_reserve_usd": HELD_USD,
             "overall_cap_usd": OVERALL_USD,
-        }, OVERALL_USD * NANODOLLARS)
+        }
+        super().__init__(path, contract | {"pricing": pricing.record} | self.budget, OVERALL_USD * NANODOLLARS)
+        self.previous_budget_contract = None
+        if budget_predecessor is not None:
+            self.previous_budget_contract = self.contract | {
+                "source_sha256": budget_predecessor,
+                "allowances_usd": {"blind": 59, "judge": 33, "tie-breaker": 3.5},
+                "anthropic_cap_usd": 3.5,
+                "held_reserve_usd": 6,
+                "overall_cap_usd": 100,
+            }
         self.pricing = pricing
         self.dispatch_cap = (OVERALL_USD - HELD_USD) * NANODOLLARS
         self.stage_spend = dict.fromkeys(STAGE_ALLOWANCES, 0)
@@ -405,8 +417,29 @@ class BatchLedger(Ledger):
         self.actual_pusd = 0
         self.cap_stop = None
 
+    def matches_run_contract(self, head):
+        if head["contract"] == self.previous_budget_contract:
+            return head.get("cap_nusd") == 100 * NANODOLLARS
+        return super().matches_run_contract(head)
+
+    def compatible_source_update(self):
+        if (self.active_contract != self.previous_budget_contract or self.halted
+                or self.pending_batch is not None or "batch_calibration" not in self.notes):
+            raise Stop("ledger does not match this feed or request contract")
+        return {
+            "event": "source_update", "previous_source_sha256": self.active_contract["source_sha256"],
+            "source_sha256": self.contract["source_sha256"], "budget": self.budget,
+        }
+
     def apply(self, event):
         kind = event["event"]
+        if kind == "source_update":
+            if (self.active_contract != self.previous_budget_contract or event.get("budget") != self.budget
+                    or event.get("source_sha256") != self.contract["source_sha256"]):
+                raise Stop("ledger budget update does not match the approved cap change")
+            super().apply(event)
+            self.active_contract |= event["budget"]
+            return
         if kind in ("projection_stop", "reservation_stop"):
             self.cap_stop = event
         elif kind == "cap_resume":
@@ -551,8 +584,11 @@ class BatchLedger(Ledger):
     def resume_cap_stop(self, stop_id):
         if self.cap_stop is None or stop_id != self.cap_stop["stop_id"]:
             raise Stop("The resume ID does not match the active cap stop.", 3)
-        self.append({"event": "cap_resume", "stop_id": stop_id,
-                     "kind": self.cap_stop["event"], "collected_batches": self.collected_batches})
+        resume = {"event": "cap_resume", "stop_id": stop_id,
+                  "kind": self.cap_stop["event"], "collected_batches": self.collected_batches}
+        if self.cap_stop["dispatch_cap_nusd"] != self.dispatch_cap:
+            resume["reforecast"] = True
+        self.append(resume)
 
     def resuming_reservation(self):
         resume = self.notes.get("cap_resume", {})

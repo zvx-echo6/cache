@@ -574,7 +574,8 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=N
         "accounted_nusd": ledger.spent,
     }
     previous = ledger.notes.get("projection", {})
-    if all(previous.get(field) == value for field, value in checkpoint.items()):
+    if (previous.get("dispatch_cap_nusd") == ledger.dispatch_cap
+            and all(previous.get(field) == value for field, value in checkpoint.items())):
         return
     stats, remaining, held = batch_projection(ledger, items, sample_ids, published, protected)
     trend_limits = projection_limits(stats, "trend")
@@ -586,7 +587,9 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=N
           f"${usd(ledger.dispatch_cap)} available for dispatch.{warning}", flush=True)
     # Persist the latch in the same append as the blocking forecast. A crash
     # cannot leave a recorded over-budget forecast with dispatch still enabled.
-    resumed = ledger.notes.get("cap_resume", {}).get("collected_batches") == ledger.collected_batches
+    resume = ledger.notes.get("cap_resume", {})
+    # A resume of an old-budget stop requires a fresh check under the new caps.
+    resumed = not resume.get("reforecast") and resume.get("collected_batches") == ledger.collected_batches
     if calibrated and trend_limits and not resumed:
         ledger.record_cap_stop(snapshot | pending_work(remaining, held) | {
             "event": "projection_stop", "reason": "trend_over_cap", "cases": ["trend"],
