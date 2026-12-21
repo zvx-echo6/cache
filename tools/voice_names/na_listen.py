@@ -44,6 +44,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def pack_decisions(pack, feed):
+    report = json.loads((pack / "pack-verification.json").read_bytes())
+    decisions = pack / "pack-decisions.jsonl"
+    if (report.get("items_sha256") != digest(feed) or report.get("pack_decisions_sha256") != digest(decisions)
+            or type(report.get("shipping")) is not bool):
+        raise ValueError("the listening pack, feed and scoped decisions do not match")
+    return decisions, report["shipping"]
+
+
 def seeded(seed, *parts):
     return hashlib.sha256(json.dumps([seed, *parts], ensure_ascii=False).encode()).hexdigest()
 
@@ -391,7 +400,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag, help_text in {
         "items": "the run's exact feed JSON array (na-feed.json for North America)",
-        "decisions": "the completed run's scoped decision JSONL",
         "output": "a new directory for Listen.html, Audio and private Evidence",
         "dart": "pinned Sherman Dart binary",
         "dart-packages": "existing sherpa_onnx 2.0.4 Dart package configuration",
@@ -402,6 +410,9 @@ def main():
     }.items():
         aliases = ("--na-feed",) if flag == "items" else ()
         parser.add_argument(f"--{flag}", *aliases, type=Path, required=True, help=help_text)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--decisions", type=Path, help="the completed run's scoped decision JSONL")
+    source.add_argument("--pack", type=Path, help="a verified NA pack directory, including review packs")
     parser.add_argument("--witnesses", type=Path, help="the feed's regional witnesses directory")
     parser.add_argument("--per-language", type=int, default=20, help="sample size per language (default 20)")
     parser.add_argument("--seed", type=int, default=SEED, help=f"fixed sampling and A/B seed (default {SEED})")
@@ -410,8 +421,9 @@ def main():
         parser.error(f"the North America feed must be named {NA_FEED_NAME}")
     if args.per_language < 1:
         parser.error("--per-language must be positive")
+    decisions, shipping = pack_decisions(args.pack, args.items) if args.pack else (args.decisions, None)
     roots = {"tts": args.tts_models.resolve(), "whisper": args.whisper_models.resolve()}
-    selected = sample(json_lines(args.decisions), json.loads(args.items.read_bytes()),
+    selected = sample(json_lines(decisions), json.loads(args.items.read_bytes()),
                       args.witnesses, args.per_language, args.seed)
     pins = verify_models(roots) if selected else []
     joe_config = VOICE / "test" / "fixtures" / "en_US-joe-medium.onnx.json"
@@ -424,7 +436,8 @@ def main():
     staging.mkdir()
     build_clip_plan(selected, args.seed, staging)
     save(evidence / "provenance.json", {
-        "items_sha256": digest(args.items), "decisions_sha256": digest(args.decisions),
+        "items_sha256": digest(args.items), "decisions_sha256": digest(decisions),
+        "pack_shipping": shipping,
         "witnesses": str(args.witnesses.resolve()) if args.witnesses else None,
         "seed": args.seed, "models": pins, "sherpa_onnx": "2.0.4", "kokoro_speaker": "af_heart",
         "espeak_bridge_sha256": digest(args.espeak_lib), "joe_config_sha256": digest(joe_config),

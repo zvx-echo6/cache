@@ -781,7 +781,7 @@ class BatchTest(unittest.TestCase):
         feed.write_text(encode(rows(2)), encoding="utf-8")
         args = [
             "generate.py", "--mode", "batch", "--key-stdin", "--items", str(feed),
-            "--ledger", str(self.path), "--out", str(out), "--loopback-port", "1",
+            "--ledger", str(self.path), "--out", str(out),
         ]
 
         def invoke(*options):
@@ -807,6 +807,12 @@ class BatchTest(unittest.TestCase):
             ])
 
         invoke()
+        started, = self.events("run")
+        self.assertEqual(started["contract"]["transport"], "openai-batch")
+        self.assertIs(started["contract"]["published_first"], False)
+        manifest = strict_json(self.path.with_name(self.path.name + ".manifest.json").read_bytes())
+        self.assertIs(manifest["published_first"], False)
+        self.assertIsNone(manifest["published_sha256"])
         self.api.complete("batch_0")
         invoke("--collect-only")
         self.assertEqual(len(self.api.jobs), 1)
@@ -871,6 +877,8 @@ class BatchTest(unittest.TestCase):
             request, = self.api.requests(job)
             self.assertEqual({row["id"] for row in request_rows(request["body"])}, {"test-1", "test-3"})
         selected, = self.events("published_selection")
+        started, = self.events("run")
+        self.assertIs(started["contract"]["published_first"], True)
         self.assertEqual(len(selected["stored"]), 2)
         self.assertEqual(len(selected["held"]), 2)
         decisions = [strict_json(line) for line in out.read_bytes().splitlines()]

@@ -59,6 +59,14 @@ def voice_compatible(ipa, kokoro_symbols):
     return valid_ipa(ipa) and kokoro_symbols.issuperset(kokoro_spelling(ipa))
 
 
+def pack_ipa(ipa, kokoro_symbols):
+    if voice_compatible(ipa, kokoro_symbols):
+        mapped = kokoro_spelling(ipa)
+        if valid_ipa(mapped):
+            return mapped
+    return None
+
+
 def mapped_reading(variant, kokoro_symbols):
     transcription = variant["transcription"]
     if not isinstance(transcription, str) or not transcription.strip():

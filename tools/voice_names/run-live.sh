@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Run one daytime Batch session using the same feed, ledger and output paths each time.
-# Supply --na-feed /path/to/na-feed.json, --ledger, --out, --published-readings and --kokoro-tokens.
+# Supply --na-feed /path/to/na-feed.json, --ledger and --out.
+# If the lookup is already available, supply --published-readings and --kokoro-tokens together
+# for published-first dispatch. Keep that input choice fixed for every session on the ledger.
+# Otherwise start Batch without either input and apply the finished lookup when building the pack.
 # Start the end-of-day pass at 21:00 MT and before 21:29 MT using --collect-and-cancel.
 # Keep the pass open until the provider job is terminal and its receipts are settled.
 # Use the same arguments during the next daytime session to pick up unfinished IDs.
@@ -8,7 +11,11 @@
 # After exit 5, review the CSV and supply its batch_id and sha256 in the approval JSON.
 # Its default path is the ledger path plus .haiku-approval.json.
 # After exit 3, see the latest projection_stop or reservation_stop in the ledger for pending IDs.
-# Build the settled partial pack offline with na_pack.py. See its --help for the input paths.
+# Build the pack offline with na_pack.py. Shipping requires --published-readings, --kokoro-tokens
+# and --lookup-checkpoints pointing to the collector cache's regions directory.
+# The feed's finalized manifest.json is read beside na-feed.json unless --feed-manifest is supplied.
+# While the lookup is incomplete, build a review pack with --not-for-shipping.
+# Use na_listen.py --pack to sample the verified pack, including a review pack.
 # To authorize another job, pass --resume-cap-stop STOP_ID on the same ledger in a daytime session.
 # Review the receipt trend after the next collection. All dispatch and reservation caps still apply.
 set +x

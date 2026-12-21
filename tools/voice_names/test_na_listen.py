@@ -43,6 +43,26 @@ def write_witnesses(root, fixtures):
 
 
 class NameSelectionTest(unittest.TestCase):
+    def test_sample_from_verified_review_pack(self):
+        item, row, _ = example("Montréal", "fr", "place", path="published")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            feed = root / "na-feed.json"
+            feed.write_text(json.dumps([item]))
+            decisions = root / "pack-decisions.jsonl"
+            decisions.write_text(json.dumps(row) + "\n")
+            listen.save(root / "pack-verification.json", {
+                "items_sha256": listen.digest(feed), "pack_decisions_sha256": listen.digest(decisions),
+                "shipping": False,
+            })
+            checked, shipping = listen.pack_decisions(root, feed)
+            case, = listen.sample(listen.json_lines(checked), [item], None, 1, SEED)
+            self.assertIs(shipping, False)
+            self.assertEqual(case["path"], "published")
+            decisions.write_text("")
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                listen.pack_decisions(root, feed)
+
     def test_seed_replays_with_regional_witnesses_and_mixed_arms(self):
         suite = [
             example("San Joaquín", "es", "place", region="mx-mexico", path="published"),

@@ -711,31 +711,31 @@ def finish_batch_session(ledger, out_path, items, selection):
     languages = language_counts(ledger, items, stored, confirmed)
     if languages is not None:
         summary["languages"] = languages
-    if selection is not None or languages is not None or "haiku_review" in ledger.notes:
-        feed_hash = ledger.contract["items_sha256"]
-        with ledger.path.open("rb") as source:
-            ledger_hash = hashlib.file_digest(source, "sha256").hexdigest()
-        with out_path.open("rb") as source:
-            decisions_hash = hashlib.file_digest(source, "sha256").hexdigest()
+    feed_hash = ledger.contract["items_sha256"]
+    with ledger.path.open("rb") as source:
+        ledger_hash = hashlib.file_digest(source, "sha256").hexdigest()
+    with out_path.open("rb") as source:
+        decisions_hash = hashlib.file_digest(source, "sha256").hexdigest()
+    if "haiku_review" in ledger.notes:
         evidence = {
             "items_sha256": feed_hash, "ledger_sha256": ledger_hash, "records": list(confirmed.values()),
         }
-        if "haiku_review" in ledger.notes:
-            path = ledger.path.with_name(ledger.path.name + ".haiku-corroboration.json")
-            replace_file(path, (encode(evidence) + "\n").encode())
-        manifest = {
-            "items_path": NA_FEED_NAME, "items_sha256": feed_hash, "ledger_sha256": ledger_hash,
-            "decisions_sha256": decisions_hash,
-            "language_counts": languages or {}, "haiku_confirmed": len(confirmed),
-            "language_context_by_id": {item["id"]: metadata(item) for item in items if flags_for(item)},
-            "haiku_review_approved": ledger.haiku_review_approved(),
-            "published_sha256": ledger.contract.get("published_sha256"),
-        }
-        if ledger.cap_stop is not None:
-            manifest["cap_stop"] = {field: ledger.cap_stop[field]
-                                    for field in ("stop_id", "reason", "remaining_count")}
-        path = ledger.path.with_name(ledger.path.name + ".manifest.json")
-        replace_file(path, (encode(manifest) + "\n").encode())
+        path = ledger.path.with_name(ledger.path.name + ".haiku-corroboration.json")
+        replace_file(path, (encode(evidence) + "\n").encode())
+    manifest = {
+        "items_path": NA_FEED_NAME, "items_sha256": feed_hash, "ledger_sha256": ledger_hash,
+        "decisions_sha256": decisions_hash,
+        "language_counts": languages or {}, "haiku_confirmed": len(confirmed),
+        "language_context_by_id": {item["id"]: metadata(item) for item in items if flags_for(item)},
+        "haiku_review_approved": ledger.haiku_review_approved(),
+        "published_first": ledger.contract["published_first"],
+        "published_sha256": ledger.contract.get("published_sha256"),
+    }
+    if ledger.cap_stop is not None:
+        manifest["cap_stop"] = {field: ledger.cap_stop[field]
+                                for field in ("stop_id", "reason", "remaining_count")}
+    path = ledger.path.with_name(ledger.path.name + ".manifest.json")
+    replace_file(path, (encode(manifest) + "\n").encode())
     print("Spend " + encode(summary), flush=True)
 
 
@@ -759,14 +759,13 @@ def batch_live(args):
         batch_grouping=BATCH_GROUPING,
         batch_request_encoding=BATCH_REQUEST_ENCODING,
         haiku_api_version=haiku.API_VERSION,
+        published_first=args.published_readings is not None,
     )
     for name in ("batch.py", "haiku.py", "language_context.py", "na_feed.py"):
         contract["source_sha256"][name] = digest(pathlib.Path(__file__).with_name(name).read_bytes())
     selection = None
     if bool(args.published_readings) != bool(args.kokoro_tokens):
         raise Stop("Batch requires both the published readings and Kokoro v1.0 vocabulary.", 2)
-    if not args.published_readings and args.loopback_port is None:
-        raise Stop("Batch requires the published-first input before dispatch.", 2)
     if args.published_readings:
         import published
 
@@ -779,14 +778,7 @@ def batch_live(args):
         cells = {cell for item in items for cell, _ in item.get("coverage", ())}
         manifest = published.select(records, {item["id"]: item for item in items}, cells, symbols)
 
-        def pack_ipa(ipa):
-            if published.voice_compatible(ipa, symbols):
-                mapped = published.kokoro_spelling(ipa)
-                if valid_ipa(mapped):
-                    return mapped
-            return None
-
-        selection = PublishedSelection(manifest, pack_ipa)
+        selection = PublishedSelection(manifest, lambda ipa: published.pack_ipa(ipa, symbols))
 
     def accept(request, reply):
         accepted = accept_batch_reply(request, reply)
@@ -907,7 +899,7 @@ def main():
     parser.add_argument("--resume-cap-stop", metavar="STOP_ID",
                         help="resume the reviewed cap stop on the same ledger for one job before reforecasting")
     parser.add_argument("--published-readings", type=pathlib.Path,
-                        help="feed-bound published lead input produced before the Batch run")
+                        help="optional feed-bound readings for published-first dispatch")
     parser.add_argument("--kokoro-tokens", type=pathlib.Path, help="Kokoro v1.0 tokens.txt")
     parser.add_argument("--haiku-key-env", metavar="VARIABLE_NAME",
                         help="name of the operator-supplied Anthropic API key environment variable")
