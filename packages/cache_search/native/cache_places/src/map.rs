@@ -872,6 +872,22 @@ impl PlacesCore {
         for (score, hit) in mine.iter().filter(|(_, hit)| hit.name_rank == 0) {
             scored.push((false, *score, hit.to_json(opts.near, *score)));
         }
+        if opts.map_items && scored.len() < remaining {
+            let street_hits = crate::geocoder::street_names(&packs, q, centre);
+            for street in street_hits {
+                let [south, west, north, east] = street.bbox;
+                let (lat, lon) = ((south + north) / 2.0, (west + east) / 2.0);
+                let score = map_score(street.relevance, centre, lat, lon);
+                let mut row = Map::new();
+                from_near(opts.near, lat, lon, &mut row);
+                row.extend(json!({
+                    "id": street.id, "name": street.name, "type": "street", "kind": "Street",
+                    "address": street.detail, "lat": lat, "lon": lon, "bbox": street.bbox,
+                    "score": round_to(score, 3), "matched": "name",
+                }).as_object().expect("object").clone());
+                scored.push((false, score, Value::Object(row)));
+            }
+        }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
         results.extend(scored.into_iter().map(|(_, _, v)| v).take(remaining));
 

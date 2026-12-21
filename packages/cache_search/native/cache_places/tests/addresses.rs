@@ -127,6 +127,33 @@ fn near(p: (f64, f64)) -> SearchOpts {
 }
 
 #[test]
+fn street_only_map_rows_join_tiles_and_keep_house_number_search() {
+    let t = Tmp::new("street-only");
+    let db = merged(&t.0, None);
+    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let with_streets = || SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
+    let mut elapsed = Vec::new();
+    for q in ["Baseline Rd", "Baseline Road", "Baseline R", "Baseline Rd, Burley"].into_iter().cycle().take(100) {
+        let start = std::time::Instant::now();
+        let v = search(&c, q, with_streets());
+        elapsed.push(start.elapsed());
+        let rows: Vec<_> = v["results"].as_array().unwrap().iter().filter(|r| r["type"] == "street").collect();
+        assert_eq!(rows.len(), 1, "{q}: {v}");
+        assert_eq!(rows[0]["name"], "Baseline Rd");
+        assert_eq!(rows[0]["address"], "Burley, ID, 83318");
+        let b = rows[0]["bbox"].as_array().unwrap();
+        assert!(b[1].as_f64().unwrap() < -113.0 && b[3].as_f64().unwrap() > -113.0, "{v}");
+        assert!((rows[0]["lon"].as_f64().unwrap() + 113.0).abs() < 0.001, "{v}");
+    }
+    elapsed.sort_unstable();
+    eprintln!("Street keyword answer, 100 calls, p95 {:.3} ms", elapsed[94].as_secs_f64() * 1000.0);
+    let old = search(&c, "Baseline Rd", near(BURLEY));
+    assert!(!old["results"].as_array().unwrap().iter().any(|r| r["type"] == "street"));
+    let address = search(&c, "2040 Baseline Rd", with_streets());
+    assert_eq!(address["results"][0]["type"], "address", "{address}");
+}
+
+#[test]
 fn the_merged_fixture_opens_as_a_pack() {
     let t = Tmp::new("open");
     let db = merged(&t.0, None);
