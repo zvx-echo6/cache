@@ -544,6 +544,25 @@ Map<String, dynamic> _stackLayer() => {
 const Set<String> _placeNameLayers = {'places_subplace', 'label_other'};
 
 List<Map<String, dynamic>> _routeLayers(MapPalette p, PinStyle? pinStyle) => [
+      for (final (source, id, live) in [
+        (kSavedTrackSource, kSavedTrackLine, false),
+        (kLiveTrackSource, kLiveTrackLine, true),
+      ]) ...[
+        {
+          'id': '$id-casing',
+          'type': 'line',
+          'source': source,
+          'layout': {'line-cap': 'round', 'line-join': 'round'},
+          'paint': {'line-color': p.css('routeCasing'), 'line-width': live ? 7 : 5.5},
+        },
+        {
+          'id': id,
+          'type': 'line',
+          'source': source,
+          'layout': {'line-cap': 'round', 'line-join': 'round'},
+          'paint': {'line-color': live ? '#e45749' : '#7964ce', 'line-width': live ? 4.5 : 3.5},
+        },
+      ],
       {
         'id': kRouteAlt,
         'type': 'line',
@@ -670,25 +689,6 @@ List<Map<String, dynamic>> _routeLayers(MapPalette p, PinStyle? pinStyle) => [
             'icon-ignore-placement': true,
           },
         },
-      for (final (source, id, live) in [
-        (kSavedTrackSource, kSavedTrackLine, false),
-        (kLiveTrackSource, kLiveTrackLine, true),
-      ]) ...[
-        {
-          'id': '$id-casing',
-          'type': 'line',
-          'source': source,
-          'layout': {'line-cap': 'round', 'line-join': 'round'},
-          'paint': {'line-color': p.css('routeCasing'), 'line-width': live ? 7 : 5.5},
-        },
-        {
-          'id': id,
-          'type': 'line',
-          'source': source,
-          'layout': {'line-cap': 'round', 'line-join': 'round'},
-          'paint': {'line-color': live ? '#e45749' : '#7964ce', 'line-width': live ? 4.5 : 3.5},
-        },
-      ],
       {
         'id': kMeasureLine,
         'type': 'line',
@@ -805,6 +805,10 @@ List<String> expectedLayerIds(Map<String, dynamic> omtTemplate, List<StyleLayerU
     kRoadEventDetour,
     kRoadEventSelected,
     kRoadEventChips,
+    '$kSavedTrackLine-casing',
+    kSavedTrackLine,
+    '$kLiveTrackLine-casing',
+    kLiveTrackLine,
     kRouteAlt,
     kRouteCasing,
     kRouteRoad,
@@ -819,10 +823,6 @@ List<String> expectedLayerIds(Map<String, dynamic> omtTemplate, List<StyleLayerU
     kUserRepeaters,
     kStackMarkers,
     kNotebookPins,
-    '$kSavedTrackLine-casing',
-    kSavedTrackLine,
-    '$kLiveTrackLine-casing',
-    kLiveTrackLine,
     kMeasureLine,
     kMeasurePoints,
     kPinResults,

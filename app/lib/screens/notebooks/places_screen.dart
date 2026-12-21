@@ -20,6 +20,7 @@ import '../../notebook/place_style.dart';
 import '../../notebook/places.dart';
 import '../../nav/units.dart';
 import '../../theme.dart';
+import '../../tracks/track_export.dart';
 import '../../tracks/track_map.dart';
 import '../../tracks/track_model.dart';
 import '../../tracks/track_strip.dart';
@@ -232,7 +233,12 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
   Future<void> _menu(Notebook book, String choice) async {
     switch (choice) {
       case 'import':
-        await importPlacesInto(context, nb, notebookId: book.id, now: widget.deps.now);
+        await importPlacesInto(context, nb, notebookId: book.tracksBook ? null : book.id, now: widget.deps.now,
+          onOpenTrack: (entry) {
+            final destination = nb.notebook(entry.notebookId);
+            if (mounted && destination != null) _open(destination, entry);
+          },
+        );
       case 'edit':
         await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookEditor(notebook: nb, existing: book, icons: widget.deps.icons, sharing: widget.deps.sharing)));
       case 'map':
@@ -269,7 +275,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
             key: const ValueKey('places-menu'),
             onSelected: (c) => _menu(book, c),
             itemBuilder: (_) => [
-              if (!book.tracksBook) const PopupMenuItem(value: 'import', child: Text('Add places from a file')),
+              PopupMenuItem(value: 'import', child: Text(book.tracksBook ? 'Add from a file' : 'Add places from a file')),
               if (!book.savedPlaces) const PopupMenuItem(value: 'edit', child: Text('Rename notebook')),
               if (book.placeCount > 0 || book.tracksBook) PopupMenuItem(value: 'map', child: Text(book.map ? 'Hide all on map' : 'Show all on map')),
               if (widget.deps.layout != null) const PopupMenuItem(value: 'home', child: Text('Add to Home')),
@@ -712,6 +718,28 @@ class _TrackPlaceView extends StatelessWidget {
       appBar: AppBar(
         title: Text(entryTitle(entry), maxLines: 1, overflow: TextOverflow.ellipsis),
         actions: [
+          if (track.hasLine)
+            PopupMenuButton<String>(
+              tooltip: 'Track actions',
+              onSelected: (_) async {
+                final messenger = ScaffoldMessenger.of(context);
+                try {
+                  await exportTrackFile(context, deps.notebook.backend, entry.id);
+                } catch (_) {
+                  messenger.showSnackBar(const SnackBar(content: Text('The GPX file could not be exported.')));
+                }
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: 'gpx',
+                  child: ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Export GPX'),
+                    subtitle: Text(track.timedCount == track.count ? 'Includes the route and point times' : 'Includes the route and any recorded times'),
+                  ),
+                ),
+              ],
+            ),
           IconButton(
             key: const ValueKey('track-edit'),
             tooltip: 'Edit track',
@@ -759,14 +787,17 @@ class _TrackPlaceView extends StatelessWidget {
             spacing: 20, runSpacing: 10,
             children: [
               _stat('Distance', trackDistance(fmt, track)),
-              _stat('Active time', trackTime(track.active)),
-              _stat('Elapsed time', trackTime(track.elapsed)),
+              _stat('Active time', track.timing == 'unknown' ? '—' :
+                track.timeEstimated ? '≈ ${trackTime(track.active)}' : trackTime(track.active)),
+              _stat('Elapsed time', track.timing == 'unknown' ? '—' : trackTime(track.elapsed)),
               _stat('Average pace', trackPace(fmt, track)),
               _stat('Climb', track.ascent == null ? '—' : fmt.height(track.ascent!)),
               _stat('Descent', track.descent == null ? '—' : fmt.height(track.descent!)),
             ],
           ),
           if (track.heightPartial) const Text('Elevation coverage is partial.'),
+          if (track.timedCount != track.count)
+            const Text('Some points have no time. Strava activity uploads require a time on every point.'),
           if (!entry.onMap || !book.map) const Text('Hidden on Maps'),
           if ((entry.body ?? '').trim().isNotEmpty) ...[
             const SizedBox(height: 16),
@@ -1238,19 +1269,47 @@ String placesImportMessage({required int places, required int shapes, String? no
 
 /// "Add places from a file": a KML, KMZ, GPX or GeoJSON file read into the notebook [notebookId] (or a new Places notebook);
 /// says how many places came in.
-Future<void> importPlacesInto(BuildContext context, NotebookState nb, {String? notebookId, required DateTime Function() now, void Function(String notebookId)? onOpen, Future<Map<String, dynamic>?> Function(Future<Map<String, dynamic>> Function(String path, String name) use)? pick}) async {
+Future<void> importPlacesInto(BuildContext context, NotebookState nb, {
+  String? notebookId, required DateTime Function() now, void Function(String notebookId)? onOpen,
+  ValueChanged<NbEntry>? onOpenTrack,
+  Future<Map<String, dynamic>?> Function(Future<Map<String, dynamic>> Function(String path, String name) use)? pick,
+}) async {
   final messenger = ScaffoldMessenger.of(context);
   try {
     final r = await (pick ?? withPickedFile<Map<String, dynamic>>)((path, _) => nb.importPlaces(path, notebookId: notebookId, now: isoLocal(now())));
     if (r == null) return;
     final n = (r['places'] as num?)?.toInt() ?? 0;
     final shapes = ((r['lines'] as num?)?.toInt() ?? 0) + ((r['areas'] as num?)?.toInt() ?? 0);
+    final updated = (r['updated'] as num?)?.toInt() ?? 0;
+    final tracks = (r['tracks'] as num?)?.toInt() ?? 0;
+    final empty = (r['empty_tracks'] as num?)?.toInt() ?? 0;
+    final trackIds = (r['track_ids'] as List?)?.whereType<String>().toList() ?? const [];
     // No notebook when the file had only lines and areas: they became a layer under Maps > Layers > My layers.
     final notebookName = (r['notebook'] as Map?)?['def']?['name'] as String?;
     final nbId = ((r['notebook'] as Map?)?['id'] ?? notebookId) as String?;
+    final tracksId = r['tracks_notebook_id'] as String?;
+    final trackOnly = tracks > 0 && n + updated + shapes == 0;
+    final tracksName = tracksId == null ? 'Tracks' : nb.notebook(tracksId)?.name ?? 'Tracks';
+    final message = [
+      if (n + shapes > 0 || tracks + empty + updated == 0)
+        placesImportMessage(places: n, shapes: shapes, notebook: notebookName, layer: r['layer'] as String?),
+      if (updated > 0) updated == 1 ? 'Updated 1 place.' : 'Updated $updated places.',
+      if (tracks > 0) tracks == 1 ? 'Added 1 track to $tracksName.' : 'Added $tracks tracks to $tracksName.',
+      if (empty > 0) empty == 1 ? 'Skipped 1 track with no points.' : 'Skipped $empty tracks with no points.',
+    ].join(' ');
+    void Function()? open;
+    if (trackOnly && onOpenTrack != null && trackIds.isNotEmpty) {
+      open = () async {
+        final entry = await nb.entry(trackIds.first);
+        if (entry != null) onOpenTrack(entry);
+      };
+    } else {
+      final target = trackOnly ? tracksId : n + updated + shapes > 0 ? nbId : null;
+      if (target != null && onOpen != null) open = () => onOpen(target);
+    }
     messenger.showSnackBar(SnackBar(
-      content: Text(placesImportMessage(places: n, shapes: shapes, notebook: notebookName, layer: r['layer'] as String?)),
-      action: nbId == null || onOpen == null ? null : SnackBarAction(label: 'Open', onPressed: () => onOpen(nbId)),
+      content: Text(message),
+      action: open == null ? null : SnackBarAction(label: 'Open', onPressed: open),
     ));
   } catch (e) {
     messenger.showSnackBar(SnackBar(content: Text('Could not read the file: ${e is CacheSearchException ? e.message : e}')));

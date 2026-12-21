@@ -6,6 +6,7 @@ use rusqlite::TransactionBehavior;
 use serde::{Deserialize, Serialize};
 
 mod walking;
+pub(crate) mod exchange;
 
 const BOOK_KEY: &str = "tracks_book:";
 const MAX_POINTS: i64 = 500_000;
@@ -49,6 +50,11 @@ pub(super) fn migrate(c: &mut Connection) -> Result<()> {
              DELETE FROM tracks WHERE batch_id=OLD.id;
          END;",
     )?;
+    let old: bool = tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('tracks') WHERE name='timing')", [], |r| r.get(0))?;
+    if old {
+        tx.execute_batch("ALTER TABLE tracks ADD COLUMN timing TEXT NOT NULL DEFAULT 'recorded';
+                          ALTER TABLE tracks ADD COLUMN bounds_json TEXT;")?;
+    }
     tx.execute("INSERT OR REPLACE INTO meta VALUES('schema_version',?1)", [SCHEMA_VERSION])?;
     tx.commit()?;
     Ok(())
@@ -125,7 +131,7 @@ impl Point {
 pub(super) fn summary(c: &Connection, id: &str) -> Result<Option<Value>> {
     Ok(c.query_row(
         "SELECT state,started_local,ended_ms,checkpoint_ms,active_ms,sampling,reason,epoch,count,metres,partial,
-                ascent,descent,height_partial,timed,lines,version FROM tracks WHERE id=?1 AND batch_id IS NULL",
+                ascent,descent,height_partial,timed,lines,version,timing,COALESCE(bounds_json,'null') FROM tracks WHERE id=?1 AND batch_id IS NULL",
         [id], |r| Ok(json!({
             "id": id, "state": r.get::<_, String>(0)?, "started_local": r.get::<_, String>(1)?,
             "ended_ms": r.get::<_, Option<i64>>(2)?, "checkpoint_ms": r.get::<_, i64>(3)?,
@@ -135,6 +141,8 @@ pub(super) fn summary(c: &Connection, id: &str) -> Result<Option<Value>> {
             "ascent": r.get::<_, Option<f64>>(11)?, "descent": r.get::<_, Option<f64>>(12)?,
             "height_partial": r.get::<_, bool>(13)?, "timed": r.get::<_, i64>(14)?,
             "lines": r.get::<_, i64>(15)?, "version": r.get::<_, i64>(16)?,
+            "timing": r.get::<_, String>(17)?,
+            "bounds": serde_json::from_str::<Value>(&r.get::<_, String>(18)?).unwrap_or(Value::Null),
         })),
     ).optional()?)
 }
@@ -247,6 +255,7 @@ fn checkpoint(c: &Connection, args: &Value, pause: bool) -> Result<Value> {
     let mut metres = previous["metres"].as_f64().expect("distance");
     let mut lines = previous["lines"].as_i64().expect("line count");
     let mut partial = previous["partial"] == true || args["partial"] == true;
+    let mut extent = exchange::Bounds::from_json(&previous["bounds"]);
     let prior_epoch: Option<i64> = c.query_row(
         "SELECT MAX(num) FROM track_segments WHERE track_id=?1 AND epoch=?2", params![id, epoch], |r| r.get(0),
     )?;
@@ -273,19 +282,21 @@ fn checkpoint(c: &Connection, args: &Value, pause: bool) -> Result<Value> {
             metres += point.distance(lat, lon);
         }
         insert_point(c, id, count + i as i64, segment, point)?;
+        extent.add(point.lat, point.lon);
         size += 1;
         lines += i64::from(size == 2);
         last = Some((segment, point.lat, point.lon, time, elapsed));
     }
+    let preset = if args.get("sampling").is_some() { sampling(args)? } else { str_arg(&previous, "sampling")? };
     let reason = if pause { Some(str_arg(args, "reason")?) } else { None };
     if reason.is_some_and(|v| !matches!(v, "paused" | "permission" | "service" | "stream" | "write")) {
         return Err(Error::bad("invalid pause reason"));
     }
     c.execute(
         "UPDATE tracks SET checkpoint_ms=?2,active_ms=?3,count=count+?4,timed=timed+?4,metres=?5,
-          lines=?6,partial=?7,last_write=?8,state=?9,reason=?10 WHERE id=?1",
+          lines=?6,partial=?7,last_write=?8,state=?9,reason=?10,bounds_json=?11,sampling=?12 WHERE id=?1",
         params![id, at, active, points.len() as i64, metres, lines, partial, write,
-                if pause { "paused" } else { "recording" }, reason],
+                if pause { "paused" } else { "recording" }, reason, extent.json(), preset],
     )?;
     required(c, id)
 }
@@ -299,12 +310,13 @@ fn insert_point(c: &Connection, id: &str, seq: i64, segment: i64, p: &Point) -> 
     Ok(())
 }
 
-fn geometry(c: &Connection, id: &str, from: i64) -> Result<Value> {
-    let summary = required(c, id)?;
-    let first_continues: bool = c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM track_points p JOIN track_points q USING(track_id,segment)
-                       WHERE p.track_id=?1 AND p.seq=?2 AND q.seq=?2-1)", params![id, from], |r| r.get(0),
-    )?;
+#[derive(Serialize)]
+struct Segment {
+    reason: String,
+    points: Vec<Point>,
+}
+
+fn segments(c: &Connection, id: &str, from: i64) -> Result<Vec<Segment>> {
     let mut st = c.prepare(
         "SELECT s.reason,p.lat,p.lon,p.time_ms,p.elapsed_ms,p.accuracy,p.device_altitude,p.vertical_accuracy,
                 p.elevation,p.height_source,p.height_reference,p.segment
@@ -320,7 +332,7 @@ fn geometry(c: &Connection, id: &str, from: i64) -> Result<Value> {
         let segment = row.get::<_, i64>(11)?;
         if previous != Some(segment) {
             if previous.is_some() {
-                segments.push(json!({"reason": reason, "points": std::mem::take(&mut points)}));
+                segments.push(Segment { reason, points: std::mem::take(&mut points) });
             }
             previous = Some(segment);
             reason = row.get(0)?;
@@ -328,9 +340,18 @@ fn geometry(c: &Connection, id: &str, from: i64) -> Result<Value> {
         points.push(Point::read(row)?);
     }
     if !points.is_empty() {
-        segments.push(json!({"reason": reason, "points": points}));
+        segments.push(Segment { reason, points });
     }
-    Ok(json!({"track": summary, "segments": segments, "first_continues": first_continues}))
+    Ok(segments)
+}
+
+fn geometry(c: &Connection, id: &str, from: i64) -> Result<Value> {
+    let summary = required(c, id)?;
+    let first_continues: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM track_points p JOIN track_points q USING(track_id,segment)
+                       WHERE p.track_id=?1 AND p.seq=?2 AND q.seq=?2-1)", params![id, from], |r| r.get(0),
+    )?;
+    Ok(json!({"track": summary, "segments": segments(c, id, from)?, "first_continues": first_continues}))
 }
 
 fn unique_title(c: &Connection, book: &str, base: &str) -> Result<String> {
@@ -367,6 +388,7 @@ fn finalize(c: &Connection, args: &Value) -> Result<Value> {
     }
     let start = str_arg(&previous, "started_local")?;
     let title = opt_text(args, "title", MAX_TITLE)?.unwrap_or_else(|| format!("Track {} {}", &start[..10], &start[11..16]));
+    let bounds = exchange::bounds(c, id)?;
     let climb = |key: &str| args[key].as_f64().filter(|v| v.is_finite() && *v >= 0.0);
     if let Some(terrain) = args["terrain"].as_array() {
         if terrain.len() > previous["count"].as_i64().unwrap_or(0) as usize {
@@ -384,8 +406,8 @@ fn finalize(c: &Connection, args: &Value) -> Result<Value> {
         }
     }
     c.execute(
-        "UPDATE tracks SET state='finished',ended_ms=checkpoint_ms,reason=NULL,last_write=NULL,ascent=?2,descent=?3,height_partial=?4 WHERE id=?1",
-        params![id, climb("ascent"), climb("descent"), args["height_partial"] == true],
+        "UPDATE tracks SET state='finished',ended_ms=checkpoint_ms,reason=NULL,last_write=NULL,ascent=?2,descent=?3,height_partial=?4,bounds_json=?5 WHERE id=?1",
+        params![id, climb("ascent"), climb("descent"), args["height_partial"] == true, bounds],
     )?;
     attach(c, id, start, &title)
 }
@@ -403,6 +425,7 @@ pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> 
     match op {
         "track_geometry" => return geometry(c, str_arg(args, "id")?, args["from"].as_i64().unwrap_or(0).max(0)),
         "track_visible" => return visible(c),
+        "track_export" => return exchange::export(c, args),
         _ => {}
     }
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -439,7 +462,7 @@ pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> 
 pub(super) fn copy(c: &Connection, from: &str, to: &str) -> Result<()> {
     c.execute(
         "INSERT INTO tracks SELECT ?2,version,state,started_local,ended_ms,checkpoint_ms,active_ms,sampling,reason,epoch,
-             count,metres,partial,ascent,descent,height_partial,NULL,last_write,timed,lines FROM tracks WHERE id=?1",
+             count,metres,partial,ascent,descent,height_partial,NULL,last_write,timed,lines,timing,bounds_json FROM tracks WHERE id=?1",
         params![from, to],
     )?;
     c.execute("INSERT INTO track_walk SELECT ?2,interval_id,from_ms,to_ms,steps,approximate FROM track_walk WHERE track_id=?1", params![from, to])?;

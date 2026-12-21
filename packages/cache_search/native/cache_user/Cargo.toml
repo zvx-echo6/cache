@@ -13,5 +13,6 @@ cache_tool = { path = "../cache_tool" }
 # Map layer and repeater list files (mapdata): KML and GPX, CHIRP CSV, and the KML inside a KMZ (a zip entry inflated with
 # flate2). The same three cache_live reads its XML, CSV and gzip responses with (nothing new in the lockfile).
 quick-xml = "0.37"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 csv = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

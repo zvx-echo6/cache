@@ -26,7 +26,7 @@ extension TrackSamplingSettings on TrackSampling {
 class TrackFixFilter {
   TrackFixFilter(this.sampling, this.started, {required this.appleHeights, this.elapsedAtStart = Duration.zero});
 
-  final TrackSampling sampling;
+  TrackSampling sampling;
   final DateTime started;
   final bool appleHeights;
   final Duration elapsedAtStart;
@@ -60,7 +60,8 @@ class TrackFixFilter {
       _candidate = null;
       return const [];
     }
-    final hadGap = weakAt(elapsed);
+    final warning = weakAt(elapsed);
+    final hadGap = elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter;
     final previous = _retained;
     if (previous == null) {
       if (_weak && _candidate == null) {
@@ -94,7 +95,7 @@ class TrackFixFilter {
       _good(fix, elapsed);
       return [(point: _point(fix, elapsed), gap: true)];
     }
-    if (hadGap && _candidate == null) {
+    if (warning && _candidate == null) {
       _candidate = fix;
       _weak = true;
       return const [];
@@ -102,7 +103,7 @@ class TrackFixFilter {
     _candidate = null;
     _weak = false;
     _good(fix, elapsed);
-    _moving = fix.speed.isFinite && fix.speed > 1;
+    _moving = (fix.speed.isFinite && fix.speed > 1) || metres > noise;
     if (metres < math.max(noise, sampling.distanceFilter.toDouble()) ||
         fixed.difference(previous.timestamp) < sampling.interval - const Duration(milliseconds: 250)) {
       return const [];

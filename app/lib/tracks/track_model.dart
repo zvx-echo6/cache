@@ -10,6 +10,7 @@ class TrackSummary {
         active = Duration(milliseconds: json['active_ms'] as int),
         sampling = TrackSampling.values.byName(json['sampling'] as String),
         reason = json['reason'] as String?,
+        timing = json['timing'] as String? ?? 'recorded',
         epoch = json['epoch'] as int,
         count = json['count'] as int,
         lineCount = json['lines'] as int,
@@ -26,6 +27,8 @@ class TrackSummary {
   final Duration active;
   final TrackSampling sampling;
   final String? reason;
+  final String timing;
+  bool get timeEstimated => timing == 'estimated' || timing == 'incomplete';
   final int epoch, count, lineCount, timedCount;
   final double metres;
   final bool partial;
@@ -40,7 +43,7 @@ class TrackSummary {
   }
 
   double? get secondsPerMetre =>
-      !partial && metres >= 50 && active > Duration.zero ? active.inMilliseconds / (1000 * metres) : null;
+      !partial && timing != 'unknown' && timing != 'incomplete' && metres >= 50 && active > Duration.zero ? active.inMilliseconds / (1000 * metres) : null;
 }
 
 enum TrackSampling { balanced, detail, saver }

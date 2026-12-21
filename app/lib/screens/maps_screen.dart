@@ -703,7 +703,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   /// The layer sheet ([focus]: the layer whose switch is brought into view).
   Future<void> _openLayers({String? focus}) => showLayerSheet(context, maps, location,
-      regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, groupsMap: widget.groupsMap, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
+      regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, groupsMap: widget.groupsMap, onOpenTrack: widget.onOpenEntry, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
 
   /// The whole of [r] in view, clear of what covers the map (any phase: the route fit of the preview is [_fitRoute]).
   Future<void> _fitWhole(MapLibreMapController c, MapRoute r, {List<MapRoute> candidates = const []}) async {
@@ -983,6 +983,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   void _onMapIdle() {
     if (!_styleReady) return;
+    unawaited(_pushTracks());
     final hadOnlyBase = _baseOnly;
     _mapSettled = true;
     _mapTiming('first map idle');
@@ -2227,6 +2228,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   bool _trackStripShown = false, _drawingTracks = false, _drawTracksAgain = false;
   int _savedTrackRevision = -1, _trackStyle = -1, _liveCount = 0;
+  int _trackDisplayLimit = 0;
   String? _liveId;
   List<NbEntry> _savedTrackEntries = const [];
   Map<String, dynamic> _savedTrackData = emptyTracksGeoJson;
@@ -2260,7 +2262,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     bool valid() => mounted && widget.active && identical(c, _controller) && style == _styleGeneration;
     try {
       final rev = widget.notebooks?.revision ?? 0;
-      final reload = rev != _savedTrackRevision;
+      final limit = _zoom < 8 ? 700 : _zoom < 12 ? 2000 : _zoom < 15 ? 7000 : 16000;
+      final rescale = limit != _trackDisplayLimit;
+      final reload = rev != _savedTrackRevision || rescale;
       final restyle = style != _trackStyle;
       if (reload) {
         final entries = await tracks.visible();
@@ -2277,7 +2281,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         }
         if (!valid()) return;
         _savedTrackEntries = entries;
-        _savedTrackData = trackGeoJson(geometry);
+        _savedTrackData = trackGeoJson(geometry, perSegment: limit);
         _savedTrackRevision = rev;
       }
       if (reload || restyle) await c.setGeoJsonSource(kSavedTrackSource, _savedTrackData);
@@ -2298,7 +2302,12 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
             final previous = segments.removeLast();
             final first = added.segments.first;
             final points = [...previous.points, ...first.points];
-            segments.add((reason: previous.reason, points: displayTrackPoints(points, 2500)));
+            // Bound the live display tail while retaining the original samples
+            // in the store, including those from early segments.
+            final retained = points.length <= 32000 ? points : [
+              ...displayTrackPoints(points.sublist(0, 16000), 8000), ...points.skip(16000),
+            ];
+            segments.add((reason: previous.reason, points: retained));
             segments.addAll(added.segments.skip(1));
           } else {
             segments.addAll(added.segments);
@@ -2307,11 +2316,12 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           _liveCount = added.track.count;
         }
       }
-      if (redraw || restyle) {
+      if (redraw || restyle || rescale) {
         final live = _liveTrack;
-        await c.setGeoJsonSource(kLiveTrackSource, live == null ? emptyTracksGeoJson : trackGeoJson([live]));
+        await c.setGeoJsonSource(kLiveTrackSource, live == null ? emptyTracksGeoJson : trackGeoJson([live], perSegment: limit));
       }
       _trackStyle = style;
+      _trackDisplayLimit = limit;
     } catch (_) {
       _savedTrackRevision = -1;
       _trackStyle = -1;
@@ -2354,12 +2364,12 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   Widget _trackLayout(Widget map) {
     final tracks = widget.tracks;
-    if (tracks == null || !_showTrackStrip) return map;
+    if (tracks == null) return map;
     return LayoutBuilder(builder: (context, c) => Column(
       children: [
         Expanded(child: map),
-        ConstrainedBox(
-          constraints: BoxConstraints(maxHeight: c.maxHeight * .52),
+        if (_showTrackStrip) ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: math.min(c.maxHeight, math.max(110, c.maxHeight * .52))),
           child: ListenableBuilder(
             listenable: tracks,
             builder: (context, _) {
@@ -3735,7 +3745,25 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     } else {
       body = const CircularProgressIndicator();
     }
-    return SafeArea(child: Center(child: Padding(padding: const EdgeInsets.all(24), child: body)));
+    return SafeArea(child: Stack(
+      fit: StackFit.expand,
+      children: [
+        Center(child: Padding(padding: const EdgeInsets.all(24), child: body)),
+        if (widget.tracks != null && (plat.isAndroid || plat.isIOS) && !_showTrackStrip)
+          Align(
+            alignment: Alignment.bottomRight,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: MapOverlay(child: MapButton(
+                key: const ValueKey('record-track'),
+                icon: Icons.fiber_manual_record,
+                tooltip: 'Record track',
+                onPressed: () => widget.tracks!.start(explain: _explainTrack),
+              )),
+            ),
+          ),
+      ],
+    ));
   }
 
   Widget _mapStack(BuildContext context, String style, CacheTokens k) {

@@ -148,6 +148,8 @@ class _TrackStripState extends State<TrackStrip> {
                           ),
                         ),
                         if (status != null) Semantics(liveRegion: true, child: Text(status)),
+                        if (problem?.contains('storage could not write') == true)
+                          Text('Last saved time ${trackTime(track.active)}'),
                         if (widget.paceStatus != null) widget.paceStatus!,
                         if (recorder.showScope && recorder.active < const Duration(seconds: 20)) const Text(trackLocationDisclosure),
                         if (_expanded) ...[
@@ -164,8 +166,6 @@ class _TrackStripState extends State<TrackStrip> {
                           ),
                           if (recorder.sampling == TrackSampling.saver)
                             const Text('Saver may miss corners and short climbs.'),
-                          if (active && recorder.sampling != track.sampling)
-                            const Text('Sampling changes when you resume.'),
                           if (widget.extra != null) widget.extra!,
                           if (!active && problem?.startsWith('No path') != true)
                             TextButton(onPressed: recorder.busy ? null : _discard, child: const Text('Discard recording')),

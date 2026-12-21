@@ -911,7 +911,7 @@ fn a_version_1_database_gains_props() {
     drop(nb);
     let c = rusqlite::Connection::open(t.0.join("notebook.sqlite")).unwrap();
     let v: String = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).unwrap();
-    assert_eq!(v, "6");
+    assert_eq!(v, "7");
 }
 
 #[test]
@@ -1078,7 +1078,7 @@ fn deleting_a_notebook_holds_its_ledger_until_restore() {
     let deleted = call(&nb, "notebook_delete", json!({"id": id}));
     assert_eq!(call(&nb, "source_rows", json!({"notebook_id": id}))["rows"].as_array().unwrap().len(), 0);
     let schema: String = nb.with_conn(|c| Ok(c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))?)).unwrap();
-    assert_eq!(schema, "6");
+    assert_eq!(schema, "7");
     call(&nb, "recovery_restore", json!({"id":deleted["batch"]["id"]}));
     assert_eq!(call(&nb, "source_rows", json!({"notebook_id": id})), before);
 }

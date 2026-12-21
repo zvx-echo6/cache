@@ -128,6 +128,16 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> chooseSampling(TrackSampling value) => _action(() async {
     await backend.call('track_preferences', {'sampling': value.name});
     sampling = value;
+    if (recording && foreground()) {
+      try {
+        await _readClock();
+        await _write();
+        _filter?.sampling = value;
+        await _replaceFixDemand();
+      } catch (_) {
+        await _writeFailed();
+      }
+    }
   });
 
   Future<bool> _access({Future<bool> Function()? explain, bool ask = true}) async {
@@ -200,13 +210,21 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     walking = value;
     if (ios && recording && foreground()) {
       unawaited(_run(() async {
-        final previous = _fixes;
-        if (previous == null || _closed) return;
-        _fixes = _listenFixes(_generation);
-        await previous.cancel();
+        try {
+          await _replaceFixDemand();
+        } catch (_) {
+          await _pause('stream');
+        }
       }));
     }
     _changed();
+  }
+
+  Future<void> _replaceFixDemand() async {
+    final previous = _fixes;
+    if (previous == null || _closed) return;
+    _fixes = _listenFixes(_generation);
+    await previous.cancel();
   }
 
   StreamSubscription<Position> _listenFixes(int generation) => stream(_settings()).listen(
@@ -316,6 +334,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     final args = _pendingWrite ?? {
       'id': track.id, 'epoch': track.epoch, 'count': track.count, 'write': '${track.epoch}-${++_writeNumber}',
       'active_ms': active.inMilliseconds, 'checkpoint_ms': _now().millisecondsSinceEpoch,
+      'sampling': sampling.name,
       'reason': ?pause,
       if (pause != null && (pause != 'paused' || _filter?.movingLossAt(active) == true)) 'partial': true,
       'points': [for (final fix in _points) {
