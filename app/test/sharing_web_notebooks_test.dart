@@ -75,6 +75,16 @@ void main() {
         reason: 'a notebook that is not private has no switch of this kind; a private one starts off');
   });
 
+  test('the Tracks notebook has no sharing switch', () async {
+    final backend = FakeNotebookBackend();
+    final nb = fakeNotebook(backend);
+    await nb.start();
+    final tracks = await _book(nb, 'Tracks', private: true);
+    backend.notebooks.firstWhere((book) => book['id'] == tracks.id)['tracks_book'] = true;
+    await nb.reload();
+    expect(notebookItems(nb).map((item) => item.name), isNot(contains('Tracks')));
+  });
+
   test('the private notebook\'s switch is the server\'s: it comes back with the state, and a switch is sent as sharing.set_private', () async {
     await r.s.setShared(r.kind, true);
     expect(r.s.itemOn(r.kind, r.item(r.health)), isFalse);

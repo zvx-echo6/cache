@@ -29,6 +29,19 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'support/notebook_fake.dart';
 
+class _TrackEntryReads extends FakeNotebookBackend {
+  _TrackEntryReads() : super(syncRecovery: true);
+
+  String? tracksId;
+  int trackReads = 0;
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) {
+    if (op == 'entries' && args['notebook_id'] == tracksId) trackReads++;
+    return super.call(op, args);
+  }
+}
+
 /// A folder in memory.
 class MemFolder implements SyncFolder {
   final Map<String, String> text = {};
@@ -1552,10 +1565,15 @@ void main() {
       test('linked whole notebook is one batch and restores on B (${entryFirst ? 'entry marker first' : 'book marker first'})', () async {
         final writers = <String, List<String>>{};
         final a = linkedReceiver(writers);
-        final b = _Rig(SyncKind.share, backend: FakeNotebookBackend(syncRecovery: true));
+        final bStore = _TrackEntryReads();
+        final b = _Rig(SyncKind.share, backend: bStore);
         addTearDown(() => b.state.parent.deleteSync(recursive: true));
         await a.journal();
         await b.journal();
+        final tracks = await b.nb.saveNotebook(id: 'tracks-local-only', template: 'places', private: true,
+          def: const NotebookDef(name: 'Tracks', fields: []));
+        bStore.tracksId = tracks.id;
+        bStore.notebooks.firstWhere((n) => n['id'] == tracks.id)['tracks_book'] = true;
         await a.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'A only', fields: [], sort: NotebookSort.recent));
         final trip = await b.nb.saveNotebook(template: 'notes', def: const NotebookDef(name: 'Trip', fields: [], sort: NotebookSort.recent));
         final ids = [for (final name in ['Start', 'Finish']) (await b.nb.saveEntry(notebookId: trip.id,
@@ -1599,8 +1617,10 @@ void main() {
         expect((await c.engine.run()).heldDeletes, isEmpty, reason: 'the restore reached C before the stale entry marker was removed');
         expect(await c.nb.entries(named(c, 'Trip')!.id), hasLength(2));
         mirror(a, b);
+        final trackReads = bStore.trackReads;
         await b.engine.run();
         expect(named(b, 'Trip')?.id, trip.id);
+        expect(bStore.trackReads, trackReads + 1, reason: 'Tracks is read for local photo accounting only');
         expect({for (final entry in await b.nb.entries(trip.id)) entry.id}, ids.toSet());
         expect(await b.nb.listDeletedBatches(), isEmpty);
         mirror(b, a);
