@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:cache/location/android_background_positions.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/notebook/notebook_state.dart';
 import 'package:cache/tracks/track_recorder.dart';
@@ -64,8 +65,8 @@ void main() {
         stream: (_) => gps.stream,
         serviceChanges: () => const Stream.empty(),
         foreground: () => inFront,
-        android: false,
-        ios: true,
+        android: true,
+        ios: false,
         now: () => at,
         elapsedMs: () async => boot,
       );
@@ -75,18 +76,12 @@ void main() {
         at = at.add(Duration(seconds: seconds));
         boot += seconds * 1000;
         gps.add(
-          Position(
-            latitude: 0,
-            longitude: lon,
-            timestamp: at,
-            accuracy: 4,
-            altitude: 50,
-            altitudeAccuracy: 3,
-            heading: 0,
-            headingAccuracy: 0,
-            speed: 4,
-            speedAccuracy: 1,
-          ),
+          AndroidBackgroundPositions.decode({
+            'latitude': 0.0, 'longitude': lon, 'timestamp': at.millisecondsSinceEpoch,
+            'accuracy': 4.0, 'altitude': 50.0, 'altitude_accuracy': 3.0,
+            'speed': 4.0, 'speed_accuracy': 1.0,
+            'height_reference': lon == 0 ? 'ellipsoid' : 'msl',
+          }),
         );
         await Future<void>.delayed(Duration.zero);
       }
@@ -125,7 +120,8 @@ void main() {
       expect(exported['all_points_timed'], isTrue);
       expect('<trkseg>'.allMatches(file), hasLength(2));
       expect('<time>'.allMatches(file), hasLength(4));
-      expect('<ele>50.000</ele>'.allMatches(file), hasLength(4));
+      expect('<ele>50.000</ele>'.allMatches(file), hasLength(3));
+      expect((await recorder.readGeometry(id)).segments.first.points.first.heightReference, 'ellipsoid');
       expect(file, contains('reason="resume"'));
       expect(file, isNot(contains(id)));
       expect((await recorder.visible()).single.id, id);

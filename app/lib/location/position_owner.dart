@@ -13,6 +13,7 @@ enum PositionUse { screen, groups, recording, guidance }
 class PositionOwner with WidgetsBindingObserver {
   PositionOwner({
     Stream<Position> Function(LocationSettings)? source,
+    this.updateInPlace,
     this.phoneVisible,
     this.retryDelay = const Duration(seconds: 1),
   }) : _source = source ?? _geolocator;
@@ -21,6 +22,7 @@ class PositionOwner with WidgetsBindingObserver {
       Geolocator.getPositionStream(locationSettings: s);
 
   final Stream<Position> Function(LocationSettings) _source;
+  final Future<bool> Function(LocationSettings)? updateInPlace;
   final ValueNotifier<bool>? phoneVisible;
   final Duration retryDelay;
   Timer? _retry;
@@ -82,13 +84,19 @@ class PositionOwner with WidgetsBindingObserver {
     final provided = best.settings;
     if (provided is AndroidSettings) {
       final screen = demands.any((d) => d.use == PositionUse.screen);
-      final interval = provided.intervalDuration ?? const Duration(seconds: 1);
+      final interval = demands.map((d) => switch (d.settings) {
+        AndroidSettings(:final intervalDuration) => intervalDuration ?? const Duration(seconds: 5),
+        _ => const Duration(seconds: 5),
+      }).reduce((a, b) => a < b ? a : b);
       final notice = provided.foregroundNotificationConfig;
       final purposes = [if (guiding) 'Guiding', if (recording) 'Recording track', if (groups) 'Sharing location'];
       return AndroidSettings(
         accuracy: best.use == PositionUse.groups && screen ? LocationAccuracy.best : provided.accuracy,
         distanceFilter: filter,
         intervalDuration: interval,
+        forceLocationManager: provided.forceLocationManager,
+        maxUpdateAge: provided.maxUpdateAge,
+        useMSLAltitude: demands.any((d) => d.settings is AndroidSettings && (d.settings as AndroidSettings).useMSLAltitude),
         foregroundNotificationConfig: notice == null || purposes.length == 1 ? notice :
             ForegroundNotificationConfig(
               notificationTitle: purposes.join(' · '),
@@ -125,6 +133,8 @@ class PositionOwner with WidgetsBindingObserver {
     if (a is AndroidSettings && b is AndroidSettings) {
       final x = a.foregroundNotificationConfig, y = b.foregroundNotificationConfig;
       return a.intervalDuration == b.intervalDuration && x?.notificationTitle == y?.notificationTitle
+          && a.forceLocationManager == b.forceLocationManager && a.maxUpdateAge == b.maxUpdateAge
+          && a.useMSLAltitude == b.useMSLAltitude
           && x?.notificationText == y?.notificationText && x?.enableWakeLock == y?.enableWakeLock;
     }
     return a is! AppleSettings || b is AppleSettings &&
@@ -133,12 +143,6 @@ class PositionOwner with WidgetsBindingObserver {
         a.allowBackgroundLocationUpdates == b.allowBackgroundLocationUpdates &&
         a.showBackgroundLocationIndicator == b.showBackgroundLocationIndicator;
   }
-
-  bool _background(LocationSettings? s) => switch (s) {
-    AndroidSettings() => s.foregroundNotificationConfig != null,
-    AppleSettings() => s.allowBackgroundLocationUpdates,
-    _ => false,
-  };
 
   Future<void> _apply() async {
     try {
@@ -150,9 +154,13 @@ class PositionOwner with WidgetsBindingObserver {
       }
       if (next != null && _upstream != null) {
         if (_same(next, _applied)) return;
-        // Keep the working service while the phone is locked. Removed
-        // consumers stop receiving immediately. Reconfigure on return.
-        if (!foreground && _background(next) && _background(_applied)) return;
+        final previous = _applied;
+        final update = updateInPlace;
+        if (update != null && previous is AndroidSettings && previous.foregroundNotificationConfig != null &&
+            next is AndroidSettings && next.foregroundNotificationConfig != null && await update(next)) {
+          _applied = next;
+          return;
+        }
       }
       await _cancel();
       next = _select();

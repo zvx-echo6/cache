@@ -50,6 +50,7 @@ object SharedEngine {
         val engine = FlutterEngine(context.applicationContext)
         GuidanceSpeech(engine.dartExecutor.binaryMessenger, context.applicationContext)
         engine.plugins.add(com.happylittlellc.cache.tracks.TrackMotionPlugin())
+        engine.plugins.add(com.happylittlellc.cache.location.SharedLocationPlugin())
         MethodChannel(engine.dartExecutor.binaryMessenger, "co.cache/track_clock").setMethodCallHandler { call, result ->
             if (call.method == "elapsed") result.success(android.os.SystemClock.elapsedRealtime())
             else result.notImplemented()

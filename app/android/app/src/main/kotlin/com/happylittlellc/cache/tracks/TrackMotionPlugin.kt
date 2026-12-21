@@ -154,9 +154,9 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
 }
 
 /**
- * The pinned location plugin declares and starts its own location type. Give
- * opted-in step counting a health service so the location service never needs
- * Physical Activity permission. This service is never sticky or auto-started.
+ * Opted-in step counting runs in a health service. The shared location service
+ * can run without Physical Activity permission. This service is never sticky
+ * or auto-started.
  */
 class TrackMotionService : Service(), SensorEventListener {
     private lateinit var sensors: SensorManager

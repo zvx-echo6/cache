@@ -61,6 +61,7 @@ import 'layout/modules.dart' show OptionalModule;
 import 'layout/layout_state.dart';
 import 'layout/modal_watch.dart';
 import 'location/location_service.dart';
+import 'location/android_background_positions.dart';
 import 'location/position_owner.dart';
 import 'location/position_source.dart';
 import 'tracks/track_elevation.dart';
@@ -304,7 +305,11 @@ class _CacheAppState extends State<CacheApp> {
       }
     },
   );
-  late final PositionOwner positionOwner = PositionOwner(phoneVisible: plat.isIOS ? phoneWindow.visible : null);
+  late final PositionOwner positionOwner = PositionOwner(
+    phoneVisible: plat.isIOS ? phoneWindow.visible : null,
+    source: plat.isAndroid ? const AndroidBackgroundPositions().positions : null,
+    updateInPlace: plat.isAndroid ? const AndroidBackgroundPositions().update : null,
+  );
   late final GeolocatorSource positionSource = GeolocatorSource(
     positions: (settings) => positionOwner.positions(PositionUse.screen, settings),
   );

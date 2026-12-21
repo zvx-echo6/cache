@@ -75,13 +75,21 @@ void main() {
     }
   });
 
-  test('locked downgrade preserves delivery to remaining consumers and resets in front', () async {
+  test('guidance and recording step down the Android request immediately while locked', () async {
     final streams = <StreamController<Position>>[];
-    final owner = PositionOwner(source: (_) {
-      final wire = StreamController<Position>();
-      streams.add(wire);
-      return wire.stream;
-    });
+    final applied = <AndroidSettings>[];
+    final owner = PositionOwner(
+      source: (settings) {
+        applied.add(settings as AndroidSettings);
+        final wire = StreamController<Position>();
+        streams.add(wire);
+        return wire.stream;
+      },
+      updateInPlace: (settings) async {
+        applied.add(settings as AndroidSettings);
+        return true;
+      },
+    );
     final received = <PositionUse, List<double>>{for (final use in uses) use: []};
     final subscribed = {
       for (final use in uses)
@@ -90,17 +98,73 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(streams, hasLength(1));
     owner.setForeground(false);
+    expect(applied.single.intervalDuration, const Duration(seconds: 1));
+    expect(applied.single.foregroundNotificationConfig!.enableWakeLock, isTrue);
     await subscribed[PositionUse.guidance]!.cancel();
+    expect(applied.last.intervalDuration, const Duration(seconds: 3));
+    expect(applied.last.foregroundNotificationConfig!.enableWakeLock, isFalse);
+    expect(applied.last.foregroundNotificationConfig!.notificationTitle, contains('Recording track'));
     streams.single.add(fix(0, 0));
     streams.single.add(fix(.0001, 3));
     await Future<void>.delayed(Duration.zero);
     expect(received[PositionUse.guidance], isEmpty);
     expect(received[PositionUse.recording], [0, .0001]);
     expect(received[PositionUse.groups], [0]);
-    owner.setForeground(true);
+    await subscribed[PositionUse.recording]!.cancel();
+    expect(applied.last.intervalDuration, const Duration(seconds: 30));
+    expect(applied.last.distanceFilter, 100);
+    expect(applied.last.foregroundNotificationConfig!.notificationTitle, 'groups');
+    expect(streams, hasLength(1));
+    await subscribed[PositionUse.groups]!.cancel();
+    expect(streams.single.hasListener, isFalse);
+    await owner.close();
+  });
+
+  test('the Android request uses the shortest interval and preserves per-point height selection', () async {
+    final settings = <AndroidSettings>[];
+    final owner = PositionOwner(source: (s) {
+      settings.add(s as AndroidSettings);
+      return StreamController<Position>().stream;
+    });
+    final groups = owner.positions(PositionUse.groups, demand(PositionUse.groups)).listen((_) {});
+    final screen = owner.positions(PositionUse.screen, const LocationSettings(distanceFilter: 25)).listen((_) {});
     await Future<void>.delayed(Duration.zero);
-    expect(streams, hasLength(2));
-    expect(streams.first.hasListener, isFalse);
+    expect(settings.single.intervalDuration, const Duration(seconds: 5));
+    expect(settings.single.distanceFilter, 25);
+    final recording = owner.positions(PositionUse.recording, AndroidSettings(
+      intervalDuration: const Duration(seconds: 10), distanceFilter: 15, useMSLAltitude: true,
+      foregroundNotificationConfig: demand(PositionUse.recording).foregroundNotificationConfig,
+    )).listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(settings.last.intervalDuration, const Duration(seconds: 5));
+    expect(settings.last.useMSLAltitude, isTrue);
+    await screen.cancel();
+    expect(settings.last.intervalDuration, const Duration(seconds: 10));
+    await recording.cancel();
+    expect(settings.last.useMSLAltitude, isFalse);
+    await groups.cancel();
+    await owner.close();
+  });
+
+  test('iPhone background requests are replaced when guidance ends', () async {
+    final settings = <AppleSettings>[];
+    final owner = PositionOwner(source: (s) {
+      settings.add(s as AppleSettings);
+      return StreamController<Position>().stream;
+    });
+    final recording = owner.positions(PositionUse.recording, AppleSettings(
+      accuracy: LocationAccuracy.high, distanceFilter: 15, allowBackgroundLocationUpdates: true,
+    )).listen((_) {});
+    final nav = owner.positions(PositionUse.guidance, AppleSettings(
+      accuracy: LocationAccuracy.bestForNavigation, allowBackgroundLocationUpdates: true,
+    )).listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    owner.setForeground(false);
+    await nav.cancel();
+    expect(settings.first.accuracy, LocationAccuracy.bestForNavigation);
+    expect(settings.last.distanceFilter, 15);
+    expect(settings.last.accuracy, LocationAccuracy.high);
+    await recording.cancel();
     await owner.close();
   });
 

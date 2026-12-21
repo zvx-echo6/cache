@@ -19,7 +19,7 @@
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <!-- Turn-by-turn guidance keeps the position coming with the screen locked: a foreground service of type location, with
-         its notification (geolocator runs it). -->
+         its notification (SharedLocationService runs it). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION"/>
@@ -83,6 +83,10 @@
                 <data android:scheme="cachelink"/>
             </intent-filter>
         </activity>
+        <service
+            android:name=".location.SharedLocationService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
         <service
             android:name=".tracks.TrackMotionService"
             android:exported="false"

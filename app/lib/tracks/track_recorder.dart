@@ -242,6 +242,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
         accuracy: sampling == TrackSampling.detail ? LocationAccuracy.best : LocationAccuracy.high,
         distanceFilter: sampling.distanceFilter,
         intervalDuration: sampling.interval,
+        useMSLAltitude: true,
         foregroundNotificationConfig: const ForegroundNotificationConfig(
           notificationTitle: 'Recording track',
           notificationText: 'Open Cache to pause or stop',

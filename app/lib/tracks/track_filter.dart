@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:geolocator/geolocator.dart';
 
+import '../location/android_background_positions.dart';
 import '../notebook/places.dart' show distanceM;
 import 'track_model.dart';
 
@@ -140,9 +141,9 @@ class TrackFixFilter {
       verticalAccuracy: vertical,
       elevation: credible ? alt : null,
       heightSource: credible ? 'device' : null,
-      // Android can return ellipsoid, NMEA MSL or API 34 MSL in the
-      // same field. The pinned plugin carries no source indicator.
-      heightReference: credible ? (appleHeights ? 'msl' : 'unknown') : null,
+      heightReference: credible
+          ? (appleHeights ? 'msl' : AndroidBackgroundPositions.heightReference(fix) ?? 'unknown')
+          : null,
     );
   }
 }
