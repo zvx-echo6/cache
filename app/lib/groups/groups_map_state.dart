@@ -20,12 +20,28 @@ class MapMember {
   final String? label;
 
   String get dev => position.dev;
-  String get key => '$group|$dev';
+  String get key => dev;
   String get name => label ?? memberName(position.name);
   String get initial => memberInitial(position.name);
   Color get color => memberColor(position.dev);
   bool get approximate => position.precision == GroupPrecision.approx;
   bool get lastKnown => position.state == GroupPositionState.lastKnown;
+
+  /// Picks the place to draw when the same device is shown in more than one group.
+  /// Live beats last-known, then exact beats approximate, then newer wins. A tie keeps [a].
+  static MapMember prefer(MapMember a, MapMember b) {
+    final aLive = a.position.state == GroupPositionState.live;
+    final bLive = b.position.state == GroupPositionState.live;
+    if (aLive != bLive) return aLive ? a : b;
+    final aExact = a.position.precision == GroupPrecision.exact;
+    final bExact = b.position.precision == GroupPrecision.exact;
+    if (aExact != bExact) return aExact ? a : b;
+    final aAt = a.position.at;
+    final bAt = b.position.at;
+    if (aAt == null) return bAt == null ? a : b;
+    if (bAt == null) return a;
+    return bAt.isAfter(aAt) ? b : a;
+  }
 }
 
 /// A circle of [radiusM] metres around a point, as a closed GeoJSON ring (so an approximate member is drawn as an area).
@@ -111,10 +127,10 @@ class GroupsMapState extends ChangeNotifier {
     notifyListeners();
   }
 
-  bool memberShown(String group, String dev) => !_hiddenMembers.contains('$group|$dev');
+  bool memberShown(String dev) => !_hiddenMembers.contains(dev);
 
-  void setMemberShown(String group, String dev, bool shown) {
-    shown ? _hiddenMembers.remove('$group|$dev') : _hiddenMembers.add('$group|$dev');
+  void setMemberShown(String dev, bool shown) {
+    shown ? _hiddenMembers.remove(dev) : _hiddenMembers.add(dev);
     notifyListeners();
   }
 
@@ -129,13 +145,25 @@ class GroupsMapState extends ChangeNotifier {
 
   /// The members to draw: other devices with a place, in a group and as a member not hidden.
   List<MapMember> get members {
-    final out = <MapMember>[];
+    final candidates = <String, List<MapMember>>{};
     for (final g in groups.groups) {
       if (!groupShown(g.id)) continue;
       final labels = _labelsOf(g.id);
       for (final p in positionsOf(g.id)) {
-        if (!p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(g.id, p.dev)) out.add(MapMember(group: g.id, groupName: g.name, position: p, label: labels[p.dev]));
+        if (p.dev.isNotEmpty && !p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(p.dev)) {
+          candidates.putIfAbsent(p.dev, () => []).add(MapMember(group: g.id, groupName: g.name, position: p, label: labels[p.dev]));
+        }
       }
+    }
+    final out = <MapMember>[];
+    for (final choices in candidates.values) {
+      final chosen = choices.reduce(MapMember.prefer);
+      final contributingGroups = <String>{};
+      final names = <String>[];
+      for (final choice in choices) {
+        if (contributingGroups.add(choice.group)) names.add(choice.groupName);
+      }
+      out.add(MapMember(group: chosen.group, groupName: names.join(' · '), position: chosen.position, label: chosen.label));
     }
     return out;
   }
