@@ -12,6 +12,10 @@
 	<true/>
 	<key>com.apple.developer.networking.multicast</key>
 	<true/>
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>applinks:cached.info</string>
+	</array>
 	<!-- The car screen. Only this file has it: a build uses this file when it is made with CACHE_CARPLAY=YES, and
 	     Runner.entitlements otherwise (the Runner target's CODE_SIGN_ENTITLEMENTS). Once the entitlement is in an app,
 	     its icon is on every user's CarPlay screen. -->

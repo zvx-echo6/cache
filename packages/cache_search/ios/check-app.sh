@@ -29,6 +29,8 @@ for entitlement in com.apple.developer.kernel.increased-memory-limit com.apple.d
   [[ $(/usr/libexec/PlistBuddy -c "Print :$entitlement" "$work/entitlements.plist") == true ]] || fail "missing entitlement: $entitlement"
 done
 [[ $(/usr/libexec/PlistBuddy -c 'Print :application-identifier' "$work/entitlements.plist") == "$TEAM_ID.$BUNDLE_ID" ]] || fail 'signed application identity mismatch'
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python3 -I "$script_dir/check-invite-entitlement.py" signed "$work/entitlements.plist"
 # The car screen (CarPlay). Every build carries it: the signed app has the CarPlay entitlement (its icon is on every user's
 # CarPlay screen) and Info.plist says CacheCarPlay=YES (the build setting CACHE_CARPLAY=YES).
 carplay=$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.carplay-maps' "$work/entitlements.plist" 2>/dev/null || true)

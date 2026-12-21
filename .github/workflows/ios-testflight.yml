@@ -84,6 +84,7 @@ jobs:
             .github
             app/pubspec.yaml
             app/lib/version.dart
+            packages/cache_search/ios/check-invite-entitlement.py
             packages/cache_search/ios/testflight_public.py
       - name: Validate the source reference
         env:
@@ -125,7 +126,7 @@ jobs:
       # Runner/RunnerCarPlay.entitlements). Settled here, before any Mac minutes: the profile must carry the entitlement (an app
       # that claims one its profile lacks does not sign). The build goes to whichever group is chosen: the car screen is part
       # of the one build every tester gets.
-      - name: The car screen build's profile carries the CarPlay entitlement
+      - name: Check the profile for CarPlay and Associated Domains
         if: inputs.stage == 'all'
         env:
           IOS_PROFILE_B64: ${{ secrets.IOS_PROFILE_B64 }}
@@ -145,6 +146,9 @@ jobs:
               sys.exit(1)
           print("The profile carries the CarPlay entitlement (its contents are not logged).")
           PY
+          if [[ -f packages/cache_search/ios/check-invite-entitlement.py ]]; then
+            python3 -I packages/cache_search/ios/check-invite-entitlement.py profile "$work/profile.plist"
+          fi
       # pubspec.yaml's "version: 1.0.30+31" is the version shown, 1.0.30, and build number 31, the same on iPhone and
       # Android. The build number is its own counter: every upload needs a higher one (a test build and the release of the same
       # version are two builds), so it is not tied to the version's last number. It is the build number TestFlight gets (not the run
@@ -509,6 +513,10 @@ jobs:
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           echo "$PROFILE" | base64 -D > "$RUNNER_TEMP/cache.mobileprovision"
           security cms -D -i "$RUNNER_TEMP/cache.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          if [[ -f packages/cache_search/ios/check-invite-entitlement.py ]]; then
+            python3 -I packages/cache_search/ios/check-invite-entitlement.py profile "$RUNNER_TEMP/profile.plist" \
+              || { rm -f "$RUNNER_TEMP/profile.plist"; exit 1; }
+          fi
           UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
           cp "$RUNNER_TEMP/cache.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
           echo "profile: $(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/profile.plist") $UUID"

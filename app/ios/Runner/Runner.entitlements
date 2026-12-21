@@ -12,5 +12,9 @@
 	<true/>
 	<key>com.apple.developer.networking.multicast</key>
 	<true/>
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>applinks:cached.info</string>
+	</array>
 </dict>
 </plist>
