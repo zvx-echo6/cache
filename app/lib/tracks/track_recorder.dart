@@ -65,6 +65,9 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   String? problem;
   TrackSampling sampling = TrackSampling.balanced;
   bool walking = false;
+  bool showScope = false, _scopeSeen = false;
+  final _climb = _LiveClimb();
+  (double?, double?) get liveHeights => _climb.totals;
 
   bool get busy => _busy;
   bool get recording => _fixes != null;
@@ -84,12 +87,13 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> load() => _loading ??= _run(() async {
     try {
       final json = await backend.call('track_recover');
+      final preferences = await backend.call('track_preferences');
+      _scopeSeen = preferences['scope_seen'] == true;
       if (json.isNotEmpty) {
         _update(json);
         active = summary!.active;
         sampling = summary!.sampling;
       } else {
-        final preferences = await backend.call('track_preferences');
         sampling = TrackSampling.values.byName(preferences['sampling'] as String);
       }
     } catch (_) {
@@ -165,7 +169,16 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     }));
     lastSaved = null;
     walking = false;
-    if (summary!.recording) await _begin(started, boot);
+    if (summary!.recording) {
+      if (!_scopeSeen) {
+        showScope = true;
+        _scopeSeen = true;
+        // The recording checkpoint has already committed. A preference write
+        // failure must leave the start usable.
+        unawaited(backend.call('track_preferences', {'scope_seen': true}).then<void>((_) {}, onError: (Object _) {}));
+      }
+      await _begin(started, boot);
+    }
   });
 
   Future<void> resume({Future<bool> Function()? explain}) => _action(() async {
@@ -211,6 +224,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     _intervalBase = summary!.active;
     active = _intervalBase;
     _filter = TrackFixFilter(sampling, started, appleHeights: ios);
+    _climb.endRun();
     final generation = ++_generation;
     try {
       _fixes = stream(_settings()).listen(
@@ -295,6 +309,10 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     final json = await backend.call(_pendingOp!, args);
     _pendingWrite = null;
     _pendingOp = null;
+    for (final fix in _points) {
+      if (fix.gap) _climb.endRun();
+      _climb.add(fix.point);
+    }
     _points = [];
     _update(json);
     if (foreground() || pause != null) _changed();
@@ -397,11 +415,13 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     _needsPause = null;
     active = Duration.zero;
     walking = false;
+    showScope = false;
+    _climb.reset();
     problem = null;
   }
 
-  Future<TrackGeometry> readGeometry(String id) async =>
-      TrackGeometry.fromJson(await backend.call('track_geometry', {'id': id}));
+  Future<TrackGeometry> readGeometry(String id, {int from = 0}) async =>
+      TrackGeometry.fromJson(await backend.call('track_geometry', {'id': id, 'from': from}));
 
   Future<List<NbEntry>> visible() async {
     final r = await backend.call('track_visible');
@@ -437,5 +457,51 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
       unawaited(_run(() => _pause('stream')));
     }
     super.dispose();
+  }
+}
+
+
+/// Provisional meter totals for the strip. The saved track uses the complete
+/// smoothed runs. Consecutive samples must share their source and reference.
+class _LiveClimb {
+  double _up = 0, _down = 0;
+  double? _anchor;
+  (String?, String?)? _source;
+  bool _measured = false;
+
+  (double?, double?) get totals => _measured ? (_up, _down) : (null, null);
+
+  void add(TrackPoint point) {
+    final height = point.elevation;
+    final source = (point.heightSource, point.heightReference);
+    if (height == null || _source != source) endRun();
+    if (height == null) return;
+    final anchor = _anchor;
+    if (anchor == null) {
+      _anchor = height;
+      _source = source;
+      return;
+    }
+    _measured = true;
+    final delta = height - anchor;
+    if (delta.abs() < 3) return;
+    if (delta > 0) {
+      _up += delta;
+    } else {
+      _down -= delta;
+    }
+    _anchor = height;
+  }
+
+  void endRun() {
+    _anchor = null;
+    _source = null;
+  }
+
+  void reset() {
+    endRun();
+    _up = 0;
+    _down = 0;
+    _measured = false;
   }
 }

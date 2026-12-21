@@ -1353,7 +1353,7 @@ class _CacheAppState extends State<CacheApp> {
   bool _recoveryReady = false;
 
   bool _notebookDeleteIsShared(Notebook book, NbEntry? entry) {
-    if (entry?.draft == true || sharing.peers.isEmpty) return false;
+    if (book.tracksBook || entry?.track != null || entry?.draft == true || sharing.peers.isEmpty) return false;
     final included = notebooks.privateSharing?.included(book.id) ?? false;
     if (entry?.private == true && !included) return false;
     return sharing.itemOn(dataKinds.firstWhere((k) => k.id == 'notebooks'), ShareItem(
@@ -1459,6 +1459,7 @@ class _CacheAppState extends State<CacheApp> {
   void _onNotebooksForWeather() => unawaited(weather.savedPlacesChanged());
 
   late final PlaceNotebookDeps placeNotebookDeps = PlaceNotebookDeps(
+    readTrack: tracks.readGeometry,
     watched: (id) => settings.watchedPlaces.contains(id),
     setWatched: settings.setWatched,
     alerts: placeAlerts,
@@ -2381,6 +2382,7 @@ class _CacheAppState extends State<CacheApp> {
           },
           home: locked ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
             recording: _recording,
+            tracks: tracks,
             app: app,
             chat: chat,
             sources: sources,

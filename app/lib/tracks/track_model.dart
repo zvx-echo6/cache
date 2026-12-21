@@ -89,8 +89,11 @@ class TrackPoint {
 typedef TrackSegment = ({String reason, List<TrackPoint> points});
 
 class TrackGeometry {
+  const TrackGeometry(this.track, this.segments, {this.firstContinues = false});
+
   TrackGeometry.fromJson(Map json)
-      : track = TrackSummary.fromJson(json['track'] as Map),
+      : firstContinues = json['first_continues'] == true,
+        track = TrackSummary.fromJson(json['track'] as Map),
         segments = [
           for (final segment in json['segments'] as List)
             (reason: segment['reason'] as String,
@@ -99,4 +102,5 @@ class TrackGeometry {
 
   final TrackSummary track;
   final List<TrackSegment> segments;
+  final bool firstContinues;
 }

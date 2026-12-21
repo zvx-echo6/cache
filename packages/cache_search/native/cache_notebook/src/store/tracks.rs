@@ -291,19 +291,23 @@ fn insert_point(c: &Connection, id: &str, seq: i64, segment: i64, p: &Point) -> 
     Ok(())
 }
 
-fn geometry(c: &Connection, id: &str) -> Result<Value> {
+fn geometry(c: &Connection, id: &str, from: i64) -> Result<Value> {
     let summary = required(c, id)?;
+    let first_continues: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM track_points p JOIN track_points q USING(track_id,segment)
+                       WHERE p.track_id=?1 AND p.seq=?2 AND q.seq=?2-1)", params![id, from], |r| r.get(0),
+    )?;
     let mut st = c.prepare(
         "SELECT s.reason,p.lat,p.lon,p.time_ms,p.elapsed_ms,p.accuracy,p.device_altitude,p.vertical_accuracy,
                 p.elevation,p.height_source,p.height_reference,p.segment
          FROM track_points p JOIN track_segments s ON s.track_id=p.track_id AND s.num=p.segment
-         WHERE p.track_id=?1 ORDER BY p.seq",
+         WHERE p.track_id=?1 AND p.seq>=?2 ORDER BY p.seq",
     )?;
     let mut segments = Vec::new();
     let mut points = Vec::new();
     let mut previous = None;
     let mut reason = String::new();
-    let mut rows = st.query([id])?;
+    let mut rows = st.query(params![id, from])?;
     while let Some(row) = rows.next()? {
         let segment = row.get::<_, i64>(11)?;
         if previous != Some(segment) {
@@ -318,7 +322,7 @@ fn geometry(c: &Connection, id: &str) -> Result<Value> {
     if !points.is_empty() {
         segments.push(json!({"reason": reason, "points": points}));
     }
-    Ok(json!({"track": summary, "segments": segments}))
+    Ok(json!({"track": summary, "segments": segments, "first_continues": first_continues}))
 }
 
 fn unique_title(c: &Connection, book: &str, base: &str) -> Result<String> {
@@ -389,7 +393,7 @@ fn visible(c: &Connection) -> Result<Value> {
 
 pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> {
     match op {
-        "track_geometry" => return geometry(c, str_arg(args, "id")?),
+        "track_geometry" => return geometry(c, str_arg(args, "id")?, args["from"].as_i64().unwrap_or(0).max(0)),
         "track_visible" => return visible(c),
         _ => {}
     }
@@ -400,7 +404,11 @@ pub(crate) fn call(c: &mut Connection, op: &str, args: &Value) -> Result<Value> 
                 tx.execute("INSERT OR REPLACE INTO meta VALUES('track_sampling',?1)", [sampling(args)?])?;
             }
             let name: Option<String> = tx.query_row("SELECT value FROM meta WHERE key='track_sampling'", [], |r| r.get(0)).optional()?;
-            json!({"sampling": name.as_deref().unwrap_or("balanced")})
+            if args["scope_seen"] == true {
+                tx.execute("INSERT OR IGNORE INTO meta VALUES('track_scope_seen','1')", [])?;
+            }
+            let seen: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='track_scope_seen')", [], |r| r.get(0))?;
+            json!({"sampling": name.as_deref().unwrap_or("balanced"), "scope_seen": seen})
         }
         "track_start" => start(&tx, args)?,
         "track_recover" => recover(&tx)?,
