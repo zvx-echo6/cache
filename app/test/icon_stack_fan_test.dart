@@ -116,6 +116,8 @@ class _Maps {
     map.onMapCreated!(camera);
     map.onStyleLoadedCallback!();
     await tester.pump();
+    expect(camera.sources[kStackSource], isNull);
+    map.onMapIdle!();
     map.onCameraMove!(const CameraPosition(target: LatLng(_lat, _lon), zoom: 14));
     map.onCameraIdle!();
     await settle(tester);

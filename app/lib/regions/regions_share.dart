@@ -12,6 +12,7 @@ import 'dart:io';
 
 import '../app_fs_base.dart';
 import '../files.dart';
+import '../platform/file_worker.dart';
 import '../search/indexes_fetch.dart' show encodeSourceId;
 import '../sharing/share_rules.dart';
 
@@ -258,6 +259,22 @@ class RegionsShare implements RegionsShareStore {
 
   String? _lastWritten;
   final Map<String, (int, DateTime, String)> _read = {};
+
+  Future<(List<PeerRegion>, List<RegionDelete>)> readInventory() async {
+    final (peers, deletes, read) = await inventoryFileWorker.run(
+      (regionsDir.path, Map<String, (int, DateTime, String)>.of(_read)),
+      _readInventory,
+    );
+    _read.addAll(read);
+    return (peers, deletes);
+  }
+
+  static (List<PeerRegion>, List<RegionDelete>, Map<String, (int, DateTime, String)>) _readInventory(
+      (String, Map<String, (int, DateTime, String)>) input) {
+    final (path, read) = input;
+    final share = RegionsShare(Directory(path)).._read.addAll(read);
+    return (share.readPeers(), share.readDeletes(), share._read);
+  }
 
   // The files are small, and the calls are made from the region state's refresh, which screens and tests await on the UI's own turn:
   // plain synchronous file calls, so none waits for an event loop turn that is not coming.

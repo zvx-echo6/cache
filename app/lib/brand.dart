@@ -75,7 +75,40 @@ class BrandWordmark extends StatelessWidget {
   }
 }
 
-/// Shown over the app while the search core and the model start, then fades away. It adds no wait of its own.
+/// The launch artwork covers the app until the UI has the data it needs.
+class StartupCover extends StatelessWidget {
+  const StartupCover({super.key, required this.themeRead, required this.layoutRead, required this.pinRead, required this.child});
+
+  final bool themeRead, layoutRead, pinRead;
+  final Widget child;
+
+  static bool canRelease({required bool themeRead, required bool layoutRead, required bool pinRead}) =>
+      themeRead && layoutRead && pinRead;
+
+  bool get released => canRelease(themeRead: themeRead, layoutRead: layoutRead, pinRead: pinRead);
+
+  @override
+  Widget build(BuildContext context) => Stack(
+    fit: StackFit.expand,
+    children: [
+      ExcludeFocus(
+        excluding: !released,
+        child: ExcludeSemantics(excluding: !released, child: child),
+      ),
+      IgnorePointer(
+        ignoring: released,
+        child: AnimatedOpacity(
+          opacity: released ? 0 : 1,
+          duration: const Duration(milliseconds: 350),
+          curve: Curves.easeOut,
+          child: const LaunchScreen(),
+        ),
+      ),
+    ],
+  );
+}
+
+/// Shown while the app reads its theme, layout and lock state, then fades away.
 class LaunchScreen extends StatelessWidget {
   const LaunchScreen({super.key});
 

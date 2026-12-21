@@ -19,6 +19,7 @@ import '../files.dart';
 import '../settings/data_policy.dart';
 import 'sources_state.dart';
 import '../platform/app_log.dart';
+import '../platform/file_worker.dart';
 import '../platform.dart' as plat;
 
 export '../sharing/share_rules.dart' show kLibraryNotShared;
@@ -205,7 +206,29 @@ class LibrariesState extends ChangeNotifier {
     }
   }
 
-  Future<void> init() async {
+  bool loading = false;
+  String? startupError;
+
+  Future<void> init({Future<bool>? maintenance}) async {
+    loading = true;
+    startupError = null;
+    try {
+      await _init(maintenance);
+    } catch (error, stack) {
+      if (loading) startupError = 'The library inventory could not be read';
+      logError('Library startup', error: error, stack: stack);
+    } finally {
+      _initialInventoryRead();
+    }
+  }
+
+  void _initialInventoryRead() {
+    if (!loading) return;
+    loading = false;
+    if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _init(Future<bool>? maintenance) async {
     if (plat.isWeb || _dev != null) {
       // In a browser the device owns the libraries' folders: nothing is scanned or created here, and there is no guide to copy out.
       if (_dev != null) {
@@ -229,16 +252,37 @@ class LibrariesState extends ChangeNotifier {
         );
     await base.create(recursive: true);
     dir = base;
-    _recoverLeftovers();
-    await _scan();
+    final stale = await _recoverLeftovers(clean: maintenance == null);
+    await _scan(measure: maintenance == null);
     notifyListeners();
+    Future<void> afterStartup() async {
+      if (maintenance != null) {
+        if (!await maintenance || _disposed) return;
+        for (final (folder, stamp) in stale) {
+          final now = await folder.stat();
+          if (now.type == stamp.type && now.changed == stamp.changed && now.modified == stamp.modified) {
+            await _removeStartupLeftover(folder);
+          }
+        }
+        for (final library in List.of(libraries)) {
+          if (_disposed) return;
+          final size = await inventoryFileWorker.run(library.path, _treeSize);
+          if (libraries.contains(library)) library.size = size;
+        }
+        if (!_disposed) notifyListeners();
+      }
+      if (!_disposed) await _afterCore();
+    }
     final core = await sources.whenCoreReady();
     if (core == null) {
       // A core started again later (Try again in Ask) picks up the libraries then.
-      unawaited(sources.whenCoreOpen().then((_) => _afterCore()));
+      unawaited(sources.whenCoreOpen().then((_) => afterStartup()));
       return;
     }
-    await _afterCore();
+    // Attach the lightweight inventory before sizing, guide installation or cleanup.
+    if (maintenance != null) await sources.refresh();
+    _initialInventoryRead();
+    await afterStartup();
   }
 
   /// Reads the libraries folder (and the ZIM folder, through [SourcesState.refresh]) again after something outside an add or a
@@ -246,7 +290,7 @@ class LibrariesState extends ChangeNotifier {
   /// keyword indexes follow at once.
   Future<void> rescan() async {
     if (dir == null || _disposed) return;
-    _recoverLeftovers();
+    await _recoverLeftovers();
     await syncOwnLibraries();
     if (_disposed) return;
     await _scan();
@@ -448,19 +492,30 @@ class LibrariesState extends ChangeNotifier {
 
   /// What an add or a swap that was cut off (the app closed or crashed) left in the folder: a half-made new library is
   /// deleted; the old copy of a library being swapped comes back if the new one did not get into place, else it is deleted.
-  void _recoverLeftovers() {
+  Future<List<(Directory, FileStat)>> _recoverLeftovers({bool clean = true}) async {
+    final stale = <(Directory, FileStat)>[];
+    Future<void> remove(Directory folder) async {
+      if (clean) {
+        await _removeStartupLeftover(folder);
+      } else {
+        stale.add((folder, await folder.stat()));
+      }
+    }
     try {
-      for (final d in dir!.listSync().whereType<Directory>()) {
-        final name = d.path.split(RegExp(r'[\\/]')).last;
+      final folders = await inventoryFileWorker.run(dir!.path, _libraryFolders);
+      for (final path in folders) {
+        if (_disposed) return stale;
+        final d = Directory(path);
+        final name = path.split(RegExp(r'[\\/]')).last;
         if (name.startsWith('.add-')) {
-          _deleteQuietly(d);
+          await remove(d);
         } else if (name.startsWith('.') && name.endsWith('.old')) {
           final real = Directory(_child(name.substring(1, name.length - 4)));
-          if (real.existsSync()) {
-            _deleteQuietly(d);
+          if (await real.exists()) {
+            await remove(d);
           } else {
             try {
-              d.renameSync(real.path);
+              await d.rename(real.path);
             } catch (e) {
               logError('Could not restore a library', error: e, detail: d.path);
             }
@@ -469,6 +524,15 @@ class LibrariesState extends ChangeNotifier {
       }
     } catch (e) {
       logError('Libraries folder', error: e);
+    }
+    return stale;
+  }
+
+  static Future<void> _removeStartupLeftover(Directory folder) async {
+    try {
+      await folder.delete(recursive: true);
+    } on FileSystemException catch (error) {
+      logError('Could not remove a library folder', error: error, detail: folder.path);
     }
   }
 
@@ -480,28 +544,57 @@ class LibrariesState extends ChangeNotifier {
     }
   }
 
-  Future<void> _scan() async {
-    final found = <LibraryItem>[];
-    for (final d in dir!.listSync().whereType<Directory>()) {
-      final name = d.path.split(RegExp(r'[\\/]')).last;
-      if (name.startsWith('.') || !Directory('${d.path}${Platform.pathSeparator}shard').existsSync()) continue;
-      Map<String, dynamic>? settings;
+  static List<String> _libraryFolders(String path) =>
+      [for (final folder in Directory(path).listSync().whereType<Directory>()) folder.path];
+
+  static List<String> _ownLibraryFolders(String path) {
+    final found = <String>[];
+    for (final folder in _libraryFolders(path)) {
+      if (!isOwnLibraryFolderName(folder.split(RegExp(r'[\\/]')).last)) continue;
       try {
-        final f = File('${d.path}${Platform.pathSeparator}$kLibrarySettingsFile');
-        if (f.existsSync()) settings = (jsonDecode(f.readAsStringSync()) as Map).cast<String, dynamic>();
-      } catch (e) {
-        logError('Library settings', error: e, detail: name);
-      }
-      found.add(LibraryItem(dir: d, settings: settings, size: await _treeSize(d)));
+        final settings = jsonDecode(File('$folder${Platform.pathSeparator}$kLibrarySettingsFile').readAsStringSync()) as Map;
+        if (settings['own'] == true) found.add(folder);
+      } catch (_) {}
+    }
+    return found;
+  }
+
+  int _scanGeneration = 0;
+
+  Future<void> _scan({bool measure = true}) async {
+    final generation = ++_scanGeneration;
+    final (found, errors) = await inventoryFileWorker.run((dir!.path, measure), _readLibraryInventory);
+    if (_disposed || generation != _scanGeneration) return;
+    for (final (name, error) in errors) {
+      logError('Library settings', error: error, detail: name);
     }
     found.sort((a, b) => titleOf(a).toLowerCase().compareTo(titleOf(b).toLowerCase()));
     libraries = found;
   }
 
-  static Future<int> _treeSize(Directory d) async {
+  static Future<(List<LibraryItem>, List<(String, String)>)> _readLibraryInventory((String, bool) args) async {
+    final (path, measure) = args;
+    final found = <LibraryItem>[];
+    final errors = <(String, String)>[];
+    for (final folder in _libraryFolders(path)) {
+      final name = folder.split(RegExp(r'[\\/]')).last;
+      if (name.startsWith('.') || !Directory('$folder${Platform.pathSeparator}shard').existsSync()) continue;
+      Map<String, dynamic>? settings;
+      try {
+        final f = File('$folder${Platform.pathSeparator}$kLibrarySettingsFile');
+        if (f.existsSync()) settings = (jsonDecode(f.readAsStringSync()) as Map).cast<String, dynamic>();
+      } catch (e) {
+        errors.add((name, '$e'));
+      }
+      found.add(LibraryItem.at(path: folder, settings: settings, size: measure ? await _treeSize(folder) : 0));
+    }
+    return (found, errors);
+  }
+
+  static Future<int> _treeSize(String path) async {
     var n = 0;
     try {
-      await for (final e in d.list(recursive: true, followLinks: false)) {
+      await for (final e in Directory(path).list(recursive: true, followLinks: false)) {
         if (e is File) n += await e.length();
       }
     } catch (_) {}
@@ -675,20 +768,17 @@ class LibrariesState extends ChangeNotifier {
     if (core == null || base == null || _dev != null || _disposed) return false;
     var rebuilt = false;
     var busy = false;
-    final List<Directory> folders;
+    final List<String> folders;
     try {
-      folders = base.listSync().whereType<Directory>().toList();
+      folders = await inventoryFileWorker.run(base.path, _ownLibraryFolders);
     } catch (_) {
       return false;
     }
-    for (final d in folders) {
-      final name = d.path.split(RegExp(r'[\\/]')).last;
-      if (!isOwnLibraryFolderName(name) || _owning.contains(d.path)) continue;
-      Map<String, dynamic>? settings;
-      try {
-        settings = (jsonDecode(File('${d.path}${Platform.pathSeparator}$kLibrarySettingsFile').readAsStringSync()) as Map).cast<String, dynamic>();
-      } catch (_) {}
-      if (settings?['own'] != true) continue;
+    for (final path in folders) {
+      if (_disposed) return rebuilt;
+      final d = Directory(path);
+      final name = path.split(RegExp(r'[\\/]')).last;
+      if (_owning.contains(path)) continue;
       _owning.add(d.path);
       try {
         final p = await _wait(await core.startJob('own_library_sync', {'library_dir': d.path}), (_) {});

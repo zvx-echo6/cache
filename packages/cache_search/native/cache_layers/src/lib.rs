@@ -27,16 +27,44 @@ pub use crate::core::{Inner, LayersCfg, TileOut};
 pub use crate::error::{Error, Result};
 pub use download::{AreaReq, Done};
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-/// The layer engine of one handle: the shared state plus the tile server once it has been asked for.
+type Server = Mutex<Option<server::TileServer>>;
+
+struct OpenLayers {
+    inner: Weak<Inner>,
+    server: Weak<Server>,
+}
+
+static OPEN_LAYERS: LazyLock<Mutex<HashMap<PathBuf, OpenLayers>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The tile stores, catalogue and HTTP server shared by handles for one directory.
 pub struct Layers {
     pub inner: Arc<Inner>,
-    server: Mutex<Option<server::TileServer>>,
+    server: Arc<Server>,
 }
 
 impl Layers {
     pub fn new(cfg: LayersCfg) -> Result<Layers> {
+        let dir = Path::new(&cfg.dir);
+        std::fs::create_dir_all(dir).map_err(|e| error::io_at("creating", dir, e))?;
+        let key = dir.canonicalize().map_err(|e| error::io_at("resolving", dir, e))?;
+        let mut open = OPEN_LAYERS.lock().map_err(|_| Error::internal("layer registry poisoned"))?;
+        open.retain(|_, entry| entry.inner.strong_count() != 0);
+        if let Some(entry) = open.get_mut(&key) {
+            if let Some(inner) = entry.inner.upgrade() {
+                let options = LayersCfg { dir: inner.cfg.dir.clone(), online: inner.cfg.online, ..cfg };
+                if options != inner.cfg {
+                    return Err(Error::bad_json("conflicting settings for the open map layer folder"));
+                }
+                let server = entry.server.upgrade().unwrap_or_default();
+                entry.server = Arc::downgrade(&server);
+                return Ok(Layers { inner, server });
+            }
+        }
         let inner = Arc::new(Inner::open(cfg)?);
         // The share's upkeep (conflict copies, peers' deletes, this device's snapshots) on a thread that ends with the engine.
         let weak = Arc::downgrade(&inner);
@@ -48,7 +76,9 @@ impl Layers {
                 std::thread::sleep(std::time::Duration::from_secs(10));
             }
         });
-        Ok(Layers { inner, server: Mutex::new(None) })
+        let server = Arc::new(Mutex::new(None));
+        open.insert(key, OpenLayers { inner: Arc::downgrade(&inner), server: Arc::downgrade(&server) });
+        Ok(Layers { inner, server })
     }
 
     /// Start the tile server if it is not running and say where it is. A server that no longer listens (iOS takes a suspended
@@ -75,6 +105,22 @@ mod tests {
 
     fn answers(port: u16) -> bool {
         ureq::get(&format!("http://127.0.0.1:{port}/health")).timeout(Duration::from_secs(2)).call().map(|r| r.status() == 200).unwrap_or(false)
+    }
+
+    #[test]
+    fn layer_handles_share_the_physical_store_and_server() {
+        let dir = std::env::temp_dir().join(format!("cache-layers-shared-{}", std::process::id()));
+        let cfg = LayersCfg { dir: dir.to_string_lossy().into_owned(), defs_dirs: vec![], catalogue_urls: vec![], cache_max_bytes: 1 << 20, online: false };
+        let map = Layers::new(cfg.clone()).unwrap();
+        let search = Layers::new(LayersCfg { dir: dir.join(".").to_string_lossy().into_owned(), online: true, ..cfg }).unwrap();
+        assert!(Arc::ptr_eq(&map.inner, &search.inner));
+        assert!(!search.inner.is_online());
+        let port = map.serve().unwrap()["port"].as_u64().unwrap() as u16;
+        assert_eq!(search.serve().unwrap()["port"], port);
+        drop(map);
+        assert!(answers(port));
+        drop(search);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// iOS takes a suspended app's listening socket away (Apple TN2277): the server must not keep handing out a dead port.

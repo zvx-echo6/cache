@@ -67,6 +67,34 @@ class _DelayedDelete extends FakeNotebookBackend {
 }
 
 void main() {
+  testWidgets('notebook actions wait for the first recovered list', (tester) async {
+    final opening = Completer<void>();
+    final store = FakeNotebookBackend();
+    final notebook = NotebookState(
+      backend: store,
+      mediaDir: () async => Directory.systemTemp,
+      beforeFirstRead: () => opening.future,
+    );
+    final deps = NotebookDeps(notebook: notebook, places: _places);
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.dark),
+      home: NotebooksScreen(deps: deps, templates: _templates()),
+    ));
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    final add = find.byKey(const ValueKey('notebooks-add'));
+    final search = find.byKey(const ValueKey('notebooks-search'));
+    expect(tester.widget<IconButton>(add).onPressed, isNull);
+    expect(tester.widget<IconButton>(search).onPressed, isNull);
+    await tester.tap(add);
+    expect(store.calls, isEmpty);
+    opening.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('Journal'), findsOneWidget);
+    expect(tester.widget<IconButton>(add).onPressed, isNotNull);
+    await tester.pumpWidget(const SizedBox());
+    notebook.dispose();
+  });
+
   testWidgets('a fresh install shows the Journal and New notebook, nothing else', (tester) async {
     final r = _Rig();
     await r.pump(tester, NotebooksScreen(deps: r.deps, templates: _templates()));

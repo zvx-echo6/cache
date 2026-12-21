@@ -16,7 +16,8 @@ fn scratch(name: &str) -> std::path::PathBuf {
 fn an_update_of_a_stored_area_starts() {
     let dir = scratch("update");
     let cfg = json!({"dir": dir.join("layers").to_string_lossy(), "defs_dirs": [], "catalogue_urls": [], "cache_max_bytes": 1 << 20, "online": false});
-    let inner = cache_layers::Inner::open(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    let layers = cache_layers::Layers::new(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    let inner = &layers.inner;
     inner
         .save_user_def(
             &json!({

@@ -731,7 +731,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   String? _focusFor;
   LocationService get location => widget.location;
   MapPalette get _palette => mapPaletteFor(widget.themeId);
-  String get _key => '${widget.themeId.name}|${maps.styleKey}';
+  bool get _baseOnly => !_mapSettled && maps.uses.any((u) => !u.def.isBase);
+  String get _key => '${widget.themeId.name}|${maps.styleKey}|${_baseOnly ? 'base' : 'all'}';
 
   @override
   void initState() {
@@ -868,7 +869,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       final key = _key;
       final String json;
       try {
-        json = await maps.styleJson(_palette, _glyphs!);
+        json = await maps.styleJson(_palette, _glyphs!, baseOnly: _baseOnly);
       } catch (e) {
         if (mounted) logError('First map style', error: e);
         return;
@@ -909,10 +910,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final c = _controller;
     if (c == null || _glyphs == null || !maps.engine.ready) return;
     final key = _key;
-    final json = await maps.styleJson(_palette, _glyphs!);
+    final json = await maps.styleJson(_palette, _glyphs!, baseOnly: _baseOnly);
     if (!mounted || key != _key || key == _appliedKey) return;
     _appliedKey = key;
     _styleReady = false;
+    _styleGeneration++;
     _styleJson = json;
     _hover.forget();
     await c.setStyle(json);
@@ -925,6 +927,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   Timer? _baseTilePoll;
   bool _observingBaseTile = false;
   bool _mapSettled = false;
+  int _styleGeneration = 0;
+  int _overlaysForStyle = -1;
 
   void _beginMapTiming() {
     if (_mapTimingClock != null) return;
@@ -966,14 +970,23 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   }
 
   void _onMapIdle() {
+    if (!_styleReady) return;
+    final hadOnlyBase = _baseOnly;
     _mapSettled = true;
     _mapTiming('first map idle');
+    if (hadOnlyBase) {
+      _scheduleRestyle();
+    } else {
+      _startMapOverlays();
+    }
     if (widget.active) unawaited(maps.loadInventory());
   }
 
   void _onMapCreated(MapLibreMapController c) {
     final old = _controller;
     if (old != null) phoneMapRest.remove(old);
+    _styleGeneration++;
+    _styleReady = false;
     _controller = c;
     unawaited(_observeFirstBaseTile());
     // The map rests while the phone's window is not on its screen (an iPhone in a pocket with the car screen in use).
@@ -998,40 +1011,61 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     _keepOnline(c);
     final tactical = widget.themeId == CacheThemeId.tactical;
     final screenRatio = widget.imagePixelRatio ?? (mounted ? MediaQuery.devicePixelRatioOf(context) : 1.0);
-    final images = _pinImages = PinImages((name, png) => c.addImage(name, png), maps.pinStyle, tactical: tactical, flat: isFlatIconTheme(widget.themeId), ratio: pinImageRatio(screenRatio));
-    try {
-      await images.ensure(kRepeaterIcon, mapIcon(kRepeaterIcon).icon, repeaterTint(tactical: tactical));
-    } catch (_) {}
+    _pinImages = PinImages((name, png) => c.addImage(name, png), maps.pinStyle, tactical: tactical, flat: isFlatIconTheme(widget.themeId), ratio: pinImageRatio(screenRatio));
+    _navSig = null;
+    if (_slideWaits) {
+      _slideWaits = false;
+      await _slideToPin();
+    }
+    if (!mounted || !identical(c, _controller)) return;
+    await _pushNav();
+    if (!mounted || !identical(c, _controller)) return;
+    _onNav(); // Fit a route or focus a place that arrived while the map was starting.
     try {
       final p = _palette;
       // The car's arrow, at the map's own scale: a phone reads an added image at the screen's pixels per point, a browser at one.
       await c.addImage(kHeadingImage, await VehicleArrow.png(p['position'], p['positionRing'], plat.isWeb ? 1.0 : screenRatio));
     } catch (_) {}
     await _pushPosition();
-    _navSig = null;
-    await _pushNav();
+    _afterCameraSettles();
+    if (_mapSettled) _startMapOverlays();
+  }
+
+  void _startMapOverlays() {
+    final c = _controller;
+    if (!mounted || c == null || !_styleReady || _overlaysForStyle == _styleGeneration) return;
+    _overlaysForStyle = _styleGeneration;
+    unawaited(_pushMapOverlays(c, _styleGeneration).catchError((Object error, StackTrace stack) {
+      logError('Map overlays', error: error, stack: stack);
+    }));
+  }
+
+  Future<void> _pushMapOverlays(MapLibreMapController c, int style) async {
+    bool current() => mounted && identical(c, _controller) && style == _styleGeneration;
+    final tactical = widget.themeId == CacheThemeId.tactical;
+    final screenRatio = widget.imagePixelRatio ?? MediaQuery.devicePixelRatioOf(context);
+    try {
+      await _pinImages?.ensure(kRepeaterIcon, mapIcon(kRepeaterIcon).icon, repeaterTint(tactical: tactical));
+    } catch (_) {}
+    if (!current()) return;
     _notebookSig = -1;
     await _pushNotebooks();
+    if (!current()) return;
     _userSig = -1;
     await _pushUser();
     await _pushMeasure();
     await _pushRoadEvents();
     _groupsSig = null;
     await _pushGroups();
+    if (!current()) return;
     // The new style has none of the group markers or the pictures: made again for the groups now.
     _stackSig = '';
     _stackGroups = const [];
     _nbPinsFiltered = false;
     _discPngs.clear();
     await _updateStacks();
-    _onNav(); // A route may have been loaded before this screen/listener existed.
-    if (_slideWaits) {
-      _slideWaits = false;
-      WidgetsBinding.instance.addPostFrameCallback((_) => _slideToPin());
-      WidgetsBinding.instance.ensureVisualUpdate();
-    }
-    _afterCameraSettles();
     await _addPoiChips(c, screenRatio);
+    if (!current()) return;
     await _addRoadChips(c, screenRatio);
   }
 
@@ -1050,7 +1084,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// The road events and the tapped one follow the state: drawn only from what is already stored (nothing is fetched here).
   Future<void> _pushRoadEvents() async {
     final c = _controller, r = widget.roadEvents;
-    if (c == null || r == null || !_styleReady) return;
+    if (c == null || r == null || !_styleReady || !_mapSettled) return;
     final sig = '${r.selectedId}|${r.events.map((e) => '${e.id}${e.stale}').join(',')}';
     if (sig == _roadSig) return;
     _roadSig = sig;
@@ -1073,7 +1107,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// The groups' members follow their state: the source is made again only when what is drawn changed.
   Future<void> _pushGroups() async {
     final c = _controller, g = widget.groupsMap;
-    if (c == null || g == null || !_styleReady) return;
+    if (c == null || g == null || !_styleReady || !_mapSettled) return;
     final json = g.geoJson();
     final sig = jsonEncode(json);
     if (sig == _groupsSig) return;
@@ -1313,7 +1347,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// Groups the icons that overlap now, and when the groups changed draws their markers and leaves their members out of the layers.
   Future<void> _updateStacks() async {
     final c = _controller;
-    if (c == null || !_styleReady || !mounted) return;
+    if (c == null || !_styleReady || !_mapSettled || !mounted) return;
     final groups = groupIcons(_stackIcons(), diameter: _stackDiameter(), markerDiameter: _markerDiameter(), previous: _stackGroups);
     final sig = groups.map((g) => g.key).join(';');
     if (sig == _stackSig) return;
@@ -2152,7 +2186,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   Future<void> _pushNotebooks() async {
     final nb = widget.notebooks;
     final c = _controller;
-    if (nb == null || c == null || !_styleReady || nb.revision == _notebookSig) return;
+    if (nb == null || c == null || !_styleReady || !_mapSettled || nb.revision == _notebookSig) return;
     _notebookSig = nb.revision;
     try {
       await nb.start();
@@ -2190,7 +2224,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   Future<void> _pushUser() async {
     final u = widget.userLayers;
     final c = _controller;
-    if (u == null || c == null || !_styleReady || u.revision == _userSig) return;
+    if (u == null || c == null || !_styleReady || !_mapSettled || u.revision == _userSig) return;
     _userSig = u.revision;
     try {
       await c.setGeoJsonSource(kUserSource, await u.mapGeoJson());
@@ -2898,6 +2932,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   /// The ring's centre names the spot: the nearest town as the core describes coordinates, when it can.
   Future<void> _nameRing(_Ring ring) async {
+    if (nav.coreStatus != null) return;
     try {
       final r = await nav.backend.search('${ring.lat.toStringAsFixed(6)},${ring.lon.toStringAsFixed(6)}', near: nav.here, limit: 1, meaning: false);
       final c = r.results.where((x) => x.isCoordinates).firstOrNull;
@@ -2916,13 +2951,16 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   List<RingItem> _ringItems(_Ring r) {
     if (!r.notebooks) {
       return [
-        const RingItem(id: 'to', label: 'To here', icon: Icons.near_me_outlined),
-        const RingItem(id: 'from', label: 'From here', icon: Icons.trip_origin),
+        if (nav.coreStatus == null) ...[
+          const RingItem(id: 'to', label: 'To here', icon: Icons.near_me_outlined),
+          const RingItem(id: 'from', label: 'From here', icon: Icons.trip_origin),
+        ],
         // Add stop only while a route is shown.
         if (nav.phase == NavPhase.previewing) const RingItem(id: 'stop', label: 'Add stop', icon: Icons.add_location_alt_outlined),
-        if (nav.savedFor(_ringPlace(r)) == null)
+        if (nav.coreStatus == null && nav.savedFor(_ringPlace(r)) == null)
           const RingItem(id: 'save-default', label: 'Save place', semanticLabel: 'Save to Saved places', icon: Icons.bookmark_add_outlined),
-        if (widget.notebooks != null && widget.onNewEntryAt != null) const RingItem(id: 'save', label: 'Notebook', icon: Icons.book_outlined),
+        if (nav.coreStatus == null && widget.notebooks?.loading == false && widget.onNewEntryAt != null)
+          const RingItem(id: 'save', label: 'Notebook', icon: Icons.book_outlined),
         const RingItem(id: 'measure', label: 'Measure', icon: Icons.straighten),
       ];
     }

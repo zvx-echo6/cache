@@ -176,6 +176,8 @@ import 'search/core_index_calls.dart';
 import 'platform/app_log.dart';
 import 'platform/backup_scope.dart';
 import 'platform/launch_clock.dart';
+import 'platform/startup_maintenance.dart';
+import 'platform/file_worker.dart';
 import 'platform/app_log_io.dart';
 import 'platform/memory.dart';
 import 'platform/model_release.dart';
@@ -199,12 +201,13 @@ import 'theme.dart';
 import 'keyboard.dart';
 import 'platform.dart' as plat;
 
-/// How long the launch screen waits, and on what (one log line when it lifts).
+/// The process-cold launch milestones.
 final LaunchClock launchClock = LaunchClock(logInfo);
 
 void main() {
   launchClock.begin();
-  WidgetsFlutterBinding.ensureInitialized();
+  final binding = WidgetsFlutterBinding.ensureInitialized();
+  unawaited(binding.waitUntilFirstFrameRasterized.then((_) => launchClock.firstRasterizedFrame()));
   // A core call the server answers 401 (the browser's session ended) shows the way back to the sign-in page.
   HttpTransport.onUnauthorized = reportSignedOut;
   // Cache's own log (Settings > Storage > Advanced): errors as they happen, and what happened since the last start.
@@ -252,7 +255,8 @@ class _CacheAppState extends State<CacheApp> {
 
   // The chat model is never loaded at start, by the car or with the phone's screen: it loads when Ask opens (AppState.init).
   late final AppState app = AppState(diagnostics: _diagnostics);
-  late final SourcesState sources = SourcesState(diagnostics: _diagnostics);
+  final _startupMaintenance = StartupMaintenance();
+  late final SourcesState sources = SourcesState(diagnostics: _diagnostics, indexAtStartup: plat.isWeb);
   late final BrowseState browse = BrowseState(sources: sources, policy: policy, libraries: libraries, device: device, downloader: ZimDownloader(freeSpace: usableBytesOnDisk, diagnostics: _diagnostics));
   // In a browser the Library lives on the device the browser is signed in to: what is installed, the downloads it runs (they go on
   // with the tab closed) and the uploads from this computer. Null on a phone.
@@ -325,7 +329,8 @@ class _CacheAppState extends State<CacheApp> {
   late final MapsState maps = MapsState(
     deleteReachesOtherDevices: () => sharing.mapsTakenByAnotherDevice,
     engine: CoreLayerEngine(
-      openCore: sources.whenCoreReady,
+      openCore: sources.openMapLayers,
+      ownsCore: !plat.isWeb,
       layersConfig: () => sources.layersSection,
       policy: policy,
       // Size estimates on a core of their own, so they never queue in front of the map, the Library and the reader.
@@ -521,6 +526,7 @@ class _CacheAppState extends State<CacheApp> {
 
   // Sharing and sync: Cache's own folders, by kind.
   late final SharingState sharing = SharingState(
+    groupMaintenanceReady: () => _startupMaintenance.ready,
     // Groups switched off here: the engine starts with Groups off, before anything goes out. Switched on: nothing is given, and the
     // engine keeps what it saved (an Off it took but the switch had not shown yet is then brought to the switch, never undone here).
     groupsOffAtStart: () => layout.groupsOffAtStart,
@@ -637,7 +643,7 @@ class _CacheAppState extends State<CacheApp> {
         await d.rescan();
         await d.refresh();
       } else if (libraries.dir case final root?) {
-        cleanHeldLibraryMetadata(update, root);
+        await inventoryFileWorker.run((update, root.path), _cleanGroupLibraryMetadata);
       }
       if (!plat.isWeb) await _zimSidecarRecovery.rememberUpdate(update);
       await libraries.rescan();
@@ -943,9 +949,9 @@ class _CacheAppState extends State<CacheApp> {
     // a background add that failed or ended before it was done is said in the app (the service's own notifications are silent)
     _fgsNotice.load();
     _onAddsForFgs();
-    indexing.setOpen(true);
+    if (_startupMaintenance.released) indexing.setOpen(true);
     // watched folders are checked each time Cache comes back to the front (not again within a minute)
-    unawaited(watchFolders.checkAll(minGap: const Duration(minutes: 1)));
+    if (_startupMaintenance.released) unawaited(watchFolders.checkAll(minGap: const Duration(minutes: 1)));
   }
 
   /// Cache is at the front (false from going to the back until it comes back).
@@ -1055,7 +1061,7 @@ class _CacheAppState extends State<CacheApp> {
   );
 
   void _kickIndexing() {
-    if (!plat.isWeb) unawaited(indexing.kick());
+    if (!plat.isWeb && _startupMaintenance.released) unawaited(indexing.kick());
   }
 
   bool _modelRunning = false;
@@ -1090,7 +1096,7 @@ class _CacheAppState extends State<CacheApp> {
   String? _groupIndexPlan;
 
   void _syncGroupPackageIndexes() {
-    if (plat.isWeb || !sharing.groupExchange) return;
+    if (plat.isWeb || !sharing.groupExchange || !_startupMaintenance.released) return;
     final root = _support(kIndexesDirName);
     if (root == null || !root.existsSync()) return;
     final regionIndexes = groupRegionIndexes(regions.status);
@@ -1266,6 +1272,7 @@ class _CacheAppState extends State<CacheApp> {
   // Notebooks: kept by the core (cs_notebook) in the support folder; their Log notebooks and the Journal publish act actions.
   late final NotebookState notebooks = NotebookState(
     backend: CoreNotebookBackend(sources.whenCoreReady),
+    beforeFirstRead: () => _notebookStartupRecovery,
     mediaDir: () async => Directory('${await appSupportPath()}/notebook'),
     retention: () => settings.deletedItemRetention,
     refreshRetention: plat.isWeb ? settings.reload : null,
@@ -1280,6 +1287,18 @@ class _CacheAppState extends State<CacheApp> {
     reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
     reloadRecoveryLayers: () => userLayers.reload(),
   );
+
+  late final Future<void> _notebookStartupRecovery = () async {
+    await Future.wait([_layoutRead, _settingsRead, sources.whenCoreOpen()]);
+    await notebooks.replayRecoveryEffects();
+    if (!mounted) return;
+    _recoveryReady = true;
+    chat.historyRevision.addListener(_recoveryChanged);
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (!plat.isWeb && (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive)) {
+      recentlyDeleted.resume();
+    }
+  }();
   late final RecentlyDeleted recentlyDeleted = RecentlyDeleted(
     notebooks: notebooks,
     history: () => _store,
@@ -1452,6 +1471,12 @@ class _CacheAppState extends State<CacheApp> {
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
         : CoreMapBackend(() => sources.core!, embedder: searchModel.embedder.call, isAvailable: () => sources.coreReady && sources.openedExtra.containsKey('routing')),
+    coreMessage: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty ? null : () {
+      if (sources.coreOpening) return 'Loading places and directions…';
+      if (sources.unavailable != null) return 'Places and directions could not open';
+      return null;
+    },
+    coreChanges: sources,
     location: location,
     speaker: CarAwareSpeaker(_navVoice.speaker, car: () => _car, diagnostics: _diagnostics),
     positionSource: carDrive,
@@ -1489,8 +1514,9 @@ class _CacheAppState extends State<CacheApp> {
   late final GuidanceWakeLock _guidanceAwake = GuidanceWakeLock(nav, drive: _phoneDrive);
   CacheThemeId _applied = CacheThemeId.dark;
 
-  /// The search core has finished starting (opened or failed); with [AppState.started] it ends the launch screen.
-  bool _coreDone = false;
+  bool _themeRead = false;
+  bool _layoutReadForLaunch = false;
+  bool _firstShellFrameScheduled = false;
 
   final IgnoreRoutePushes _noRoutePushes = IgnoreRoutePushes();
 
@@ -1591,7 +1617,13 @@ class _CacheAppState extends State<CacheApp> {
         _foregroundUpdates.front();
       },
     );
-    if (!plat.isWeb) indexing.setOpen(true);
+    unawaited(_startupMaintenance.ready.then((released) {
+      if (!released || !mounted || plat.isWeb) return;
+      sources.startIndexMaintenance();
+      if (_atFront) indexing.setOpen(true);
+      _kickIndexing();
+      _syncGroupPackageIndexes();
+    }));
     indexThrottleShared = indexThrottle;
     askFocusShared = askFocus;
     // The workers that hold off while Ask answers (named in the log). Indexing follows the throttle (chat.busy, _onChatForIndexing).
@@ -1640,22 +1672,13 @@ class _CacheAppState extends State<CacheApp> {
     }, onWarning: () => unawaited(_memoryShort('iOS memory warning', searchModel.onMemoryWarning)));
     if (kAppLockEnabled) appPin.init();
     applySystemUi(_applied);
-    sources.whenCoreReady().then((_) {
-      launchClock.coreReady();
-      if (mounted) setState(() => _coreDone = true);
-    });
-    // the launch screen also waits for the app's own start (settings and models read): time that too
-    void noteAppStarted() {
-      if (!app.started) return;
-      app.removeListener(noteAppStarted);
-      launchClock.appReady();
-    }
-    app.addListener(noteAppStarted);
-    noteAppStarted();
+    unawaited(sources.whenCoreReady().then((_) => launchClock.coreReady()));
     // Bookshelves writes where a person places a book in this device's own library log.
     if (!plat.isWeb) libraryDeviceIdShared = () => libraryDeviceId(sharing: sharing);
-    _appRead = app.init();
-    final settingsRead = settings.init();
+    _appRead = app.init(onPreferencesRead: () {
+      if (mounted) setState(() => _themeRead = true);
+    }).then((_) => launchClock.appReady());
+    final settingsRead = _settingsRead = settings.init();
     sources.webForRequest = () => webSearch.requestWeb;
     settingsRead.then((_) => webSearch.init());
     // The weather part starts once the settings are read and the core is open; then background updates are kept in step with what is
@@ -1694,7 +1717,9 @@ class _CacheAppState extends State<CacheApp> {
         await watchFolders.load();
         _onWatchFolders();
         await _writeBackgroundContext();
-      }).then((_) => sources.whenCoreReady()).then((_) => watchFolders.checkAll()).catchError((Object e) {
+      }).then((_) => sources.whenCoreReady()).then((_) async {
+        if (await _startupMaintenance.ready && mounted) await watchFolders.checkAll();
+      }).catchError((Object e) {
         logError('Watch a folder: the check at start', error: e);
       }));
       // the startup self-check of Add PDF's engines, logged at Standard once Cache has settled
@@ -1718,17 +1743,8 @@ class _CacheAppState extends State<CacheApp> {
     unawaited(weatherStart.then((_) {}, onError: (Object _) {}));
     // Once the core is open: at the first start, or after Try again in Ask started it again.
     settingsRead.then((_) => supportRead).then((_) => sources.whenCoreOpen()).then((core) async {
-      await _soft('notebook recovery', () async {
-        await _layoutRead;
-        await notebooks.replayRecoveryEffects();
-        if (!mounted) return;
-        _recoveryReady = true;
-        chat.historyRevision.addListener(_recoveryChanged);
-        final state = WidgetsBinding.instance.lifecycleState;
-        if (!plat.isWeb && (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive)) {
-          recentlyDeleted.resume();
-        }
-      });
+      await _soft('notebook recovery', () => _notebookStartupRecovery);
+      final notebookRead = _soft('notebooks', notebooks.start);
       // In a browser a part that cannot start (it needs a phone feature) is logged and the rest still starts; on a phone nothing changes.
       await _soft('web search', webSearch.apply);
       await _soft('alert notifier', LocalAlertNotifier.instance.init);
@@ -1749,7 +1765,7 @@ class _CacheAppState extends State<CacheApp> {
       await _soft('actions', appActions.publishAll);
       // Notebooks are published after the app's own actions, so they are listed last.
       await _soft('notebooks', () async {
-        await notebooks.start();
+        await notebookRead;
         notebookActions.start();
       });
       unawaited(userLayers.reload());
@@ -1853,6 +1869,14 @@ class _CacheAppState extends State<CacheApp> {
     }
     // The saved layout is read from the start: the Groups switch in it is passed to the sharing engine when it opens (below).
     _layoutRead = layout.init();
+    void layoutReadForLaunch() {
+      // A failed read leaves the default layout visible and keeps the Groups layout hold.
+      if (mounted) setState(() => _layoutReadForLaunch = true);
+    }
+    unawaited(_layoutRead.then((_) => layoutReadForLaunch(), onError: (Object error, StackTrace stack) {
+      logError('Home layout could not be read', error: error, stack: stack);
+      layoutReadForLaunch();
+    }));
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
@@ -1885,11 +1909,17 @@ class _CacheAppState extends State<CacheApp> {
     // Regions are the server's in a browser (its engine downloads with no tab open), so they start on both.
     _regionsRead = settingsRead.then((_) => regions.init());
     final librarySourcesRead = sources.init();
-    if (!plat.isWeb) unawaited(pdfIndex.init());
+    if (!plat.isWeb) {
+      unawaited(_startupMaintenance.ready.then((released) async {
+        if (released && mounted) await pdfIndex.init();
+      }));
+    }
     if (device != null) unawaited(device!.start());
-    _librariesRead = libraries.init();
+    _librariesRead = libraries.init(maintenance: plat.isWeb ? null : _startupMaintenance.ready);
     unawaited(Future.wait([settingsRead, librarySourcesRead, browse.init()]).then((_) => browse.startInstalledUpdates()));
-    _videoRead = video.init();
+    _videoRead = _startupMaintenance.ready.then((released) async {
+      if (released && mounted) await video.init();
+    });
     location.init();
     _mapsRead = maps.init();
     if (plat.isAndroid) {
@@ -1990,6 +2020,7 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   Future<void> _appRead = Future.value();
+  Future<void> _settingsRead = Future.value();
   Future<void> _layoutRead = Future.value();
   Future<void> _mapsRead = Future.value();
   Future<void> _regionsRead = Future.value();
@@ -2131,6 +2162,7 @@ class _CacheAppState extends State<CacheApp> {
 
   @override
   void dispose() {
+    _startupMaintenance.dispose();
     nav.removeListener(_voiceElevation);
     routeElevation.removeListener(_voiceElevation);
     _recordingOwnerAlive = false;
@@ -2263,77 +2295,89 @@ class _CacheAppState extends State<CacheApp> {
   Widget _interface(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([app, appPin]),
-      builder: (context, _) => MaterialApp(
-        navigatorKey: _navKey,
-        navigatorObservers: [pagePushWatcher, rootModalObserver],
-        title: 'Cache',
-        debugShowCheckedModeBanner: false,
-        theme: buildTheme(app.theme),
-        actions: keyboardActions,
-        scrollBehavior: const CacheScrollBehavior(),
-        builder: (context, child) => Stack(
-          fit: StackFit.expand,
-          children: [
-            // Any touch, scroll or wheel: the person is using Cache, background index work slows down meanwhile.
-            Listener(
-              behavior: HitTestBehavior.translucent,
-              onPointerDown: (_) => indexThrottle.noteActivity(),
-              onPointerMove: (_) => indexThrottle.noteActivity(),
-              onPointerSignal: (_) => indexThrottle.noteActivity(),
-              // While the log keeps everything, a line at the top says so on every screen.
-              child: ListenableBuilder(
-                listenable: appLog,
-                // one shape whether the banner shows or not, so the app below keeps its state when it comes and goes
-                builder: (context, _) => Column(
-                  children: [
-                    // a browser whose session ended: one way back to the sign-in page, whatever the page said
-                    const SignedOutBanner(),
-                    const LogEverythingBanner(),
-                    // the banner holds the status bar's room while it shows
-                    Expanded(child: MediaQuery.removePadding(context: context, removeTop: appLog.everythingUntil != null, child: DesktopThemeScope(child: child!))),
-                  ],
+      builder: (context, _) {
+        final locked = appLockAsked(appPin);
+        final pinRead = !kAppLockEnabled || appPin.isSet != null;
+        final released = StartupCover.canRelease(themeRead: _themeRead, layoutRead: _layoutReadForLaunch, pinRead: pinRead);
+        return MaterialApp(
+          navigatorKey: _navKey,
+          navigatorObservers: [pagePushWatcher, rootModalObserver],
+          title: 'Cache',
+          debugShowCheckedModeBanner: false,
+          theme: buildTheme(app.theme),
+          actions: keyboardActions,
+          scrollBehavior: const CacheScrollBehavior(),
+          builder: (context, child) {
+            if (released) {
+              launchClock.overlayReleased(requiresPin: locked);
+              if (!locked && !_firstShellFrameScheduled) {
+                _firstShellFrameScheduled = true;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted) return;
+                  launchClock.firstShellFrame();
+                  _startupMaintenance.shellDrawn();
+                });
+              }
+            }
+            return StartupCover(
+              themeRead: _themeRead,
+              layoutRead: _layoutReadForLaunch,
+              pinRead: pinRead,
+              // Any touch, scroll or wheel: background index work slows down meanwhile.
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: (_) => indexThrottle.noteActivity(),
+                onPointerMove: (_) => indexThrottle.noteActivity(),
+                onPointerSignal: (_) => indexThrottle.noteActivity(),
+                // While the log keeps everything, a line at the top says so on every screen.
+                child: ListenableBuilder(
+                  listenable: appLog,
+                  // one shape whether the banner shows or not, so the app below keeps its state when it comes and goes
+                  builder: (context, _) => Column(
+                    children: [
+                      // a browser whose session ended: one way back to the sign-in page, whatever the page said
+                      const SignedOutBanner(),
+                      const LogEverythingBanner(),
+                      // the banner holds the status bar's room while it shows
+                      Expanded(child: MediaQuery.removePadding(context: context, removeTop: appLog.everythingUntil != null, child: DesktopThemeScope(child: child!))),
+                    ],
+                  ),
                 ),
               ),
-            ),
-            IgnorePointer(
-              ignoring: app.started && _coreDone,
-              child: AnimatedOpacity(
-                opacity: app.started && _coreDone ? 0 : 1,
-                duration: const Duration(milliseconds: 350),
-                curve: Curves.easeOut,
-                child: const LaunchScreen(),
-              ),
-            ),
-          ],
-        ),
-        home: appLockAsked(appPin) ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
-          recording: _recording,
-          app: app,
-          chat: chat,
-          sources: sources,
-          location: location,
-          chatLocation: chatLocation,
-          readAhead: promptReadAhead,
-          maps: maps,
-          video: video,
-          browse: browse,
-          nav: nav,
-          elevation: routeElevation,
-          phoneDrive: _phoneDrive,
-          layout: layout,
-          hub: hub,
-          notebooks: notebookDeps,
-          startFirstRunOnMaps: true,
-          discoverFetch: () => fetchText(Uri.parse(kDiscoverUrl)),
-          onAskShown: _askIdleRelease.askShown,
-        )),
-      ),
+            );
+          },
+          home: locked ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
+            recording: _recording,
+            app: app,
+            chat: chat,
+            sources: sources,
+            location: location,
+            chatLocation: chatLocation,
+            readAhead: promptReadAhead,
+            maps: maps,
+            video: video,
+            browse: browse,
+            nav: nav,
+            elevation: routeElevation,
+            phoneDrive: _phoneDrive,
+            layout: layout,
+            hub: hub,
+            notebooks: notebookDeps,
+            startFirstRunOnMaps: true,
+            discoverFetch: () => fetchText(Uri.parse(kDiscoverUrl)),
+            onAskShown: _askIdleRelease.askShown,
+          )),
+        );
+      },
     );
   }
 
   /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (a browser too: it shows the same prompt).
   Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, muted: _groupsMuted, taps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
 }
+
+void _cleanGroupLibraryMetadata((GroupSyncUpdate, String) input) =>
+    cleanHeldLibraryMetadata(input.$1, Directory(input.$2));
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {
   _SharingRecordingEndpoint(this.sharing);

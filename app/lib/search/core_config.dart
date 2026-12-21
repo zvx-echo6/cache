@@ -49,10 +49,7 @@ Map<String, dynamic> buildCoreExtras({
     'places': {'packs': const <String>[], 'merged_dir': '${supportDir.path}/regions/places'},
     // The map layer engine: its folder (tile stores, cache, user definitions) and the starter definitions. The
     // catalogue address is the core's default (https://data.cached.info/catalogue.json).
-    'layers': {
-      'dir': '${supportDir.path}/layers',
-      'defs_dirs': [(layerDefsDir ?? Directory('${supportDir.path}/layer-defs')).path],
-    },
+    'layers': buildLayerConfig(supportDir, definitions: layerDefsDir),
     'routing': {
       // The region engine's folder (an empty `tiles`).
       'valhalla': {'tiles': '', 'shim': (useLinkedRouter ?? plat.isIOS) ? 'linked' : shim},
@@ -69,6 +66,12 @@ Map<String, dynamic> buildCoreExtras({
     'regions': regionsConfig(supportDir, routingBaseUrl: regionsBaseUrl, placesBaseUrl: placesBaseUrl),
   };
 }
+
+/// Shared by the layer-only handle and the search handle on the native app.
+Map<String, dynamic> buildLayerConfig(Directory supportDir, {Directory? definitions}) => {
+  'dir': '${supportDir.path}/layers',
+  'defs_dirs': [(definitions ?? Directory('${supportDir.path}/layer-defs')).path],
+};
 
 /// The Notebooks section of cs_open: notebook.sqlite and its media folder (photos/, thumbs/, files/).
 Map<String, String> notebookConfig(Directory supportDir) =>

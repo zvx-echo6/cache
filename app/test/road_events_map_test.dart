@@ -122,7 +122,9 @@ class _Rig {
     map = tester.widget<MapLibreMap>(find.byType(MapLibreMap));
     map.onMapCreated!(camera);
     map.onStyleLoadedCallback!();
-    // The style load draws the chips (real image work) and then the events.
+    expect(camera.styleEvents, isNot(contains('image:$kRoadChipWork')));
+    map.onMapIdle!();
+    // Once the base is presented, the overlay draws the chips and then the events.
     for (var i = 0; i < 300 && !camera.styleEvents.contains('image:$kRoadChipWork'); i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
       await tester.pump();

@@ -594,7 +594,7 @@ impl Job {
             r.space = e.space;
             r
         };
-        let inner = std::sync::Arc::new(cache_layers::Inner::open(p.layers).map_err(conv)?);
+        let inner = cache_layers::Layers::new(p.layers).map_err(conv)?.inner;
         let base = inner.base_of(&p.req.layer).map_err(conv)?;
         if !base.offline_allowed() {
             return Err(conv(cache_layers::Error::offline(format!("{} cannot be downloaded: it needs a connection", base.title))));

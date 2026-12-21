@@ -768,6 +768,7 @@ class RegionsState extends ChangeNotifier {
 
   Future<void> _init() async {
     maps.addListener(_onMaps);
+    voice?.addListener(notifyListeners);
     try {
       final text = await _readAppFile();
       if (text != null) {
@@ -800,9 +801,6 @@ class RegionsState extends ChangeNotifier {
     }
     // A browser reads and writes the same share files through the server's files.
     _share = _shareOverride ?? (plat.isWeb ? AppFsRegionsShare(_webFs) : RegionsShare(Directory('${(await supportDir()).path}/regions')));
-    if (_disposed) return;
-    voice?.addListener(notifyListeners);
-    await voice?.refresh();
     if (_disposed) return;
     _net = policy.probe.changes.listen((_) => _applyPolicy().catchError((_) {}));
     // Switching mobile data for downloads on or off applies at once, mid-download too.
@@ -2849,8 +2847,10 @@ class RegionsState extends ChangeNotifier {
     final sh = _share;
     if (sh == null || _applying) return;
     try {
-      final peers = await sh.readPeers();
-      final deletes = await sh.readDeletes();
+      final (peers, deletes) = sh is RegionsShare
+          ? await sh.readInventory()
+          : (await sh.readPeers(), await sh.readDeletes());
+      if (_disposed || !identical(_share, sh)) return;
       _peers = [for (final p in peers) if (!deletes.any((d) => d.id == p.id && d.ends(p.added))) p];
       // A region of kind "area" that an earlier version adopted from a store this device did not download (the other device's file
       // landed in its live store) is the other device's: it is listed once, with the region that device shares; and one whose areas

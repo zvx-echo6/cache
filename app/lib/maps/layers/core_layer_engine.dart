@@ -29,6 +29,7 @@ class CoreLayerEngine extends LayerEngine {
     this.maxDownloadBytes = 800 * 1024 * 1024,
     this.policy,
     this.openPlanner,
+    this.ownsCore = false,
     bool? reattachJobs,
     this.estimateFor = const Duration(minutes: 10),
     this.reloadTimeout = const Duration(seconds: 20),
@@ -43,8 +44,9 @@ class CoreLayerEngine extends LayerEngine {
   /// the app, so there it is off.
   final bool reattachJobs;
 
-  /// The search core once it is open (null when it could not open).
+  /// The layer calls' handle (null when it could not open).
   final Future<SearchCore?> Function() openCore;
+  final bool ownsCore;
 
   /// The "layers" section of the core's config, which a download job takes along.
   final Map<String, dynamic> Function() layersConfig;
@@ -235,13 +237,19 @@ class CoreLayerEngine extends LayerEngine {
     _problem = null;
     _blocked = false;
     try {
-      final core = _core ??= await openCore();
+      final core = _core ?? await openCore();
+      if (_disposed) {
+        if (ownsCore) await core?.close();
+        return;
+      }
+      _core = core;
       if (core == null) {
         _problem = 'Layers are not available on this device';
         notifyListeners();
         return;
       }
       _online = await _connected();
+      if (_disposed) return;
       final s = await core.layers('server', jsonEncode({'online': _online, 'definitions': true}));
       _port = (s['port'] as num).toInt();
       // The connection coming back is heard at once, not only when the map next moves: the map then loads its sources again.
@@ -280,6 +288,7 @@ class CoreLayerEngine extends LayerEngine {
     _poll?.cancel();
     _connection?.cancel();
     _dropPlanner();
+    if (ownsCore) unawaited(_core?.close());
     // Nothing will look at the running downloads again, so nobody may wait for them (a cancel in progress returns).
     for (final r in _running.values) {
       if (!r.done.isCompleted) r.done.complete();

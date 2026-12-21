@@ -10,8 +10,12 @@ import '../../browse/zim_download.dart' show CancelToken, DownloadException, Fre
 import '../../files.dart' show writeBytesAtomic, writeStringAtomic;
 import '../../net/fetch.dart' show FetchException;
 import '../../settings/space.dart' show usableBytesOnDisk;
+import '../../platform/file_worker.dart';
 import 'voice_catalogue.dart';
 import 'voice_fetcher.dart';
+
+Future<String> _hashVoiceModel(String path) async =>
+    (await sha256.bind(File(path).openRead()).first).toString();
 
 /// A small file came down with a size or hash other than the catalogue's.
 class _PinMismatch implements Exception {
@@ -341,7 +345,7 @@ class VoiceManager extends ChangeNotifier {
       'sourceSha256': entry.model.sha256,
       'configSha256': entry.config.sha256,
       'modelBytes': model.lengthSync(),
-      'modelSha256': (await sha256.bind(model.openRead()).first).toString(),
+      'modelSha256': await voiceFileWorker.run(model.path, _hashVoiceModel),
     };
     // Last: only a finished voice has a manifest.
     await writeStringAtomic(_file(dir, 'manifest.json'), jsonEncode(manifest));
@@ -397,7 +401,12 @@ class VoiceManager extends ChangeNotifier {
       if (stat.type != FileSystemEntityType.file || stat.size != m['modelBytes'] || digest is! String) return null;
       final stamp = (path: model.path, size: stat.size, modified: stat.modified, changed: stat.changed, digest: digest);
       if (_verifiedStamp != stamp) {
-        if ((await sha256.bind(model.openRead()).first).toString() != digest) return null;
+        if (await voiceFileWorker.run(model.path, _hashVoiceModel) != digest) return null;
+        final after = await model.stat();
+        if (after.type != stat.type || after.size != stat.size ||
+            after.changed != stat.changed || after.modified != stat.modified) {
+          return null;
+        }
         _verifiedStamp = stamp;
       }
       return m;

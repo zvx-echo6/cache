@@ -34,7 +34,7 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.reset);
     File('${sources.zimsDir!.path}/$zimName').writeAsBytesSync(List.filled(2048, 0));
-    await sources.refresh();
+    await tester.runAsync(sources.refresh);
     sources.titles[sources.zims.single.path] = 'Wikivoyage Europe';
     device = DeviceLibrary(api: FakeDeviceApi(), fs: MemoryAppFs(), uploader: FakeUploader(), leaveWarning: (_) {});
     browse = BrowseState(

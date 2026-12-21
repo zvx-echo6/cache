@@ -68,6 +68,9 @@ impl Inner {
         if self.dir.join("no-group-auto").exists() {
             return;
         }
+        if !self.group_inventory_ready.load(Ordering::Acquire) {
+            self.group_inventory_start.notified().await;
+        }
         let mut notices = BTreeMap::new();
         while !self.stop.load(Ordering::Relaxed) {
             if let Err(error) = self.group_transfer_round(&mut notices).await {

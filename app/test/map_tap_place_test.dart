@@ -570,9 +570,10 @@ void _areaScreenTests() {
       await m.finish(tester);
     });
 
-    testWidgets('on a style load the Maps screen hides the POI layer, adds every chip, then shows it (the same helper as the place map)', (tester) async {
+    testWidgets('after the base is presented Maps hides the POI layer, adds every chip, then shows it', (tester) async {
       final m = _Maps();
       await m.pump(tester);
+      m.map.onMapIdle!();
       // The chips are drawn with real image encoding, which takes real time.
       for (var i = 0; i < 40 && !m.camera.styleEvents.contains('visible:pois:true'); i++) {
         await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));

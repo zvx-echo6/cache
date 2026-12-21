@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'file_worker.dart';
 
 /// How warm the device says it is (Android's PowerManager thermal status, iOS's ProcessInfo thermal state): background index
 /// work eases off as it warms and pauses when severe (search/index_throttle.dart). iOS's fair is [light], serious [severe].
@@ -65,7 +66,7 @@ Future<BatteryReading?> readBattery({bool? mobile, String linuxRoot = '/sys/clas
         headroom: headroom == null || headroom.isNaN || headroom < 0 ? null : headroom,
       );
     }
-    if (Platform.isLinux) return readLinuxBattery(linuxRoot);
+    if (Platform.isLinux) return await inventoryFileWorker.run(linuxRoot, readLinuxBattery);
   } on MissingPluginException {
     return null;
   } on PlatformException {

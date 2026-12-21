@@ -115,7 +115,7 @@ void main() {
 
   testWidgets('an installed entry says "On this phone" instead of a download button', (tester) async {
     File('${sources.zimsDir!.path}/wikivoyage_en_europe_maxi_2026-09.zim').writeAsBytesSync([0]);
-    await sources.refresh();
+    await tester.runAsync(sources.refresh);
     final b = make(recorded);
     await tester.runAsync(b.init);
     await tester.pumpWidget(app(AddToLibraryScreen(browse: b)));
@@ -126,7 +126,7 @@ void main() {
 
   testWidgets('the Library lists ZIMs by their real title in one line, with an "Update ready" badge only for the exception', (tester) async {
     File('${sources.zimsDir!.path}/wikivoyage_en_europe_maxi_2026-03.zim').writeAsBytesSync(List.filled(2048, 0));
-    await sources.refresh();
+    await tester.runAsync(sources.refresh);
     final f = File(sources.zims.single.path);
     sources.titles[f.path] = 'Wikivoyage Europe';
     sources.ids[f.path] = '17e9fb54-9554-d2cd-e15f-17cf750882d1';
@@ -153,7 +153,7 @@ void main() {
 
   testWidgets('press and hold opens the one menu; Delete asks first with what it frees', (tester) async {
     File('${sources.zimsDir!.path}/wikivoyage_en_europe_maxi_2026-03.zim').writeAsBytesSync(List.filled(2048, 0));
-    await sources.refresh();
+    await tester.runAsync(sources.refresh);
     final f = File(sources.zims.single.path);
     sources.titles[f.path] = 'Wikivoyage Europe';
     final b = make(recorded);
@@ -180,12 +180,16 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('confirm-delete')));
     await tester.pumpAndSettle();
+    for (var i = 0; i < 80 && sources.zims.isNotEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+    }
     expect(sources.zims, isEmpty);
   });
 
   testWidgets('Get icon from source shows "Getting icon…" while it works, then says how it went', (tester) async {
     File('${sources.zimsDir!.path}/wikivoyage_en_europe_maxi_2026-09.zim').writeAsBytesSync(List.filled(2048, 0));
-    await sources.refresh();
+    await tester.runAsync(sources.refresh);
     sources.titles[sources.zims.single.path] = 'Wikivoyage Europe';
     final gate = Completer<Uint8List?>();
     final b = make(recorded, iconFetch: (u) => gate.future);

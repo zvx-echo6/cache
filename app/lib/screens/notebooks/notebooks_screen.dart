@@ -192,8 +192,11 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
     ),
   );
 
-  Widget _shelf(BuildContext context) {
+  Widget _shelf(BuildContext context) => ListenableBuilder(listenable: nb, builder: _shelfForState);
+
+  Widget _shelfForState(BuildContext context, Widget? child) {
     final k = context.t;
+    final ready = !nb.loading && nb.error == null;
     final hasMenu = widget.deps.connections != null || widget.deps.deviceConnections != null || widget.deps.pin != null;
     // The Linux desktop: from 1280 the 300-wide shelf is permanent, so it has no hide button. At 1024 to 1279 the button stays and
     // Search moves into the overflow menu when there is one; with no menu it stays in the header beside add, and the
@@ -210,16 +213,17 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
         title: Text('Notebooks', style: narrow ? const TextStyle(fontSize: 18) : null),
         actions: [
           if (!wide) ?paneHideButton(context),
-          IconButton(key: const ValueKey('notebooks-add'), tooltip: 'Add', icon: const Icon(Icons.add), onPressed: _add),
+          IconButton(key: const ValueKey('notebooks-add'), tooltip: 'Add', icon: const Icon(Icons.add), onPressed: ready ? _add : null),
           if (!searchInMenu) IconButton(
             key: const ValueKey('notebooks-search'),
             tooltip: 'Search',
             icon: const Icon(Icons.search),
-            onPressed: openSearch,
+            onPressed: ready ? openSearch : null,
           ),
           if (hasMenu)
             PopupMenuButton<String>(
               key: const ValueKey('notebooks-menu'),
+              enabled: ready,
               onSelected: (c) {
                 if (c == 'search') return openSearch();
                 final d = widget.deps;

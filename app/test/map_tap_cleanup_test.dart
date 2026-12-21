@@ -826,6 +826,13 @@ void main() {
     testWidgets('a tap on a repeater while choosing directions still opens that repeater; only empty map is back', (tester) async {
       final m = _Maps();
       await m.pump(tester);
+      expect(m.camera.sources[kUserSource], isNull);
+      m.map.onMapIdle!();
+      for (var i = 0; i < 80 && !m.camera.sources.containsKey(kUserSource); i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump();
+      }
+      expect(m.camera.sources[kUserSource], isNotNull);
       await m.directionsFromPin(tester);
       m.camera.hits[kUserRepeaters] = [_raw('Point', [-113.46, 42.56], {'list': 'l2', 'item': 1, 'name': 'K7ABC'})];
       await m.tap(tester, 42.56, -113.46);

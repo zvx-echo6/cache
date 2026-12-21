@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import '../weather/first_forecast_timing.dart';
 
 import '../brand.dart';
+import '../sources/sources_state.dart';
 import '../car/car_voice_access.dart';
 import '../car/car_voice_card.dart';
 import '../desktop/desktop.dart';
@@ -41,6 +42,7 @@ class HomeScreen extends StatefulWidget {
     required this.onOpenSettings,
     required this.onOpenShortcut,
     this.search,
+    this.searchSources,
     this.searchFootnote,
     this.weather,
     this.onOpenWeather,
@@ -101,6 +103,7 @@ class HomeScreen extends StatefulWidget {
 
   /// Searches every module as the person types; null searches nothing (the Ask row stays).
   final AppSearch? search;
+  final SourcesState? searchSources;
 
   /// One quiet line at the very bottom of the results, under the list, never above it (libraries whose PDFs are not searchable
   /// yet); null shows none.
@@ -126,12 +129,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
   /// True while a module is still searching: Home then shows what has arrived, with a thin bar, and not "Nothing found".
   bool _searching = false;
+  String? _searchStatus;
 
   LayoutState get layout => widget.layout;
 
   @override
   void initState() {
     super.initState();
+    _searchStatus = _currentSearchStatus;
+    widget.searchSources?.addListener(_searchAvailability);
     homeSearchRequests.addListener(_focusSearch);
     widget.searchFor?.addListener(_searchForRequested);
     widget.restoredQuestion?.addListener(_restoreQuestion);
@@ -141,6 +147,21 @@ class _HomeScreenState extends State<HomeScreen> {
     _focus.addListener(() {
       if (_focus.hasFocus) SearchModel.aboutToSearch();
     });
+  }
+
+  String? get _currentSearchStatus {
+    final sources = widget.searchSources;
+    if (sources?.coreOpening == true) return 'Loading places and library search…';
+    if (sources?.unavailable != null) return 'Places and library search could not open';
+    return null;
+  }
+
+  void _searchAvailability() {
+    final status = _currentSearchStatus;
+    if (status == _searchStatus) return;
+    final text = _query.text;
+    setState(() => _searchStatus = status);
+    if (text.trim().isNotEmpty) _changed(text);
   }
 
   /// The "/" key on the Linux desktop: the search box has the focus once Home is the page shown.
@@ -173,6 +194,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   void dispose() {
+    widget.searchSources?.removeListener(_searchAvailability);
     widget.searchFor?.removeListener(_searchForRequested);
     widget.restoredQuestion?.removeListener(_restoreQuestion);
     homeSearchRequests.removeListener(_focusSearch);
@@ -500,7 +522,9 @@ class _HomeScreenState extends State<HomeScreen> {
               title: Text(plat.isWeb ? 'Ask on this server' : 'Ask on this device', style: TextStyle(color: k.accent)),
               onTap: _choosingModel ? null : _setUpAsk,
             ),
-          if (_searching && (results == null || results.isEmpty))
+          if (_searchStatus case final status?)
+            row(key: const ValueKey('home-search-startup'), icon: Icons.search, title: Text(status))
+          else if (_searching && (results == null || results.isEmpty))
             const SizedBox.shrink()
           else if (results != null && results.isEmpty)
             row(
@@ -523,7 +547,7 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
     );
     final note = widget.searchFootnote;
-    if (note == null || results == null) return list;
+    if (note == null || results == null || _searchStatus != null) return list;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, mainAxisSize: MainAxisSize.min, children: [list, note]);
   }
 
@@ -757,9 +781,9 @@ class _WeatherCardState extends State<_WeatherCard> {
           final chosen = w.homePlaceNow();
           final answered = previous?.answer?.place;
           final earlier = chosen?.id == answered?.id && chosen?.key == answered?.key ? previous : null;
-          final h = earlier == null
-              ? (w.homeCardNow() ?? const HomeWeather(message: '…'))
-              : w.homeCardAsOfNow(earlier);
+          final h = w.homeCardNow() ?? (earlier == null
+              ? HomeWeather(message: w.firstForecastStatus)
+              : w.homeCardAsOfNow(earlier));
           (_timing ??= FirstForecastTiming('home', w.clockNow)).shown(
             local: w.started,
             useful: h.temperature != null || h.conditions != null || h.high != null || h.low != null,

@@ -85,7 +85,13 @@ class AlertFocus {
 
 /// The sources whose items raise a pop-up: warnings and fires (the same ones the Home Alerts card counts). Earthquakes, rivers and
 /// the rest stay on the Weather screen.
-bool raisesAlerts(AlertSourceView<AlertSource> v) => v.source.category == 'alerts' || v.source.category == 'fire' || v.source.id == 'alerts';
+bool raisesAlerts(AlertSourceView<AlertSource> v) => watchesAlertsFrom(v.source, PlaceAlertRule.same);
+
+bool watchesAlertsFrom(AlertSource source, PlaceAlertRule rule) => switch (rule.mode) {
+  PlaceAlertMode.off => false,
+  PlaceAlertMode.same => source.category == 'alerts' || source.category == 'fire' || source.id == 'alerts',
+  PlaceAlertMode.custom => rule.kinds.contains(source.category == 'other' && source.id == 'alerts' ? 'alerts' : source.category),
+};
 
 /// How far out a fire near a place counts as serious, in miles, when nothing else is set for the place.
 const double kFireReachMiles = 10;
@@ -493,8 +499,7 @@ List<NewAlert> pickNewAlerts(Map<WatchPlace, List<AlertSourceView<AlertSource>>>
     final rule = rules?.call(place.id) ?? PlaceAlertRule.same;
     if (rule.mode == PlaceAlertMode.off) continue;
     final custom = rule.mode == PlaceAlertMode.custom;
-    bool counts(AlertSourceView<AlertSource> v) => custom ? rule.kinds.contains(v.source.category == 'other' && v.source.id == 'alerts' ? 'alerts' : v.source.category) : raisesAlerts(v);
-    final counted = [for (final v in e.value) if (counts(v) && !v.missing && !v.expired) v];
+    final counted = [for (final v in e.value) if (watchesAlertsFrom(v.source, rule) && !v.missing && !v.expired) v];
     for (final v in counted) {
       final ownNames = v.source.category == 'fire' ? ownFireNames(v) : const <String>{};
       for (final i in v.active) {

@@ -230,6 +230,7 @@ class FakeLiveCore implements LiveCore {
 
   /// While set, a download waits for it (a slow provider): a test looks at the page meanwhile.
   Completer<void>? fetchGate;
+  Future<void> Function(Map<String, dynamic>)? beforeFetch;
 
   @override
   Future<void> deleteSavedPlace(String key) async {
@@ -253,6 +254,7 @@ class FakeLiveCore implements LiveCore {
   Future<Map<String, dynamic>> fetch(Map<String, dynamic> request) async {
     fetches.add(request);
     await fetchGate?.future;
+    await beforeFetch?.call(request);
     final e = fetchErrors[request['source']];
     if (e != null) throw e;
     // As the core does: a source whose definition needs a key is fetched with the key in the request, else with the one the core

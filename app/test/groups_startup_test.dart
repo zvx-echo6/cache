@@ -210,6 +210,37 @@ void main() {
     expect(file.readAsStringSync(), saved);
   });
 
+  test('foreground Groups publishes membership before admitting package maintenance', () async {
+    final window = Completer<bool>();
+    final carrier = _StalledCarrier();
+    final core = _StartupCore(Future.value());
+    final sharing = SharingState(
+      policy: DataPolicy(settings: testPolicy().settings, probe: carrier),
+      kinds: const [],
+      supportDir: () async => dir,
+      groupMaintenanceReady: () => window.future,
+      opener: (options) async {
+        expect(options['defer_group_inventory'], isTrue);
+        expect(options['network'], isFalse);
+        return core;
+      },
+    );
+    final groups = GroupsController(sharing);
+    addTearDown(sharing.dispose);
+    addTearDown(groups.dispose);
+    final start = sharing.setUp();
+    await _until(() async => groups.loaded, 'Membership was not published');
+    expect(groups.groups.single.name, 'Saved membership');
+    expect(core.inventoryStarted.isCompleted, isFalse);
+    window.complete(true);
+    expect(core.argsOf['start_group_inventory'], isNull);
+    carrier.carrier.complete(ConnectionKind.none);
+    await start;
+    await core.inventoryStarted.future.timeout(const Duration(seconds: 5));
+    expect(core.argsOf['start_group_inventory'], hasLength(1));
+    expect(readSyncConfig(dir.path)?.containsKey('defer_group_inventory'), isFalse);
+  });
+
   final library = Platform.environment['CACHE_CORE_LIB'];
   // Run with a cache_search library built with --features cache_sync/test-hooks.
   final legacyDisabled = Platform.environment['CACHE_TEST_GROUP_HOOKS'] != '1';

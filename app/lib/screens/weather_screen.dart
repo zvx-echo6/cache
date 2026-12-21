@@ -31,9 +31,10 @@ import '../platform/app_log.dart';
 /// day. Everything shows at once from what is stored; nothing here is a setting. A thing that is happening opens with "Ask
 /// about this".
 class WeatherScreen extends StatefulWidget {
-  const WeatherScreen({super.key, required this.weather, this.onAsk, this.onOpenSettings, this.turnOn});
+  const WeatherScreen({super.key, required this.weather, this.onAsk, this.onOpenSettings, this.turnOn, this.active = true});
 
   final WeatherState weather;
+  final bool active;
 
   /// "Turn on weather" and "Choose a place instead" in the empty states, and "Add a place" in Places; without it they only
   /// point to Settings.
@@ -88,10 +89,18 @@ class _WeatherScreenState extends State<WeatherScreen> {
 
   @override
   void dispose() {
+    if (widget.active && w.preferredPlaceId == _placeId) w.preferredPlaceId = null;
     w.removeListener(_changed);
     w.focus.removeListener(_onFocus);
     _answered.dispose();
     super.dispose();
+  }
+
+  @override
+  void didUpdateWidget(WeatherScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active == oldWidget.active) return;
+    w.preferredPlaceId = widget.active ? _placeId : null;
   }
 
   /// The places' own alert rules say how far out a fire is serious; they are in a small file, read once.
@@ -106,10 +115,12 @@ class _WeatherScreenState extends State<WeatherScreen> {
     if (f == null || !mounted) return;
     w.focus.value = null;
     setState(() => _placeId = f.placeId);
+    if (widget.active) w.preferredPlaceId = f.placeId;
     await _load();
     if (!mounted || _placeId != f.placeId) return;
     // (a place that is no longer watched has nothing to open: it says the same)
-    for (final v in _answers[f.placeId] ?? const <SourceView>[]) {
+    final place = _places?.where((p) => p.id == f.placeId).firstOrNull;
+    for (final v in place == null ? const <SourceView>[] : _summary(place).views) {
       for (final i in v.items) {
         if (i.address == f.address) {
           _openItem(context, v, i);
@@ -153,12 +164,9 @@ class _WeatherScreenState extends State<WeatherScreen> {
     });
     final p = places.where((p) => p.id == _placeId).firstOrNull;
     if (p == null) return;
-    if (selected?.id == p.id && selected?.key == p.key) {
-      await early;
-    } else {
-      await _readPlace(load, p);
-    }
-    if (mounted && load == _loads) unawaited(_loadOthers(load, places, p.id));
+    final reading = selected?.id == p.id && selected?.key == p.key ? early : _readPlace(load, p);
+    unawaited(_loadOthers(load, places, p.id));
+    await reading;
   }
 
   Future<void> _readPlace(int load, WatchPlace p) async {
@@ -178,18 +186,18 @@ class _WeatherScreenState extends State<WeatherScreen> {
   /// The other watched places, after the one on screen: Places lists each one's temperature and worst event, and the top card
   /// says when something serious is at another place. One place at a time, from what the core has stored.
   Future<void> _loadOthers(int load, List<WatchPlace> places, String shown) async {
-    for (final q in places) {
-      if (q.id == shown) continue;
+    await Future.wait([for (final q in places) if (q.id != shown) () async {
       final views = await w.viewFor(q);
       if (!mounted || load != _loads) return;
       _keepAnswer(q, views);
-    }
+    }()]);
   }
 
   void _pick(List<WatchPlace> places) {
     if (_placeId == null || !places.any((p) => p.id == _placeId)) {
       _placeId = places.isEmpty ? null : places.firstWhere((p) => p.kind == PlaceKind.here, orElse: () => places.first).id;
     }
+    if (widget.active) w.preferredPlaceId = _placeId;
   }
 
   /// Shows another watched place.
@@ -198,12 +206,13 @@ class _WeatherScreenState extends State<WeatherScreen> {
       _placeId = placeId;
       _allDays = false;
     });
+    if (widget.active) w.preferredPlaceId = placeId;
     _load();
   }
 
   Future<void> _update() async {
     logInfo('Weather: Update now tapped; ${w.sourcesLine()}');
-    final r = await w.updateNow(force: true);
+    final r = await w.updateNow(force: true, waitForAlerts: false);
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -214,10 +223,14 @@ class _WeatherScreenState extends State<WeatherScreen> {
   /// What the screen says about [p]: from the core's answer when it has come, else from what the app kept.
   PlaceSummary _summary(WatchPlace p) {
     final answered = _answerPositions[p.id] == p.key ? _answers[p.id] : null;
+    final views = {
+      for (final v in answered ?? const <SourceView>[]) v.source.id: v,
+      for (final v in w.keptViewFor(p) ?? const <SourceView>[]) v.source.id: v,
+    };
     return PlaceSummary.of(
       place: p,
       // a source switched off since the answer is not shown
-      views: answered == null ? (w.keptViewFor(p) ?? const []) : [for (final v in answered) if (w.isOn(v.source.id)) v],
+      views: [for (final c in w.enabledSources) ?views[c.id]],
       enabled: w.enabledSources,
       clock: w.clockNow,
       rule: w.placeAlerts?.ruleFor(p.id) ?? PlaceAlertRule.same,
@@ -271,7 +284,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
                           : _empty(context, 'Weather is off.', 'Get the forecast, weather alerts and wildfires for where you are.'),
                     )
                   else if (places == null)
-                    ...whole(const SizedBox.shrink())
+                    ...whole(_empty(context, w.firstForecastStatus, '', offerTurnOn: false))
                   else if (places.isEmpty && w.waitingForPosition)
                     // "Where I am" is watched and the phone does not know where it is yet: weather is on, so this is not the
                     // "Turn on weather" page (which read as the settings), it is what Home's card says.
@@ -451,11 +464,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
     if (main != null && period != null) return _period(context, s, main, period);
     if (s.forecastExpired) return [words('Forecast expired, needs a connection')];
     // The core has not said yet what it holds, and nothing is kept: not known, which is not "none".
-    if (main == null && s.pending) {
-      return const [
-        Padding(padding: EdgeInsets.fromLTRB(0, 8, 8, 8), child: SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2.5))),
-      ];
-    }
+    if (main == null && (s.pending || w.updating || w.noNetwork)) return [words(w.firstForecastStatus)];
     return [words(main == null ? 'No forecast yet' : 'No forecast.')];
   }
 
@@ -648,7 +657,7 @@ class _WeatherScreenState extends State<WeatherScreen> {
     if (w.connection != ConnectionKind.none && !s.pending) {
       final failed = [
         for (final v in s.views)
-          if (w.keyReady(v.source) && (v.error != null || w.sourceErrors.containsKey(v.source.id))) v,
+          if (w.keyReady(v.source) && v.error != null) v,
       ];
       if (failed.length == 1) {
         final v = failed.single;
@@ -1189,11 +1198,11 @@ class _WeatherScreenState extends State<WeatherScreen> {
     final first = ranked.firstOrNull;
     if (first != null) return (first.item.label, ranked.length == 1 ? null : ' · +${ranked.length - 1} more', first.serious);
     // nothing kept and no answer yet is not known, which is not "nothing downloaded"
-    if (!s.anyStored) return (s.pending ? kWeatherStarting : 'Nothing downloaded yet', null, false);
+    if (!s.anyStored) return (s.pending ? w.firstForecastStatus : 'Nothing downloaded yet', null, false);
     if (s.tooOld) return (_tooOldWords(s), null, false);
     if (s.calm) return (_calmWords(s), null, false);
     if (!s.alertsOn) return ('Alerts and fires are not switched on', null, false);
-    return (s.pending ? kWeatherStarting : 'Not checked yet', null, false);
+    return (s.pending ? w.firstForecastStatus : 'Not checked yet', null, false);
   }
 
   Widget _placeRow(BuildContext ctx, WatchPlace p) {

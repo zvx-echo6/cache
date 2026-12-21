@@ -18,6 +18,7 @@ import '../search/icu_data.dart';
 import '../search/search_access.dart';
 import '../search/server_index_progress.dart';
 import '../platform/app_log.dart';
+import '../platform/file_worker.dart';
 import '../platform.dart' as plat;
 
 export '../sharing/share_rules.dart' show kZimNotShared;
@@ -62,7 +63,8 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     this.indexesDirOverride,
     this.nativeFactory,
     this.coreExtras,
-  });
+    bool indexAtStartup = true,
+  }) : _indexMaintenanceAllowed = indexAtStartup;
 
   final DiagnosticRecorderGetter? diagnostics;
 
@@ -92,7 +94,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   void setDeviceSizes(Map<String, int> sizes) {
     if (!plat.isWeb || mapEquals(_deviceSizes, sizes)) return;
     _deviceSizes = sizes;
-    _scan();
+    _scanServer();
     notifyListeners();
   }
 
@@ -128,6 +130,9 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   Future<void>? _refreshingPlaces;
 
   bool get coreReady => _core != null;
+  bool _opening = false;
+  bool _indexMaintenanceAllowed;
+  bool get coreOpening => _opening && !coreReady && unavailable == null;
 
   final Completer<SearchCore?> _coreOpened = Completer<SearchCore?>();
   final Completer<SearchCore> _everOpened = Completer<SearchCore>();
@@ -158,6 +163,9 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     if (core != null) return Future.value(core);
     if (!_coreOpened.isCompleted) return _coreOpened.future;
     return _retrying ??= () async {
+      _opening = true;
+      unavailable = null;
+      notifyListeners();
       try {
         final opened = await _openCore();
         if (opened != null) {
@@ -166,6 +174,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
         }
         return opened;
       } finally {
+        _opening = false;
         _retrying = null;
       }
     }();
@@ -174,27 +183,61 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   Map<String, dynamic> _extra = const {};
 
   /// The "layers" section of the core's config, which a layer download job takes along.
-  Map<String, dynamic> get layersSection => ((_extra['layers'] as Map?) ?? const {}).cast<String, dynamic>();
+  Map<String, dynamic> get layersSection =>
+      _mapConfig ?? ((_extra['layers'] as Map?) ?? const {}).cast<String, dynamic>();
+
+  Map<String, dynamic>? _mapConfig;
+  Future<Map<String, dynamic>>? _preparingLayers;
+
+  Future<Map<String, dynamic>> _prepareLayers() => _preparingLayers ??= () async {
+    try {
+      if (coreExtras case {'layers': final Map layers}) {
+        return _mapConfig = layers.cast<String, dynamic>();
+      }
+      final support = Directory(await appSupportPath());
+      final definitions = Directory('${support.path}/layer-defs');
+      await installStarterLayers(definitions);
+      return _mapConfig = {...buildLayerConfig(support, definitions: definitions), 'online': false};
+    } catch (_) {
+      _preparingLayers = null;
+      rethrow;
+    }
+  }();
+
+  /// The map's worker opens only the shared layers. ZIM, ICU, Regions and notebook recovery run on the search worker.
+  Future<SearchCore?> openMapLayers() async {
+    if (plat.isWeb) return whenCoreReady();
+    final layers = await _prepareLayers();
+    return SearchCore.open(const [], extra: {'layers': layers},
+        native: nativeFactory ?? _defaultNative, diagnostics: diagnostics);
+  }
 
   /// The sections of the config beyond the sources, as they were when the core was opened (the map's search and routing
   /// look for `places` and `routing` here).
   Map<String, dynamic> get openedExtra => _extra;
 
   Future<void> init() async {
+    _opening = true;
+    notifyListeners();
     // In a browser the server owns the sources and their folders: nothing is scanned or created here, and the list comes from
     // the core's status.
-    if (!plat.isWeb) {
-      zimsDir = zimsDirOverride ?? await _defaultZimsDir();
-      indexesDir =
-          indexesDirOverride ??
-          Directory('${await appSupportPath()}/indexes');
-      await zimsDir!.create(recursive: true);
-      await indexesDir!.create(recursive: true);
-      _scan();
+    SearchCore? core;
+    try {
+      if (!plat.isWeb) {
+        zimsDir = zimsDirOverride ?? await _defaultZimsDir();
+        indexesDir = indexesDirOverride ?? Directory('${await appSupportPath()}/indexes');
+        await zimsDir!.create(recursive: true);
+        await indexesDir!.create(recursive: true);
+        await _scanLocal();
+      }
+      notifyListeners();
+      core = await _openCore();
+    } catch (e, stack) {
+      _noteOpenError(e, stack);
+    } finally {
+      _opening = false;
+      if (!_coreOpened.isCompleted) _coreOpened.complete(core);
     }
-    notifyListeners();
-    final core = await _openCore();
-    if (!_coreOpened.isCompleted) _coreOpened.complete(core);
     if (core == null) return;
     await _applyFix();
     await refresh();
@@ -207,23 +250,21 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     try {
       // In a browser the server opens the core with its own config (open is answered there), so nothing is built here.
       final extra = _extra = coreExtras ?? (plat.isWeb ? await _webExtras() : await _defaultExtras());
+      logInfo('Search startup: config ready ${clock.elapsedMilliseconds} ms');
       if (!_configBuilt.isCompleted) _configBuilt.complete(extra);
       final configs = plat.isWeb ? const <SourceConfig>[] : _configs();
       final plan = plat.isWeb ? null : await _sourcePlan(configs);
+      final opening = Stopwatch()..start();
       core = await SearchCore.open(
         configs,
         extra: extra,
         native: nativeFactory ?? _defaultNative,
         diagnostics: diagnostics,
       );
+      logInfo('Search startup: core open ${opening.elapsedMilliseconds} ms');
       _appliedSourcePlan = plan;
     } catch (e, stack) {
-      logError('Search core startup failed', error: e, stack: stack);
-      if (!_configBuilt.isCompleted) _configBuilt.complete(null);
-      unavailable = e is CacheSearchException
-          ? e.message
-          : 'Search is not available on this device';
-      notifyListeners();
+      _noteOpenError(e, stack);
       return null;
     }
     _core = core;
@@ -235,6 +276,13 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     logInfo('Search core opened in ${clock.elapsedMilliseconds} ms (${_configs().length} sources)');
     unawaited(_logOpenTimings(core));
     return core;
+  }
+
+  void _noteOpenError(Object error, StackTrace stack) {
+    logError('Search core startup failed', error: error, stack: stack);
+    if (!_configBuilt.isCompleted) _configBuilt.complete(null);
+    unavailable = error is CacheSearchException ? error.message : 'Search is not available on this device';
+    if (!_closed) notifyListeners();
   }
 
   /// The core's own lines about how long its open took (the ZIM opens and the steps after them), into the log.
@@ -271,27 +319,41 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   Future<Map<String, dynamic>> _defaultExtras() async {
     final files = Directory(await appFilesPath());
     final support = Directory(await appSupportPath());
+    final libraryDir = plat.isAndroid ? await inventoryFileWorker.run('/proc/self/maps', _findNativeLibraryDir) : null;
     // libzim reads its ICU data from the folder ICU_DATA names, so this comes before the first cs_open.
+    final icu = Stopwatch()..start();
     try {
-      await installIcuData(supportDir: support);
+      await installIcuData(supportDir: support, libDir: libraryDir, detectLibrary: false);
     } catch (e) {
       logError('ICU data', error: e);
     }
-    final defs = Directory('${support.path}/layer-defs');
-    await installStarterLayers(defs);
+    logInfo('Search startup: ICU ready ${icu.elapsedMilliseconds} ms');
+    Map<String, dynamic>? layers;
+    try {
+      layers = await _prepareLayers();
+    } catch (e) {
+      logError('Map definitions', error: e);
+    }
     // The core reads live source definitions from here; the weather part of the app keeps in it the ones that are switched on.
     try {
       await Directory('${files.path}/live-defs').create(recursive: true);
     } catch (e) {
       logError('Live sources', error: e);
     }
-    return buildCoreExtras(
+    final extras = buildCoreExtras(
       filesDir: files,
       supportDir: support,
-      layerDefsDir: defs,
-      shim: shimPath(plat.isAndroid ? nativeLibraryDir() : null),
+      shim: shimPath(libraryDir),
     );
+    if (layers == null) {
+      extras.remove('layers');
+    } else {
+      extras['layers'] = layers;
+    }
+    return extras;
   }
+
+  static String? _findNativeLibraryDir(String mapsFile) => nativeLibraryDir(mapsFile: mapsFile);
 
   /// The core, for the tools and the host that feed it (null until it is open).
   SearchCore? get core => _core;
@@ -510,25 +572,27 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     return null;
   }
 
-  void _scan() {
+  void _scanServer() {
     final found = <ZimFile>[];
-    if (plat.isWeb) {
-      // The server's ZIMs, as the core lists them.
-      for (final s in _status.values) {
-        if (s.kind == 'zim') found.add(ZimFile(path: s.path, size: _deviceSizes[s.path.split(RegExp(r'[\\/]')).last] ?? 0));
-      }
-      found.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
-      zims = found;
-      return;
-    }
-    for (final f in zimsDir!.listSync().whereType<File>()) {
-      if (f.path.toLowerCase().endsWith('.zim')) {
-        found.add(ZimFile(path: f.path, size: f.lengthSync()));
-      }
+    // The server's ZIMs, as the core lists them.
+    for (final s in _status.values) {
+      if (s.kind == 'zim') found.add(ZimFile(path: s.path, size: _deviceSizes[s.path.split(RegExp(r'[\\/]')).last] ?? 0));
     }
     found.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     zims = found;
   }
+
+  Future<void> _scanLocal() async {
+    final path = zimsDir?.path;
+    if (path == null) return;
+    final found = await inventoryFileWorker.run(path, _readZims);
+    if (!_closed && zimsDir?.path == path) zims = found;
+  }
+
+  static List<ZimFile> _readZims(String path) => [
+    for (final file in Directory(path).listSync().whereType<File>())
+      if (file.path.toLowerCase().endsWith('.zim')) ZimFile(path: file.path, size: file.lengthSync()),
+  ]..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 
   ZimPhase phaseOf(ZimFile z) {
     if (_failed.containsKey(z.path)) return ZimPhase.failed;
@@ -664,7 +728,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
         // A server older than index.state: only the status is read.
         serverIndex.update(null);
       }
-      _scan();
+      _scanServer();
     } catch (e) {
       error = _words(e);
     } finally {
@@ -723,6 +787,11 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     return refresh();
   }
 
+  void startIndexMaintenance() {
+    _indexMaintenanceAllowed = true;
+    if (coreReady && !_closed) unawaited(refresh());
+  }
+
   Future<void> refresh() {
     final running = _refreshing;
     if (running != null) {
@@ -739,19 +808,22 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
 
   Future<void> _refreshOnce() async {
     try {
-      if (!plat.isWeb) _scan();
+      if (!plat.isWeb) await _scanLocal();
+      if (_closed) return;
       final core = _core;
       if (core == null) return;
       if (plat.isWeb) {
         // The server keeps the source list and builds the indexes; only its status is read.
         await _readStatus(core);
-        _scan();
+        _scanServer();
         _watchServerIndexing();
         return;
       }
       await _applySources(core);
       await _readStatus(core);
-      _dropOrphanIndexes();
+      if (!_indexMaintenanceAllowed) return;
+      await _dropOrphanIndexes();
+      if (_closed) return;
       for (final z in zims) {
         final s = _status[z.path];
         if (s == null ||
@@ -774,23 +846,23 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
 
   /// Deletes the search index of every ZIM that is no longer in the folder (deleted by hand, or by the sync), except one
   /// a job is still building. Run after the core is given the new list, so it no longer has those indexes open.
-  void _dropOrphanIndexes() {
+  Future<void> _dropOrphanIndexes() async {
     final dir = indexesDir;
-    if (dir == null || !dir.existsSync()) return;
+    if (dir == null || !await dir.exists()) return;
     String base(String path) => path.split(RegExp(r'[\\/]')).last;
-    final keep = {
-      for (final z in zims) '${z.fileName}.idx',
-      for (final path in _jobs.keys) '${base(path)}.idx',
-      for (final s in _status.values)
-        if (s.building) '${base(s.path)}.idx',
-    };
     // Tidying only: a folder that cannot be read or removed does not stop the indexing of new ZIMs.
     try {
-      for (final d in dir.listSync().whereType<Directory>()) {
-        final name = base(d.path);
-        if (!name.endsWith('.idx') || keep.contains(name)) continue;
+      final folders = await inventoryFileWorker.run(dir.path, _indexFolders);
+      final keep = {
+        for (final z in zims) '${z.fileName}.idx',
+        for (final s in _status.values) if (s.building) '${base(s.path)}.idx',
+      };
+      for (final path in folders) {
+        if (_closed) return;
+        final name = base(path);
+        if (keep.contains(name) || _jobs.keys.any((source) => '${base(source)}.idx' == name)) continue;
         try {
-          d.deleteSync(recursive: true);
+          await Directory(path).delete(recursive: true);
         } catch (e) {
           logError('Could not remove an index', error: e, detail: name);
         }
@@ -799,6 +871,11 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
       logError('Could not read the indexes folder', error: e);
     }
   }
+
+  static List<String> _indexFolders(String path) => [
+    for (final directory in Directory(path).listSync().whereType<Directory>())
+      if (directory.path.endsWith('.idx')) directory.path,
+  ];
 
   final Set<String> _loggedStatus = {};
 

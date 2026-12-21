@@ -129,6 +129,7 @@ class LibrarySearchProvider implements AppSearchProvider, DiagnosticSearchProvid
 
   @override
   Future<List<AppSearchResult>> search(String query, {int limit = 8}) async {
+    if (sources.coreOpening || sources.unavailable != null) return const [];
     final out = <AppSearchResult>[
       for (final z in sources.zims)
         if (textMatch(sources.titleOf(z), query) case final m when m > 0)
@@ -161,12 +162,13 @@ class LibrarySearchProvider implements AppSearchProvider, DiagnosticSearchProvid
 class PlacesSearchProvider implements AppSearchProvider, DiagnosticSearchProvider {
   @override
   DiagnosticSuboperation get diagnosticSuboperation => DiagnosticSuboperation.searchProvider;
-  PlacesSearchProvider({required this.backend, required this.near, required this.open, this.distance, this.diagnostics});
+  PlacesSearchProvider({required this.backend, required this.near, required this.open, this.distance, this.diagnostics, this.canRead});
 
   final MapBackend backend;
   final DiagnosticRecorderGetter? diagnostics;
   final GeoPoint? Function() near;
   final void Function(MapPlace p) open;
+  final bool Function()? canRead;
 
   /// "2.1 mi" for a distance in metres.
   final String Function(double metres)? distance;
@@ -179,6 +181,7 @@ class PlacesSearchProvider implements AppSearchProvider, DiagnosticSearchProvide
 
   @override
   Future<List<AppSearchResult>> search(String query, {int limit = 8}) async {
+    if (canRead?.call() == false) return const [];
     var saved = const <MapPlace>[];
     final savedSpan = diagnosticBegin(diagnostics, DiagnosticOperation.search, suboperation: DiagnosticSuboperation.searchPlacesSaved);
     try {

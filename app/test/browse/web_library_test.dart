@@ -339,7 +339,7 @@ void main() {
 
     testWidgets('an idle browser Library keeps its compact list without the icon hint', (tester) async {
       File('${sources.zimsDir!.path}/one.zim').writeAsBytesSync(List.filled(2048, 0));
-      await sources.refresh();
+      await tester.runAsync(sources.refresh);
       await show(tester);
       expect(find.byKey(const ValueKey('zim-one.zim')), findsOneWidget);
       expect(find.textContaining('Icons come from'), findsNothing);
@@ -356,7 +356,7 @@ void main() {
     testWidgets('deleting a ZIM that was uploaded says it comes back only by uploading it again; one that was downloaded keeps the phone\'s line', (tester) async {
       File('${sources.zimsDir!.path}/up.zim').writeAsBytesSync(List.filled(2048, 0));
       File('${sources.zimsDir!.path}/dl.zim').writeAsBytesSync(List.filled(2048, 0));
-      await sources.refresh();
+      await tester.runAsync(sources.refresh);
       for (final z in sources.zims) {
         sources.titles[z.path] = z.fileName == 'up.zim' ? 'Uploaded one' : 'Downloaded one';
       }

@@ -16,8 +16,8 @@ typedef SetEnv = void Function(String name, String value);
 /// Makes the ICU data a plain file in app storage (`<supportDir>/icu/icudt73l.dat`, copied again only when it is missing or a
 /// different size) and sets `ICU_DATA` to that folder in this process, which libzim reads when it first works. Call it before the
 /// first cs_open. Returns the folder, or null when this build has no ICU data (no libzim in it) or this is not Android.
-Future<String?> installIcuData({required Directory supportDir, String? libDir, SetEnv? setEnv}) async {
-  final dir = libDir ?? (plat.isAndroid ? nativeLibraryDir() : null);
+Future<String?> installIcuData({required Directory supportDir, String? libDir, SetEnv? setEnv, bool detectLibrary = true}) async {
+  final dir = libDir ?? (detectLibrary && plat.isAndroid ? nativeLibraryDir() : null);
   if (dir == null) return null;
   final src = File('$dir/$kIcuDataLibraryName');
   if (!src.existsSync()) return null;

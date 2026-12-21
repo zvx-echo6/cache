@@ -80,6 +80,7 @@ class SharingState extends ChangeNotifier {
     this.groupsLayoutHold,
     bool groupExchange = true,
     this.groupInventoryRoots,
+    this.groupMaintenanceReady,
   }) : _phoneGroupExchange = groupExchange,
        _log = log ?? ((l) => logInfo(l)),
        _timer = timer ?? Timer.new,
@@ -154,6 +155,7 @@ class SharingState extends ChangeNotifier {
     _changed();
   }
   final Future<Map<String, String>> Function()? groupInventoryRoots;
+  final Future<bool> Function()? groupMaintenanceReady;
   Future<void> Function(GroupSyncUpdate update)? onGroupSyncApplied;
   GroupSyncSnapshot _groupSync = const GroupSyncSnapshot.unavailable();
   GroupSyncSnapshot? get groupSync => !_groupSyncAllowed
@@ -175,6 +177,7 @@ class SharingState extends ChangeNotifier {
 
   Future<void> refreshGroupSync() async {
     if (!running || !_groupSyncAllowed) return;
+    if (_driver case final _PhoneDriver driver when !driver._groupInventoryReleased) return;
     final pending = _readingGroupSync;
     if (pending != null) {
       _groupSyncReadAgain = true;
@@ -1513,13 +1516,14 @@ class _PhoneDriver implements SharingDriver {
   Map<String, String> _configuredGroupRoots = const {};
   Future<void>? _sendingGroupIndexes;
   Future<void>? _groupPackagePreparation;
+  bool _groupInventoryReleased = true;
 
   Future<void> _sendGroupPackageIndexes() => _sendingGroupIndexes ??= _sendLatestGroupIndexes()
       .whenComplete(() { _sendingGroupIndexes = null; });
 
   Future<void> _sendLatestGroupIndexes() async {
     final core = _core;
-    if (core == null || !s._groupSyncAllowed) return;
+    if (core == null || !s._groupSyncAllowed || !_groupInventoryReleased) return;
     await _registerGroupRoots(core);
     while (identical(_core, core) && s._groupSyncAllowed) {
       final plan = s._groupPackageIndexes;
@@ -1558,6 +1562,22 @@ class _PhoneDriver implements SharingDriver {
       await _sendGroupPackageIndexes();
     } catch (error) {
       s._log('Group package index selection could not be sent (${error.runtimeType})');
+    }
+  }
+
+  Future<void> _releaseGroupInventory(SyncCoreLike core) async {
+    final ready = s.groupMaintenanceReady;
+    if (ready == null || !await ready() || _disposed || !identical(_core, core)) return;
+    _groupInventoryReleased = true;
+    final preparation = _groupPackagePreparation = _prepareGroupPackages();
+    try {
+      await preparation;
+      if (_disposed || !identical(_core, core)) return;
+      await core.call('start_group_inventory');
+      unawaited(s.refreshGroupSync());
+    } catch (error) {
+      _groupInventoryReleased = false;
+      s._log('Group package inventory could not start (${error.runtimeType})');
     }
   }
 
@@ -1652,6 +1672,7 @@ class _PhoneDriver implements SharingDriver {
         'metered': true,
         ..._groupsConfig,
         if (s.groupExchange) 'group_inventory_roots': _configuredGroupRoots,
+        if (s.groupExchange && s.groupMaintenanceReady != null) 'defer_group_inventory': true,
         if (s.groupExchange) 'group_notebook_db': '${dir.parent.path}/notebook/notebook.sqlite',
         // Reticulum's Wi-Fi discovery (the engine's `reticulum`; a peer it finds says `via: 'wifi'`).
         'reticulum': s._reticulum,
@@ -1692,7 +1713,8 @@ class _PhoneDriver implements SharingDriver {
       _groupsHeld = config['groups_hold'] == true;
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
       lock.engineStarted(kSyncWork);
-      _groupPackagePreparation = _prepareGroupPackages();
+      _groupInventoryReleased = config['defer_group_inventory'] != true;
+      if (_groupInventoryReleased) _groupPackagePreparation = _prepareGroupPackages();
       s._changed(); // Membership can read as soon as the core opens.
       unawaited(_updateGroupsHold());
       // A key the engine has just made (every copy was gone) is kept now; a copy that cannot be written is tried at the next start.
@@ -1706,6 +1728,7 @@ class _PhoneDriver implements SharingDriver {
       await _writeSnapshot();
       await _refreshStatus();
       await _applyPolicy();
+      if (!_groupInventoryReleased) unawaited(_releaseGroupInventory(core));
       await _feedAnnounceLocation();
       await _retire();
       await _repointAll();
@@ -2011,7 +2034,8 @@ class _PhoneDriver implements SharingDriver {
     if (c == null) return;
     final snap = jsonEncode({
       // The Groups switch as it is now, not as it was when the engine opened (left out when it gives none).
-      for (final e in c.entries) if (e.key != 'groups_off' && e.key != 'groups_hold') e.key: e.value,
+      for (final e in c.entries)
+        if (e.key != 'groups_off' && e.key != 'groups_hold' && e.key != 'defer_group_inventory') e.key: e.value,
       ..._groupsConfig,
       'only': {for (final a in always) a.id: _only[a.id] ?? const <String>[]},
       'never_fetch': {for (final e in _neverFetch.entries) e.key: e.value},

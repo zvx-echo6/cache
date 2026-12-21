@@ -50,12 +50,11 @@ class WeatherStatus {
 
 enum StatusTone { ok, warn, quiet }
 
-/// Home's Weather and alerts card while the weather part is starting and sources are on (the same placeholder Home shows while it
-/// reads the card).
+const String kWeatherStarting = 'Refreshing forecast…';
+
 /// What Home and the Weather screen say in the one state where weather does not work ([WeatherState.nothingWatched]).
 const String kWeatherHereOff = "Weather is off: your location isn't watched";
 
-const String kWeatherStarting = '…';
 
 /// What the Weather and alerts card on Home shows (see [WeatherState.homeCard]).
 class HomeWeather {
@@ -308,10 +307,22 @@ class WeatherState extends ChangeNotifier {
   bool _started = false;
   Future<void>? _starting;
   bool _startupPolicyReady = false;
+  Timer? _firstForecastTimer;
+  bool _firstForecastWaitEnded = false;
+  static const firstForecastWait = Duration(seconds: 4);
+
+  /// Shown while no forecast is available locally. The provider can still finish after this initial wait.
+  String get firstForecastStatus {
+    if (noNetwork) return 'Offline · No forecast saved';
+    return _firstForecastWaitEnded ? 'No forecast saved yet' : kWeatherStarting;
+  }
+
+  String? preferredPlaceId;
   bool _updating = false;
   bool _refreshing = false;
   final Map<String, String> _catalogueErrors = {};
   final Map<String, String> _sourceErrors = {};
+  final _placeSourceErrors = <(String, String, String?), String>{};
   final Map<String, SourceHealth> _health = {};
   DateTime? _lastOkAt;
   DateTime? _lastRunAt;
@@ -742,6 +753,10 @@ class WeatherState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherStart);
     final clock = Stopwatch()..start();
+    _firstForecastTimer ??= Timer(firstForecastWait, () {
+      _firstForecastWaitEnded = true;
+      notifyListeners();
+    });
     try {
       _store = catalogueFiles != null ? CatalogueStore.files(await catalogueFiles!()) : CatalogueStore((await catalogueDir!()));
       try {
@@ -750,8 +765,8 @@ class WeatherState extends ChangeNotifier {
         _weatherFailure(span, e);
         logError('Built-in live sources', error: e);
       }
-      _catalogues = _store!.loadAll();
-      _moveLinkedLists();
+      _catalogues = await _store!.loadAllInBackground();
+      await _moveLinkedLists();
       _readStatus();
       _readHereData();
       _readSaved();
@@ -769,6 +784,7 @@ class WeatherState extends ChangeNotifier {
       await _readKeys(diagnostics: () => recorder);
       _kind = await policy.probe.current();
       if (_kind != ConnectionKind.none) _lastOnlineAt = _now();
+      notifyListeners();
       settings.addListener(_onSettings);
       try {
         _sub = policy.probe.changes.listen(_onConnection);
@@ -1065,7 +1081,7 @@ class WeatherState extends ChangeNotifier {
             if (await policy.probe.current() == ConnectionKind.none) throw const NetworkProblem('No connection.');
             final loaded = await _loaderFor(recorder).load(url);
             _store!.save(loaded);
-            _catalogues = _store!.loadAll();
+            _catalogues = await _store!.loadAllInBackground();
             _weatherEnd(entry, DiagnosticOutcome.succeeded);
           } on CatalogueException catch (e) {
             _weatherEnd(entry, DiagnosticOutcome.failed, e is NetworkProblem ? DiagnosticReason.transport : DiagnosticReason.decode);
@@ -1078,7 +1094,7 @@ class WeatherState extends ChangeNotifier {
       } finally {
         _refreshing = false;
       }
-      _moveLinkedLists();
+      await _moveLinkedLists();
       await _readKeys(diagnostics: () => recorder);
       await _keepDefaultsOn();
       await _applyAll(diagnostics: () => recorder);
@@ -1151,7 +1167,7 @@ class WeatherState extends ChangeNotifier {
   Future<void> reloadOwn() async {
     final store = _store;
     if (store == null) return;
-    final fresh = store.loadAll().where((c) => c.url == ownListUrl).firstOrNull;
+    final fresh = (await store.loadAllInBackground()).where((c) => c.url == ownListUrl).firstOrNull;
     _catalogues = [for (final c in _catalogues) if (c.url != ownListUrl) c, ?fresh];
     await _readKeys();
     await _applyAll();
@@ -1174,7 +1190,7 @@ class WeatherState extends ChangeNotifier {
         defs[e.id] = x['definition'] as String;
       } catch (_) {}
     }
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     await _readKeys();
     await _applyAll();
     notifyListeners();
@@ -1209,7 +1225,7 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// Replaces the collection with [entries] and their [defs].
-  void _saveOwn(List<CatalogueEntry> entries, Map<String, String> defs) {
+  Future<void> _saveOwn(List<CatalogueEntry> entries, Map<String, String> defs) async {
     final cat = Catalogue(
       id: ownListId,
       title: ownListTitle,
@@ -1220,7 +1236,7 @@ class WeatherState extends ChangeNotifier {
       entries: entries,
     );
     _store!.save(LoadedCatalogue(url: ownListUrl, catalogue: cat, definitions: {for (final e in entries) e.id: defs[e.id]!}, skipped: const {}, at: _now()));
-    _catalogues = _store!.loadAll();
+    _catalogues = await _store!.loadAllInBackground();
   }
 
   /// [e] as an entry of the collection: listed under "Your own" (not featured, not switched on by default), its definition beside it.
@@ -1270,7 +1286,7 @@ class WeatherState extends ChangeNotifier {
   /// Links an earlier version added under "Add sources from a link" become part of "Your own": every source the kept copy holds is
   /// moved (its switch and its key stay, the ids are the same), and the link is dropped. A link not downloaded yet stays until a
   /// refresh brings its copy. A source the main list also has is the main list's. True when something moved.
-  bool _moveLinkedLists() {
+  Future<bool> _moveLinkedLists() async {
     final store = _store;
     if (store == null) return false;
     final links = [for (final u in settings.extraCatalogues) if (u != catalogueUrl) u];
@@ -1301,7 +1317,7 @@ class WeatherState extends ChangeNotifier {
       moved = true;
     }
     if (!moved) return false;
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     return true;
   }
 
@@ -1357,7 +1373,7 @@ class WeatherState extends ChangeNotifier {
     final own = _own;
     final entries = [for (final e in own?.catalogue.entries ?? const <CatalogueEntry>[]) if (e.id != id) e, _entryOf(c)];
     final defs = {...?own?.definitions, id: text};
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     settings.setLiveSourcesOn({id}, true);
     await _readKeys();
     await _applyAll();
@@ -1370,7 +1386,7 @@ class WeatherState extends ChangeNotifier {
     if (own == null || !own.catalogue.entries.any((e) => e.id == id)) return;
     final alias = sourceById(id)?.keyAlias;
     settings.setLiveSourcesOn(_same(id), false);
-    _saveOwn([for (final e in own.catalogue.entries) if (e.id != id) e], own.definitions);
+    await _saveOwn([for (final e in own.catalogue.entries) if (e.id != id) e], own.definitions);
     if (alias != null && sourcesUsingKey(alias).isEmpty) {
       try {
         await secrets.delete(secretName(alias));
@@ -1455,7 +1471,7 @@ class WeatherState extends ChangeNotifier {
       entries.add(_ownEntry(e));
       defs[e.id] = t;
     }
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     await _readKeys();
     await _applyAll();
   }
@@ -1467,7 +1483,7 @@ class WeatherState extends ChangeNotifier {
     settings.setCatalogueUrl(address);
     if (catalogueUrl == old) return;
     _store?.remove(old);
-    _catalogues = _store?.loadAll() ?? [];
+    _catalogues = await _store?.loadAllInBackground() ?? [];
     await _applyAll();
     await refreshCatalogues();
   }
@@ -1688,6 +1704,7 @@ class WeatherState extends ChangeNotifier {
               final result = await _fetchCore(c, {'source': c.id, 'place': placeRequest(here.first), 'now': isoWithOffset(_now())}, diagnostics: () => recorder);
               _weatherFetchResult(fetch, result);
               _noteHere(c, here.first);
+              await _publishFetch(c, here.first, recorder);
               _coreOffline = false;
               await _noteOutcome(c, SourceFailure.none);
             } catch (e) {
@@ -1798,64 +1815,72 @@ class WeatherState extends ChangeNotifier {
   /// own refresh intervals and quotas, so a copy that is still fresh is not downloaded again. Updates use any connection, mobile data
   /// too. [force] is a person's refresh: every source is downloaded again even when its copy is younger than its refresh interval (a
   /// forecast is kept for 3 hours), still within the core's quotas.
-  Future<UpdateReport> updateNow({bool force = false, DiagnosticRecorderGetter? diagnostics}) async {
+  Future<UpdateReport> updateNow({bool force = false, bool waitForAlerts = true, DiagnosticRecorderGetter? diagnostics}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherUpdate);
-    // One update at a time, from its first step to its alert check. [_updating] alone did not do it: it is set only once the
-    // places and the connection are known, so two calls in the same moment (back on the screen and a tap on Update now) both
-    // passed, downloaded everything twice and checked for alerts twice.
+    // One fetch round at a time, including its initial setup.
     if (_updating || _updateRunning) { _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld); return const UpdateReport(nothingToDo: 'Already updating'); }
     _updateRunning = true;
+    final (UpdateReport, Future<int>?) result;
     try {
       if (!_startupPolicyReady) await _starting;
-      final report = await _update(force, recorder, span);
-      _weatherReport(span, report);
-      return report;
+      result = await _update(force, recorder, span);
+      _weatherReport(span, result.$1);
     } catch (e) {
       _weatherFailure(span, e);
       rethrow;
     } finally {
       _updateRunning = false;
     }
+    if (waitForAlerts) {
+      await result.$2;
+      await _writingShown;
+    }
+    return result.$1;
   }
 
   /// An [updateNow] is under way, from before its first wait.
   bool _updateRunning = false;
 
-  Future<UpdateReport> _update(bool force, DiagnosticRecorder? recorder, DiagnosticSpan? span) async {
+  Future<(UpdateReport, Future<int>?)> _update(bool force, DiagnosticRecorder? recorder, DiagnosticSpan? span) async {
     final srcs = [for (final c in enabledSources) if (keyReady(c)) c];
-    if (srcs.isEmpty) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const UpdateReport(nothingToDo: 'Switch on a source to update it.'); }
-    final places = await watchedPlaces();
+    if (srcs.isEmpty) {
+      _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
+      return (const UpdateReport(nothingToDo: 'Switch on a source to update it.'), null);
+    }
+    final places = _prioritized(await watchedPlaces());
     if (places.isEmpty) {
       _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
-      return UpdateReport(nothingToDo: waitingForPosition ? 'Waiting for your position.' : 'No place is being watched. Choose one under Places.');
+      return (UpdateReport(nothingToDo: waitingForPosition ? 'Waiting for your position.' : 'No place is being watched. Choose one under Places.'), null);
     }
     _kind = await policy.probe.current();
     if (_kind == ConnectionKind.none) {
       notifyListeners();
-      return const UpdateReport(offline: true);
+      return (const UpdateReport(offline: true), null);
     }
     _lastOnlineAt = _now();
     _updating = true;
     _sourceErrors.clear();
+    _placeSourceErrors.clear();
     final kinds = <String, SourceFailure>{};
     _coreOffline = false;
     notifyListeners();
-    // The core reads its definitions from the folder: write it from what is on now, whichever way a source was switched on (a
-    // switch, Turn on weather, a catalogue's default), so no source that is on is missing there ("no live source").
-    await _syncFolder(diagnostics: () => recorder);
-    // The policy the core fetches under must be the one just checked (it is also what the assistant's fetch uses).
-    await pushPolicy(diagnostics: () => recorder);
     var fetched = 0, fresh = 0;
-    // Every source for every place at once: each download runs on a thread of the core's own (cs_live_fetch_start), so none waits
-    // for another's network and the core's worker stays free for searches and the stored data meanwhile. Failures are listed in
-    // the order of the sources and places, as before.
     final all = Stopwatch()..start();
-    Future<(bool, String?)> one(Connector c, WatchPlace p) => _fetchOne(c, p, force, kinds, diagnostics: () => recorder);
-
     final List<(bool, String?)> outcomes;
+    final Future<int> alerts;
     try {
-      outcomes = await Future.wait([for (final c in srcs) for (final p in places) one(c, p)]);
+      // Definitions and policy must be in place before the first request is admitted.
+      await _syncFolder(diagnostics: () => recorder);
+      await pushPolicy(diagnostics: () => recorder);
+      final sources = {
+        for (final c in srcs) c: _fetchPlaces(c, places, force, kinds, recorder),
+      };
+      alerts = _alertsAfter(sources, places, recorder);
+      unawaited(alerts.then<void>((_) {}, onError: (Object error, StackTrace stack) {
+        logError('Weather alert check', error: error, stack: stack);
+      }));
+      outcomes = (await Future.wait(sources.values)).expand((result) => result).toList();
     } finally {
       _updating = false;
     }
@@ -1871,7 +1896,7 @@ class WeatherState extends ChangeNotifier {
         got ? fetched++ : fresh++;
       }
     }
-    logInfo('Live update: ${outcomes.length} fetches at once in ${all.elapsedMilliseconds} ms ($fetched downloaded, $fresh still fresh, ${failures.length} failed)');
+    logInfo('Live update: ${outcomes.length} fetches in ${all.elapsedMilliseconds} ms ($fetched downloaded, $fresh still fresh, ${failures.length} failed)');
     _lastRunAt = _now();
     if (fetched + fresh > 0) _lastOkAt = _lastRunAt;
     _dataRevision++;
@@ -1879,10 +1904,33 @@ class WeatherState extends ChangeNotifier {
     _lastFailure = failures.isEmpty ? null : (failures.length == 1 ? failures.single : '${failures.length} updates failed: ${failures.join('; ')}');
     _saveStatus();
     notifyListeners();
-    // Every update checks, fresh copies included: an alert that arrived through the assistant or before pop-ups existed is still
-    // news; what was told before is never repeated.
-    await checkAlerts(diagnostics: () => recorder);
-    return UpdateReport(fetched: fetched, upToDate: fresh, failures: failures);
+    return (UpdateReport(fetched: fetched, upToDate: fresh, failures: failures), alerts);
+  }
+
+  List<WatchPlace> _prioritized(List<WatchPlace> places) {
+    final first = places.where((p) => p.id == preferredPlaceId).firstOrNull ?? _homeOf(places);
+    return [?first, for (final p in places) if (p != first) p];
+  }
+
+  Future<List<(bool, String?)>> _fetchPlaces(Connector source, List<WatchPlace> places,
+      bool force, Map<String, SourceFailure> kinds, DiagnosticRecorder? recorder) async {
+    Future<(bool, String?)> fetch(WatchPlace place) =>
+        _fetchOne(source, place, force, kinds, diagnostics: () => recorder);
+    final selected = await fetch(places.first);
+    return [selected, ...await Future.wait(places.skip(1).map(fetch))];
+  }
+
+  PlaceAlertRule _alertRule(WatchPlace place) => placeAlerts?.ruleFor(place.id) ?? PlaceAlertRule.same;
+
+  Future<int> _alertsAfter(Map<Connector, Future<List<(bool, String?)>>> fetches,
+      List<WatchPlace> places, DiagnosticRecorder? recorder) async {
+    await placeAlerts?.load();
+    await Future.wait([
+      for (final e in fetches.entries)
+        if (places.any((place) => watchesAlertsFrom(e.key, _alertRule(place)))) e.value,
+    ]);
+    if (_disposed) return 0;
+    return checkAlerts(diagnostics: () => recorder);
   }
 
   /// A download through the core. A road source's download first asks its site's limiter (one budget per site, ten calls every 60
@@ -1921,12 +1969,15 @@ class WeatherState extends ChangeNotifier {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherFetch);
     final took = Stopwatch()..start();
+    final placeSource = (c.id, p.id, p.key);
     try {
       final r = await _fetchCore(c, {'source': c.id, 'place': placeRequest(p), 'now': isoWithOffset(_now()), if (force) 'force': true}, diagnostics: () => recorder);
       final got = r['fetched'] == true;
       _weatherFetchResult(span, r);
       _noteHere(c, p);
+      _placeSourceErrors.remove(placeSource);
       logInfo('Live update ${c.id}: ${took.elapsedMilliseconds} ms, ${got ? 'downloaded' : 'still fresh'}');
+      await _publishFetch(c, p, recorder);
       return (got, null);
     } on CacheSearchException catch (e) {
       _weatherFailure(span, e);
@@ -1935,18 +1986,28 @@ class WeatherState extends ChangeNotifier {
       logInfo('Live update ${c.id}: ${took.elapsedMilliseconds} ms, failed (${e.code})');
       logError('Live update failed (${e.code})', error: e.message, detail: c.id);
       final who = c.provider.isEmpty ? c.title : c.provider;
-      _sourceErrors[c.id] = _fetchFailureWords(c, e);
+      _sourceErrors[c.id] = _placeSourceErrors[placeSource] = _fetchFailureWords(c, e);
       kinds.putIfAbsent(c.id, () => _failureOf(c, e));
       if (e.code == 'offline') _coreOffline = true;
+      notifyListeners();
       return (false, '$who for ${p.name} failed: ${_fetchFailureWords(c, e)}');
     } catch (e) {
       _weatherFailure(span, e);
       logInfo('Live update ${c.id}: ${took.elapsedMilliseconds} ms, failed');
       logError('Live update failed', error: e, detail: c.id);
-      _sourceErrors[c.id] = "Couldn't update.";
+      _sourceErrors[c.id] = _placeSourceErrors[placeSource] = "Couldn't update.";
       kinds.putIfAbsent(c.id, () => _failureOf(c, e));
+      notifyListeners();
       return (false, '${c.title} for ${p.name} failed');
     }
+  }
+
+  Future<void> _publishFetch(Connector source, WatchPlace place, DiagnosticRecorder? recorder) async {
+    bool current() => !_disposed &&
+        enabledSources.any((c) => c.id == source.id && c.defText == source.defText) &&
+        watchedPlacesNow().any((p) => p.id == place.id && p.key == place.key);
+    if (!current()) return;
+    await _readAnswers(place, [source], current, diagnostics: () => recorder);
   }
 
   /// Sources being updated one by one ([updateSource]); a row of such a source says Updating.
@@ -1961,7 +2022,7 @@ class WeatherState extends ChangeNotifier {
     try {
       if (_updating || _updateRunning || _updatingIds.contains(c.id)) { _weatherEnd(span, DiagnosticOutcome.held, DiagnosticReason.policyHeld); return const UpdateReport(nothingToDo: 'Already updating'); }
       if (!isOn(c.id) || !keyReady(c)) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return const UpdateReport(nothingToDo: 'Switch on a source to update it.'); }
-      final places = await watchedPlaces();
+      final places = _prioritized(await watchedPlaces());
       if (places.isEmpty) {
         _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
         return UpdateReport(nothingToDo: waitingForPosition ? 'Waiting for your position.' : 'No place is being watched. Choose one under Places.');
@@ -1974,6 +2035,7 @@ class WeatherState extends ChangeNotifier {
       }
       _updatingIds.add(c.id);
       _sourceErrors.remove(c.id);
+      _placeSourceErrors.removeWhere((key, _) => key.$1 == c.id);
       _coreOffline = false;
       notifyListeners();
       final kinds = <String, SourceFailure>{};
@@ -1982,7 +2044,7 @@ class WeatherState extends ChangeNotifier {
         await _syncFolder(diagnostics: () => recorder);
         await pushPolicy(diagnostics: () => recorder);
         logInfo('Live update of ${c.id} alone for ${places.length} places');
-        outcomes = await Future.wait([for (final p in places) _fetchOne(c, p, true, kinds, diagnostics: () => recorder)]);
+        outcomes = await _fetchPlaces(c, places, true, kinds, recorder);
       } finally {
         _updatingIds.remove(c.id);
       }
@@ -2165,10 +2227,11 @@ class WeatherState extends ChangeNotifier {
 
   Future<_WeatherAnswers> _readAnswers(WatchPlace p, List<Connector> sources, bool Function() current, {DiagnosticRecorderGetter? diagnostics}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
-    var kept = false;
     Future<(SourceView, Map<String, dynamic>?)> one(Connector c) async {
       final span = _weatherSpan(recorder, DiagnosticSuboperation.weatherRead);
       final key = '${c.id} ${p.id}';
+      final request = ++_shownRequest;
+      final error = _placeSourceErrors[(c.id, p.id, p.key)];
       (SourceView, Map<String, dynamic>)? lastForecast() {
         final last = _shown[key];
         if (last == null || groupOf(c) != LiveGroup.forecast || (last['items'] as List?)?.isNotEmpty != true || !_keptFits(last, p)) return null;
@@ -2181,17 +2244,24 @@ class WeatherState extends ChangeNotifier {
         // empty list when nothing is active (the "none active" entry is the assistant's tool's, not this call's), so it
         // replaces what was kept; else a warning that ended came back at every start until the core answered.
         final last = lastForecast();
-        final previous = DateTime.tryParse('${last?.$2['fetched_at']}');
+        final existing = _shown[key];
+        final previous = DateTime.tryParse('${existing?['fetched_at']}');
         final fetched = DateTime.tryParse('${g['fetched_at']}');
         final empty = (g['items'] as List?)?.isNotEmpty != true;
         final older = previous != null && fetched != null && fetched.isBefore(previous);
-        if (last != null && (older || !current())) {
+        final superseded = (_shownPublished[key] ?? 0) > request &&
+            (previous == null || fetched == null || !fetched.isAfter(previous));
+        if (existing != null && _keptFits(existing, p) && (older || superseded || !current())) {
           _weatherEnd(span, DiagnosticOutcome.succeeded);
-          return last;
+          return (_viewOf(c, p, existing, kept: true), existing);
         }
         if (current() && (last == null || !empty || groupOf(c) == LiveGroup.alerts)) {
-          _shown[key] = g;
-          kept = true;
+          _shownPublished[key] = request;
+          if (!mapEquals(existing, g)) {
+            _shown[key] = g;
+            unawaited(_saveShown());
+            notifyListeners();
+          }
         }
         final view = _viewOf(c, p, g);
         _weatherEnd(span, DiagnosticOutcome.succeeded);
@@ -2202,17 +2272,15 @@ class WeatherState extends ChangeNotifier {
         // never come true. It says why instead, in the words a failed update has for it.
         // Nothing downloaded because the last update failed for it: it says why, in that update's words, not that an update
         // will get it.
-        return lastForecast() ?? (SourceView(source: c, place: p, missing: true, error: e.code == 'not_found' ? (keyReady(c) ? _sourceErrors[c.id] : null) : (_sourceErrors[c.id] ?? e.message)), null);
+        return lastForecast() ?? (SourceView(source: c, place: p, missing: true, error: e.code == 'not_found' ? (keyReady(c) ? error : null) : (error ?? e.message)), null);
       } catch (e) {
         _weatherFailure(span, e);
-        return lastForecast() ?? (SourceView(source: c, place: p, missing: true, error: _sourceErrors[c.id]), null);
+        return lastForecast() ?? (SourceView(source: c, place: p, missing: true, error: error), null);
       }
     }
 
     // asked all at once (the core answers them one after another, without a round trip between)
-    final out = await Future.wait([for (final c in sources) one(c)]);
-    if (kept) unawaited(_saveShown());
-    return out;
+    return Future.wait([for (final c in sources) one(c)]);
   }
 
   /// The farthest "Where I am" borrows another key's data from, when its own key has none (metres).
@@ -2327,7 +2395,7 @@ class WeatherState extends ChangeNotifier {
       age: kept && fetched != null ? setupAge(_now().difference(fetched)) : g['age'] as String?,
       fetchedAt: g['fetched_at'] as String?,
       expired: g['expired'] == true || (kept && until != null && _now().isAfter(until)),
-      error: le is Map ? _fetchFailureWords(c, CacheSearchException('${le['code'] ?? 'fetch_failed'}', '${le['message']}')) : _sourceErrors[c.id],
+      error: le is Map ? _fetchFailureWords(c, CacheSearchException('${le['code'] ?? 'fetch_failed'}', '${le['message']}')) : _placeSourceErrors[(c.id, p.id, p.key)],
     );
   }
 
@@ -2341,12 +2409,17 @@ class WeatherState extends ChangeNotifier {
   /// The last answer the core gave for each source and place, also kept in a file: the core answers one call at a time, and while
   /// it downloads (a weather update, map sizes, a library) the Weather screen waited minutes for what is already on the phone.
   final Map<String, Map<String, dynamic>> _shown = {};
+  final Map<String, int> _shownPublished = {};
+  int _shownRequest = 0;
 
   /// What [viewFor] last gave for [p], at once and without the core, with each copy's age as of now; null when nothing is kept.
   List<SourceView>? keptViewFor(WatchPlace p) {
     final out = [
       for (final c in enabledSources)
-        if (_shown['${c.id} ${p.id}'] case final g? when _keptFits(g, p)) _viewOf(c, p, g, kept: true),
+        if (_shown['${c.id} ${p.id}'] case final g? when _keptFits(g, p))
+          _viewOf(c, p, g, kept: true)
+        else if (_placeSourceErrors[(c.id, p.id, p.key)] case final error?)
+          SourceView(source: c, place: p, missing: true, error: error),
     ];
     return out.isEmpty ? null : out;
   }
@@ -2373,20 +2446,24 @@ class WeatherState extends ChangeNotifier {
   }
 
   Future<void>? _writingShown;
+  bool _shownDirty = false;
 
   Future<void> _saveShown() {
-    final snapshot = Map<String, Map<String, dynamic>>.of(_shown);
-    final before = _writingShown;
-    Future<void> write() async {
+    _shownDirty = true;
+    return _writingShown ??= _writeShown().whenComplete(() async {
+      _writingShown = null;
+      if (_shownDirty) await _saveShown();
+    });
+  }
+
+  Future<void> _writeShown() async {
+    while (_shownDirty) {
+      _shownDirty = false;
+      final snapshot = Map<String, Map<String, dynamic>>.of(_shown);
       try {
         await _store?.files.writeAsync(_shownFile, await compute(jsonEncode, snapshot));
       } catch (_) {}
     }
-    late final Future<void> next;
-    next = (before == null ? write() : before.then((_) => write())).whenComplete(() {
-      if (identical(_writingShown, next)) _writingShown = null;
-    });
-    return _writingShown = next;
   }
 
   /// Pops up what is new near the watched places (warnings and fires; see [pickNewAlerts]) as the person's "Pop up for" says, silent in
@@ -2434,11 +2511,13 @@ class WeatherState extends ChangeNotifier {
       }
       final n = notifier, t = told;
       if (n == null || t == null) { _weatherEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable); return 0; }
+      await placeAlerts?.load();
       final byPlace = <WatchPlace, List<SourceView>>{};
       for (final p in await watchedPlaces()) {
-        byPlace[p] = await viewFor(p, diagnostics: () => recorder);
+        final feeds = [for (final c in enabledSources) if (watchesAlertsFrom(c, _alertRule(p))) c];
+        final replies = await _readAnswers(p, feeds, () => !_disposed, diagnostics: () => recorder);
+        byPlace[p] = [for (final (view, _) in replies) view];
       }
-      await placeAlerts?.load();
       final before = await t.load();
       // The told list and the copy beside it are both there and neither can be read (rare, with the copy): nothing is known of
       // what was told. These are safety alerts, and missing a new warning is worse than repeating one: it is taken as nothing
@@ -2548,7 +2627,7 @@ class WeatherState extends ChangeNotifier {
   HomeWeather? _homeEarly() {
     // Not started yet: sources that are on are not listed until the catalogues are read at start. Saying "Not set up yet" then
     // read as weather switched off by the update (1.0.28 feedback); it is still getting ready.
-    if (!_started) return HomeWeather(message: settings.liveSourcesOn.isEmpty ? 'Not set up yet' : kWeatherStarting);
+    if (!_started) return HomeWeather(message: settings.liveSourcesOn.isEmpty ? 'Not set up yet' : firstForecastStatus);
     if (nothingWatched) return const HomeWeather(message: kWeatherHereOff, off: true, hereOff: true);
     final forecast = [for (final c in enabledSources) if (groupOf(c) == LiveGroup.forecast) c];
     final counted = [for (final c in enabledSources) if (c.category == 'alerts' || c.category == 'fire' || c.id == 'alerts') c];
@@ -2786,6 +2865,7 @@ class WeatherState extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _firstForecastTimer?.cancel();
     _openWatch?.cancel();
     _hereTimer?.cancel();
     settings.removeListener(_onSettings);

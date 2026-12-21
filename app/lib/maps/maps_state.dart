@@ -191,7 +191,7 @@ class MapsState extends ChangeNotifier {
   Future<Map<String, dynamic>>? _template;
   Future<Map<String, dynamic>>? _protomapsTemplate;
   String? _preparedStyleKey;
-  final _preparedStyles = <(MapPalette, String), Future<String>>{};
+  final _preparedStyles = <(MapPalette, String, bool), Future<String>>{};
   bool _inventoryRequested = false;
   bool _checkedSavedBase = false;
   Timer? _saveTimer;
@@ -466,22 +466,22 @@ class MapsState extends ChangeNotifier {
       ].join(',');
 
   /// The style JSON for the visible layers in [palette].
-  Future<String> styleJson(MapPalette palette, String glyphsUrl, {Map<String, dynamic>? template}) {
-    if (template != null) return _buildStyle(palette, glyphsUrl, template);
+  Future<String> styleJson(MapPalette palette, String glyphsUrl, {Map<String, dynamic>? template, bool baseOnly = false}) {
+    if (template != null) return _buildStyle(palette, glyphsUrl, template, baseOnly: baseOnly);
     final key = styleKey;
     if (_preparedStyleKey != key) {
       _preparedStyleKey = key;
       _preparedStyles.clear();
     }
-    final variant = (palette, glyphsUrl);
-    return _preparedStyles[variant] ??= _buildStyle(palette, glyphsUrl, null).catchError((Object error, StackTrace stack) {
+    final variant = (palette, glyphsUrl, baseOnly);
+    return _preparedStyles[variant] ??= _buildStyle(palette, glyphsUrl, null, baseOnly: baseOnly).catchError((Object error, StackTrace stack) {
       if (_preparedStyleKey == key) _preparedStyles.remove(variant);
       Error.throwWithStackTrace(error, stack);
     });
   }
 
-  Future<String> _buildStyle(MapPalette palette, String glyphsUrl, Map<String, dynamic>? template) async {
-    final layers = uses;
+  Future<String> _buildStyle(MapPalette palette, String glyphsUrl, Map<String, dynamic>? template, {required bool baseOnly}) async {
+    final layers = baseOnly ? uses.where((u) => u.def.isBase).toList() : uses;
     final pins = pinStyle;
     final urls = {for (final u in layers) u.def.id: engine.tilesUrl(u.def.id)};
     final needsProtomaps = layers.any((u) => u.def.isBase && MapLayout.parse(u.def.raw['layout']) == MapLayout.protomapsV4);

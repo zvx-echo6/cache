@@ -102,6 +102,7 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
     this.reloadRecoveryPreferences,
     this.reloadRecoveryLayers,
     this.sharedDelete,
+    this.beforeFirstRead,
   }) : _fsOverride = fs;
 
   final AppFs? _fsOverride;
@@ -235,6 +236,8 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   bool _loading = true;
   Object? _error;
   bool _started = false;
+  Future<void>? _starting;
+  final Future<void> Function()? beforeFirstRead;
   int _revision = 0;
 
   @override
@@ -291,10 +294,21 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
   }
 
   /// Reads the list the first time; later calls do nothing.
-  Future<void> start() async {
-    if (_started) return;
-    _started = true;
+  Future<void> start() => _started ? Future.value() : (_starting ??= _start().whenComplete(() => _starting = null));
+
+  Future<void> _start() async {
+    final prepare = beforeFirstRead;
+    try {
+      if (prepare != null) await prepare();
+    } catch (e) {
+      _error = e;
+      _loading = false;
+      logError('Notebook startup preparation failed', error: e);
+      notifyListeners();
+      return;
+    }
     await reload();
+    _started = _error == null;
   }
 
   @override
