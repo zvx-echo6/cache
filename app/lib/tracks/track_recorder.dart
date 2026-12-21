@@ -296,7 +296,11 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
       await _readClock();
       if (_generation != generation || _closed) return;
       _points.addAll(_filter!.add(position, _now(), active));
-      if (_points.length >= 64) await _write();
+      // A sleeping phone may deliver a fix before Dart's timer runs.
+      // Active time comes from the boot clock, which includes deep sleep.
+      if (_points.length >= 64 || active - summary!.active >= checkpointEvery) {
+        await _write();
+      }
     } catch (_) {
       await _writeFailed();
     }

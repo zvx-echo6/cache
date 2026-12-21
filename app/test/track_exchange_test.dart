@@ -56,12 +56,14 @@ void main() {
       final permission = _Permission();
       var at = DateTime.utc(2026, 12, 21, 22);
       var boot = 0;
+      var inFront = true;
+      final backend = _ObservedBackend(CoreNotebookBackend(() async => core));
       final recorder = TrackRecorder(
-        backend: CoreNotebookBackend(() async => core),
+        backend: backend,
         position: permission,
         stream: (_) => gps.stream,
         serviceChanges: () => const Stream.empty(),
-        foreground: () => true,
+        foreground: () => inFront,
         android: false,
         ios: true,
         now: () => at,
@@ -94,7 +96,11 @@ void main() {
       expect(recorder.summary!.count, 0);
       final id = recorder.summary!.id;
       await move(0, 1);
+      inFront = false;
+      final checkpoint = backend.checkpoint = Completer<Map<String, dynamic>>();
       await move(.0009, 15);
+      expect((await checkpoint.future.timeout(const Duration(seconds: 2)))['count'], 2);
+      inFront = true;
       await recorder.chooseSampling(TrackSampling.detail);
       expect(recorder.recording, isTrue);
       expect(recorder.summary!.epoch, 0);
@@ -128,4 +134,20 @@ void main() {
         ? 'CACHE_CORE_LIB is not set'
         : null,
   );
+}
+
+
+class _ObservedBackend implements NotebookBackend {
+  _ObservedBackend(this.inner);
+  final NotebookBackend inner;
+  Completer<Map<String, dynamic>>? checkpoint;
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    final result = await inner.call(op, args);
+    if (checkpoint case final waiting? when op == 'track_checkpoint' && !waiting.isCompleted) {
+      waiting.complete(result);
+    }
+    return result;
+  }
 }
