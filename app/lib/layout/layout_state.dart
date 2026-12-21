@@ -173,7 +173,7 @@ class LayoutState extends ChangeNotifier {
 
   /// Whether the first-start decision for the optional modules has been made.
   /// layout.json has been read (switches can be seeded).
-  bool get ready => _groupsReadFailed != null;
+  bool get ready => _groupsReadFailed == false;
 
   bool get modulesSeeded => _modulesOn != null;
 
@@ -183,7 +183,7 @@ class LayoutState extends ChangeNotifier {
     return o == null || optionalOn(o);
   }
 
-  bool optionalOn(OptionalModule o) => !(o == OptionalModule.groups && _groupsReadFailed == true) && (_modulesOn == null || _modulesOn!.contains(o));
+  bool optionalOn(OptionalModule o) => _modulesOn == null || _modulesOn!.contains(o);
 
   /// The modules that are on, in the Modules list's order.
   List<ModuleId> get activeModules => [for (final m in ModuleId.values) if (moduleOn(m)) m];
@@ -194,9 +194,8 @@ class LayoutState extends ChangeNotifier {
   /// The first start with switches: [on] are the optional modules whose data is present or in use today (an existing install keeps
   /// them); empty on a fresh install. Does nothing once decided.
   void seedModules(Set<OptionalModule> on) {
-    if (_modulesOn != null) return;
+    if (_modulesOn != null || _groupsReadFailed == true) return;
     _modulesOn = Set.of(on);
-    if (_groupsReadFailed == true) _modulesOn!.remove(OptionalModule.groups);
     _pinned.removeWhere((m) => !moduleOn(m));
     _save();
   }
@@ -205,10 +204,6 @@ class LayoutState extends ChangeNotifier {
   /// list. Turning off hides it and takes it off the bar (its data stays).
   void setOptionalOn(OptionalModule o, bool on) {
     final set = _modulesOn ??= OptionalModule.values.where(optionalOn).toSet();
-    if (o == OptionalModule.groups && _groupsReadFailed == true) {
-      set.remove(o);
-      _groupsReadFailed = false;
-    }
     if (on ? !set.add(o) : !set.remove(o)) return;
     final m = o.module;
     if (m != null) {
@@ -240,7 +235,14 @@ class LayoutState extends ChangeNotifier {
   /// Reads layout.json again (a change from a linked device was applied to the file on the server) and tells listeners, without
   /// saving: the change came from the file.
   Future<void> reload() async {
-    if (_fs == null) return;
+    if (_fs == null) {
+      try {
+        await init();
+      } catch (_) {
+        // The support directory is still unavailable.
+      }
+      return;
+    }
     await _read();
     notifyListeners();
   }
@@ -269,22 +271,27 @@ class LayoutState extends ChangeNotifier {
       for (final b in defaultBlocks) {
         if (!order.contains(b)) b == HomeBlock.setup ? order.insert(0, b) : order.add(b);
       }
-      _pinned = pinned;
       // A file with no list keeps what this device decided (a linked device that has no switches does not undo them).
-      if (j.containsKey('modulesOn')) {
-        _modulesOn = {for (final n in (j['modulesOn'] as List? ?? const [])) ?OptionalModule.byName(n as String?)};
+      final modules = j.containsKey('modulesOn')
+          ? {for (final n in (j['modulesOn'] as List? ?? const [])) ?OptionalModule.byName(n as String?)}
+          : _modulesOn;
+      final off = {for (final n in (j['off'] as List? ?? const [])) ?HomeBlock.byName(n as String?)};
+      final shortcuts = <Shortcut>[];
+      for (final s in (j['shortcuts'] as List? ?? const [])) {
+        final sc = Shortcut.fromJson(s);
+        if (sc != null && !shortcuts.any((x) => x.key == sc.key)) shortcuts.add(sc);
       }
+      // The card could be hidden before it was a block: hidden is the block switched off.
+      if (j['setupHidden'] == true) off.add(HomeBlock.setup);
+      _pinned = pinned;
+      _modulesOn = modules;
       _order = order;
       _off
         ..clear()
-        ..addAll([for (final n in (j['off'] as List? ?? const [])) ?HomeBlock.byName(n as String?)]);
-      _shortcuts.clear();
-      for (final s in (j['shortcuts'] as List? ?? const [])) {
-        final sc = Shortcut.fromJson(s);
-        if (sc != null && !_shortcuts.any((x) => x.key == sc.key)) _shortcuts.add(sc);
-      }
-      // The card could be hidden before it was a block: hidden is the block switched off.
-      if (j['setupHidden'] == true) _off.add(HomeBlock.setup);
+        ..addAll(off);
+      _shortcuts
+        ..clear()
+        ..addAll(shortcuts);
       _groupsReadFailed = false;
     } catch (_) {
       // A damaged or inaccessible layout might be the only saved record of Groups being off.
@@ -295,7 +302,7 @@ class LayoutState extends ChangeNotifier {
   void _save() {
     notifyListeners();
     try {
-      if (_fs != null) _writeLayout();
+      if (ready) _writeLayout();
     } catch (_) {}
   }
 

@@ -262,6 +262,9 @@ impl Inner {
         let name = self.saved.lock().unwrap().name.clone();
         let rows: Vec<(GroupId, ShareState, Precision)> = {
             let s = self.groups.saved.lock().unwrap();
+            if s.held {
+                return;
+            }
             s.groups.iter().map(|g| (g.id(), s.share_state(&g.id(), now), g.location.precision)).collect()
         };
         let lookup = places::lookup();
@@ -304,6 +307,9 @@ impl Inner {
         let now = self.code_now() / 1000;
         let mut out = self.groups.places.outbox.lock().unwrap();
         let saved = self.groups.saved.lock().unwrap();
+        if saved.held {
+            return;
+        }
         let off = saved.off;
         let rows: HashMap<String, (bool, Precision, bool)> = saved.groups.iter().map(|g| (hex(&g.id()), (saved.share_state(&g.id(), now) == ShareState::Sharing, g.location.precision, g.location.background))).collect();
         drop(saved);
@@ -454,6 +460,13 @@ impl Inner {
             }
             let now = self.code_now() / 1000;
             let w = &self.groups.places;
+            if self.groups.saved.lock().unwrap().held {
+                tokio::select! {
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
+                    _ = w.wake.notified() => {}
+                }
+                continue;
+            }
             let due: Vec<Owed> = {
                 let mut out = w.outbox.lock().unwrap();
                 let before = out.len();
@@ -503,10 +516,12 @@ impl Inner {
         // Check before selecting the event: if the missing roster is recovered concurrently, defer once and
         // evaluate the recipient and sharing policy together on the next attempt.
         let roster_missing = self.groups.roster_unread && unhex::<16>(&o.group).is_ok_and(|g| self.groups.saved.lock().unwrap().get(&g).is_none());
-        let event = self.place_event_now(&o);
+        let (held, event) = self.place_event_now(&o);
         let told = event.clone().filter(|e| e.kind == places::Kind::Stop && !e.is_stop_close())
             .and_then(|event| self.place_memberships(&o.group, &o.to.dev).map(|memberships| (event, memberships)));
-        let sent = if roster_missing {
+        let sent = if held {
+            None
+        } else if roster_missing {
             Some(false)
         } else if event.is_none() {
             Some(true)
@@ -579,10 +594,13 @@ impl Inner {
     /// What the outbox entry `o` tells its member now. It follows this device's choice now, not when the event was made: nothing while it
     /// is not sharing with the group (only the close of a stop, which says no place), and no more than the grid when it shares
     /// Approximately now.
-    fn place_event_now(&self, o: &Owed) -> Option<LocationEvent> {
-        unhex::<16>(&o.group).ok().and_then(|gid| {
-            let now = self.code_now() / 1000;
-            let s = self.groups.saved.lock().unwrap();
+    fn place_event_now(&self, o: &Owed) -> (bool, Option<LocationEvent>) {
+        let now = self.code_now() / 1000;
+        let s = self.groups.saved.lock().unwrap();
+        if s.held {
+            return (true, None);
+        }
+        let event = unhex::<16>(&o.group).ok().and_then(|gid| {
             let g = s.get(&gid).filter(|g| g.chain.head().member(&o.to.dev).is_some())?;
             let sharing = s.share_state(&gid, now) == ShareState::Sharing && (!o.background || g.location.background);
             if o.event.is_stop_close() || (!sharing && o.event.kind == places::Kind::Stop && o.event.closed) {
@@ -596,14 +614,15 @@ impl Inner {
                 return None;
             }
             Some(if g.location.precision == Precision::Approx { o.event.clone().coarsened() } else { o.event.clone() })
-        })
+        });
+        (false, event)
     }
 
     /// Whether the outbox entry `id`, as it is now, still tells its member `want`: checked again at the moment a send goes out (after a
     /// link came up), so a change of the choice while it waited never lets out what was made before it.
     fn place_still(&self, id: u64, want: &LocationEvent) -> bool {
         let current = self.groups.places.outbox.lock().unwrap().iter().find(|x| x.id == id).cloned();
-        current.is_some_and(|o| self.place_event_now(&o).as_ref() == Some(want))
+        current.is_some_and(|o| self.place_event_now(&o).1.as_ref() == Some(want))
     }
 
     /// What a group had of events is gone with the group.

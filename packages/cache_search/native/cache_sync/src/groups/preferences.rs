@@ -265,7 +265,7 @@ impl Inner {
 
     fn local_preference_policies(&self) -> (bool, Vec<Policy>) {
         let saved = self.groups.saved.lock().unwrap();
-        if saved.off {
+        if saved.sharing_off() {
             return (false, Vec::new());
         }
         (true, saved.groups.iter().filter_map(|member| self.preference_policy(member)).collect())
@@ -277,7 +277,7 @@ impl Inner {
 
     fn preference_roster_matches(&self, group: GroupId, roster: [u8; 16]) -> bool {
         let saved = self.groups.saved.lock().unwrap();
-        !saved.off && saved.get(&group).is_some_and(|member| member.sync_generation() == roster)
+        !saved.sharing_off() && saved.get(&group).is_some_and(|member| member.sync_generation() == roster)
     }
 
     fn receipt_current(&self, slot: &Slot, receipt: &Receipt) -> bool {
@@ -651,7 +651,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
             let names: BTreeSet<String> = args.get("key_names").cloned().map(decode).transpose()?.unwrap_or(policy.key_names);
             let state = preferences.state.lock().unwrap();
             let available_fields: BTreeSet<_> = state.fields.iter().filter(|name| name.as_str() != WATCH_PLACES || policy.places).collect();
-            let sends = !saved.off && mode.sends();
+            let sends = !saved.sharing_off() && mode.sends();
             let fields: Vec<_> = available_fields.iter().filter(|name| sends && fields.contains(**name)).collect();
             let names: Vec<_> = state.key_names.iter().filter(|name| sends && names.contains(*name)).collect();
             Ok(json!({"enabled": true, "mode": policy.mode, "preview_mode": mode,
@@ -662,7 +662,7 @@ pub(crate) fn call(inner: &Inner, method: &str, args: &Value) -> Result<Value> {
             let group = group_arg(args)?;
             let mut proposed: Projection = decode(args.clone())?;
             let saved = inner.groups.saved.lock().unwrap();
-            let member = saved.get(&group).filter(|_| !saved.off).ok_or(Refused)?;
+            let member = saved.get(&group).filter(|_| !saved.sharing_off()).ok_or(Refused)?;
             let policy = inner.preference_policy(member).ok_or(Refused)?;
             ensure!(policy.mode.sends() && proposed.roster == policy.roster
                 && proposed.settings_generation == policy.settings_generation && proposed.keys_generation == policy.keys_generation

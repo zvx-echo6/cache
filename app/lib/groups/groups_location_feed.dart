@@ -124,12 +124,12 @@ bool groupsMaySend({required bool seeded, required bool moduleOn, required bool?
 
 /// The sharing engine opens ([open]) only once the saved layout was read ([layoutRead]): Groups set Off is passed to it at open
 /// (`groups_off`), so a start never sends to a group, or releases queued Activity, before that switch is known. A layout that cannot be
-/// read does not keep sharing from opening.
+/// read does not keep sharing from opening. The engine starts with outgoing group sharing held until a successful read.
 Future<void> openSharingAfterLayout(Future<void> layoutRead, Future<void> Function() open) async {
   try {
     await layoutRead;
   } catch (_) {
-    // LayoutState supplies Groups Off if its support folder could not be opened.
+    // LayoutState stays unready if it cannot open its support folder.
   }
   await open();
 }

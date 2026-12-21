@@ -311,6 +311,9 @@ pub struct Saved {
     /// Groups is turned off on this device: nothing is shared with any group (each group's own choice is kept for when it is on again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub off: bool,
+    /// The app has not read its Groups preference yet. Hold sharing for this engine run.
+    #[serde(skip)]
+    pub held: bool,
 }
 
 fn invalid<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
@@ -318,12 +321,27 @@ fn invalid<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
 }
 
 impl Saved {
+    pub fn sharing_off(&self) -> bool {
+        self.off || self.held
+    }
+
+    pub fn set_hold(&mut self, hold: bool) {
+        if self.held != hold {
+            self.held = hold;
+            self.advance_sync_generations();
+        }
+    }
+
     pub fn set_off(&mut self, off: bool) {
         if self.off != off {
             self.off = off;
-            for group in &mut self.groups {
-                group.sync_generation = rand::random();
-            }
+            self.advance_sync_generations();
+        }
+    }
+
+    fn advance_sync_generations(&mut self) {
+        for group in &mut self.groups {
+            group.sync_generation = rand::random();
         }
     }
 
@@ -331,7 +349,7 @@ impl Saved {
     /// paused (the later end counts), sharing otherwise.
     pub fn share_state(&self, id: &GroupId, now: u64) -> ShareState {
         let Some(g) = self.get(id) else { return ShareState::Off };
-        if self.off {
+        if self.sharing_off() {
             return ShareState::Off;
         }
         let all = self.paused_until.filter(|&u| u > now);

@@ -196,7 +196,7 @@ pub(super) fn current_group<'a>(
 ) -> Option<&'a GroupState> {
     let g = saved.get(group)?;
     let head = g.chain.head();
-    (!saved.off && me != peer && head.member(&me).is_some() && head.member(&peer).is_some()).then_some(g)
+    (!saved.sharing_off() && me != peer && head.member(&me).is_some() && head.member(&peer).is_some()).then_some(g)
 }
 
 impl Inner {
@@ -242,7 +242,7 @@ impl Inner {
                 saved
                     .groups
                     .iter()
-                    .filter(|g| !saved.off && g.chain.head().member(&me).is_some())
+                    .filter(|g| !saved.sharing_off() && g.chain.head().member(&me).is_some())
                     .flat_map(|g| {
                         g.chain
                             .head()
@@ -384,12 +384,13 @@ impl Inner {
 
     fn reconcile_group_routes_locked(&self, saved: &Saved) -> Result<crate::circles::CurrentMembers> {
         let me = self.device.public();
+        // A temporary layout hold suspends routes without retiring their catalogue entries.
         let members = saved.groups.iter().filter(|group| !saved.off && group.chain.head().member(&me).is_some())
             .map(|group| (group.id(), group.chain.head().members.iter().filter(|member| member.dev != me)
                 .map(|member| (member.dev.to_string(), (member.added_at, member.seniority))).collect()))
             .collect();
         self.circles.reconcile_group_members(&members, self.active_linked_folders())?;
-        Ok(members)
+        Ok(if saved.held { Default::default() } else { members })
     }
 
     pub(crate) fn group_bridge_snapshot(&self) -> Result<Value> {
@@ -409,7 +410,7 @@ impl Inner {
                     member.dev != me && members.contains_key(&id)
                         && caps.get(id, member.dev, scope) == Compatibility::UpdateRequired
                 });
-                bridge::Group { id, name: group.chain.head().name.clone(), on: !saved.off, update_required }
+                bridge::Group { id, name: group.chain.head().name.clone(), on: !saved.sharing_off(), update_required }
             }).collect::<Vec<_>>()
         };
         Ok(self.circles.group_snapshot(&groups))
@@ -417,7 +418,7 @@ impl Inner {
 
     pub(crate) fn group_bridge_lookup(&self, args: &Value) -> Result<Value> {
         let saved = self.groups.saved.lock().unwrap();
-        if saved.off {
+        if saved.sharing_off() {
             return Ok(json!({"enabled":true,"item":null}));
         }
         ensure!(self.circles.bridge_available(), "circle catalogue unavailable");
@@ -482,7 +483,7 @@ impl Inner {
         &self, act: impl FnOnce(&BTreeMap<GroupId, String>, &BTreeMap<String, PathBuf>) -> Result<T>,
     ) -> Result<T> {
         let saved = self.groups.saved.lock().unwrap();
-        ensure!(self.group_exchange && !saved.off, Refused);
+        ensure!(self.group_exchange && !saved.sharing_off(), Refused);
         ensure!(self.circles.bridge_available(), "circle catalogue unavailable");
         let me = self.device.public();
         let current = saved.groups.iter().filter(|group| group.chain.head().member(&me).is_some())

@@ -31,7 +31,7 @@ class GroupsController extends ChangeNotifier {
   /// Requests this device made to join a group that it waits on or was answered (kept by the engine across a restart).
   List<PendingJoin> joining = const [];
 
-  /// Set once the first answer is in (so the page can tell "looking" from "no groups").
+  /// Whether the latest membership read succeeded (so an unread list never counts as empty).
   bool loaded = false;
 
   /// The engine's plain reason when it could not answer, else null.
@@ -47,6 +47,7 @@ class GroupsController extends ChangeNotifier {
   /// dismissed twice (a second dismiss would drop the withdrawal the engine still sends).
   final Set<String> _cancelled = {};
   bool _busy = false, _again = false, _disposed = false;
+  bool _detailsBusy = false, _detailsAgain = false;
   GroupSyncSnapshot? _seenSync;
 
   Group? byId(String id) => groups.where((g) => g.id == id).firstOrNull;
@@ -146,12 +147,13 @@ class GroupsController extends ChangeNotifier {
       notifyListeners();
     }
     if (!sharing.running) {
-      if (groups.isNotEmpty || invites.isNotEmpty || requests.isNotEmpty || loaded) {
+      if (groups.isNotEmpty || invites.isNotEmpty || requests.isNotEmpty || joining.isNotEmpty || loaded || error != null) {
         groups = const [];
         invites = const [];
         requests = const [];
         joining = const [];
         loaded = false;
+        error = null;
         _seenRev = null;
         notifyListeners();
       }
@@ -159,7 +161,7 @@ class GroupsController extends ChangeNotifier {
     }
     final rev = sharing.groupsRev;
     final posMoved = sharing.positionsRev != _seenPosRev && groups.any((g) => g.sharing.isPaused);
-    if (!loaded || rev != _seenRev || posMoved) unawaited(refresh());
+    if (rev != _seenRev || posMoved || (!loaded && !_busy)) unawaited(refresh());
   }
 
   /// Asks the engine for the groups and the invites again.
@@ -168,6 +170,11 @@ class GroupsController extends ChangeNotifier {
       _again = true;
       return;
     }
+    await _refreshMembership();
+    await _refreshDetails();
+  }
+
+  Future<void> _refreshMembership() async {
     _busy = true;
     try {
       do {
@@ -176,6 +183,38 @@ class GroupsController extends ChangeNotifier {
         _seenPosRev = sharing.positionsRev;
         try {
           final g = await sharing.groups();
+          if (_disposed || !sharing.running) return;
+          final here = {for (final x in g) x.id};
+          _hideDecided({for (final x in groups) if (!here.contains(x.id)) x.id});
+          groups = g;
+          for (final x in g) {
+            _names[x.id] = x.name;
+          }
+          loaded = true;
+          error = null;
+        } catch (e) {
+          if (_disposed || !sharing.running) return;
+          loaded = false;
+          error = e is CacheSearchException ? e.message : 'Groups are not available right now';
+        }
+        notifyListeners();
+      } while (_again && !_disposed && sharing.running);
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<void> _refreshDetails() async {
+    if (_disposed || !sharing.running) return;
+    if (_detailsBusy) {
+      _detailsAgain = true;
+      return;
+    }
+    _detailsBusy = true;
+    try {
+      do {
+        _detailsAgain = false;
+        try {
           final i = await sharing.groupInvites();
           final q = await sharing.groupJoinRequests();
           List<PendingJoin> j = const [];
@@ -184,31 +223,22 @@ class GroupsController extends ChangeNotifier {
           } catch (_) {
             // an engine without the list: nothing waits
           }
-          if (_disposed) return;
-          final came = await _joinedNow(g, j);
-          if (_disposed) return;
-          final here = {for (final x in g) x.id};
-          _hideDecided({for (final x in groups) if (!here.contains(x.id)) x.id});
-          groups = g;
-          for (final x in g) {
-            _names[x.id] = x.name;
-          }
+          if (_disposed || !sharing.running) return;
+          final came = await _joinedNow(groups, j);
+          if (_disposed || !sharing.running) return;
           invites = i;
           requests = [for (final r in q) if (!_hiddenRequests.contains(r.id)) r];
           joining = [for (final p in j) if (p.state != JoinWait.joined && !_cancelled.contains(p.request)) p];
-          error = null;
           for (final x in came) {
             _joined.add(x);
           }
-        } catch (e) {
-          if (_disposed) return;
-          error = e is CacheSearchException ? e.message : 'Groups are not available right now';
+          notifyListeners();
+        } catch (_) {
+          // A failed invite or join read leaves the last details and the membership list alone.
         }
-        loaded = true;
-        notifyListeners();
-      } while (_again && !_disposed);
+      } while (_detailsAgain && !_disposed && sharing.running);
     } finally {
-      _busy = false;
+      _detailsBusy = false;
     }
   }
 

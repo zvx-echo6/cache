@@ -524,6 +524,7 @@ class _CacheAppState extends State<CacheApp> {
     // Groups switched off here: the engine starts with Groups off, before anything goes out. Switched on: nothing is given, and the
     // engine keeps what it saved (an Off it took but the switch had not shown yet is then brought to the switch, never undone here).
     groupsOffAtStart: () => layout.groupsOffAtStart,
+    groupsLayoutHold: () => !layout.ready,
     announceLocation: () => location.enabled && location.fixIsCurrent() ? location.fix : null,
     policy: policy,
     supportDir: () async => Directory(await appSupportPath()),
@@ -723,7 +724,8 @@ class _CacheAppState extends State<CacheApp> {
   /// GroupsController.reconcileModule); and when the switch changes, the notifications that wait are looked at again (a request
   /// notification goes while Groups is off).
   /// Groups may hand fixes to the engine: the module switch is on and the engine says Groups is on (not before it has said).
-  bool _groupsMaySend() => groupsMaySend(seeded: layout.modulesSeeded, moduleOn: layout.optionalOn(OptionalModule.groups), engineOff: sharing.groupsOff);
+  bool _groupsMaySend() => !sharing.groupsHeldForLayout &&
+      groupsMaySend(seeded: layout.modulesSeeded, moduleOn: layout.optionalOn(OptionalModule.groups), engineOff: sharing.groupsOff);
 
   void _groupsModuleToEngine() {
     if (!layout.modulesSeeded) return;
@@ -731,9 +733,9 @@ class _CacheAppState extends State<CacheApp> {
     final muted = _groupsMuted();
     if (muted != _wasMuted) {
       _wasMuted = muted;
-      sharing.groupsSwitchChanged();
       groupChangeNotices?.check();
     }
+    if (!layout.ready || sharing.groupsHeldForLayout) return;
     unawaited(groupsController.reconcileModule(moduleOn: layout.optionalOn(OptionalModule.groups), setModuleOn: (on) => layout.setOptionalOn(OptionalModule.groups, on)));
   }
 
@@ -1536,6 +1538,7 @@ class _CacheAppState extends State<CacheApp> {
         _foregroundUpdates.front();
         if (!plat.isWeb) unawaited(connections.syncAll());
         // Reticulum is not stopped in the back; where the system took its sockets (iOS), its links are looked at now.
+        if (!layout.ready) unawaited(layout.reload());
         unawaited(sharing.onFront());
         groupInviteNotices?.onFront();
         groupChangeNotices?.onFront();
@@ -1857,6 +1860,7 @@ class _CacheAppState extends State<CacheApp> {
       if (sharing.groupExchange) sharing.addListener(_syncGroupPackageIndexes);
       groupsController.addListener(_onSharingForConnection);
       sharing.addListener(_groupsModuleToEngine);
+      layout.addListener(sharing.groupsSwitchChanged);
       layout.addListener(_groupsModuleToEngine);
       settings.addListener(_onSharingForBackground);
       // Groups set Off is passed at open (groups_off), so the engine opens only once the layout holding that switch was read.
@@ -2124,6 +2128,7 @@ class _CacheAppState extends State<CacheApp> {
     sharing.removeListener(_onSharingForConnection);
     groupsController.removeListener(_onSharingForConnection);
     sharing.removeListener(_groupsModuleToEngine);
+    layout.removeListener(sharing.groupsSwitchChanged);
     layout.removeListener(_groupsModuleToEngine);
     unawaited(_connectionKeep.apply(false));
     if (widget.recording == null) _recording.dispose();

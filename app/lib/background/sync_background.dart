@@ -352,7 +352,7 @@ Future<String> syncBackgroundJob({
   final recorder = diagnosticRecorder(diagnostics);
   final span = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundRun);
   final config = readSyncConfig(support, diagnostics: () => recorder);
-  final groupEnabled = config != null && config['groups_off'] != true;
+  final groupEnabled = config != null && config['groups_off'] != true && config['groups_hold'] != true;
   final groupOnly = !backgroundSyncAvailable;
   if (groupOnly && !groupEnabled) {
     if (!_loggedBackgroundOff) {

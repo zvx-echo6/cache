@@ -27,15 +27,26 @@ void main() {
     dir.deleteSync(recursive: true);
   });
 
-  test('an unreadable layout keeps Groups off through first-start seeding', () async {
-    File('${dir.path}/layout.json').writeAsStringSync('{');
+  test('an unreadable layout holds sharing and preserves the Groups choice', () async {
+    layout.seedModules({OptionalModule.groups});
+    final file = File('${dir.path}/layout.json');
+    final saved = file.readAsStringSync();
+    // Parsing fails after the module list would have been read.
+    const broken = '{"modulesOn":["ask"],"shortcuts":true}';
+    file.writeAsStringSync(broken);
+    await layout.reload();
+    expect(layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(layout.groupsOffAtStart, isTrue);
     final reopened = await open();
     expect(reopened.groupsOffAtStart, isTrue);
-    expect(reopened.optionalOn(OptionalModule.groups), isFalse);
-    reopened.seedModules({OptionalModule.ask, OptionalModule.groups});
-    expect(reopened.optionalOn(OptionalModule.ask), isTrue);
-    expect(reopened.optionalOn(OptionalModule.groups), isFalse);
-    reopened.setOptionalOn(OptionalModule.groups, true);
+    reopened.seedModules({OptionalModule.ask});
+    expect(reopened.modulesSeeded, isFalse);
+    expect(reopened.optionalOn(OptionalModule.groups), isTrue);
+    expect(file.readAsStringSync(), broken);
+    file.writeAsStringSync(saved);
+    await reopened.reload();
+    expect(reopened.groupsOffAtStart, isNull);
+    expect(reopened.modulesSeeded, isTrue);
     expect(reopened.optionalOn(OptionalModule.groups), isTrue);
     reopened.dispose();
   });
@@ -53,6 +64,9 @@ void main() {
     expect(unavailable.groupsOffAtStart, isTrue);
     await expectLater(unavailable.init(), throwsA(isA<FileSystemException>()));
     expect(unavailable.groupsOffAtStart, isTrue);
+    File(path).deleteSync();
+    await unavailable.reload();
+    expect(unavailable.groupsOffAtStart, isNull);
     unavailable.dispose();
   });
 
