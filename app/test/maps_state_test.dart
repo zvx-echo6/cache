@@ -5,6 +5,8 @@ import 'package:cache/maps/geo.dart';
 import 'package:cache/maps/layers/layer_def.dart';
 import 'package:cache/maps/maps_state.dart';
 import 'package:cache/maps/network_access.dart';
+import 'package:cache/maps/palette/map_palette.dart';
+import 'package:cache/theme.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/test_layer_engine.dart';
@@ -33,6 +35,7 @@ class _Net implements NetworkAccess {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   late Directory dir;
   late TestLayerEngine engine;
 
@@ -44,6 +47,22 @@ void main() {
   tearDown(() {
     engine.dispose();
     dir.deleteSync(recursive: true);
+  });
+
+  test('identical first styles share preparation, and an opacity change builds again', () async {
+    final maps = MapsState(engine: TestLayerEngine(published: _published('catalogue.json')), settingsDirOverride: dir);
+    addTearDown(maps.dispose);
+    await maps.init();
+    final palette = mapPaletteFor(CacheThemeId.light);
+    final first = maps.styleJson(palette, 'test-glyphs');
+    expect(identical(maps.styleJson(palette, 'test-glyphs'), first), isTrue);
+    final original = await first;
+    expect(identical(maps.styleJson(palette, 'test-glyphs'), first), isTrue);
+    maps.setOn('hillshade', true);
+    maps.setOpacity('hillshade', 0.25);
+    final changed = maps.styleJson(palette, 'test-glyphs');
+    expect(identical(changed, first), isFalse);
+    expect(await changed, isNot(original));
   });
 
   group('the offline notice', () {

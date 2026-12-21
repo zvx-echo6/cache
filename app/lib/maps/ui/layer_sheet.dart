@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 
@@ -23,6 +25,7 @@ import '../../layout/adaptive.dart' show isShort, showFittedSheet;
 /// The layer button's sheet: every layer on or off, opacity for overlays, and "Get more layers".
 Future<void> showLayerSheet(BuildContext context, MapsState maps, LocationService location,
     {RegionsState? regions, NotebookState? notebooks, UserLayersState? userLayers, GroupsMapState? groupsMap, void Function(String notebookId)? onOpenNotebook, void Function(String listId)? onOpenList, String? focusLayer}) {
+  unawaited(maps.loadInventory());
   return showModalBottomSheet<void>(
     context: context,
     showDragHandle: true,

@@ -63,6 +63,15 @@ abstract class LayerEngine extends ChangeNotifier {
 
   Future<void> refreshInstalled() async {}
 
+  /// Whether a missing area can be treated as absent.
+  bool get inventoryReady => ready;
+
+  /// Read the initial offline area and storage inventory on demand.
+  Future<void> loadInventory() async {}
+
+  /// Age of the tile server's first successful base tile, sampled off the core queue.
+  Future<Duration?> firstBaseTileAge() async => null;
+
   /// A deliberate area edit, through the existing confirmed action.
   Future<void> deleteConfirmed(DownloadedArea area) => delete(area.id);
 

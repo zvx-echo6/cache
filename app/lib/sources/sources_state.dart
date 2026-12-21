@@ -121,6 +121,11 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   /// refresh always sees a list made after it asked: the libraries' state relies on that before it moves a library).
   Future<void>? _refreshing;
   bool _refreshAgain = false;
+  String? _appliedSourcePlan;
+  int _indexRevision = 0;
+  int? _placesApplied;
+  int? _placesRequested;
+  Future<void>? _refreshingPlaces;
 
   bool get coreReady => _core != null;
 
@@ -203,12 +208,15 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
       // In a browser the server opens the core with its own config (open is answered there), so nothing is built here.
       final extra = _extra = coreExtras ?? (plat.isWeb ? await _webExtras() : await _defaultExtras());
       if (!_configBuilt.isCompleted) _configBuilt.complete(extra);
+      final configs = plat.isWeb ? const <SourceConfig>[] : _configs();
+      final plan = plat.isWeb ? null : await _sourcePlan(configs);
       core = await SearchCore.open(
-        plat.isWeb ? const <SourceConfig>[] : _configs(),
+        configs,
         extra: extra,
         native: nativeFactory ?? _defaultNative,
         diagnostics: diagnostics,
       );
+      _appliedSourcePlan = plan;
     } catch (e, stack) {
       logError('Search core startup failed', error: e, stack: stack);
       if (!_configBuilt.isCompleted) _configBuilt.complete(null);
@@ -351,6 +359,26 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   /// The fields of the core's config that cs_set_sources takes again each time: the indexes folder (a snapshot there is attached
   /// to its source when the sources are set).
   Map<String, dynamic> get _setSourcesExtra => {if (_extra['indexes_dir'] != null) 'indexes_dir': _extra['indexes_dir']};
+
+  Future<String> _sourcePlan(List<SourceConfig> configs) async {
+    final revision = _indexRevision;
+    final inventory = await Future.wait([
+      for (final c in configs) FileStat.stat(c.path),
+    ]);
+    return jsonEncode([
+      openConfigJson(configs, extra: _setSourcesExtra),
+      revision,
+      for (final stat in inventory) [stat.type.toString(), stat.size, stat.modified.microsecondsSinceEpoch, stat.changed.microsecondsSinceEpoch],
+    ]);
+  }
+
+  Future<void> _applySources(SearchCore core) async {
+    final configs = _configs();
+    final plan = await _sourcePlan(configs);
+    if (plan == _appliedSourcePlan) return;
+    await core.setSources(configs, extra: _setSourcesExtra);
+    _appliedSourcePlan = plan;
+  }
 
   /// The device's syncable indexes folder (the core config's indexes_dir), or null without one: ZIM and library keyword indexes
   /// are built there, as snapshots that sync to every device with the same source.
@@ -670,17 +698,31 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     return ready == 1 ? '1 source' : '$ready sources';
   }
 
-  /// The core reads the places again (the merged database of the downloaded regions).
-  Future<void> _refreshPlaces(SearchCore core) async {
-    if (_extra['places'] is! Map) return;
+  /// The core reads places on demand on open. Only recheck when the regions engine reports a changed inventory.
+  Future<void> refreshRegionPlaces(int generation) async {
+    if (_extra['places'] is! Map || _core == null) return;
+    _placesRequested = generation;
+    await (_refreshingPlaces ??= _applyPlaces().whenComplete(() => _refreshingPlaces = null));
+  }
+
+  Future<void> _applyPlaces() async {
     try {
-      await core.refreshPlaces();
+      while (_placesRequested != _placesApplied) {
+        final generation = _placesRequested;
+        await _core!.refreshPlaces();
+        _placesApplied = generation;
+      }
     } catch (_) {
       // A core older than cs_places_refresh keeps the packs it opened with.
     }
   }
 
   /// Scans the folder again, hands the list to the core and starts the index job of every ZIM that has none.
+  Future<void> refreshIndexes() {
+    _indexRevision++;
+    return refresh();
+  }
+
   Future<void> refresh() {
     final running = _refreshing;
     if (running != null) {
@@ -707,8 +749,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
         _watchServerIndexing();
         return;
       }
-      await core.setSources(_configs(), extra: _setSourcesExtra);
-      await _refreshPlaces(core);
+      await _applySources(core);
       await _readStatus(core);
       _dropOrphanIndexes();
       for (final z in zims) {
@@ -825,8 +866,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
       final core = _core;
       if (finished && core != null) {
         // A source whose index was being built is picked up again when the list is set again.
-        await core.setSources(_configs(), extra: _setSourcesExtra);
-        await _readStatus(core);
+        await refreshIndexes();
       }
     } catch (e) {
       error = _words(e);

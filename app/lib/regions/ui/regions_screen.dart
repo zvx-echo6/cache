@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../layout/adaptive.dart';
@@ -35,6 +37,7 @@ class _RegionsScreenState extends State<RegionsScreen> {
   @override
   void initState() {
     super.initState();
+    unawaited(widget.regions.maps.loadInventory());
     widget.regions.init();
   }
 

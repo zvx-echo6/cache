@@ -86,11 +86,28 @@ CsNative _makeFlakyNative() => _FlakyNative();
 
 /// A core that writes each config cs_set_sources is given into its indexes folder (the worker isolate cannot share memory with
 /// the test), and reports a source id for every source.
-class _RecordingNative extends _IndexNative {
+class _RecordingNative extends _IndexNative implements CsPlacesNative {
+  String? directory;
+
+  @override
+  int open(String configJson) {
+    directory = (jsonDecode(configJson) as Map)['indexes_dir'] as String?;
+    return super.open(configJson);
+  }
+
+  @override
+  bool get hasPlacesRefresh => true;
+
+  @override
+  String? placesRefresh(int handle, String argsJson) {
+    File('$directory/places-refresh').writeAsStringSync('one\n', mode: FileMode.append);
+    return '{"ok":true}';
+  }
+
   @override
   int setSources(int handle, String configJson) {
     final dir = (jsonDecode(configJson) as Map)['indexes_dir'];
-    if (dir is String) File('$dir/set_sources.json').writeAsStringSync(configJson);
+    if (dir is String) File('$dir/set_sources.json').writeAsStringSync('$configJson\n', mode: FileMode.append);
     return super.setSources(handle, configJson);
   }
 
@@ -375,11 +392,23 @@ void main() {
       zimsDirOverride: zims,
       indexesDirOverride: Directory('${tmp.path}/indexes'),
       nativeFactory: _makeRecordingNative,
-      coreExtras: {'indexes_dir': indexes.path},
+      coreExtras: {'indexes_dir': indexes.path, 'places': {}},
     );
     addTearDown(s.dispose);
     await s.init();
-    final seen = jsonDecode(File('${indexes.path}/set_sources.json').readAsStringSync()) as Map;
+    final plans = File('${indexes.path}/set_sources.json');
+    final places = File('${indexes.path}/places-refresh');
+    await Future.wait([s.refresh(), s.refresh()]);
+    expect(plans.existsSync(), isFalse, reason: 'the open already sent this plan');
+    expect(places.existsSync(), isFalse, reason: 'opening sources does not eagerly open the place packs');
+    await Future.wait([s.refreshRegionPlaces(1), s.refreshRegionPlaces(1)]);
+    File('${zims.path}/a.zim').writeAsBytesSync([1, 2]);
+    await Future.wait([s.refresh(), s.refresh()]);
+    await s.refreshRegionPlaces(1);
+    expect(places.readAsLinesSync(), hasLength(1));
+    await s.refreshRegionPlaces(2);
+    expect(places.readAsLinesSync(), hasLength(2));
+    final seen = jsonDecode(plans.readAsLinesSync().single) as Map;
     expect(seen['indexes_dir'], indexes.path, reason: 'cs_set_sources replaces indexes_dir, so it comes every time');
     expect(s.statuses.single.sourceId, 'u-a.zim');
   });

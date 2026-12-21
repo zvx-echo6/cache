@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import '../weather/first_forecast_timing.dart';
+
 import '../brand.dart';
 import '../car/car_voice_access.dart';
 import '../car/car_voice_card.dart';
@@ -708,6 +710,9 @@ class _WeatherCard extends StatefulWidget {
 }
 
 class _WeatherCardState extends State<_WeatherCard> {
+  FirstForecastTiming? _timing;
+  Future<(HomeWeather, bool)>? _readingWeather;
+  (WeatherState, int, String?, bool)? _weatherReadKey;
   WeatherState? get weather => widget.weather;
   VoidCallback? get onTap => widget.onTap;
   WeatherTurnOn? get turnOn => widget.turnOn;
@@ -716,12 +721,23 @@ class _WeatherCardState extends State<_WeatherCard> {
   @override
   void initState() {
     super.initState();
+    final w = weather;
+    if (w != null) _timing = FirstForecastTiming('home', w.clockNow);
     // The card is shown: an update that is due runs (due-checked, so cheap); the card's own lines show it.
     // (after this build: it tells its listeners, which must not happen while a frame is built)
     if (weather != null) unawaited(Future.microtask(() => weather!.updateIfDue(kBackgroundEvery)));
   }
 
   Future<(HomeWeather, bool)> _read(WeatherState w) async => (await w.homeCard(), turnOn != null && await w.needsTurnOn());
+
+  Future<(HomeWeather, bool)> _readOnce(WeatherState w) {
+    final key = (w, w.readRevision, w.homePlaceNow()?.key, turnOn != null);
+    if (_weatherReadKey != key) {
+      _weatherReadKey = key;
+      _readingWeather = _read(w);
+    }
+    return _readingWeather!;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -731,16 +747,24 @@ class _WeatherCardState extends State<_WeatherCard> {
     return ListenableBuilder(
       listenable: w,
       builder: (context, _) => FutureBuilder<(HomeWeather, bool)>(
-        future: _read(w),
+        future: _readOnce(w),
         builder: (context, snap) {
           // Until the core answers: what was last shown for the place, at once (build 46: 13-20 s of "…" at start).
           // The last card stays while the next one is awaited, and that can be hours after it was made (the app left in
           // memory overnight): it is worked out again for the time it is shown, so last night's reading is not this
           // morning's.
-          final earlier = snap.data?.$1;
+          final previous = snap.data?.$1;
+          final chosen = w.homePlaceNow();
+          final answered = previous?.answer?.place;
+          final earlier = chosen?.id == answered?.id && chosen?.key == answered?.key ? previous : null;
           final h = earlier == null
               ? (w.homeCardNow() ?? const HomeWeather(message: '…'))
-              : (snap.connectionState == ConnectionState.done ? earlier : w.homeCardAsOfNow(earlier));
+              : w.homeCardAsOfNow(earlier);
+          (_timing ??= FirstForecastTiming('home', w.clockNow)).shown(
+            local: w.started,
+            useful: h.temperature != null || h.conditions != null || h.high != null || h.low != null,
+            fetchedAt: h.forecastFetchedAt,
+          );
           final Widget? action;
           if (h.hereOff) {
             // The one state where weather does not work: one tap watches the location again, right here.

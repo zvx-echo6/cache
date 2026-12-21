@@ -2,16 +2,25 @@
 
 use crate::error::Result;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 /// A tile the source said does not exist is remembered (as an empty row) for a day.
 const EMPTY_TTL_SECS: i64 = 86_400;
 
+#[derive(Clone)]
 pub struct TileCache {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
     max_bytes: u64,
-    total: Mutex<u64>,
+    total: Arc<Mutex<Option<u64>>>,
+    by_layer: Arc<Mutex<Option<LayerTotals>>>,
+    sizing: Arc<AtomicBool>,
+}
+
+struct LayerTotals {
+    version: i64,
+    bytes: HashMap<String, u64>,
 }
 
 pub enum Cached {
@@ -53,8 +62,14 @@ impl TileCache {
                PRIMARY KEY(layer,z,x,y)) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS tiles_used ON tiles(used);",
         )?;
-        let total: i64 = c.query_row("SELECT COALESCE(SUM(size),0) FROM tiles", [], |r| r.get(0))?;
-        Ok(TileCache { conn: Mutex::new(c), max_bytes, total: Mutex::new(total as u64) })
+        // Empty databases can be accounted for at once, without walking the tiles.
+        let empty: bool = c.query_row("SELECT NOT EXISTS(SELECT 1 FROM tiles)", [], |r| r.get(0))?;
+        Ok(TileCache {
+            conn: Arc::new(Mutex::new(c)), max_bytes,
+            total: Arc::new(Mutex::new(empty.then_some(0))),
+            by_layer: Default::default(),
+            sizing: Default::default(),
+        })
     }
 
     pub fn get(&self, layer: &str, z: u8, x: u32, y: u32) -> Result<Option<Cached>> {
@@ -75,20 +90,35 @@ impl TileCache {
 
     pub fn put(&self, layer: &str, z: u8, x: u32, y: u32, data: &[u8]) -> Result<()> {
         let size = data.len() as i64 + 64;
-        let (added, evict) = {
+        let total = {
             let c = self.conn.lock().map_err(|_| crate::Error::internal("poisoned"))?;
+            let mut t = self.total.lock().map_err(|_| crate::Error::internal("poisoned"))?;
             let old: Option<i64> = c.query_row("SELECT size FROM tiles WHERE layer=?1 AND z=?2 AND x=?3 AND y=?4", params![layer, z, x, y], |r| r.get(0)).optional()?;
             c.execute(
                 "INSERT OR REPLACE INTO tiles(layer,z,x,y,data,size,used,fetched) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
                 params![layer, z, x, y, data, size, now()],
             )?;
-            let mut t = self.total.lock().map_err(|_| crate::Error::internal("poisoned"))?;
-            *t = (*t + size as u64).saturating_sub(old.unwrap_or(0) as u64);
-            (*t, *t > self.max_bytes)
+            if old != Some(size) {
+                *self.by_layer.lock().map_err(|_| crate::Error::internal("poisoned"))? = None;
+            }
+            *t = t.map(|prior| (prior + size as u64).saturating_sub(old.unwrap_or(0) as u64));
+            *t
         };
-        let _ = added;
-        if evict {
-            self.evict()?;
+        match total {
+            Some(bytes) if bytes > self.max_bytes => self.evict()?,
+            None if !self.sizing.swap(true, Ordering::AcqRel) => {
+                // A retained cache is sized once. Deliver the first new tile while sizing
+                // starts; keep using the same LRU cap once the previous rows are counted.
+                let cache = self.clone();
+                if std::thread::Builder::new().name("cache-tile-size".into()).spawn(move || {
+                    let _ = cache.evict();
+                    cache.sizing.store(false, Ordering::Release);
+                }).is_err() {
+                    self.sizing.store(false, Ordering::Release);
+                    self.evict()?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -96,8 +126,16 @@ impl TileCache {
     /// Delete the least recently used tiles until the cache is at 90% of its cap.
     fn evict(&self) -> Result<()> {
         let c = self.conn.lock().map_err(|_| crate::Error::internal("poisoned"))?;
-        let mut t = self.total.lock().map_err(|_| crate::Error::internal("poisoned"))?;
+        let mut total = self.total.lock().map_err(|_| crate::Error::internal("poisoned"))?;
+        Self::total(&c, &mut total)?;
+        let t = total.as_mut().unwrap();
+        if *t <= self.max_bytes {
+            return Ok(());
+        }
         let target = self.max_bytes / 10 * 9;
+        if *t > target {
+            *self.by_layer.lock().map_err(|_| crate::Error::internal("poisoned"))? = None;
+        }
         while *t > target {
             let mut stmt = c.prepare("SELECT layer,z,x,y,size FROM tiles ORDER BY used ASC LIMIT 200")?;
             let rows: Vec<(String, i64, i64, i64, i64)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<std::result::Result<_, _>>()?;
@@ -122,17 +160,43 @@ impl TileCache {
             Some(l) => c.execute("DELETE FROM tiles WHERE layer=?1", [l])?,
             None => c.execute("DELETE FROM tiles", [])?,
         };
-        let total: i64 = c.query_row("SELECT COALESCE(SUM(size),0) FROM tiles", [], |r| r.get(0))?;
-        *self.total.lock().map_err(|_| crate::Error::internal("poisoned"))? = total as u64;
+        *self.total.lock().map_err(|_| crate::Error::internal("poisoned"))? = if layer.is_none() { Some(0) } else { None };
+        *self.by_layer.lock().map_err(|_| crate::Error::internal("poisoned"))? = None;
         Ok(n as u64)
     }
 
     pub fn bytes(&self) -> u64 {
-        self.total.lock().map(|t| *t).unwrap_or(0)
+        self.conn.lock().ok().and_then(|c| Self::total(&c, &mut *self.total.lock().ok()?).ok()).unwrap_or(0)
     }
 
-    pub fn bytes_for(&self, layer: &str) -> u64 {
-        self.conn.lock().ok().and_then(|c| c.query_row("SELECT COALESCE(SUM(size),0) FROM tiles WHERE layer=?1", [layer], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) as u64
+    fn total(c: &Connection, cached: &mut Option<u64>) -> rusqlite::Result<u64> {
+        if let Some(bytes) = *cached {
+            return Ok(bytes);
+        }
+        let bytes = c.query_row("SELECT COALESCE(SUM(size),0) FROM tiles", [], |r| r.get(0))?;
+        *cached = Some(bytes);
+        Ok(bytes)
+    }
+
+    pub fn bytes_by_layer(&self) -> HashMap<String, u64> {
+        self.layer_totals().unwrap_or_default()
+    }
+
+    fn layer_totals(&self) -> Result<HashMap<String, u64>> {
+        let c = self.conn.lock().map_err(|_| crate::Error::internal("poisoned"))?;
+        let version = c.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        // Size-changing writes invalidate this cache. Read hits only update the LRU rank.
+        let mut saved = self.by_layer.lock().map_err(|_| crate::Error::internal("poisoned"))?;
+        if let Some(saved) = saved.as_ref() {
+            if saved.version == version {
+                return Ok(saved.bytes.clone());
+            }
+        }
+        let mut stmt = c.prepare("SELECT layer, SUM(size) FROM tiles GROUP BY layer")?;
+        let bytes = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?.collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        *self.total.lock().map_err(|_| crate::Error::internal("poisoned"))? = Some(bytes.values().sum());
+        *saved = Some(LayerTotals { version, bytes: bytes.clone() });
+        Ok(bytes)
     }
 }
 

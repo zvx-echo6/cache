@@ -16,7 +16,8 @@ use crate::core::{Inner, TileOut};
 use crate::sched::{self, Outcome, Sched};
 use crate::error::{Error, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use std::thread::JoinHandle;
 use tiny_http::{Header, Method, Request, Response, Server as Tiny};
 
@@ -52,9 +53,11 @@ impl TileServer {
         let stop = Arc::new(AtomicBool::new(false));
         let listening = Arc::new(AtomicBool::new(true));
         let sched = Sched::new(inner.clone(), format!("http://127.0.0.1:{port}"));
+        let first_base = Arc::new(OnceLock::new());
         let mut threads = Vec::new();
         for i in 0..WORKERS {
             let (s, inner, stop, sched, listening) = (server.clone(), inner.clone(), stop.clone(), sched.clone(), listening.clone());
+            let first_base = first_base.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name(format!("cs-tiles-{i}"))
@@ -62,7 +65,7 @@ impl TileServer {
                         while !stop.load(Ordering::Relaxed) {
                             match s.recv_timeout(std::time::Duration::from_millis(250)) {
                                 Ok(Some(req)) => {
-                                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&inner, &sched, port, req)));
+                                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(&inner, &sched, port, &first_base, req)));
                                     let _ = r;
                                 }
                                 Ok(None) => {}
@@ -119,12 +122,16 @@ fn hdr(k: &str, v: &str) -> Header {
 }
 
 fn respond(req: Request, status: u16, body: Vec<u8>, headers: Vec<Header>) {
+    let _ = send(req, status, body, headers);
+}
+
+fn send(req: Request, status: u16, body: Vec<u8>, headers: Vec<Header>) -> std::io::Result<()> {
     let mut r = Response::from_data(body).with_status_code(status);
     r = r.with_header(hdr("Access-Control-Allow-Origin", "*"));
     for h in headers {
         r = r.with_header(h);
     }
-    let _ = req.respond(r);
+    req.respond(r)
 }
 
 fn json_err(req: Request, status: u16, e: &Error) {
@@ -161,9 +168,16 @@ pub fn route(path: &str) -> Route<'_> {
     }
 }
 
-fn tile_response(req: Request, t: Result<TileOut>) {
+fn tile_response(req: Request, t: Result<TileOut>, first_base: Option<&OnceLock<Instant>>) {
     match t {
-        Ok(TileOut::Tile { bytes, mime, from }) => respond(req, 200, bytes, vec![hdr("Content-Type", mime), hdr("X-Cache-Status", from)]),
+        Ok(TileOut::Tile { bytes, mime, from }) => {
+            let sent = send(req, 200, bytes, vec![hdr("Content-Type", mime), hdr("X-Cache-Status", from)]);
+            if sent.is_ok() {
+                if let Some(first) = first_base {
+                    let _ = first.set(Instant::now());
+                }
+            }
+        }
         Ok(TileOut::Empty) => respond(req, 204, Vec::new(), vec![hdr("X-Cache-Status", "empty")]),
         Ok(TileOut::Miss) => respond(req, 503, b"not on this device and no connection".to_vec(), vec![hdr("X-Cache-Status", "miss"), hdr("Retry-After", RETRY_OFFLINE), hdr("Content-Type", "text/plain")]),
         Ok(TileOut::Busy) => respond(req, 503, b"busy, ask again".to_vec(), vec![hdr("X-Cache-Status", "busy"), hdr("Retry-After", RETRY_BUSY), hdr("Content-Type", "text/plain")]),
@@ -181,13 +195,16 @@ fn json_response(req: Request, v: Result<serde_json::Value>) {
 
 /// Answer what local storage can answer right here; hand anything that needs the source to the layer's lane, which
 /// answers the request later from its own thread (this worker is free for the next request at once).
-fn handle(inner: &Arc<Inner>, sched: &Arc<Sched>, port: u16, req: Request) {
+fn handle(inner: &Arc<Inner>, sched: &Arc<Sched>, port: u16, first_base: &Arc<OnceLock<Instant>>, req: Request) {
     if *req.method() != Method::Get && *req.method() != Method::Head {
         return respond(req, 405, b"method not allowed".to_vec(), vec![]);
     }
     let url = req.url().to_string();
     match route(&url) {
-        Route::Health => respond(req, 200, br#"{"ok":true}"#.to_vec(), vec![hdr("Content-Type", "application/json")]),
+        Route::Health => json_response(req, Ok(serde_json::json!({
+            "ok": true,
+            "first_base_tile_age_us": first_base.get().map(|at| at.elapsed().as_micros() as u64),
+        }))),
         Route::TileJson(id) => {
             if !inner.tilejson_needs_upstream(id) {
                 return json_response(req, inner.tilejson(id, &format!("http://127.0.0.1:{port}")));
@@ -203,22 +220,29 @@ fn handle(inner: &Arc<Inner>, sched: &Arc<Sched>, port: u16, req: Request) {
                 }),
             );
         }
-        Route::Tile(id, z, x, y) => match inner.tile_local(id, z, x, y) {
-            Ok(Some(t)) => tile_response(req, Ok(t)),
-            Err(e) => tile_response(req, Err(e)),
-            Ok(None) => {
-                let cap = inner.def(id).map(|d| d.max_parallel()).unwrap_or(4);
-                sched.submit(
-                    (id.to_string(), z, x, y),
-                    cap,
-                    Box::new(move |o| match o {
-                        Outcome::Tile(t) => tile_response(req, Ok(t)),
-                        Outcome::Err(e) => tile_response(req, Err(e)),
-                        Outcome::Json(_) => tile_response(req, Err(Error::internal("no tile"))),
-                    }),
-                );
+        Route::Tile(id, z, x, y) => {
+            let mark_base = *req.method() == Method::Get && first_base.get().is_none()
+                && inner.def(id).is_ok_and(|d| {
+                    d.layout.is_some() || d.style_hints.as_ref().is_some_and(|h| h["role"] == "basemap")
+                });
+            let marker = mark_base.then(|| first_base.clone());
+            match inner.tile_local(id, z, x, y) {
+                Ok(Some(t)) => tile_response(req, Ok(t), marker.as_deref()),
+                Err(e) => tile_response(req, Err(e), None),
+                Ok(None) => {
+                    let cap = inner.def(id).map(|d| d.max_parallel()).unwrap_or(4);
+                    sched.submit(
+                        (id.to_string(), z, x, y),
+                        cap,
+                        Box::new(move |o| match o {
+                            Outcome::Tile(t) => tile_response(req, Ok(t), marker.as_deref()),
+                            Outcome::Err(e) => tile_response(req, Err(e), None),
+                            Outcome::Json(_) => tile_response(req, Err(Error::internal("no tile")), None),
+                        }),
+                    );
+                }
             }
-        },
+        }
         Route::None => respond(req, 404, b"not found".to_vec(), vec![]),
     }
 }

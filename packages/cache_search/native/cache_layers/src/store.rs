@@ -15,6 +15,9 @@ use std::sync::Mutex;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    // SQLite data_version changes for commits from other connections (such as download jobs).
+    // total_changes covers writes through this connection.
+    bytes: Mutex<Option<((i64, u64), u64)>>,
     /// Queries asked of the tile tables (see [`Store::queries`]).
     queries: AtomicU64,
 }
@@ -59,7 +62,7 @@ impl Store {
                data BLOB NOT NULL, ver TEXT NOT NULL, PRIMARY KEY(z,x,y)) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS areas(id TEXT PRIMARY KEY, state TEXT NOT NULL, meta TEXT NOT NULL);",
         )?;
-        Ok(Store { conn: Mutex::new(c), queries: AtomicU64::new(0) })
+        Ok(Store { conn: Mutex::new(c), bytes: Mutex::new(None), queries: AtomicU64::new(0) })
     }
 
     /// A peer device's shared copy of its store (`store-share/<layer>/<device>.sqlite`), opened read-only: nothing here ever
@@ -71,7 +74,7 @@ impl Store {
         // the two tables a reader needs, else it is not one of ours
         c.query_row("SELECT COUNT(*) FROM tiles", [], |r| r.get::<_, i64>(0))?;
         c.query_row("SELECT COUNT(*) FROM areas", [], |r| r.get::<_, i64>(0))?;
-        Ok(Store { conn: Mutex::new(c), queries: AtomicU64::new(0) })
+        Ok(Store { conn: Mutex::new(c), bytes: Mutex::new(None), queries: AtomicU64::new(0) })
     }
 
     /// The tile's bytes; `None` if not stored or stored as "the source has no tile here" ([`Store::find`] tells the two apart).
@@ -195,7 +198,21 @@ impl Store {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.conn.lock().ok().and_then(|c| c.query_row("SELECT COALESCE(SUM(length(data)),0) FROM tiles", [], |r| r.get::<_, i64>(0)).ok()).unwrap_or(0) as u64
+        self.read_total_bytes().unwrap_or(0)
+    }
+
+    fn read_total_bytes(&self) -> Result<u64> {
+        let c = lock(&self.conn)?;
+        let generation = (c.pragma_query_value(None, "data_version", |r| r.get(0))?, c.total_changes());
+        let mut cached = lock(&self.bytes)?;
+        if let Some((seen, bytes)) = *cached {
+            if seen == generation {
+                return Ok(bytes);
+            }
+        }
+        let bytes = c.query_row("SELECT COALESCE(SUM(length(data)),0) FROM tiles", [], |r| r.get(0))?;
+        *cached = Some((generation, bytes));
+        Ok(bytes)
     }
 
     pub fn tile_count(&self) -> u64 {

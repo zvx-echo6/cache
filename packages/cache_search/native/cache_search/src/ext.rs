@@ -540,13 +540,19 @@ impl Ext {
     /// Start the tile server if it is not running; "online" in the options sets whether the engine may use the network.
     pub fn layers_server(&self, options_json: Option<&str>) -> Result<String> {
         let l = self.layers()?;
+        let mut definitions = false;
         if let Some(o) = options_json {
             let v: serde_json::Value = serde_json::from_str(o)?;
             if let Some(on) = v["online"].as_bool() {
                 l.inner.set_online(on);
             }
+            definitions = v["definitions"].as_bool().unwrap_or(false);
         }
-        l.serve().map(|v| v.to_string()).map_err(layers_err)
+        let mut reply = l.serve().map_err(layers_err)?;
+        if definitions {
+            reply["layers"] = l.inner.definitions();
+        }
+        Ok(reply.to_string())
     }
 
     pub fn layers_plan(&self, req_json: &str) -> Result<String> {

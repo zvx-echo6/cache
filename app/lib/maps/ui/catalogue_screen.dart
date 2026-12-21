@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../downloads/download_row.dart';
@@ -14,10 +16,23 @@ import 'format.dart';
 /// "Get more layers": every layer in the catalogue with what it is, its licence, where it covers, and a
 /// Download button. Downloads show progress, can be cancelled, updated and deleted, and the screen says how
 /// much space layers use. An Advanced section (closed) edits layer definitions and source addresses.
-class CatalogueScreen extends StatelessWidget {
+class CatalogueScreen extends StatefulWidget {
   const CatalogueScreen({super.key, required this.maps});
 
   final MapsState maps;
+
+  @override
+  State<CatalogueScreen> createState() => _CatalogueScreenState();
+}
+
+class _CatalogueScreenState extends State<CatalogueScreen> {
+  MapsState get maps => widget.maps;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(maps.loadInventory());
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -30,7 +45,7 @@ class CatalogueScreen extends StatelessWidget {
         builder: (context, _) => ListView(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
           children: [
-            Padding(
+            if (engine.inventoryReady) Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: Text(
                 'Layers use ${formatBytes(engine.storageTotal)} on this device.',

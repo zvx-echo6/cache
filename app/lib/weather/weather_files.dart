@@ -11,8 +11,12 @@ abstract class WeatherFiles {
   /// The text of the file; null when there is none.
   String? read(String rel);
 
+  Future<String?> readAsync(String rel);
+
   /// Whole or not at all; makes the folders above it.
   void write(String rel, String text);
+
+  Future<void> writeAsync(String rel, String text);
 
   /// A file or a folder.
   bool exists(String rel);
@@ -52,10 +56,23 @@ class IoFiles implements WeatherFiles {
   }
 
   @override
+  Future<String?> readAsync(String rel) async {
+    final f = File(_p(rel));
+    return await f.exists() ? f.readAsString() : null;
+  }
+
+  @override
   void write(String rel, String text) {
     final f = File(_p(rel));
     f.parent.createSync(recursive: true);
     writeStringAtomicSync(f, text);
+  }
+
+  @override
+  Future<void> writeAsync(String rel, String text) async {
+    final f = File(_p(rel));
+    await f.parent.create(recursive: true);
+    await writeStringAtomic(f, text);
   }
 
   @override
@@ -157,12 +174,18 @@ class AppFsFiles implements WeatherFiles {
   String? read(String rel) => _files[rel];
 
   @override
+  Future<String?> readAsync(String rel) async => read(rel);
+
+  @override
   void write(String rel, String text) {
     _files[rel] = text;
     final i = rel.lastIndexOf('/');
     if (i > 0) _addDirs(rel.substring(0, i));
     _later(() => _fs.writeStringAtomic(_root, _a(rel), text));
   }
+
+  @override
+  Future<void> writeAsync(String rel, String text) async => write(rel, text);
 
   @override
   bool exists(String rel) => _files.containsKey(rel) || _dirs.contains(rel);

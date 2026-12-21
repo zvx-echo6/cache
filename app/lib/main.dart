@@ -808,7 +808,7 @@ class _CacheAppState extends State<CacheApp> {
     videoDir: () => video.dirPath,
     duty: () => indexThrottle.duty,
     // a finished index job: the status is read again, so the Library and the queue say it is built
-    onJobDone: () => unawaited(sources.refresh()),
+    onJobDone: () => unawaited(sources.refreshIndexes()),
   );
 
   /// The one throttle for background index work (search/index_throttle.dart): a control loop over heat, battery, the person
@@ -1085,6 +1085,8 @@ class _CacheAppState extends State<CacheApp> {
     _syncGroupPackageIndexes();
   }
 
+  String? _groupIndexPlan;
+
   void _syncGroupPackageIndexes() {
     if (plat.isWeb || !sharing.groupExchange) return;
     final root = _support(kIndexesDirName);
@@ -1095,7 +1097,11 @@ class _CacheAppState extends State<CacheApp> {
       ...groupVideoIndexSources(video),
       ...regionIndexes.sources,
     ], [...indexesNeverFetch(sources.rejected), ...regionIndexes.excluded]);
+    final encoded = jsonEncode(plan);
+    if (encoded == _groupIndexPlan) return;
+    _groupIndexPlan = encoded;
     unawaited(sharing.setGroupPackageIndexes(plan).catchError((Object error) {
+      if (_groupIndexPlan == encoded) _groupIndexPlan = null;
       logInfo('Group package index selection could not be updated (${error.runtimeType})');
     }));
   }
@@ -1121,7 +1127,8 @@ class _CacheAppState extends State<CacheApp> {
     },
     onPlacesChanged: () async {
       try {
-        await sources.core?.refreshPlaces();
+        final generation = regions.placesGeneration;
+        if (generation != null) await sources.refreshRegionPlaces(generation);
       } catch (_) {
         // A core older than cs_places_refresh reads the merged database on its own.
       }
@@ -1396,7 +1403,10 @@ class _CacheAppState extends State<CacheApp> {
   Future<({double lat, double lon, double zoom})?> _placeMapFallback() async {
     final last = maps.savedCamera;
     if (last != null && last.zoom >= 6) return placeFallbackCamera(last: last);
-    return placeFallbackCamera(places: await notebookPlaces.saved(), regions: [for (final a in maps.engine.allAreas) a.bounds]);
+    final saved = await notebookPlaces.saved();
+    if (saved.isNotEmpty) return placeFallbackCamera(places: saved);
+    await maps.loadInventory();
+    return placeFallbackCamera(regions: [for (final a in maps.engine.allAreas) a.bounds]);
   }
 
   void _onNotebooksForWeather() => unawaited(weather.savedPlacesChanged());
@@ -1804,7 +1814,7 @@ class _CacheAppState extends State<CacheApp> {
       if (ids.contains('videos')) unawaited(video.shareChanged(ids));
       // A snapshot that came by sync is attached when the core is given its sources again.
       if (ids.contains(kIndexesShareId)) {
-        unawaited(sources.refresh());
+        unawaited(sources.refreshIndexes());
         unawaited(indexing.kick());
       }
       // A linked device's settings changes arrived: applied at once.

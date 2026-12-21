@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../app_fs.dart';
 import '../notebook/map_icons.dart' show RecentIcons;
 import '../notebook/pin_image.dart' show PinStyle;
+import '../platform/app_log.dart';
 import 'geo.dart';
 import 'layers/layer_def.dart';
 import 'layers/layer_engine.dart';
@@ -187,8 +188,12 @@ class MapsState extends ChangeNotifier {
   /// The small line about layers that cannot draw here and now, or null.
   String? notice;
   AppFs? _fs;
-  Map<String, dynamic>? _template;
-  Map<String, dynamic>? _protomapsTemplate;
+  Future<Map<String, dynamic>>? _template;
+  Future<Map<String, dynamic>>? _protomapsTemplate;
+  String? _preparedStyleKey;
+  final _preparedStyles = <(MapPalette, String), Future<String>>{};
+  bool _inventoryRequested = false;
+  bool _checkedSavedBase = false;
   Timer? _saveTimer;
   int _coverageSeq = 0;
 
@@ -261,6 +266,14 @@ class MapsState extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    _applySavedBase();
+    _applyDefaults();
+    notifyListeners();
+  }
+
+  void _applySavedBase() {
+    if (_checkedSavedBase || !engine.ready) return;
+    _checkedSavedBase = true;
     if (_hadSettings) {
       // A base map that was saved as on but whose definition is now off (the default base map changed): fall back
       // to the default one rather than opening on no map.
@@ -270,8 +283,6 @@ class MapsState extends ChangeNotifier {
         _enabled.addAll([for (final l in activeDefinitions) if (l.isBase && l.defaultOn) l.id]);
       }
     }
-    _applyDefaults();
-    notifyListeners();
   }
 
   /// Switches on the layers that are on by default the first time each one is in the catalogue (only one base map,
@@ -290,8 +301,25 @@ class MapsState extends ChangeNotifier {
   }
 
   void _onEngine() {
+    _applySavedBase();
     _applyDefaults();
+    if (_inventoryRequested && engine.ready) {
+      _inventoryRequested = false;
+      unawaited(loadInventory());
+    }
     notifyListeners();
+  }
+
+  Future<void> loadInventory() async {
+    if (!engine.ready) {
+      _inventoryRequested = true;
+      return;
+    }
+    try {
+      await engine.loadInventory();
+    } catch (e) {
+      logError('Maps inventory', error: e);
+    }
   }
 
   /// Called when the app comes back to the screen (for example from the phone's settings).
@@ -354,7 +382,10 @@ class MapsState extends ChangeNotifier {
 
   List<DownloadedArea> areasOfCard(LayerDef card) => [for (final l in groupOf(card)) ...engine.areasOf(l.id)];
 
-  int storageOfCard(LayerDef card) => groupOf(card).fold(0, (s, l) => s + engine.storageOf(l.id));
+  int storageOfCard(LayerDef card) {
+    final stores = {for (final l in groupOf(card)) engine.downloadLayerOf(l.id): l.id};
+    return stores.values.fold(0, (s, id) => s + engine.storageOf(id));
+  }
 
   // ---- layers -------------------------------------------------------------------------------------------
 
@@ -424,7 +455,7 @@ class MapsState extends ChangeNotifier {
 
   /// A key that changes whenever the style has to be built again.
   String get styleKey => [
-        for (final u in uses) '${u.def.id}:${u.opacity.toStringAsFixed(2)}',
+        for (final u in uses) '${u.def.id}:${u.opacity}',
         engine.ready ? 'ready' : 'wait',
         'pins-${pinStyle.name}',
         // The connection came back: the style is applied again with new source addresses, so blank tiles are asked for again.
@@ -434,19 +465,44 @@ class MapsState extends ChangeNotifier {
         for (final l in engine.layers) l.styleSignature,
       ].join(',');
 
-  Future<Map<String, dynamic>> _omt() async => _template ??= await loadOmtTemplate();
-
   /// The style JSON for the visible layers in [palette].
-  Future<String> styleJson(MapPalette palette, String glyphsUrl, {Map<String, dynamic>? template}) async {
-    final needsProtomaps = uses.any((u) => u.def.isBase && MapLayout.parse(u.def.raw['layout']) == MapLayout.protomapsV4);
+  Future<String> styleJson(MapPalette palette, String glyphsUrl, {Map<String, dynamic>? template}) {
+    if (template != null) return _buildStyle(palette, glyphsUrl, template);
+    final key = styleKey;
+    if (_preparedStyleKey != key) {
+      _preparedStyleKey = key;
+      _preparedStyles.clear();
+    }
+    final variant = (palette, glyphsUrl);
+    return _preparedStyles[variant] ??= _buildStyle(palette, glyphsUrl, null).catchError((Object error, StackTrace stack) {
+      if (_preparedStyleKey == key) _preparedStyles.remove(variant);
+      Error.throwWithStackTrace(error, stack);
+    });
+  }
+
+  Future<String> _buildStyle(MapPalette palette, String glyphsUrl, Map<String, dynamic>? template) async {
+    final layers = uses;
+    final pins = pinStyle;
+    final urls = {for (final u in layers) u.def.id: engine.tilesUrl(u.def.id)};
+    final needsProtomaps = layers.any((u) => u.def.isBase && MapLayout.parse(u.def.raw['layout']) == MapLayout.protomapsV4);
+    final templates = await Future.wait([
+      template == null ? (_template ??= loadOmtTemplate().catchError((Object e, StackTrace stack) {
+        _template = null;
+        Error.throwWithStackTrace(e, stack);
+      })) : Future.value(template),
+      if (needsProtomaps) _protomapsTemplate ??= loadProtomapsTemplate().catchError((Object e, StackTrace stack) {
+        _protomapsTemplate = null;
+        Error.throwWithStackTrace(e, stack);
+      }),
+    ]);
     final style = buildMapStyle(
       palette: palette,
-      omtTemplate: template ?? await _omt(),
-      protomapsTemplate: needsProtomaps ? (_protomapsTemplate ??= await loadProtomapsTemplate()) : null,
-      layers: uses,
-      tilesUrl: (d) => engine.tilesUrl(d.id),
+      omtTemplate: templates.first,
+      protomapsTemplate: needsProtomaps ? templates.last : null,
+      layers: layers,
+      tilesUrl: (d) => urls[d.id]!,
       glyphsUrl: glyphsUrl,
-      pinStyle: pinStyle,
+      pinStyle: pins,
     );
     return jsonEncode(style);
   }
