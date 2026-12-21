@@ -248,6 +248,21 @@ void main() {
     });
   }
 
+  testWidgets('Sharing activity appends local-only restore text to the activity line', (tester) async {
+    final r = await SettingsRig.create(tester, recoveryNotebooks: fakeNotebook(FakeNotebookBackend()));
+    r.sync.log.add({
+      'text': 'Restored guide.zim',
+      'at': DateTime.now().millisecondsSinceEpoch,
+      'restored_locally': true,
+    });
+    await tester.runAsync(r.sharing.setUp);
+    await r.show(tester, SharingPage(sharing: r.sharing));
+    await tester.tap(find.text('Activity'));
+    await tester.pumpAndSettle();
+    expect(find.text('Restored guide.zim · Restored on this device only'), findsOneWidget);
+    await r.dispose(tester);
+  });
+
   testWidgets('Sharing activity scrolls to the held item, highlights it and handles a stale tap', (tester) async {
     final backend = FakeNotebookBackend();
     final notebook = fakeNotebook(backend);
@@ -439,6 +454,24 @@ void main() {
     expect(core.recovery, isEmpty);
     await r.dispose(tester);
   });
+
+  for (final fields in [
+    {'restored_locally': true},
+    {'rollback_abandoned': true, 'restored_locally': true},
+  ]) {
+    testWidgets('Storage shows local-only restore reply $fields', (tester) async {
+      final engine = FileRecoveryFake(DateTime.now)
+        ..hold('linked:local', 'Held file', 'Deleted by Tablet')
+        ..restoreReplyFields = fields;
+      final r = await SettingsRig.create(tester, recoveryNotebooks: fakeNotebook(FakeNotebookBackend()), fileRecovery: engine.call);
+      await r.show(tester, StoragePage(deps: r.deps));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Restore'));
+      await tester.pumpAndSettle();
+      expect(find.text('Restored on this device only'), findsOneWidget);
+      await r.dispose(tester);
+    });
+  }
 
   testWidgets('Maps: downloaded areas, layers, and the layer definitions under Advanced', (tester) async {
     final r = await SettingsRig.create(tester);

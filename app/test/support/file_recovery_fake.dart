@@ -10,6 +10,7 @@ class FileRecoveryFake {
   bool failList = false;
   bool filesPending = false;
   bool? filesFailed;
+  Map<String, Object?> restoreReplyFields = const {};
   final reshareRequired = <String>{};
 
   void hold(String key, String title, String parent, {
@@ -57,7 +58,7 @@ class FileRecoveryFake {
           return {'ok': false, 'error': 'proof_required', 'reshares': true};
         }
         rows.remove(row);
-        return {'ok': true, 'itemId': 'restored', 'ties': {}};
+        return {'ok': true, 'itemId': 'restored', 'ties': {}, ...restoreReplyFields};
       case 'group_recovery_purge_expired':
       case 'group_recovery_purge_all':
       case 'group_recovery_purge':
