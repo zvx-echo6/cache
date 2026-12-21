@@ -5766,6 +5766,7 @@ impl SyncEngine {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
         }
+        inner.resume_code_announcements();
         // An older (iroh-blobs) store is moved into the new one first, in the background; rounds and serving wait for it.
         let old_dir = cfg.dir.join("blobs");
         if Store::has_old_store(&old_dir) {

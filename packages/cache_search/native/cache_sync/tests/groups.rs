@@ -539,6 +539,69 @@ fn two_wrong_secrets_do_not_end_a_code() {
 }
 
 #[test]
+fn live_codes_restart_and_replacing_one_group_keeps_the_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let host = at("Host");
+    let family = create(&host, "Family");
+    let club = create(&host, "Club");
+    let old = call(&host, "group_invite_code", json!({"group": family}));
+    let club_code = call(&host, "group_invite_code", json!({"group": club}));
+    let family_code = call(&host, "group_invite_code", json!({"group": family}));
+    assert_ne!(old["code"], family_code["code"]);
+    assert_eq!(family_code["per_group"], true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tmp.path().join("Host/group-codes.json");
+        assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    host.close();
+
+    // Restart the inviter, then bring up devices that never heard the original announcements.
+    let host = at("Host");
+    let joiner = at("Joiner");
+    let other = at("Other");
+    let err = joiner.call("group_join_code", &json!({"code": old["code"], "anchor": old["anchor"]})).unwrap_err();
+    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    assert_eq!(join_by(&joiner, &host, family_code["code"].as_str().unwrap())["group"], family);
+    assert_eq!(join_by(&other, &host, club_code["code"].as_str().unwrap())["group"], club);
+    host.close();
+    joiner.close();
+    other.close();
+}
+
+#[test]
+fn strikes_survive_restart_and_retire_only_the_invite_they_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (host, joiner) = (at("Host"), at("Joiner"));
+    let family = create(&host, "Family");
+    let club = create(&host, "Club");
+    let family_code = call(&host, "group_invite_code", json!({"group": family}));
+    let club_code = call(&host, "group_invite_code", json!({"group": club}));
+    let bad = wrong_code(family_code["code"].as_str().unwrap());
+    let wrong = json!({"code": bad, "anchor": family_code["anchor"]});
+    for _ in 0..2 {
+        let err = joiner.call("group_join_code", &wrong).unwrap_err();
+        assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    }
+    host.close();
+    let host = at("Host");
+    let err = joiner.call("group_join_code", &wrong).unwrap_err();
+    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    let err = joiner.call("group_join_code", &json!({"code": family_code["code"], "anchor": family_code["anchor"]})).unwrap_err();
+    assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
+    assert_eq!(join_by(&joiner, &host, club_code["code"].as_str().unwrap())["group"], club);
+    host.close();
+    joiner.close();
+}
+
+#[test]
 fn a_code_nobody_announces_fails_cleanly_and_a_bad_code_is_not_a_code() {
     let tmp = tempfile::tempdir().unwrap();
     let d = engine(&tmp.path().join("d"), "Dancer");
@@ -3861,7 +3924,7 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     let e = at("Easel");
     std::thread::sleep(std::time::Duration::from_secs(3));
     let err = ask(&e, &work_code, &club_anchor).expect_err("another group than the link names");
-    assert!(format!("{err:#}").contains("not the group this device was invited to"), "{err:#}");
+    assert!(format!("{err:#}").contains("not right"), "{err:#}");
     assert!(group_of(&e, &work).is_none() && group_of(&e, &club).is_none());
 
     // The original anchor survives later changes. F also remembers it across a restart while A approves.

@@ -313,6 +313,7 @@ void main() {
     expect(kCreateNote, contains('When there is someone else in the group, another member says yes first.'));
     expect(inviteCodeNote(DateTime(2026, 12, 9, 15, 15), now, alone: true), contains('You say yes to each one, as you are the only member.'));
     expect(inviteCodeNote(DateTime(2026, 12, 9, 15, 15), now), contains('or until you make another code on this phone'));
+    expect(inviteCodeNote(DateTime(2026, 12, 9, 15, 15), now, perGroup: true), contains('another code for this group on this phone'));
     expect(linkedJoinNote(alone: true), contains('it joins once it says yes'));
   });
 

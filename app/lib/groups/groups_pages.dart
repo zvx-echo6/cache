@@ -1568,7 +1568,7 @@ class _InviteCodePageState extends State<InviteCodePage> {
                   child: SelectableText(code.code, key: const ValueKey('invite-code'), textAlign: TextAlign.center, style: const TextStyle(fontFamily: 'monospace', fontSize: 26, fontWeight: FontWeight.w600, letterSpacing: 1)),
                 ),
                 const SizedBox(height: 6),
-                Text(inviteCodeNote(_endsAt!, widget.env.groups.now, alone: (widget.env.groups.byId(widget.groupId)?.memberCount ?? 2) <= 1), key: const ValueKey('invite-note'), textAlign: TextAlign.center, style: TextStyle(color: k.secondary)),
+                Text(inviteCodeNote(_endsAt!, widget.env.groups.now, alone: (widget.env.groups.byId(widget.groupId)?.memberCount ?? 2) <= 1, perGroup: code.perGroup), key: const ValueKey('invite-note'), textAlign: TextAlign.center, style: TextStyle(color: k.secondary)),
               ],
             ),
           ),

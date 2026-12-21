@@ -457,10 +457,11 @@ String linkedAddedText({required int asked, required int already}) {
 }
 
 /// Under an invite code: until when it works, and that a member says yes to each request.
-/// One code at a time: a new code made on this phone (for any group) ends the one before. [alone]: this device is the only member, so it
-/// is the one that says yes.
-String inviteCodeNote(DateTime until, DateTime now, {bool alone = false}) =>
-    'Anyone with this code can ask to join until ${untilText(until, now)}, or until you make another code on this phone. ${approverText(alone)}';
+/// Older engines only keep one code for the whole device.
+String inviteCodeNote(DateTime until, DateTime now, {bool alone = false, bool perGroup = false}) {
+  final replacement = perGroup ? 'for this group on this phone' : 'on this phone';
+  return 'Anyone with this code can ask to join until ${untilText(until, now)}, or until you make another code $replacement. ${approverText(alone)}';
+}
 
 /// Who says yes to someone new: another member, or this device when it is the only one.
 String approverText(bool alone) => alone ? 'You say yes to each one, as you are the only member.' : 'Someone in the group says yes to each one.';

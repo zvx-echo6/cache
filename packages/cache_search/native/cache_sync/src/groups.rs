@@ -25,6 +25,7 @@
 //! - Members that are not linked are reached as group members: the engine gives their identities to the node
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
+mod codes;
 mod join_pages;
 mod notebooks;
 pub(crate) mod preferences;
@@ -110,6 +111,7 @@ fn code_tag(group: &GroupId, roster: &cache_groups::roster::Hash) -> u32 {
 
 impl Anchor {
     /// The group's anchor now: its head roster.
+    #[cfg(test)]
     fn of(group: GroupId, head: &Roster) -> Self {
         Self::Full { group, roster: head.hash() }
     }
@@ -283,9 +285,8 @@ pub(crate) struct Groups {
     sync_capabilities: Mutex<sync::Capabilities>,
     /// The file was damaged and could not be moved aside: nothing is saved over it.
     locked: AtomicBool,
-    /// The invite code being shown (one at a time: a new one ends the last).
-    code: Mutex<Option<GroupCode>>,
-    code_gen: std::sync::atomic::AtomicU64,
+    /// Live codes and their remaining proof budget, one per group in this device's private store.
+    codes: codes::Codes,
     /// Counts up whenever what `groups`, `group_members` or `group_invites` give may have changed (shown in `status` as `groups_rev`).
     rev: std::sync::atomic::AtomicU64,
     /// Nearby invites this device made (waiting for the inviter's tap and the other device's answer), and ones it was given.
@@ -329,16 +330,6 @@ pub(crate) struct Groups {
     pos: positions::Positions,
     /// Location events: the detectors, the events kept and the events owed to members ([`place_events`]).
     places: place_events::PlaceWatch,
-}
-
-/// The invite code being shown.
-struct GroupCode {
-    group: GroupId,
-    anchor: Anchor,
-    secret: [u8; 3],
-    expires_ms: u64,
-    strikes: u8,
-    gen: u64,
 }
 
 /// A Nearby invite this device made: the key it shares with the invited device, until when, and whether the person confirmed the words.
@@ -439,6 +430,7 @@ impl Groups {
         let local_file = dir.join("group-local.json");
         let local = requests::Local::open(&local_file);
         let now = now_ms();
+        let codes = codes::Codes::open(dir, &saved, now);
         let joining: Vec<requests::Joining> = local
             .joining
             .into_iter()
@@ -482,8 +474,7 @@ impl Groups {
                 peer_rosters: Default::default(),
                 sync_capabilities: Default::default(),
                 locked: AtomicBool::new(locked),
-                code: Mutex::new(None),
-                code_gen: std::sync::atomic::AtomicU64::new(0),
+                codes,
                 rev: std::sync::atomic::AtomicU64::new(0),
                 invites_out: Mutex::new(invites.out),
                 invites_in: Mutex::new(invites.ins),
@@ -1332,7 +1323,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         "test_group_state" => Ok(json!({
             "invites_in": inner.groups.invites_in.lock().unwrap().len(),
             "invites_out": inner.groups.invites_out.lock().unwrap().len(),
-            "code": inner.groups.code.lock().unwrap().is_some(),
+            "code": inner.groups.codes.announcing(inner.groups.codes.generation(), inner.code_now()),
         })),
         #[cfg(feature = "test-hooks")]
         "test_group_fetch" => {
@@ -2407,23 +2398,18 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let inner = &e.inner;
     let gid = group_arg(args)?;
     let me = inner.device.public();
-    let anchor = {
+    let (dest_hex, _) = inner.rns_info().ok_or_else(|| anyhow!(NO_RETICULUM))?;
+    let dest = rns_dest_bytes(&dest_hex).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
+    let code = {
         let s = inner.groups.saved.lock().unwrap();
         let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
         if !g.chain.head().is_admin(&me) {
             bail!("this device cannot invite people to this group yet; try again in a minute");
         }
-        Anchor::of(gid, g.chain.head())
+        inner.groups.codes.issue(gid, g.chain.head().hash(), inner.code_now())?
     };
-    let (dest_hex, _) = inner.rns_info().ok_or_else(|| anyhow!(NO_RETICULUM))?;
-    let dest = rns_dest_bytes(&dest_hex).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
-    let secret: [u8; 3] = rand::Rng::random(&mut rand::rng());
-    let expires = inner.code_now() + CODE_WINDOW_MS;
-    let gen = inner.groups.code_gen.fetch_add(1, Ordering::Relaxed) + 1;
-    *inner.groups.code.lock().unwrap() = Some(GroupCode { group: gid, anchor, secret, expires_ms: expires, strikes: 0, gen });
-    let i2 = inner.clone();
-    inner.runtime.spawn(async move { i2.announce_while_code(gen).await });
-    Ok(json!({"code": encode_code(&dest, &secret, match anchor { Anchor::Full { group, roster } => Some(code_tag(&group, &roster)), Anchor::Group(_) => None, Anchor::Tag(t) => Some(t) }), "anchor": anchor.text(), "expires": expires, "valid_secs": CODE_WINDOW_MS / 1000}))
+    inner.start_code_announcements(code.gen);
+    Ok(json!({"code": encode_code(&dest, &code.secret, Some(code.tag())), "anchor": code.anchor().text(), "expires": code.expires_ms, "valid_secs": CODE_WINDOW_MS / 1000, "per_group": true}))
 }
 
 /// `group_join_code{code}`: finds the admin by listening for an announce whose destination starts with the code's prefix (up to a
@@ -2714,11 +2700,23 @@ impl Inner {
         self.record_activity(group, logged, json!({"dev": dev, "name": name, "by": removed_by, "by_name": by_name, "self": by_me}));
     }
 
-    /// While the code `gen` is live: announces this device on every announce site, the fast links (TCP, Wi-Fi) now, after each of
+    pub(crate) fn resume_code_announcements(self: &Arc<Self>) {
+        let gen = self.groups.codes.generation();
+        if self.groups.codes.announcing(gen, self.code_now()) {
+            self.start_code_announcements(gen);
+        }
+    }
+
+    fn start_code_announcements(self: &Arc<Self>, gen: u64) {
+        let inner = self.clone();
+        self.runtime.spawn(async move { inner.announce_while_code(gen).await });
+    }
+
+    /// One announcer for this device while any group code is live. Fast links (TCP, Wi-Fi) now, after each of
     /// [`CODE_ANNOUNCE_EARLY`] and then every [`CODE_ANNOUNCE_SECS`], the slow ones (Bluetooth, radio) now, after [`CODE_SLOW_FIRST_SECS`]
     /// and then every [`CODE_SLOW_SECS`] ([`code_announce_gap`]).
     async fn announce_while_code(self: Arc<Self>, gen: u64) {
-        let live = |s: &Self| s.groups.code.lock().unwrap().as_ref().is_some_and(|c| c.gen == gen && s.code_now() < c.expires_ms) && !s.stop.load(Ordering::Relaxed);
+        let live = |s: &Self| !s.stop.load(Ordering::Relaxed) && s.groups.codes.announcing(gen, s.code_now());
         // Per class (fast, slow): the round it is at and the second (since the start) its next announce is due.
         let mut due = [(0usize, 0u64); 2];
         let mut elapsed = 0u64;
@@ -2864,6 +2862,11 @@ impl Inner {
         let proof = req.proof.to_ascii_lowercase();
         let right = |key: &[u8; 32]| ct_eq(join_proof(key, &my_dest, &fields).as_bytes(), proof.as_bytes());
         let now = self.code_now();
+        let requested_anchor = if req.invite.is_none() {
+            req.anchor.as_deref().map(Anchor::parse).transpose()?
+        } else {
+            None
+        };
         let (gid, offered) = if let Some(inv) = &req.invite {
             let mut outs = self.groups.invites_out.lock().unwrap();
             outs.retain(|o| now < o.expires_ms);
@@ -2897,23 +2900,8 @@ impl Inner {
             if req.decline {
                 bail!("not an invite");
             }
-            let mut live = self.groups.code.lock().unwrap();
-            match live.as_mut() {
-                Some(c) if now < c.expires_ms => {
-                    if !right(&code_mac_key(&c.secret)) {
-                        c.strikes += 1;
-                        if c.strikes >= INVITE_STRIKES {
-                            *live = None;
-                        }
-                        bail!("that code is not right");
-                    }
-                    (c.group, Some(c.anchor))
-                }
-                _ => {
-                    *live = None;
-                    bail!("that code is not being shown any more");
-                }
-            }
+            let c = self.groups.codes.authorize(requested_anchor, now, |secret| right(&code_mac_key(secret)))?;
+            (c.group, Some(c.anchor()))
         };
         // Joining is for the device itself to ask: an unsigned request (an older Cache) could never be given the group, so it is refused
         // now, with what to do.
@@ -2923,7 +2911,11 @@ impl Inner {
         // A Nearby add is a change like any other: a member other than the one that invited approves it (nobody to ask: it goes in). A
         // code asks every member, the one that made it too.
         let kind = if req.invite.is_some() { requests::ReqKind::Add } else { requests::ReqKind::Join };
-        let anchor = req.anchor.as_deref().map(Anchor::parse).transpose()?.or(offered);
+        let anchor = if req.invite.is_some() {
+            req.anchor.as_deref().map(Anchor::parse).transpose()?
+        } else {
+            requested_anchor
+        }.or(offered);
         let start = {
             let s = self.groups.saved.lock().unwrap();
             let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
@@ -3605,9 +3597,8 @@ impl Inner {
             let _ = std::fs::remove_dir_all(dir.join("groups").join(hex(&gid)));
         }
         self.groups.events.lock().unwrap().remove(&gid);
-        let mut code = self.groups.code.lock().unwrap();
-        if code.as_ref().is_some_and(|c| c.group == gid) {
-            *code = None;
+        if self.groups.codes.forget(gid).is_err() {
+            self.note("Could not update the saved group codes");
         }
         self.groups.invites_out.lock().unwrap().retain(|o| o.group != gid);
         self.save_invites();
