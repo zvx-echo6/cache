@@ -27,6 +27,16 @@ Future<void> tapKey(WidgetTester tester, GroupsRig g, String key) async {
   await g.settle(tester);
 }
 
+Future<void> hideMemberThroughCard(WidgetTester tester, GroupsRig g, MapMember member) async {
+  await show(tester, g, Builder(builder: (c) => Center(child: TextButton(
+    key: const ValueKey('open-shared-member'),
+    onPressed: () => showMemberSheet(c, state: g.map, member: member, fmt: const Fmt(UnitSystem.imperial)),
+    child: const Text('open'),
+  ))));
+  await tapKey(tester, g, 'open-shared-member');
+  await tapKey(tester, g, 'member-hide');
+}
+
 Future<GroupsRig> rigWithMembers(WidgetTester tester) async {
   final g = await GroupsRig.create(tester);
   // Positions and their rendered ages must share the rig's frozen clock.
@@ -151,27 +161,27 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('a hidden group copy does not hide a shown copy, and hiding both removes the device', (tester) async {
+  testWidgets('Show hidden counts a shared device once across three groups', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake
       ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
       ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g3', 'Hiking', who: [member('me', 'Me', me: true), member('same', 'Sam')])
       ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
-      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)]
+      ..positions['g3'] = [position('same', 'Sam', lat: 43.8, lon: -116.0, at: g.clock)];
     await g.start(tester);
     g.map.setActive(true);
     await g.settle(tester, ms: 80);
 
-    g.map.setMemberShown('g1', 'same', false);
-    await g.settle(tester);
-    expect(g.map.members, hasLength(1));
-    expect(g.map.members.single.group, 'g2');
-    expect(g.map.members.single.position.lat, 43.7);
-
-    g.map.setMemberShown('g2', 'same', false);
-    await g.settle(tester);
+    await hideMemberThroughCard(tester, g, g.map.members.single);
     expect(g.map.members, isEmpty);
     expect((g.map.geoJson()['features'] as List), isEmpty);
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    expect(find.text('Show 1 hidden member'), findsOneWidget);
+    await tapKey(tester, g, 'show-hidden-members');
+    expect(g.map.members, hasLength(1));
+    expect(g.map.members.single.groupName, 'Family · The Boys · Hiking');
     await g.dispose(tester);
   });
 
@@ -298,20 +308,88 @@ void main() {
     await g.settle(tester, ms: 80);
     final chosen = g.map.members.single;
 
-    await show(tester, g, Builder(builder: (c) => Center(child: TextButton(
-      key: const ValueKey('open-shared-member'),
-      onPressed: () => showMemberSheet(c, state: g.map, member: chosen, fmt: const Fmt(UnitSystem.imperial)),
-      child: const Text('open'),
-    ))));
-    await tapKey(tester, g, 'open-shared-member');
-    await tapKey(tester, g, 'member-hide');
+    await hideMemberThroughCard(tester, g, chosen);
     expect(g.map.members, isEmpty, reason: 'Hide on map must hide the device from each group that contributed it');
 
     await show(tester, g, GroupsLayerSection(state: g.map));
-    expect(find.text('Show 2 hidden members'), findsOneWidget);
+    expect(find.text('Show 1 hidden member'), findsOneWidget);
     await tapKey(tester, g, 'show-hidden-members');
     expect(g.map.members, hasLength(1), reason: 'Show hidden restores every group copy');
     expect(g.map.members.single.groupName, 'Family · The Boys');
+    await g.dispose(tester);
+  });
+
+  testWidgets('a device hidden while paused in Family stays hidden after it resumes there', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', state: 'paused', lat: null, lon: null, until: g.clock.add(const Duration(hours: 1)))]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    expect(g.map.members.single.group, 'g2');
+    await hideMemberThroughCard(tester, g, g.map.members.single);
+
+    g.fake.positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)];
+    g.map.setActive(false);
+    await g.settle(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    expect(g.map.members, isEmpty);
+    expect(find.text('Show 1 hidden member'), findsNothing, reason: 'the card is closed; the hidden device remains counted once in the layer sheet');
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    expect(find.text('Show 1 hidden member'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a device stays hidden when a previously hidden Family layer is turned back on', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    await tester.tap(find.byKey(const ValueKey('group-layer-g1')));
+    await g.settle(tester);
+    expect(g.map.members.single.group, 'g2');
+    await hideMemberThroughCard(tester, g, g.map.members.single);
+
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    await tester.tap(find.byKey(const ValueKey('group-layer-g1')));
+    await g.settle(tester);
+    expect(g.map.members, isEmpty);
+    expect(find.text('Show 1 hidden member'), findsOneWidget);
+    await g.dispose(tester);
+  });
+
+  testWidgets('a device stays hidden when it starts sharing in another group', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake
+      ..add('g1', 'Family', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..add('g2', 'The Boys', who: [member('me', 'Me', me: true), member('same', 'Sam')])
+      ..positions['g1'] = [position('same', 'Sam', lat: 43.6, lon: -116.2, at: g.clock)]
+      ..positions['g2'] = [];
+    await g.start(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    expect(g.map.members.single.group, 'g1');
+    await hideMemberThroughCard(tester, g, g.map.members.single);
+
+    g.fake.positions['g2'] = [position('same', 'Sam', lat: 43.7, lon: -116.1, at: g.clock)];
+    g.map.setActive(false);
+    await g.settle(tester);
+    g.map.setActive(true);
+    await g.settle(tester, ms: 80);
+    expect(g.map.members, isEmpty);
+    await show(tester, g, GroupsLayerSection(state: g.map));
+    expect(find.text('Show 1 hidden member'), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -357,11 +435,11 @@ void main() {
     expect(g.map.members.map((m) => m.name), ['Bob']);
     await tester.tap(find.byKey(const ValueKey('group-layer-g1')));
     await g.settle(tester);
-    g.map.setMemberShown('g1', 'iph', false);
-    await g.settle(tester);
+    await hideMemberThroughCard(tester, g, g.map.members.firstWhere((m) => m.dev == 'iph'));
     expect(g.map.members.map((m) => m.name), isNot(contains('iPhone')));
+    await show(tester, g, GroupsLayerSection(state: g.map));
     expect(find.text('Show 1 hidden member'), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('show-hidden-members')));
+    await tapKey(tester, g, 'show-hidden-members');
     await g.settle(tester);
     expect(g.map.members.map((m) => m.name), contains('iPhone'));
     await g.dispose(tester);
