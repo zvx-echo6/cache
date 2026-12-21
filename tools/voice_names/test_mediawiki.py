@@ -58,7 +58,10 @@ class LoopbackWiki:
                     assert query["format"] == "json" and query["formatversion"] == "2"
                     site = self.path.split("/")[1]
                     owner.calls.append((site, query, owner.clock.elapsed))
-                    status, headers, document = owner.respond(site, query, len(owner.calls))
+                    if site == "wikipedia" and query.get("list") == "search" and query.get("srwhat") == "title":
+                        status, headers, document = 200, {}, {"error": {"code": "search-title-disabled"}}
+                    else:
+                        status, headers, document = owner.respond(site, query, len(owner.calls))
                 except Exception as error:
                     owner.errors.append(repr(error))
                     status, headers, document = 400, {}, {"error": {"code": "fixture"}}
@@ -181,6 +184,27 @@ class MediaWikiTest(unittest.TestCase):
             self.assertEqual(server.errors, [])
         revision, = (self.root / "revisions").iterdir()
         self.assertEqual(revision.name, "wikipedia-1382632633.json")
+
+    def test_search_uses_supported_parameters_and_skips_legacy_cache(self):
+        def respond(site, query, _):
+            self.assertEqual(site, "wikipedia")
+            self.assertEqual(query["srnamespace"], "0")
+            self.assertEqual(query["srsearch"], '"Weippe" "Idaho"')
+            self.assertNotIn("srwhat", query)
+            return response(search=[{"title": "Weippe, Idaho", "ns": 0}])
+
+        with LoopbackWiki(respond, self.clock) as server:
+            api = server.api()
+            with self.assertRaisesRegex(Stop, r"HTTP 200, error search-title-disabled"):
+                api.query("wikipedia", list="search", srwhat="title", srsearch='"Weippe" "Idaho"')
+            cache = RevisionCache(self.root, api)
+            legacy_key = digest(encode(["Weippe", "Idaho"]).encode())
+            legacy = self.root / "search" / f"{legacy_key}.json"
+            legacy.write_text(encode(["Stale result"]), encoding="utf-8")
+            self.assertEqual(cache.search("Weippe", "Idaho"), ["Weippe, Idaho"])
+            self.assertEqual(cache.search("Weippe", "Idaho"), ["Weippe, Idaho"])
+            self.assertEqual(len(server.calls), 2)
+            self.assertEqual(server.errors, [])
 
     def test_wiktionary_uses_only_exact_place_sense_in_own_language_section(self):
         quebec = place("Sainte-Rose", 47344, "ca-quebec", ("Canada", "Québec"), ("fr",))

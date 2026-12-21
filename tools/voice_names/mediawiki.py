@@ -30,6 +30,7 @@ MAX_TITLES = 50
 MAX_REPLY_BYTES = 32 * 1024 * 1024
 ATTEMPTS = 5
 RETRYABLE_API_ERRORS = {"maxlag", "ratelimited", "readonly"}
+SEARCH_CACHE_VERSION = 2
 
 
 def retry_after(header, now):
@@ -221,12 +222,14 @@ class RevisionCache:
         return {"revision_id": revision_id, "section_redirect": fragment}
 
     def search(self, name, area):
-        path = self.path / "search" / (digest(encode([name, area]).encode()) + ".json")
+        key = digest(encode([SEARCH_CACHE_VERSION, name, area]).encode())
+        path = self.path / "search" / f"{key}.json"
         if not path.exists():
             escaped = [part.replace("\\", "\\\\").replace('"', '\\"') for part in (name, area)]
             terms = " ".join(f'"{part}"' for part in escaped)
+            # CirrusSearch rejects srwhat=title. Validate the default search hits as usual.
             answer = self.api.query("wikipedia", list="search", srnamespace=0,
-                                    srwhat="title", srlimit=10, srprop="", srsearch=terms)
+                                    srlimit=10, srprop="", srsearch=terms)
             hits = [row["title"] for row in answer["query"]["search"] if row.get("ns", 0) == 0]
             atomic_json(path, hits)
         return read_json(path)
