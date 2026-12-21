@@ -74,7 +74,7 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
                 }
                 try {
                     epoch = requested
-                    ContextCompat.startForegroundService(context, TrackMotionService.intent(context, requested))
+                    TrackMotionService.start(context, requested)
                     result.success(null)
                 } catch (_: IllegalStateException) {
                     stop()
@@ -131,7 +131,7 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
 
     private fun stop() {
         epoch = null
-        context.stopService(Intent(context, TrackMotionService::class.java))
+        TrackMotionService.stop()
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -161,27 +161,20 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
 class TrackMotionService : Service(), SensorEventListener {
     private lateinit var sensors: SensorManager
     private var epoch: Long = -1
-    private var sinceNanos = 0L
-    private var previousNanos = -1L
+    private var startId = 0
+    private var timeline: StepSensorTimeline? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         sensors = getSystemService(SensorManager::class.java)
+        instance = this
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val requested = intent?.getLongExtra("epoch", -1) ?: -1L
-        if (requested < 0) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        sensors.unregisterListener(this)
-        epoch = requested
-        sinceNanos = SystemClock.elapsedRealtimeNanos()
-        previousNanos = -1
-        val counter = sensors.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
+        this.startId = startId
         try {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Walking pace count", NotificationManager.IMPORTANCE_LOW))
@@ -195,40 +188,60 @@ class TrackMotionService : Service(), SensorEventListener {
                 .build()
             val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH else 0
             ServiceCompat.startForeground(this, NOTIFICATION, notice, type)
+            // Even a cancelled start must satisfy the foreground-service deadline.
+            if (requested < 0 || requested != wantedEpoch) {
+                if (wantedEpoch == null) stopCounting()
+                return START_NOT_STICKY
+            }
+            sensors.unregisterListener(this)
+            epoch = requested
+            timeline = StepSensorTimeline(SystemClock.elapsedRealtimeNanos())
+            val counter = sensors.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
             if (counter == null || !sensors.registerListener(this, counter, SensorManager.SENSOR_DELAY_NORMAL)) {
-                fail()
+                fail(requested)
             }
         } catch (_: IllegalStateException) {
-            fail()
+            fail(requested)
         } catch (_: SecurityException) {
-            fail()
+            fail(requested)
         }
         return START_NOT_STICKY
     }
 
-    private fun fail() {
-        deliver?.invoke(mapOf("epoch" to epoch, "error" to "Step sensor unavailable"))
-        stopSelf()
+    private fun fail(requested: Long) {
+        if (requested == wantedEpoch) {
+            deliver?.invoke(mapOf("epoch" to requested, "error" to "Step sensor unavailable"))
+            wantedEpoch = null
+        }
+        stopCounting()
+    }
+
+    private fun stopCounting() {
+        sensors.unregisterListener(this)
+        epoch = -1
+        timeline = null
+        if (startId != 0) stopSelfResult(startId)
     }
 
     override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_STEP_COUNTER || event.timestamp < sinceNanos ||
-            event.timestamp <= previousNanos || event.values.isEmpty()) return
+        if (event.sensor.type != Sensor.TYPE_STEP_COUNTER || event.values.isEmpty()) return
         val steps = event.values[0]
         if (!steps.isFinite() || steps < 0) return
-        previousNanos = event.timestamp
-        val age = (SystemClock.elapsedRealtimeNanos() - event.timestamp).coerceAtLeast(0) / 1_000_000
+        val receivedAt = SystemClock.elapsedRealtimeNanos()
+        val bootNanos = timeline?.record(event.timestamp, receivedAt) ?: return
+        val age = (receivedAt - bootNanos) / 1_000_000
         deliver?.invoke(mapOf(
             "epoch" to epoch,
             "count" to steps.toLong(),
             "time_ms" to System.currentTimeMillis() - age,
-            "boot_ms" to event.timestamp / 1_000_000,
+            "boot_ms" to bootNanos / 1_000_000,
         ))
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         sensors.unregisterListener(this)
         if (epoch >= 0) deliver?.invoke(mapOf("epoch" to epoch, "error" to "Step sensor stopped"))
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -239,7 +252,40 @@ class TrackMotionService : Service(), SensorEventListener {
         private const val CHANNEL = "cache_track_paces"
         private const val NOTIFICATION = 6288
         internal var deliver: ((Map<String, Any>) -> Unit)? = null
-        internal fun intent(context: Context, epoch: Long) =
-            Intent(context, TrackMotionService::class.java).putExtra("epoch", epoch)
+        private var instance: TrackMotionService? = null
+        private var wantedEpoch: Long? = null
+
+        internal fun start(context: Context, epoch: Long) {
+            wantedEpoch = epoch
+            ContextCompat.startForegroundService(context,
+                Intent(context, TrackMotionService::class.java).putExtra("epoch", epoch))
+        }
+
+        internal fun stop() {
+            wantedEpoch = null
+            // A pending onStartCommand performs the promotion and stops itself.
+            instance?.stopCounting()
+        }
+    }
+}
+
+/** The cumulative sensor can deliver its last cached count on registration. */
+internal class StepSensorTimeline(private val registeredAt: Long) {
+    private var previous: Long? = null
+    private var lastBootTime = registeredAt
+
+    fun record(timestamp: Long, receivedAt: Long): Long? {
+        val last = previous
+        if (last != null && timestamp <= last) return null
+        previous = timestamp
+        // Some devices report a sensor clock that differs from elapsed realtime.
+        // Keep ordering on that clock and fall back to delivery time for clipping.
+        val bootTime = when {
+            last == null -> registeredAt
+            timestamp in registeredAt..receivedAt && timestamp > lastBootTime -> timestamp
+            else -> receivedAt
+        }
+        lastBootTime = bootTime
+        return bootTime
     }
 }

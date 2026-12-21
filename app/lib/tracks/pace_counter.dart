@@ -294,9 +294,7 @@ class PaceCounter extends ChangeNotifier {
     _calibrationEnd = cutoff;
     _finishingCalibration = true;
     _notify();
-    if (android || _intervalTrack != null) {
-      await _wait(android ? const Duration(seconds: 11) : const Duration(seconds: 2));
-    }
+    await _wait(android ? const Duration(seconds: 11) : const Duration(seconds: 3));
     if (_intervalTrack == null) await _closeInterval(cutoff);
     final steps = (_calibrationLast ?? 0) - (_calibrationBase ?? 0);
     candidate = _calibrationResets == interval.resets ? PaceCalibration.checked(_course, steps) : null;

@@ -131,6 +131,32 @@ void main() {
     await steps.stream.close();
   });
 
+  test('standalone iPhone calibration settles before its historical query', () async {
+    final gps = TrackRecorder(backend: _Store(), position: GeolocatorSource(),
+      stream: (_) => const Stream.empty(), serviceChanges: () => const Stream.empty(),
+      foreground: () => true, android: false, ios: true);
+    final steps = _Steps(StepAccess.allowed);
+    final settle = Completer<void>();
+    final waiting = Completer<Duration>();
+    var now = t0;
+    final pace = PaceCounter(recorder: gps, source: steps, android: false,
+      now: () => now, wait: (duration) { waiting.complete(duration); return settle.future; });
+    await pace.beginCalibration(100);
+    steps.stream.add(reading(steps.epoch!, 0, 0));
+    steps.stream.add(reading(steps.epoch!, 100, 60));
+    now = t0.add(const Duration(seconds: 60));
+    final finish = pace.endCalibration();
+    expect(await waiting.future, const Duration(seconds: 3));
+    expect(steps.stops, 0);
+    settle.complete();
+    await finish;
+    expect(steps.stops, 1);
+    expect(pace.candidate?.steps, 100);
+    pace.dispose();
+    gps.dispose();
+    await steps.stream.close();
+  });
+
   test('calibration waits for a baseline and rejects a reset without replacing a good value', () async {
     final backend = _Store();
     final gps = TrackRecorder(backend: backend, position: GeolocatorSource(),
