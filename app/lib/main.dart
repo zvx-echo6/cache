@@ -199,12 +199,13 @@ import 'theme.dart';
 import 'keyboard.dart';
 import 'platform.dart' as plat;
 
-/// How long the launch screen waits, and on what (one log line when it lifts).
+/// The process-cold launch milestones.
 final LaunchClock launchClock = LaunchClock(logInfo);
 
 void main() {
   launchClock.begin();
-  WidgetsFlutterBinding.ensureInitialized();
+  final binding = WidgetsFlutterBinding.ensureInitialized();
+  unawaited(binding.waitUntilFirstFrameRasterized.then((_) => launchClock.firstRasterizedFrame()));
   // A core call the server answers 401 (the browser's session ended) shows the way back to the sign-in page.
   HttpTransport.onUnauthorized = reportSignedOut;
   // Cache's own log (Settings > Storage > Advanced): errors as they happen, and what happened since the last start.
@@ -325,7 +326,8 @@ class _CacheAppState extends State<CacheApp> {
   late final MapsState maps = MapsState(
     deleteReachesOtherDevices: () => sharing.mapsTakenByAnotherDevice,
     engine: CoreLayerEngine(
-      openCore: sources.whenCoreReady,
+      openCore: sources.openMapLayers,
+      ownsCore: !plat.isWeb,
       layersConfig: () => sources.layersSection,
       policy: policy,
       // Size estimates on a core of their own, so they never queue in front of the map, the Library and the reader.
@@ -1266,6 +1268,7 @@ class _CacheAppState extends State<CacheApp> {
   // Notebooks: kept by the core (cs_notebook) in the support folder; their Log notebooks and the Journal publish act actions.
   late final NotebookState notebooks = NotebookState(
     backend: CoreNotebookBackend(sources.whenCoreReady),
+    beforeFirstRead: () => _notebookStartupRecovery,
     mediaDir: () async => Directory('${await appSupportPath()}/notebook'),
     retention: () => settings.deletedItemRetention,
     refreshRetention: plat.isWeb ? settings.reload : null,
@@ -1280,6 +1283,18 @@ class _CacheAppState extends State<CacheApp> {
     reloadRecoveryPreferences: plat.isWeb ? _reloadNotebookRecoveryPreferences : null,
     reloadRecoveryLayers: () => userLayers.reload(),
   );
+
+  late final Future<void> _notebookStartupRecovery = () async {
+    await Future.wait([_layoutRead, _settingsRead, sources.whenCoreOpen()]);
+    await notebooks.replayRecoveryEffects();
+    if (!mounted) return;
+    _recoveryReady = true;
+    chat.historyRevision.addListener(_recoveryChanged);
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (!plat.isWeb && (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive)) {
+      recentlyDeleted.resume();
+    }
+  }();
   late final RecentlyDeleted recentlyDeleted = RecentlyDeleted(
     notebooks: notebooks,
     history: () => _store,
@@ -1452,6 +1467,12 @@ class _CacheAppState extends State<CacheApp> {
     backend: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty
         ? DemoMapBackend(Directory(const String.fromEnvironment('CACHE_NAV_DEMO')))
         : CoreMapBackend(() => sources.core!, embedder: searchModel.embedder.call, isAvailable: () => sources.coreReady && sources.openedExtra.containsKey('routing')),
+    coreMessage: const String.fromEnvironment('CACHE_NAV_DEMO').isNotEmpty ? null : () {
+      if (sources.coreOpening) return 'Loading places and directions…';
+      if (sources.unavailable != null) return 'Places and directions could not open';
+      return null;
+    },
+    coreChanges: sources,
     location: location,
     speaker: CarAwareSpeaker(_navVoice.speaker, car: () => _car, diagnostics: _diagnostics),
     positionSource: carDrive,
@@ -1489,8 +1510,9 @@ class _CacheAppState extends State<CacheApp> {
   late final GuidanceWakeLock _guidanceAwake = GuidanceWakeLock(nav, drive: _phoneDrive);
   CacheThemeId _applied = CacheThemeId.dark;
 
-  /// The search core has finished starting (opened or failed); with [AppState.started] it ends the launch screen.
-  bool _coreDone = false;
+  bool _themeRead = false;
+  bool _layoutReadForLaunch = false;
+  bool _firstShellFrameScheduled = false;
 
   final IgnoreRoutePushes _noRoutePushes = IgnoreRoutePushes();
 
@@ -1640,22 +1662,13 @@ class _CacheAppState extends State<CacheApp> {
     }, onWarning: () => unawaited(_memoryShort('iOS memory warning', searchModel.onMemoryWarning)));
     if (kAppLockEnabled) appPin.init();
     applySystemUi(_applied);
-    sources.whenCoreReady().then((_) {
-      launchClock.coreReady();
-      if (mounted) setState(() => _coreDone = true);
-    });
-    // the launch screen also waits for the app's own start (settings and models read): time that too
-    void noteAppStarted() {
-      if (!app.started) return;
-      app.removeListener(noteAppStarted);
-      launchClock.appReady();
-    }
-    app.addListener(noteAppStarted);
-    noteAppStarted();
+    unawaited(sources.whenCoreReady().then((_) => launchClock.coreReady()));
     // Bookshelves writes where a person places a book in this device's own library log.
     if (!plat.isWeb) libraryDeviceIdShared = () => libraryDeviceId(sharing: sharing);
-    _appRead = app.init();
-    final settingsRead = settings.init();
+    _appRead = app.init(onPreferencesRead: () {
+      if (mounted) setState(() => _themeRead = true);
+    }).then((_) => launchClock.appReady());
+    final settingsRead = _settingsRead = settings.init();
     sources.webForRequest = () => webSearch.requestWeb;
     settingsRead.then((_) => webSearch.init());
     // The weather part starts once the settings are read and the core is open; then background updates are kept in step with what is
@@ -1718,17 +1731,8 @@ class _CacheAppState extends State<CacheApp> {
     unawaited(weatherStart.then((_) {}, onError: (Object _) {}));
     // Once the core is open: at the first start, or after Try again in Ask started it again.
     settingsRead.then((_) => supportRead).then((_) => sources.whenCoreOpen()).then((core) async {
-      await _soft('notebook recovery', () async {
-        await _layoutRead;
-        await notebooks.replayRecoveryEffects();
-        if (!mounted) return;
-        _recoveryReady = true;
-        chat.historyRevision.addListener(_recoveryChanged);
-        final state = WidgetsBinding.instance.lifecycleState;
-        if (!plat.isWeb && (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive)) {
-          recentlyDeleted.resume();
-        }
-      });
+      await _soft('notebook recovery', () => _notebookStartupRecovery);
+      final notebookRead = _soft('notebooks', notebooks.start);
       // In a browser a part that cannot start (it needs a phone feature) is logged and the rest still starts; on a phone nothing changes.
       await _soft('web search', webSearch.apply);
       await _soft('alert notifier', LocalAlertNotifier.instance.init);
@@ -1749,7 +1753,7 @@ class _CacheAppState extends State<CacheApp> {
       await _soft('actions', appActions.publishAll);
       // Notebooks are published after the app's own actions, so they are listed last.
       await _soft('notebooks', () async {
-        await notebooks.start();
+        await notebookRead;
         notebookActions.start();
       });
       unawaited(userLayers.reload());
@@ -1853,6 +1857,14 @@ class _CacheAppState extends State<CacheApp> {
     }
     // The saved layout is read from the start: the Groups switch in it is passed to the sharing engine when it opens (below).
     _layoutRead = layout.init();
+    void layoutReadForLaunch() {
+      // A failed read leaves the default layout visible and keeps the Groups layout hold.
+      if (mounted) setState(() => _layoutReadForLaunch = true);
+    }
+    unawaited(_layoutRead.then((_) => layoutReadForLaunch(), onError: (Object error, StackTrace stack) {
+      logError('Home layout could not be read', error: error, stack: stack);
+      layoutReadForLaunch();
+    }));
     if (!plat.isWeb) {
       // The folders shared from the start (the indexes, the settings and Bookshelves logs) are in the support folder.
       sharing.addListener(_onSharingForBackground);
@@ -1990,6 +2002,7 @@ class _CacheAppState extends State<CacheApp> {
   }
 
   Future<void> _appRead = Future.value();
+  Future<void> _settingsRead = Future.value();
   Future<void> _layoutRead = Future.value();
   Future<void> _mapsRead = Future.value();
   Future<void> _regionsRead = Future.value();
@@ -2263,71 +2276,78 @@ class _CacheAppState extends State<CacheApp> {
   Widget _interface(BuildContext context) {
     return ListenableBuilder(
       listenable: Listenable.merge([app, appPin]),
-      builder: (context, _) => MaterialApp(
-        navigatorKey: _navKey,
-        navigatorObservers: [pagePushWatcher, rootModalObserver],
-        title: 'Cache',
-        debugShowCheckedModeBanner: false,
-        theme: buildTheme(app.theme),
-        actions: keyboardActions,
-        scrollBehavior: const CacheScrollBehavior(),
-        builder: (context, child) => Stack(
-          fit: StackFit.expand,
-          children: [
-            // Any touch, scroll or wheel: the person is using Cache, background index work slows down meanwhile.
-            Listener(
-              behavior: HitTestBehavior.translucent,
-              onPointerDown: (_) => indexThrottle.noteActivity(),
-              onPointerMove: (_) => indexThrottle.noteActivity(),
-              onPointerSignal: (_) => indexThrottle.noteActivity(),
-              // While the log keeps everything, a line at the top says so on every screen.
-              child: ListenableBuilder(
-                listenable: appLog,
-                // one shape whether the banner shows or not, so the app below keeps its state when it comes and goes
-                builder: (context, _) => Column(
-                  children: [
-                    // a browser whose session ended: one way back to the sign-in page, whatever the page said
-                    const SignedOutBanner(),
-                    const LogEverythingBanner(),
-                    // the banner holds the status bar's room while it shows
-                    Expanded(child: MediaQuery.removePadding(context: context, removeTop: appLog.everythingUntil != null, child: DesktopThemeScope(child: child!))),
-                  ],
+      builder: (context, _) {
+        final locked = appLockAsked(appPin);
+        final pinRead = !kAppLockEnabled || appPin.isSet != null;
+        final released = StartupCover.canRelease(themeRead: _themeRead, layoutRead: _layoutReadForLaunch, pinRead: pinRead);
+        return MaterialApp(
+          navigatorKey: _navKey,
+          navigatorObservers: [pagePushWatcher, rootModalObserver],
+          title: 'Cache',
+          debugShowCheckedModeBanner: false,
+          theme: buildTheme(app.theme),
+          actions: keyboardActions,
+          scrollBehavior: const CacheScrollBehavior(),
+          builder: (context, child) {
+            if (released) {
+              launchClock.overlayReleased(requiresPin: locked);
+              if (!locked && !_firstShellFrameScheduled) {
+                _firstShellFrameScheduled = true;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) launchClock.firstShellFrame();
+                });
+              }
+            }
+            return StartupCover(
+              themeRead: _themeRead,
+              layoutRead: _layoutReadForLaunch,
+              pinRead: pinRead,
+              // Any touch, scroll or wheel: background index work slows down meanwhile.
+              child: Listener(
+                behavior: HitTestBehavior.translucent,
+                onPointerDown: (_) => indexThrottle.noteActivity(),
+                onPointerMove: (_) => indexThrottle.noteActivity(),
+                onPointerSignal: (_) => indexThrottle.noteActivity(),
+                // While the log keeps everything, a line at the top says so on every screen.
+                child: ListenableBuilder(
+                  listenable: appLog,
+                  // one shape whether the banner shows or not, so the app below keeps its state when it comes and goes
+                  builder: (context, _) => Column(
+                    children: [
+                      // a browser whose session ended: one way back to the sign-in page, whatever the page said
+                      const SignedOutBanner(),
+                      const LogEverythingBanner(),
+                      // the banner holds the status bar's room while it shows
+                      Expanded(child: MediaQuery.removePadding(context: context, removeTop: appLog.everythingUntil != null, child: DesktopThemeScope(child: child!))),
+                    ],
+                  ),
                 ),
               ),
-            ),
-            IgnorePointer(
-              ignoring: app.started && _coreDone,
-              child: AnimatedOpacity(
-                opacity: app.started && _coreDone ? 0 : 1,
-                duration: const Duration(milliseconds: 350),
-                curve: Curves.easeOut,
-                child: const LaunchScreen(),
-              ),
-            ),
-          ],
-        ),
-        home: appLockAsked(appPin) ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
-          recording: _recording,
-          app: app,
-          chat: chat,
-          sources: sources,
-          location: location,
-          chatLocation: chatLocation,
-          readAhead: promptReadAhead,
-          maps: maps,
-          video: video,
-          browse: browse,
-          nav: nav,
-          elevation: routeElevation,
-          phoneDrive: _phoneDrive,
-          layout: layout,
-          hub: hub,
-          notebooks: notebookDeps,
-          startFirstRunOnMaps: true,
-          discoverFetch: () => fetchText(Uri.parse(kDiscoverUrl)),
-          onAskShown: _askIdleRelease.askShown,
-        )),
-      ),
+            );
+          },
+          home: locked ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
+            recording: _recording,
+            app: app,
+            chat: chat,
+            sources: sources,
+            location: location,
+            chatLocation: chatLocation,
+            readAhead: promptReadAhead,
+            maps: maps,
+            video: video,
+            browse: browse,
+            nav: nav,
+            elevation: routeElevation,
+            phoneDrive: _phoneDrive,
+            layout: layout,
+            hub: hub,
+            notebooks: notebookDeps,
+            startFirstRunOnMaps: true,
+            discoverFetch: () => fetchText(Uri.parse(kDiscoverUrl)),
+            onAskShown: _askIdleRelease.askShown,
+          )),
+        );
+      },
     );
   }
 

@@ -69,10 +69,12 @@ class _GroupsSectionState extends State<GroupsSection> {
   Widget build(BuildContext context) {
     final g = env.groups;
     return ListenableBuilder(
-      listenable: g,
+      listenable: Listenable.merge([g, g.sharing]),
       builder: (context, _) {
         final now = g.now;
         final none = g.groups.isEmpty;
+        final opening = !g.loaded && (g.sharing.starting || g.sharing.enabled || g.sharing.error != null);
+        if (opening) return NoteText(g.error ?? g.sharing.error ?? 'Loading…');
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [

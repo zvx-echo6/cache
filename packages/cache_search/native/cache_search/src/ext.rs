@@ -77,6 +77,7 @@ pub struct Ext {
     pub places: cache_navigate::PlaceSlot,
     pub video: Option<Video>,
     pub layers: Option<cache_layers::Layers>,
+    layers_config: Option<cache_layers::LayersCfg>,
     /// The places packs behind the map's search box (`cs_map_search`), from the `places` section.
     pub map_places: Option<std::sync::Arc<cache_places::PlacesCore>>,
     landmark_kinds: std::sync::Mutex<LandmarkKinds>,
@@ -366,14 +367,16 @@ impl Ext {
     /// (and its tile server's port); only "online" can change live.
     pub fn configure_layers(&mut self, layers: Option<cache_layers::LayersCfg>) -> Result<()> {
         if let Some(cfg) = layers {
-            let same = self.layers.as_ref().map(|l| l.inner.cfg == cache_layers::LayersCfg { online: l.inner.cfg.online, ..cfg.clone() }).unwrap_or(false);
-            if same {
-                if let Some(l) = &self.layers {
-                    l.inner.set_online(cfg.online);
-                }
-            } else {
-                self.layers = Some(cache_layers::Layers::new(cfg).map_err(layers_err)?);
+            if self.layers_config.as_ref() == Some(&cfg) {
+                return Ok(());
             }
+            let engine = cache_layers::Layers::new(cfg.clone()).map_err(layers_err)?;
+            // Attaching a handle or reapplying a source list must not reset the running map's policy.
+            if self.layers_config.as_ref().is_some_and(|prev| prev.dir == cfg.dir && prev.online != cfg.online) {
+                engine.inner.set_online(cfg.online);
+            }
+            self.layers = Some(engine);
+            self.layers_config = Some(cfg);
         }
         Ok(())
     }

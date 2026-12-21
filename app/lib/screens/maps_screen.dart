@@ -2898,6 +2898,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   /// The ring's centre names the spot: the nearest town as the core describes coordinates, when it can.
   Future<void> _nameRing(_Ring ring) async {
+    if (nav.coreStatus != null) return;
     try {
       final r = await nav.backend.search('${ring.lat.toStringAsFixed(6)},${ring.lon.toStringAsFixed(6)}', near: nav.here, limit: 1, meaning: false);
       final c = r.results.where((x) => x.isCoordinates).firstOrNull;
@@ -2916,13 +2917,16 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   List<RingItem> _ringItems(_Ring r) {
     if (!r.notebooks) {
       return [
-        const RingItem(id: 'to', label: 'To here', icon: Icons.near_me_outlined),
-        const RingItem(id: 'from', label: 'From here', icon: Icons.trip_origin),
+        if (nav.coreStatus == null) ...[
+          const RingItem(id: 'to', label: 'To here', icon: Icons.near_me_outlined),
+          const RingItem(id: 'from', label: 'From here', icon: Icons.trip_origin),
+        ],
         // Add stop only while a route is shown.
         if (nav.phase == NavPhase.previewing) const RingItem(id: 'stop', label: 'Add stop', icon: Icons.add_location_alt_outlined),
-        if (nav.savedFor(_ringPlace(r)) == null)
+        if (nav.coreStatus == null && nav.savedFor(_ringPlace(r)) == null)
           const RingItem(id: 'save-default', label: 'Save place', semanticLabel: 'Save to Saved places', icon: Icons.bookmark_add_outlined),
-        if (widget.notebooks != null && widget.onNewEntryAt != null) const RingItem(id: 'save', label: 'Notebook', icon: Icons.book_outlined),
+        if (nav.coreStatus == null && widget.notebooks?.loading == false && widget.onNewEntryAt != null)
+          const RingItem(id: 'save', label: 'Notebook', icon: Icons.book_outlined),
         const RingItem(id: 'measure', label: 'Measure', icon: Icons.straighten),
       ];
     }

@@ -62,6 +62,8 @@ void main() {
       expect(layout.optionalOn(OptionalModule.groups), isTrue);
       expect(File('${dir.path}/layout.json').existsSync(), isFalse);
       expect(find.byKey(const ValueKey('groups-intro')), findsNothing);
+      expect(find.byKey(const ValueKey('join-group')), findsNothing);
+      expect(find.byKey(const ValueKey('create-group')), findsNothing);
     }
 
     expectUnseeded();

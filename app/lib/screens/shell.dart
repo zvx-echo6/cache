@@ -1069,7 +1069,7 @@ class _ShellState extends State<Shell> {
       AppPlace.regions => regions == null ? null : RegionsScreen(regions: regions, sharing: widget.hub.sharing),
       AppPlace.library => _moduleScreen(ModuleId.library),
       AppPlace.addToLibrary => AddToLibraryScreen(browse: widget.browse),
-      AppPlace.notebooks => nb == null ? null : NotebooksScreen(deps: nb),
+      AppPlace.notebooks => nb == null ? null : _coreFeature('Notebooks', () => NotebooksScreen(deps: nb)),
       AppPlace.placesNotebook => switch ((nb, nb?.notebook.notebooks.where((n) => n.isPlaces).firstOrNull)) {
           (final deps?, final n?) => NotebookScreen(deps: deps, notebookId: n.id),
           _ => null,
@@ -1168,6 +1168,7 @@ class _ShellState extends State<Shell> {
     // search (milliseconds) goes ahead of it.
     PlacesSearchProvider(
       diagnostics: () => widget.recording?.currentRecorder,      backend: widget.nav.backend,
+      canRead: () => widget.nav.coreStatus == null,
       near: () => _here,
       distance: widget.nav.fmt.distance,
       open: (p) {
@@ -1382,6 +1383,10 @@ class _ShellState extends State<Shell> {
         widget.nav.select(p);
         _jumpToMaps(closePages: false);
       case ShortcutKind.page:
+        if (widget.sources.coreOpening || widget.sources.unavailable != null) {
+          _goModule(ModuleId.library);
+          return;
+        }
         final address = s.address;
         final id = address == null ? null : zimIdOfAddress(address);
         final z = id == null ? null : widget.sources.zimById(id);
@@ -1427,6 +1432,10 @@ class _ShellState extends State<Shell> {
     final deps = widget.notebooks;
     final id = s.notebookId;
     if (deps == null || id == null) return;
+    if (deps.notebook.loading || deps.notebook.error != null) {
+      _goModule(ModuleId.notebooks);
+      return;
+    }
     await deps.notebook.start();
     final n = deps.notebook.notebook(id);
     if (!mounted) return;
@@ -1551,6 +1560,28 @@ class _ShellState extends State<Shell> {
 
   FirstAidScreen get _firstAid => FirstAidScreen(prefs: _cprPrefs, diagnostics: () => widget.recording?.currentRecorder);
 
+  Widget _coreFeature(String title, Widget Function() ready) => ListenableBuilder(
+    listenable: widget.sources,
+    builder: (context, _) {
+      final sources = widget.sources;
+      final opening = sources.coreOpening;
+      if (!opening && sources.unavailable == null) return ready();
+      return Scaffold(
+        appBar: AppBar(title: Text(title)),
+        body: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(opening ? 'Loading ${title.toLowerCase()}…' : '$title could not open'),
+              if (!opening)
+                TextButton(onPressed: sources.retryCore, child: const Text('Try again')),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+
   Widget _moduleScreen(ModuleId m) => switch (m) {
         ModuleId.ask => AskGate(
             app: widget.app,
@@ -1560,14 +1591,14 @@ class _ShellState extends State<Shell> {
             onLeave: _goHome,
             ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onEditQuestion: _firstQuestionEdited, onHold: _holdTyped, onOpenSettings: _openAskSettings),
           ),
-        ModuleId.library => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub),
+        ModuleId.library => _coreFeature('Library', () => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub)),
         ModuleId.maps => MapsScreen(offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
         ModuleId.groups => GroupsScreen(env: widget.hub.groups),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).
         ModuleId.weather => WeatherScreen(weather: widget.hub.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
         ModuleId.discover => DiscoverScreen(discover: _discover),
-        ModuleId.notebooks => widget.notebooks == null ? const Scaffold(body: Center(child: Text('Notebooks are not available on this device'))) : NotebooksScreen(deps: _notebookDeps!),
+        ModuleId.notebooks => widget.notebooks == null ? const Scaffold(body: Center(child: Text('Notebooks are not available on this device'))) : _coreFeature('Notebooks', () => NotebooksScreen(deps: _notebookDeps!)),
         ModuleId.firstAid => _firstAid,
         ModuleId.settings => SettingsScreen(deps: _settingsDeps),
       };
@@ -1580,6 +1611,7 @@ class _ShellState extends State<Shell> {
     turnOn: _weatherTurnOn,
     setup: _setup,
     search: _search,
+    searchSources: widget.sources,
     searchFor: _homeQuery,
     restoredQuestion: _restoredQuestion,
     onEditQuestion: _firstQuestionEdited,

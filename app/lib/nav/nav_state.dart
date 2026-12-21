@@ -138,10 +138,13 @@ class NavState extends ChangeNotifier {
     RouteChoicePolicy routeChoicePolicy = const RouteChoicePolicy(),
     this.routeChoiceData,
     this.routeChoiceDataChanges,
+    this.coreMessage,
+    this.coreChanges,
     this.onChoiceElevation,
   }) : _clock = clock ?? DateTime.now {
     _choices = RouteChoices(clock: _clock, policy: routeChoicePolicy);
     routeChoiceDataChanges?.addListener(_onRouteChoiceData);
+    coreChanges?.addListener(_onCoreChanged);
     location.addListener(_onLocation);
     restored = _restore();
   }
@@ -167,6 +170,21 @@ class NavState extends ChangeNotifier {
   final bool Function()? routeChoicePowerLimited;
   final Object? Function()? routeChoiceData;
   final Listenable? routeChoiceDataChanges;
+  final String? Function()? coreMessage;
+  final Listenable? coreChanges;
+  String? get coreStatus => coreMessage?.call();
+  String? _lastCoreStatus;
+
+  void _onCoreChanged() {
+    final status = coreStatus;
+    if (status == _lastCoreStatus) return;
+    _lastCoreStatus = status;
+    if (status == null && searchOpen && query.trim().isNotEmpty) {
+      onQueryChanged(query);
+      return;
+    }
+    notifyListeners();
+  }
   final void Function(MapRoute)? onChoiceElevation;
   late final RouteChoices _choices;
   final _choice = _NavChoiceSession();
@@ -687,7 +705,7 @@ class NavState extends ChangeNotifier {
   Future<void> _runSearch(String text, {required bool meaning}) async {
     final recorder = diagnosticRecorder(diagnostics);
     final span = _navSpan(recorder, DiagnosticSuboperation.navSearch, search: true);
-    if (text.trim().isEmpty) {
+    if (text.trim().isEmpty || coreStatus != null) {
       _navEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return;
     }
@@ -810,6 +828,7 @@ class NavState extends ChangeNotifier {
   }
 
   Future<void> savePlace(MapPlace p) async {
+    if (coreStatus != null) return;
     try {
       await backend.savePlace(name: p.name, lat: p.lat, lon: p.lon, label: p.address.isEmpty ? null : p.address);
       _events.add(PlaceSaved(p));
@@ -826,6 +845,7 @@ class NavState extends ChangeNotifier {
 
   /// Reads the saved places again, so a place card knows whether its place is saved.
   Future<void> refreshSaved() async {
+    if (coreStatus != null) return;
     try {
       final saved = await backend.savedPlaces();
       if (_disposed) return;
@@ -971,6 +991,10 @@ class NavState extends ChangeNotifier {
   /// the route first); if this is reached while guiding all the same, guidance is ended first, so its position service is
   /// never left running behind a preview.
   Future<void> openDirections(MapPlace to, {DiagnosticRecorderGetter? diagnostics}) async {
+    if (coreStatus case final message?) {
+      _events.add(NavNotice(message));
+      return;
+    }
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     // Emergency routing lasts for one trip: a destination that is not the one being previewed starts a trip on Standard.
     final sameTrip = phase == NavPhase.previewing && selected?.id == to.id;
@@ -2090,6 +2114,7 @@ class NavState extends ChangeNotifier {
     _rerouteGen++;
     _invalidateChoice();
     routeChoiceDataChanges?.removeListener(_onRouteChoiceData);
+    coreChanges?.removeListener(_onCoreChanged);
     location.removeListener(_onLocation);
     _searchTimer?.cancel();
     _meaningTimer?.cancel();

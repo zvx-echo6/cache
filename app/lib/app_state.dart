@@ -265,11 +265,12 @@ class AppState extends ChangeNotifier {
   /// The settings of the model loaded now (none for a model the list does not name).
   ModelSettings activeSettings = ModelSettings.none;
 
-  Future<void> init() async {
+  Future<void> init({VoidCallback? onPreferencesRead}) async {
     final fs = createAppFs(supportOverride: settingsDirOverride);
     await fs.mkdir(AppRoot.support, '');
     _fs = fs;
     await _readSettings();
+    onPreferencesRead?.call();
 
     if (plat.isWeb) {
       // No model files here: the browser runs no model itself. The chat models are the ones on the server (GET /api/llm/models,

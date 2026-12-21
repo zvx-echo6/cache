@@ -2,25 +2,32 @@ import 'package:cache/platform/launch_clock.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('logs once, when both are ready, with the time of the later one', () async {
+  test('release and the first interactive frame can precede app and core readiness', () {
     final lines = <String>[];
     final c = LaunchClock(lines.add)..begin();
-    c.appReady();
-    expect(lines, isEmpty);
-    await Future<void>.delayed(const Duration(milliseconds: 120));
+    c.firstShellFrame();
+    c.firstRasterizedFrame();
+    c.overlayReleased(requiresPin: false);
+    c.firstShellFrame();
     c.coreReady();
     c.coreReady();
     c.appReady();
-    expect(lines, hasLength(1));
-    expect(lines.single, matches(RegExp(r'^Launch screen: 0\.\d s \(app ready at 0\.\d s, core ready at 0\.\d s\)$')));
+    expect(lines, [
+      contains('Dart entry'),
+      contains('first rasterized frame'),
+      contains('overlay released'),
+      contains('first Shell frame after release'),
+      contains('search core finished'),
+      contains('app ready'),
+    ]);
   });
 
-  test('the core first, then the app', () {
+  test('the lock screen and first Shell frame are recorded separately', () {
     final lines = <String>[];
     final c = LaunchClock(lines.add)..begin();
-    c.coreReady();
-    expect(lines, isEmpty);
-    c.appReady();
-    expect(lines, hasLength(1));
+    c.overlayReleased(requiresPin: true);
+    c.firstShellFrame();
+    expect(lines[1], contains('PIN required: true'));
+    expect(lines[2], contains('after PIN'));
   });
 }

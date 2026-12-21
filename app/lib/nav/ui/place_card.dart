@@ -150,6 +150,8 @@ class PlaceCard extends StatelessWidget {
                     ),
                 ],
                 const SizedBox(height: 12),
+                if (nav.coreStatus case final message? when a?.directions != false)
+                  Text(message, style: TextStyle(fontSize: 14, color: k.secondary)),
                 Row(
                   children: [
                     // A county has no Directions: it is an area, not somewhere to drive to.
@@ -171,7 +173,7 @@ class PlaceCard extends StatelessWidget {
                       child: saved == null
                           ? OutlinedButton(
                               key: const ValueKey('place-save'),
-                              onPressed: () => nav.savePlace(place),
+                              onPressed: nav.coreStatus == null ? () => nav.savePlace(place) : null,
                               child: const Text('Save place'),
                             )
                           : OutlinedButton(

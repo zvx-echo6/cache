@@ -128,6 +128,8 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   Future<void>? _refreshingPlaces;
 
   bool get coreReady => _core != null;
+  bool _opening = false;
+  bool get coreOpening => _opening && !coreReady && unavailable == null;
 
   final Completer<SearchCore?> _coreOpened = Completer<SearchCore?>();
   final Completer<SearchCore> _everOpened = Completer<SearchCore>();
@@ -158,6 +160,9 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     if (core != null) return Future.value(core);
     if (!_coreOpened.isCompleted) return _coreOpened.future;
     return _retrying ??= () async {
+      _opening = true;
+      unavailable = null;
+      notifyListeners();
       try {
         final opened = await _openCore();
         if (opened != null) {
@@ -166,6 +171,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
         }
         return opened;
       } finally {
+        _opening = false;
         _retrying = null;
       }
     }();
@@ -174,27 +180,61 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
   Map<String, dynamic> _extra = const {};
 
   /// The "layers" section of the core's config, which a layer download job takes along.
-  Map<String, dynamic> get layersSection => ((_extra['layers'] as Map?) ?? const {}).cast<String, dynamic>();
+  Map<String, dynamic> get layersSection =>
+      _mapConfig ?? ((_extra['layers'] as Map?) ?? const {}).cast<String, dynamic>();
+
+  Map<String, dynamic>? _mapConfig;
+  Future<Map<String, dynamic>>? _preparingLayers;
+
+  Future<Map<String, dynamic>> _prepareLayers() => _preparingLayers ??= () async {
+    try {
+      if (coreExtras case {'layers': final Map layers}) {
+        return _mapConfig = layers.cast<String, dynamic>();
+      }
+      final support = Directory(await appSupportPath());
+      final definitions = Directory('${support.path}/layer-defs');
+      await installStarterLayers(definitions);
+      return _mapConfig = {...buildLayerConfig(support, definitions: definitions), 'online': false};
+    } catch (_) {
+      _preparingLayers = null;
+      rethrow;
+    }
+  }();
+
+  /// The map's worker opens only the shared layers. ZIM, ICU, Regions and notebook recovery run on the search worker.
+  Future<SearchCore?> openMapLayers() async {
+    if (plat.isWeb) return whenCoreReady();
+    final layers = await _prepareLayers();
+    return SearchCore.open(const [], extra: {'layers': layers},
+        native: nativeFactory ?? _defaultNative, diagnostics: diagnostics);
+  }
 
   /// The sections of the config beyond the sources, as they were when the core was opened (the map's search and routing
   /// look for `places` and `routing` here).
   Map<String, dynamic> get openedExtra => _extra;
 
   Future<void> init() async {
+    _opening = true;
+    notifyListeners();
     // In a browser the server owns the sources and their folders: nothing is scanned or created here, and the list comes from
     // the core's status.
-    if (!plat.isWeb) {
-      zimsDir = zimsDirOverride ?? await _defaultZimsDir();
-      indexesDir =
-          indexesDirOverride ??
-          Directory('${await appSupportPath()}/indexes');
-      await zimsDir!.create(recursive: true);
-      await indexesDir!.create(recursive: true);
-      _scan();
+    SearchCore? core;
+    try {
+      if (!plat.isWeb) {
+        zimsDir = zimsDirOverride ?? await _defaultZimsDir();
+        indexesDir = indexesDirOverride ?? Directory('${await appSupportPath()}/indexes');
+        await zimsDir!.create(recursive: true);
+        await indexesDir!.create(recursive: true);
+        _scan();
+      }
+      notifyListeners();
+      core = await _openCore();
+    } catch (e, stack) {
+      _noteOpenError(e, stack);
+    } finally {
+      _opening = false;
+      if (!_coreOpened.isCompleted) _coreOpened.complete(core);
     }
-    notifyListeners();
-    final core = await _openCore();
-    if (!_coreOpened.isCompleted) _coreOpened.complete(core);
     if (core == null) return;
     await _applyFix();
     await refresh();
@@ -218,12 +258,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
       );
       _appliedSourcePlan = plan;
     } catch (e, stack) {
-      logError('Search core startup failed', error: e, stack: stack);
-      if (!_configBuilt.isCompleted) _configBuilt.complete(null);
-      unavailable = e is CacheSearchException
-          ? e.message
-          : 'Search is not available on this device';
-      notifyListeners();
+      _noteOpenError(e, stack);
       return null;
     }
     _core = core;
@@ -235,6 +270,13 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     logInfo('Search core opened in ${clock.elapsedMilliseconds} ms (${_configs().length} sources)');
     unawaited(_logOpenTimings(core));
     return core;
+  }
+
+  void _noteOpenError(Object error, StackTrace stack) {
+    logError('Search core startup failed', error: error, stack: stack);
+    if (!_configBuilt.isCompleted) _configBuilt.complete(null);
+    unavailable = error is CacheSearchException ? error.message : 'Search is not available on this device';
+    if (!_closed) notifyListeners();
   }
 
   /// The core's own lines about how long its open took (the ZIM opens and the steps after them), into the log.
@@ -277,20 +319,29 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     } catch (e) {
       logError('ICU data', error: e);
     }
-    final defs = Directory('${support.path}/layer-defs');
-    await installStarterLayers(defs);
+    Map<String, dynamic>? layers;
+    try {
+      layers = await _prepareLayers();
+    } catch (e) {
+      logError('Map definitions', error: e);
+    }
     // The core reads live source definitions from here; the weather part of the app keeps in it the ones that are switched on.
     try {
       await Directory('${files.path}/live-defs').create(recursive: true);
     } catch (e) {
       logError('Live sources', error: e);
     }
-    return buildCoreExtras(
+    final extras = buildCoreExtras(
       filesDir: files,
       supportDir: support,
-      layerDefsDir: defs,
       shim: shimPath(plat.isAndroid ? nativeLibraryDir() : null),
     );
+    if (layers == null) {
+      extras.remove('layers');
+    } else {
+      extras['layers'] = layers;
+    }
+    return extras;
   }
 
   /// The core, for the tools and the host that feed it (null until it is open).
