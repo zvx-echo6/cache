@@ -193,12 +193,26 @@ void main() {
     final recently = fileRecovery(engine);
     await recently.refresh();
     expect(recently.items, hasLength(1));
-    expect(await recently.restore(recently.items.single), isFalse);
+    expect(await recently.restore(recently.items.single), (laterEdit: false, restoredLocally: false));
     expect(engine.calls.map((call) => call.$1), contains('group_recovery_restore'));
     expect(engine.calls.singleWhere((call) => call.$1 == 'group_recovery_restore').$2, {'id': 'linked:restore'});
     expect(recently.items, isEmpty);
     expect(recently.heldBytes, 0);
   });
+
+  for (final fields in [
+    {'restored_locally': true},
+    {'rollback_abandoned': true, 'restored_locally': true},
+  ]) {
+    test('file restore reports local-only reply fields $fields', () async {
+      final engine = FileRecoveryFake(() => DateTime.utc(2026, 12, 19))
+        ..hold('linked:restore', 'guide.zim', 'Deleted by Tablet')
+        ..restoreReplyFields = fields;
+      final recently = fileRecovery(engine);
+      await recently.refresh();
+      expect(await recently.restore(recently.items.single), (laterEdit: false, restoredLocally: true));
+    });
+  }
 
   test('purge-expired and purge-all add file counts to the notebook and chat counts', () async {
     final now = DateTime.utc(2026, 12, 19);

@@ -1375,7 +1375,7 @@ class _ActivityRow extends StatelessWidget {
     return ListTile(
       dense: true,
       contentPadding: padding,
-      title: Text(entry['text'] as String? ?? ''),
+      title: Text('${entry['text'] as String? ?? ''}${entry['restored_locally'] == true ? ' · Restored on this device only' : ''}'),
       trailing: Text(_ago(entry['at'] as int?), style: TextStyle(color: context.t.secondary, fontSize: 12)),
       onTap: key == null || open == null ? null : () => open(context, key),
     );

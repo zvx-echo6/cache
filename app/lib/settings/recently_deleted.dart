@@ -299,11 +299,11 @@ class RecentlyDeleted extends ChangeNotifier {
     if (delay != null) _timer = Timer(delay, () => unawaited(_sweep()));
   }
 
-  /// Returns whether the restored entry includes a later edit. Null means the
-  /// owner check was cancelled or unavailable.
-  Future<bool?> restore(RecentlyDeletedItem item, {AskOwner? askOwner}) => _serial(() async {
+  /// Reports restore details. Null means the owner check was cancelled or unavailable.
+  Future<({bool laterEdit, bool restoredLocally})?> restore(RecentlyDeletedItem item, {AskOwner? askOwner}) => _serial(() async {
     final chat = item.chat;
     bool laterEdit;
+    var restoredLocally = false;
     if (chat != null) {
       if (!await restoreChat(chat.id, chat.operationId)) {
         throw CacheSearchException('unavailable', item.expiresAt.isAfter(now())
@@ -328,6 +328,7 @@ class RecentlyDeleted extends ChangeNotifier {
           _ => const CacheSearchException('unavailable', 'Could not restore this item. Try again.'),
         };
       }
+      restoredLocally = reply['restored_locally'] == true || reply['rollback_abandoned'] == true;
       laterEdit = false;
     } else {
       laterEdit = (await notebooks.restoreDeletedBatch(item.notebookBatch!)).withLaterEdit;
@@ -336,7 +337,7 @@ class RecentlyDeleted extends ChangeNotifier {
     items = [for (final current in items) if (current.key != item.key) current];
     await _read();
     _schedule();
-    return laterEdit;
+    return (laterEdit: laterEdit, restoredLocally: restoredLocally);
   });
 
   Future<int> purge({required bool expired}) => _serial(() async {

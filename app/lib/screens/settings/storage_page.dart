@@ -51,6 +51,8 @@ class _StoragePageState extends State<StoragePage> {
   final _restoreErrors = <String, String>{};
   final _failedItems = <String, RecentlyDeletedItem>{};
   RecentlyDeletedItem? _restoredWithLaterEdit;
+  bool _restoredLaterEdit = false;
+  bool _restoredLocally = false;
   final _recoveryHeading = GlobalKey();
   final _focusRow = GlobalKey();
   final _earlyExpiryNote = GlobalKey();
@@ -189,12 +191,18 @@ class _StoragePageState extends State<StoragePage> {
       _restoreErrors.remove(item.key);
       _failedItems.remove(item.key);
       _restoredWithLaterEdit = null;
+      _restoredLaterEdit = false;
+      _restoredLocally = false;
     });
     try {
-      final laterEdit = await _deleted!.restore(item, askOwner: _confirmFileRestore);
-      if (!mounted || laterEdit == null) return;
-      if (laterEdit) {
-        setState(() => _restoredWithLaterEdit = item);
+      final result = await _deleted!.restore(item, askOwner: _confirmFileRestore);
+      if (!mounted || result == null) return;
+      if (result.laterEdit || result.restoredLocally) {
+        setState(() {
+          _restoredWithLaterEdit = item;
+          _restoredLaterEdit = result.laterEdit;
+          _restoredLocally = result.restoredLocally;
+        });
       }
       unawaited(u.measure());
     } catch (e) {
@@ -324,9 +332,11 @@ class _StoragePageState extends State<StoragePage> {
           SettingsGroup(rows: [
             for (final item in items)
               if (item.key == _restoredWithLaterEdit?.key)
-                Semantics(liveRegion: true, child: const NoteText(
-                  'Restored with the later edit from another device. The earlier version was kept as a copy.',
-                ))
+                Semantics(liveRegion: true, child: NoteText([
+                  if (_restoredLaterEdit)
+                    'Restored with the later edit from another device. The earlier version was kept as a copy.',
+                  if (_restoredLocally) 'Restored on this device only${_restoredLaterEdit ? '.' : ''}',
+                ].join(' ')))
               else
                 KeyedSubtree(
                   key: item.key == widget.itemKey ? _focusRow : null,
