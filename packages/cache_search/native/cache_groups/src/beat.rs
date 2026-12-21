@@ -3,7 +3,7 @@
 
 use crate::bundle::{MemberTag, Record, Table, MAX_AGE_S};
 use std::collections::{BTreeSet, HashMap};
-use crate::position::{own_record, rel_time, Fix, LastSent, Position, SenderState};
+use crate::position::{own_record, rel_time, Fix, LastSent, Position, SenderState, HEARTBEAT_S};
 use crate::roster::GroupId;
 use crate::store::{Precision, ShareState};
 use cache_store::keys::PublicKey;
@@ -109,6 +109,8 @@ pub struct Inputs<'a> {
     pub pick: u64,
     /// Unix seconds.
     pub now: u64,
+    /// An Android wakeup can precede the normal heartbeat because that clock starts at the last send.
+    pub early_heartbeat: bool,
 }
 
 /// One group's sender side: what was last sent of the own position and where the round-robin stands.
@@ -176,7 +178,7 @@ impl Beat {
     /// - Own record due (see [`own_record`]): it goes first in every bundle.
     /// - Otherwise a bundle is sent only if the table holds news.
     pub fn run(&mut self, table: &mut Table, i: &Inputs) -> Vec<(MemberTag, Vec<Record>)> {
-        let Inputs { share, fix, precision, one_hop, pick, now } = *i;
+        let Inputs { share, fix, precision, one_hop, pick, now, early_heartbeat } = *i;
         table.next_beat();
         self.beats = self.beats.wrapping_add(1);
         let others = table.others();
@@ -208,7 +210,9 @@ impl Beat {
             return targets.into_iter().map(|t| (t, table.bundle_for(&t, Some(&off), now))).collect();
         }
         // A member owed the own record: it is made anew (as when nothing was sent yet).
-        let last = if self.owed.is_empty() { self.last.as_ref() } else { None };
+        let near_heartbeat = early_heartbeat && share == ShareState::Sharing
+            && self.last.is_some_and(|last| now.saturating_sub(last.at) >= HEARTBEAT_S - 60);
+        let last = if self.owed.is_empty() && !near_heartbeat { self.last.as_ref() } else { None };
         let own: Option<Position> = own_record(share, fix, precision, last, now);
         // Never two own records in one second: a record's time is in whole seconds and an equal time does not replace one already held,
         // so a change made just after a send (a pause right after a fix) waits for the next beat instead of being lost.
@@ -354,7 +358,7 @@ mod tests {
 
     const NOW: u64 = EPOCH_2026 + 100_000;
     fn inp(share: ShareState, fix: Option<Fix>, now: u64) -> Inputs<'static> {
-        Inputs { share, fix: fix.map(|f| (f, now)), precision: Precision::Exact, one_hop: &[], pick: 0, now }
+        Inputs { share, fix: fix.map(|f| (f, now)), precision: Precision::Exact, one_hop: &[], pick: 0, now, early_heartbeat: false }
     }
     fn tg(n: u32) -> MemberTag {
         (n + 1).to_be_bytes()
@@ -580,7 +584,7 @@ mod tests {
             for (i, &fix_in) in fixes.iter().enumerate().take(self.n) {
                 let pick = self.rng.next();
                 let hop = self.hop[i].clone();
-                let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in.map(|f| (f, self.now)), precision: Precision::Exact, one_hop: &hop, pick, now: self.now });
+                let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in.map(|f| (f, self.now)), precision: Precision::Exact, one_hop: &hop, pick, now: self.now, early_heartbeat: false });
                 for (target, recs) in out {
                     let h = Header { flags: 0, group: [0; 8], roster_version: 1, epoch: 0 };
                     let (_, back) = decode(&encode(&h, &recs).unwrap()).unwrap();

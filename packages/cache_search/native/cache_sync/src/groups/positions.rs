@@ -94,6 +94,8 @@ struct PosGroup {
     next_ms: u64,
     /// The slot time (Unix ms) the last beat was for, so the next one is the slot after it.
     base_ms: u64,
+    /// A background fix arrived during an Android wake window.
+    expedite: bool,
     /// The table changed since it was last saved to `positions.json`, and when that was (Unix ms).
     dirty: bool,
     saved_ms: u64,
@@ -188,7 +190,7 @@ impl Inner {
                     // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
                     let back = self.positions_load(g, &mut table);
                     changed |= back > 0;
-                    pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, dirty: false, saved_ms: self.code_now() });
+                    pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, expedite: false, dirty: false, saved_ms: self.code_now() });
                 }
             }
         }
@@ -296,8 +298,8 @@ impl Inner {
                 self.groups.pos.bump();
             }
             self.positions_flush(false);
-            for gid in due {
-                self.run_beat(gid, now).await;
+            for (gid, expedited) in due {
+                self.run_beat(gid, now, expedited).await;
             }
             let wait = self.positions_wait(self.code_now());
             tokio::select! {
@@ -337,7 +339,7 @@ impl Inner {
     }
 
     /// The groups whose beat is due at `now_ms`; groups with no time set get one.
-    fn positions_due(&self, now_ms: u64) -> Vec<GroupId> {
+    fn positions_due(&self, now_ms: u64) -> Vec<(GroupId, bool)> {
         let sizes: HashMap<GroupId, usize> = self.groups.saved.lock().unwrap().groups.iter().map(|g| (g.id(), g.chain.head().members.len())).collect();
         let mut pg = self.groups.pos.groups.lock().unwrap();
         let mut due = Vec::new();
@@ -347,8 +349,9 @@ impl Inner {
                 let (base, next) = self.schedule(id, sizes.get(id).copied().unwrap_or(1), now_ms, 0);
                 (p.base_ms, p.next_ms) = (base, next);
             }
-            if p.next_ms <= now_ms {
-                due.push(*id);
+            let expedited = std::mem::take(&mut p.expedite);
+            if expedited || p.next_ms <= now_ms {
+                due.push((*id, expedited));
             }
         }
         due
@@ -379,7 +382,7 @@ impl Inner {
     }
 
     /// One beat of one group at `now_ms`: what the beat decides to send (see [`cache_groups::beat::Beat::run`]), sent.
-    async fn run_beat(self: &Arc<Self>, gid: GroupId, now_ms: u64) {
+    async fn run_beat(self: &Arc<Self>, gid: GroupId, now_ms: u64, expedited: bool) {
         self.groups.pos.beats.fetch_add(1, Ordering::Relaxed);
         let now = now_ms / 1000;
         let me = self.device.public();
@@ -424,14 +427,15 @@ impl Inner {
         let out = {
             let mut pg = self.groups.pos.groups.lock().unwrap();
             let Some(p) = pg.get_mut(&gid) else { return };
-            let (base, next) = self.schedule(&gid, snap.n, now_ms, p.base_ms);
-            (p.base_ms, p.next_ms) = (base, next);
+            if p.next_ms <= now_ms {
+                (p.base_ms, p.next_ms) = self.schedule(&gid, snap.n, now_ms, p.base_ms);
+            }
             p.beat.max_fanout = match self.groups.pos.fanout.load(Ordering::Relaxed) {
                 0 => beat::MAX_FANOUT,
                 f => f as usize,
             };
             before = p.beat.last;
-            let inputs = Inputs { share: snap.share, fix, precision: snap.precision, one_hop: &one_hop, pick: rand::random(), now };
+            let inputs = Inputs { share: snap.share, fix, precision: snap.precision, one_hop: &one_hop, pick: rand::random(), now, early_heartbeat: expedited && snap.background };
             let out = p.beat.run(&mut p.table, &inputs);
             sigs = out.iter().flat_map(|(_, rs)| rs.iter()).filter_map(|r| p.table.sig(&r.tag).map(|s| (r.tag, s))).collect();
             out
@@ -672,8 +676,8 @@ fn list_one(inner: &Arc<Inner>, gid: &GroupId) -> Value {
 /// now if left out; `background: true` when Cache is closed and the fix came from the background location service). A background fix
 /// is shared only with the groups that were given sharing while Cache is closed. With Groups turned off the fix is not taken at all
 /// (`{ok, ignored: "groups_off"}`). It is only held here: the beat decides at the device's slot whether it changes the position this device shares, and
-/// snaps it first when a group is Approximate. A fix older than twenty minutes is not shared. `moving` is accepted and not used (the
-/// movement rule works from the fixes themselves).
+/// snaps it first when a group is Approximate. Android can request `send_now` for a background fix during its short wake window.
+/// Those groups run the same beat immediately, including the usual movement, heartbeat and permission checks.
 pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let num = |k: &str| args.get(k).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).ok_or_else(|| anyhow!("{k} is required (a number)"));
     let (lat, lon) = (num("lat")?, num("lon")?);
@@ -682,6 +686,7 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
     }
     let acc = args.get("acc").and_then(|v| v.as_f64()).unwrap_or(0.0);
     let background = args.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+    let send_now = background && args.get("send_now").and_then(|v| v.as_bool()).unwrap_or(false);
     let now = inner.code_now();
     // A time in the future is taken as now.
     let t = args.get("t").and_then(|v| v.as_u64()).unwrap_or(now).min(now);
@@ -695,6 +700,19 @@ pub(super) fn report_position(inner: &Arc<Inner>, args: &Value) -> Result<Value>
         if !background {
             *inner.groups.pos.fg.lock().unwrap() = fix;
         }
+        if send_now {
+            let mut groups = inner.groups.pos.groups.lock().unwrap();
+            for (id, group) in groups.iter_mut() {
+                if settings.get(id).is_some_and(|g| g.location.background)
+                    && settings.share_state(id, now / 1000) == ShareState::Sharing
+                {
+                    group.expedite = true;
+                }
+            }
+        }
+    }
+    if send_now {
+        inner.groups.pos.wake.notify_one();
     }
     inner.groups.pos.bump();
     // Location events (arrived, landed, stops) for the groups this device is sharing with; the dwell is measured by when the fix was

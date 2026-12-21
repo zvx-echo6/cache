@@ -680,7 +680,11 @@ class _CacheAppState extends State<CacheApp> {
   // engine this phone's position while location is shared with any group.
   late final GroupsController groupsController = GroupsController(sharing);
   // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
-  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(access: GeolocatorAccessProbe(), wanted: () => groupsController.anyBackground);
+  late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(
+    access: GeolocatorAccessProbe(),
+    wanted: () => groupsController.anyBackground && _groupsMaySend(),
+    onHeartbeat: () => groupsFeed.onBackgroundHeartbeat(),
+  );
   late final GroupsEnv groupsEnv = GroupsEnv(
     groups: groupsController,
     settingsSync: settingsSync,
@@ -736,6 +740,7 @@ class _CacheAppState extends State<CacheApp> {
   void _groupsModuleToEngine() {
     if (!layout.modulesSeeded) return;
     groupsFeed.onSharingChanged();
+    unawaited(groupsBackground.apply());
     final muted = _groupsMuted();
     if (muted != _wasMuted) {
       _wasMuted = muted;
@@ -762,7 +767,11 @@ class _CacheAppState extends State<CacheApp> {
         .map((g) => '${g.id}:${g.sharing.precision.name}:${g.sharing.background}').join(','),
     // A reading from the background location service (or one taken while Cache is not in front) is a background one: the engine gives
     // it only to groups that chose to keep sharing then. See groupFixIsBackground.
-    send: (f) => sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: groupFixIsBackground(f, backgroundFix: groupsBackground.fix, takenInFront: location.takenInFront(f))),
+    send: (f) {
+      final background = groupFixIsBackground(f, backgroundFix: groupsBackground.fix, takenInFront: location.takenInFront(f));
+      return sharing.reportGroupPosition(f.lat, f.lon, accuracyM: f.accuracyM, at: f.time, background: background,
+        sendNow: plat.isAndroid && background && groupsBackground.running);
+    },
   );
   late final PlaceNameCache _placeNames = PlaceNameCache(weather, settings);
 

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -10,21 +11,26 @@ import '../settings/location_access.dart';
 /// Keeps the phone's position coming while Cache is closed, but only while location is shared with a group and the phone has given
 /// "all the time".
 ///
-/// It is the app's existing way of reading the position with the screen locked, the one guidance uses (nav/nav_position.dart): on
-/// Android geolocator's foreground service of type location (already declared, with its notification); on iPhone background location
-/// updates (the "location" background mode is already in Info.plist). It asks for nothing of its own. To save battery it asks the phone
+/// Android uses a location foreground service with its own stream. iPhone uses background location updates
+/// (the "location" background mode is already in Info.plist). It asks for nothing of its own. To save battery it asks the phone
 /// for a fix only after 100 m of movement (the same distance as the sharing rule; the 30 s gap and the 15-minute heartbeat are kept by
 /// GroupsLocationFeed, which takes these fixes through [fix]), and on iPhone the system pauses updates itself while the phone is still.
 class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserver {
   GroupsBackgroundLocation({
     required this.access,
     required this.wanted,
-    Stream<Position> Function(LocationSettings settings)? positions,
+    this._positions,
     Future<Fix> Function()? current,
+    this.onHeartbeat,
     bool? android,
     bool? ios,
-  })  : _positions = positions ?? ((s) => Geolocator.getPositionStream(locationSettings: s)),
-        _current = current ?? GeolocatorSource().current,
+  })  : _current = current ?? ((android ?? plat.isAndroid)
+            ? GeolocatorSource(currentSettings: AndroidSettings(
+                accuracy: LocationAccuracy.high,
+                timeLimit: const Duration(seconds: 6),
+                maxUpdateAge: Duration.zero,
+              ))
+            : GeolocatorSource()).current,
         _android = android ?? plat.isAndroid,
         _ios = ios ?? plat.isIOS;
 
@@ -34,9 +40,24 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   /// Whether location is shared with any group now.
   final bool Function() wanted;
 
-  final Stream<Position> Function(LocationSettings settings) _positions;
+  final Stream<Position> Function(LocationSettings settings)? _positions;
   final Future<Fix> Function() _current;
   final bool _android, _ios;
+  final Future<void> Function()? onHeartbeat;
+
+  static const _androidControl = MethodChannel('co.cache/group_location');
+  static const _androidEvents = EventChannel('co.cache/group_location_events');
+
+  bool get _nativeAndroid => _android && _positions == null;
+
+  Stream<Position> _androidPositions() => _androidEvents.receiveBroadcastStream().where((event) {
+    if (event != 'heartbeat') return true;
+    final beat = onHeartbeat;
+    if (beat != null && wanted() && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      unawaited(beat());
+    }
+    return false;
+  }).map((event) => Position.fromMap((event as Map).cast<String, dynamic>()));
 
   StreamSubscription<Position>? _sub;
   Fix? _fix;
@@ -111,13 +132,6 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             accuracy: LocationAccuracy.high,
             distanceFilter: 100,
             intervalDuration: const Duration(seconds: 30),
-            foregroundNotificationConfig: const ForegroundNotificationConfig(
-              notificationTitle: 'Sharing your location',
-              notificationText: 'Cache shares where you are with your groups. Turn it off in the group.',
-              notificationChannelName: 'Location sharing',
-              notificationIcon: AndroidResource(name: 'ic_stat_cache', defType: 'drawable'),
-              setOngoing: true,
-            ),
           )
         : AppleSettings(
             accuracy: LocationAccuracy.high,
@@ -127,7 +141,9 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             showBackgroundLocationIndicator: true,
             allowBackgroundLocationUpdates: true,
           );
-    _sub = _positions(settings).listen(
+    final positions = _positions?.call(settings) ??
+        (_android ? _androidPositions() : Geolocator.getPositionStream(locationSettings: settings));
+    _sub = positions.listen(
       (p) {
         _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
         notifyListeners();
@@ -141,6 +157,15 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     _sub = null;
     _fix = null;
     await sub?.cancel();
+    if (sub != null && _nativeAndroid) {
+      try {
+        await _androidControl.invokeMethod<void>('stop');
+      } on PlatformException {
+        // The system may already have ended the service.
+      } on MissingPluginException {
+        // No Android service is available.
+      }
+    }
   }
 
   @override

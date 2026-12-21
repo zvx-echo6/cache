@@ -11,6 +11,7 @@ import com.happylittlellc.cache.BuildConfig
 import com.happylittlellc.cache.GuidanceSpeech
 import com.happylittlellc.cache.InstallMarker
 import com.happylittlellc.cache.MemoryAnswers
+import com.happylittlellc.cache.groups.GroupLocationService
 
 /**
  * The app's one Flutter engine, shared by the phone screen (MainActivity) and the car screen (CacheCarAppService) and kept for
@@ -49,6 +50,7 @@ object SharedEngine {
     private fun start(context: Context): FlutterEngine {
         val engine = FlutterEngine(context.applicationContext)
         GuidanceSpeech(engine.dartExecutor.binaryMessenger, context.applicationContext)
+        GroupLocationService.attach(context, engine.dartExecutor.binaryMessenger)
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         FlutterEngineCache.getInstance().put(ID, engine)
         CarLink.attach(engine)

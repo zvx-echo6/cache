@@ -106,6 +106,9 @@ class GroupsLocationFeed {
 
   void _beat() => unawaited(_consider(heartbeat: true));
 
+  /// Called by Android's wakeup alarm while the location service is running.
+  Future<void> onBackgroundHeartbeat() => _consider(heartbeat: true, refreshNow: true);
+
   /// Whether a fix is due, given the last one sent. Pure, for the tests.
   static bool due({required Fix? last, required DateTime? lastAt, required Fix fix, required DateTime now, bool heartbeat = false}) {
     if (last == null || lastAt == null) return true;

@@ -700,6 +700,11 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(requests, 2);
     expect(sent, [initial, cached, cached]);
+    canRead = true;
+    now = now.add(const Duration(minutes: 5));
+    await feed.onBackgroundHeartbeat();
+    expect(requests, 3, reason: 'the native wakeup can drive the feed without its Dart timer');
+    expect(sent.last.time, now.subtract(const Duration(seconds: 3)));
     feed.detach();
     changes.dispose();
   });

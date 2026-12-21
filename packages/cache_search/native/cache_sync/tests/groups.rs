@@ -1060,6 +1060,27 @@ fn stationary_heartbeat_keeps_the_location_reading_time() {
 }
 
 #[test]
+fn a_background_wake_sends_without_waiting_for_the_next_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    let sender = &es[0];
+    let reader = &es[1];
+    call(sender, "group_set_location", json!({"group": g, "on": true, "precision": "exact", "background": true}));
+    let (lat, lon) = place(0, 0.0);
+    report(sender, lat, lon);
+    wait("initial stationary position", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    let first = row_of(reader, &g, &ids[0]).unwrap()["t"].as_u64().unwrap();
+    // The alarm was armed before the first location reached the transport.
+    skew(sender, (14 * 60 + 30) * 1000);
+    skew(reader, (14 * 60 + 30) * 1000);
+    call(sender, "test_group_beat", json!({"ms": 900_000, "fanout": 4}));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    call(sender, "group_report_position", json!({"lat": lat, "lon": lon, "background": true, "send_now": true}));
+    wait("new position in the short wake window", 5, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["t"].as_u64().is_some_and(|t| t > first)));
+    close_all(es);
+}
+
+#[test]
 fn five_engines_see_each_others_positions_within_two_beats() {
     let tmp = tempfile::tempdir().unwrap();
     let (es, g, ids) = five(tmp.path());

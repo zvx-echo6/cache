@@ -49,16 +49,17 @@ void main() {
     await ctl.close();
   });
 
-  test('Android: a location foreground service notification and a 100 m distance filter; fixes come out', () async {
+  test('Android group settings request a 100 m filter and consume provider timestamps', () async {
     final access = FakeAccess(LocationAccess.always);
     final (b, made, ctl, _) = await make(access: access, wanted: () => true);
     await b.apply();
     final s = made.single as AndroidSettings;
     expect(s.distanceFilter, 100);
-    expect(s.foregroundNotificationConfig, isNotNull);
+    expect(s.intervalDuration, const Duration(seconds: 30));
     ctl.add(_pos(43.6));
     await Future<void>.delayed(Duration.zero);
     expect(b.fix?.lat, 43.6);
+    expect(b.fix?.time, _pos(43.6).timestamp);
     b.dispose();
     await ctl.close();
   });
