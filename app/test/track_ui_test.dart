@@ -1,5 +1,6 @@
 import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/units.dart';
+import 'package:cache/notebook/notebook_model.dart';
 import 'package:cache/theme.dart';
 import 'package:cache/tracks/track_map.dart';
 import 'package:cache/tracks/track_model.dart';
@@ -12,8 +13,8 @@ import 'support/notebook_fake.dart';
 
 const fmt = Fmt(UnitSystem.metric);
 
-TrackSummary summary({bool partial = false}) => TrackSummary.fromJson({
-  'id': 'track', 'state': 'paused', 'reason': 'interrupted',
+TrackSummary summary({bool partial = false, String id = 'track'}) => TrackSummary.fromJson({
+  'id': id, 'state': 'paused', 'reason': 'interrupted',
   'started_local': '2026-12-21T15:00:00-07:00', 'checkpoint_ms': 1797890520000,
   'active_ms': 120000, 'epoch': 1, 'sampling': 'balanced', 'count': 4,
   'lines': 2, 'timed': 4, 'metres': 200, 'partial': partial, 'ascent': 2, 'descent': 0,
@@ -56,6 +57,36 @@ void main() {
     expect(second.first[0], -180);
     expect(first.last[1], second.first[1]);
     expect(features[2]['properties']['entry'], 'track');
+  });
+
+  test('saved tracks load geometry only for new or revised entries across zoom bands', () async {
+    final cache = SavedTrackGeometryCache();
+    final reads = <String>[];
+    NbEntry entry(String id, {int rev = 1}) => NbEntry.fromJson({
+      'id': id, 'notebook_id': 'tracks', 'occurred_at': '2026-12-21T15:00:00-07:00', 'rev': rev,
+    });
+    Future<TrackGeometry> load(String id) async {
+      reads.add(id);
+      return TrackGeometry(summary(id: id), [(reason: 'start', points: [
+        for (var i = 0; i < 10; i++) TrackPoint(latitude: 42, longitude: -115 + i / 100),
+      ])]);
+    }
+
+    await cache.refresh([entry('one'), entry('two')], load);
+    int vertices(int limit) {
+      final features = trackGeoJson(cache.geometry, perSegment: limit)['features'] as List;
+      return (features.first['geometry']['coordinates'] as List).length;
+    }
+    expect(vertices(3), 3);
+    expect(vertices(10), 10);
+    await cache.refresh([entry('one'), entry('two')], load);
+    expect(reads, ['one', 'two']);
+    await cache.refresh([entry('one', rev: 2), entry('two')], load);
+    expect(reads, ['one', 'two', 'one']);
+    await cache.refresh([entry('two')], load);
+    expect(cache.geometry.single.track.id, 'two');
+    await cache.refresh([entry('one', rev: 2), entry('two')], load);
+    expect(reads, ['one', 'two', 'one', 'one']);
   });
 
   testWidgets('the paused strip wraps at large text size with one-tap save in Tactical', (tester) async {

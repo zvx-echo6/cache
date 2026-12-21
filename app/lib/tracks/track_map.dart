@@ -2,10 +2,30 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../notebook/notebook_model.dart';
 import '../theme.dart';
 import 'track_model.dart';
 
 const emptyTracksGeoJson = <String, dynamic>{'type': 'FeatureCollection', 'features': <Object>[]};
+
+/// A notebook edit can change which tracks are visible. Only new or changed
+/// tracks need a geometry read, and zoom only changes the display copy.
+class SavedTrackGeometryCache {
+  Map<String, ({int revision, TrackGeometry geometry})> _entries = {};
+
+  Iterable<TrackGeometry> get geometry => _entries.values.map((entry) => entry.geometry);
+
+  Future<void> refresh(List<NbEntry> entries, Future<TrackGeometry> Function(String) load) async {
+    final next = <String, ({int revision, TrackGeometry geometry})>{};
+    for (final entry in entries) {
+      final cached = _entries[entry.id];
+      next[entry.id] = cached != null && cached.revision == entry.rev
+          ? cached
+          : (revision: entry.rev, geometry: await load(entry.id));
+    }
+    _entries = next;
+  }
+}
 
 /// Preserve segment endpoints. Reduce the number of vertices only in display
 /// copies, leaving the recorded coordinates intact for details and export.

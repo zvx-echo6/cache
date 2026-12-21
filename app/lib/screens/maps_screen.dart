@@ -2231,6 +2231,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   int _trackDisplayLimit = 0;
   String? _liveId;
   List<NbEntry> _savedTrackEntries = const [];
+  final _savedTrackGeometry = SavedTrackGeometryCache();
   Map<String, dynamic> _savedTrackData = emptyTracksGeoJson;
   TrackGeometry? _liveTrack;
 
@@ -2264,27 +2265,24 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       final rev = widget.notebooks?.revision ?? 0;
       final limit = _zoom < 8 ? 700 : _zoom < 12 ? 2000 : _zoom < 15 ? 7000 : 16000;
       final rescale = limit != _trackDisplayLimit;
-      final reload = rev != _savedTrackRevision || rescale;
+      final reload = rev != _savedTrackRevision;
       final restyle = style != _trackStyle;
       if (reload) {
         final entries = await tracks.visible();
-        final geometry = <TrackGeometry>[];
-        for (final entry in entries) {
-          if (!valid()) return;
-          try {
-            geometry.add(await tracks.readGeometry(entry.id));
-          } catch (_) {
-            // An entry can be deleted while the overlay is being composed.
-            if (widget.notebooks?.revision != rev) return;
-            rethrow;
-          }
-        }
         if (!valid()) return;
+        await _savedTrackGeometry.refresh(entries, tracks.readGeometry);
+        if (!valid()) return;
+        if ((widget.notebooks?.revision ?? 0) != rev) {
+          _drawTracksAgain = true;
+          return;
+        }
         _savedTrackEntries = entries;
-        _savedTrackData = trackGeoJson(geometry, perSegment: limit);
         _savedTrackRevision = rev;
       }
-      if (reload || restyle) await c.setGeoJsonSource(kSavedTrackSource, _savedTrackData);
+      if (reload || rescale) {
+        _savedTrackData = trackGeoJson(_savedTrackGeometry.geometry, perSegment: limit);
+      }
+      if (reload || rescale || restyle) await c.setGeoJsonSource(kSavedTrackSource, _savedTrackData);
       if (!valid()) return;
       final active = tracks.summary;
       final redraw = active?.id != _liveId || (active?.count ?? 0) != _liveCount;
