@@ -177,6 +177,7 @@ import 'platform/app_log.dart';
 import 'platform/backup_scope.dart';
 import 'platform/launch_clock.dart';
 import 'platform/startup_maintenance.dart';
+import 'platform/file_worker.dart';
 import 'platform/app_log_io.dart';
 import 'platform/memory.dart';
 import 'platform/model_release.dart';
@@ -642,7 +643,7 @@ class _CacheAppState extends State<CacheApp> {
         await d.rescan();
         await d.refresh();
       } else if (libraries.dir case final root?) {
-        cleanHeldLibraryMetadata(update, root);
+        await inventoryFileWorker.run((update, root.path), _cleanGroupLibraryMetadata);
       }
       if (!plat.isWeb) await _zimSidecarRecovery.rememberUpdate(update);
       await libraries.rescan();
@@ -2374,6 +2375,9 @@ class _CacheAppState extends State<CacheApp> {
   /// A Nearby group invite shows its question over whatever page is open, not only on Sharing (a browser too: it shows the same prompt).
   Widget _withGroupInvites(Widget home) => GroupInviteGate(env: groupsEnv, muted: _groupsMuted, taps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupInviteTaps : null, requestTaps: (plat.isAndroid || plat.isIOS || plat.isWeb) ? LocalAlertNotifier.instance.groupRequestTaps : null, child: home);
 }
+
+void _cleanGroupLibraryMetadata((GroupSyncUpdate, String) input) =>
+    cleanHeldLibraryMetadata(input.$1, Directory(input.$2));
 
 class _SharingRecordingEndpoint implements DiagnosticNativeEndpoint {
   _SharingRecordingEndpoint(this.sharing);

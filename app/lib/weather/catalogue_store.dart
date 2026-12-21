@@ -6,6 +6,7 @@ import 'package:crypto/crypto.dart';
 
 import '../net/fetch.dart' as net;
 import '../platform.dart' as plat;
+import '../platform/file_worker.dart';
 import 'catalogue.dart';
 import 'connector.dart';
 import 'weather_files.dart';
@@ -181,6 +182,13 @@ class CatalogueStore {
     }
     return out;
   }
+
+  Future<List<LoadedCatalogue>> loadAllInBackground() async {
+    final path = _root?.path;
+    return path == null ? loadAll() : inventoryFileWorker.run(path, _readDiskCatalogues);
+  }
+
+  static List<LoadedCatalogue> _readDiskCatalogues(String path) => CatalogueStore(Directory(path)).loadAll();
 
   Map<String, dynamic> _catalogueJson(Catalogue c) => {
     'format': kCatalogueFormat,

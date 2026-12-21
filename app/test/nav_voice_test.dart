@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:cache/nav/voice/nav_voice.dart';
@@ -68,6 +69,26 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 5));
     }
   }
+
+  test('voice startup verifies the installed model without Regions', () async {
+    final installer = make();
+    expect(await installer.manager!.ensure(), isTrue);
+    installer.dispose();
+    final v = make();
+    final ready = Completer<void>();
+    v.manager!.addListener(() {
+      if (v.manager!.status == VoiceStatus.ready && !ready.isCompleted) ready.complete();
+    });
+    try {
+      expect(v.manager!.prepared, isNull);
+      start(v);
+      await ready.future.timeout(const Duration(seconds: 5));
+      expect(v.manager!.prepared, isNotNull);
+      expect(engine.loaded, isFalse);
+    } finally {
+      v.dispose();
+    }
+  });
 
   test('guidance loads the engine when it starts and lets it go when it ends', () async {
     final v = make();

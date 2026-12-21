@@ -606,6 +606,13 @@ void main() {
   });
 
   group('Weather settings > Advanced > Source list address', () {
+    Future<void> waitForSource(WidgetTester tester, SettingsRig r, String id) async {
+      for (var i = 0; i < 80 && r.weather.sourceById(id) == null; i++) {
+        await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+        await tester.pump();
+      }
+    }
+
     testWidgets('changes where the source list comes from, and Use the default puts it back', (tester) async {
       final r = await SettingsRig.create(tester);
       const mine = 'https://mine.example.org/c/';
@@ -626,7 +633,7 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const ValueKey('source-list-field')), '${mine}catalogue.json');
       await tester.tap(find.byKey(const ValueKey('source-list-save')));
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+      await waitForSource(tester, r, 'my-quakes');
       await tester.pumpAndSettle();
       expect(r.settings.catalogueUrl, '${mine}catalogue.json');
       expect(r.weather.sourceById('my-quakes'), isNotNull);
@@ -634,7 +641,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('source-list-address')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('source-list-default')));
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 100)));
+      await waitForSource(tester, r, 'usgs-quakes-near');
       await tester.pumpAndSettle();
       expect(r.settings.catalogueUrl, isNull);
       expect(r.weather.sourceById('usgs-quakes-near'), isNotNull);

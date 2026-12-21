@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import '../platform/file_worker.dart';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -622,12 +623,8 @@ class BrowseState extends ChangeNotifier {
     final List<File> parts;
     try {
       dir = sources.partialDir;
-      if (!dir.existsSync()) return;
       final known = {for (final t in transfers.values) '${t.entry.fileName}.part'};
-      parts = [
-        for (final f in dir.listSync(followLinks: false).whereType<File>())
-          if (f.path.toLowerCase().endsWith('.zim.part') && !known.contains(f.uri.pathSegments.last)) f,
-      ];
+      parts = await inventoryFileWorker.run((dir.path, known), _orphanParts);
     } catch (_) {
       return;
     }
@@ -663,6 +660,15 @@ class BrowseState extends ChangeNotifier {
       }
     }
     notifyListeners();
+  }
+
+  static List<File> _orphanParts((String, Set<String>) input) {
+    final (path, known) = input;
+    final dir = Directory(path);
+    return dir.existsSync() ? [
+      for (final f in dir.listSync(followLinks: false).whereType<File>())
+        if (f.path.toLowerCase().endsWith('.zim.part') && !known.contains(f.uri.pathSegments.last)) f,
+    ] : const [];
   }
 
   void _remember(CatalogEntry entry, ZimFile? replaces) {

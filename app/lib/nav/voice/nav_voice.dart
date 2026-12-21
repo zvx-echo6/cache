@@ -68,6 +68,7 @@ class NavVoice {
     _routeShown = routeShown;
     nav.addListener(_onNav);
     manager!.addListener(_onManager);
+    unawaited(manager!.refresh());
     _onNav();
   }
 

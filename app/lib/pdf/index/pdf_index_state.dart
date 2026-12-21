@@ -2,6 +2,7 @@ import 'package:cache_search/diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import '../../platform/file_worker.dart';
 
 import 'package:flutter/foundation.dart';
 
@@ -519,7 +520,7 @@ class PdfIndexState extends ChangeNotifier {
       }
     }
     _blocked.clear();
-    _sweep();
+    unawaited(_sweep());
     // "Device is full" is tried again (the space is checked first, so it only starts when there is room).
     _failures.removeWhere((_, f) => f.kind == PdfRunFailureKind.full);
     if (changed) {
@@ -964,13 +965,13 @@ class PdfIndexState extends ChangeNotifier {
     }
     _snaps.remove(zimPath);
     notifyListeners();
-    _sweep(afterRemove: true);
+    await _sweep(afterRemove: true);
   }
 
   /// Removes from this device the indexes no ZIM here uses: neither the same ZIM nor an edition with the same metadata Name
   /// (which may still reuse it until its own is published). Only once every ZIM here has been listed (its Name known). A delete
   /// under snap/ never syncs, so other devices keep theirs.
-  void _sweep({bool afterRemove = false}) {
+  Future<void> _sweep({bool afterRemove = false}) async {
     final root = _indexes;
     if (root == null) return;
     final present = zims();
@@ -979,11 +980,27 @@ class PdfIndexState extends ChangeNotifier {
     if (present.any((z) => z.uuid == null || _lists[z.path]?.zimUuid != z.uuid)) return;
     final uuids = {for (final z in present) z.uuid!};
     final names = {for (final z in present) _lists[z.path]!.zimName}..remove('');
-    for (final u in pdfIndexUuids(root)) {
-      if (uuids.contains(u)) continue;
-      final p = PdfIndexPaths(root, u);
-      final n = p.current()?.zimName;
-      if (n == null || !names.contains(n)) p.deleteAll();
+    final orphaned = await inventoryFileWorker.run((root, uuids, names), _orphanedSnapshots);
+    for (final u in orphaned) {
+      if (_disposed || root != _indexes ||
+          zims().any((z) => !uuids.contains(z.uuid) || _lists[z.path]?.zimUuid != z.uuid ||
+              (_lists[z.path]!.zimName.isNotEmpty && !names.contains(_lists[z.path]!.zimName)))) {
+        return;
+      }
+      try {
+        final folder = PdfIndexPaths(root, u).root;
+        if (await folder.exists()) await folder.delete(recursive: true);
+      } on FileSystemException {
+        // A removed index may already have been swept by another refresh.
+      }
     }
+  }
+
+  static List<String> _orphanedSnapshots((String, Set<String>, Set<String>) input) {
+    final (root, uuids, names) = input;
+    return [
+      for (final uuid in pdfIndexUuids(root))
+        if (!uuids.contains(uuid) && !names.contains(PdfIndexPaths(root, uuid).current()?.zimName)) uuid,
+    ];
   }
 }

@@ -765,8 +765,8 @@ class WeatherState extends ChangeNotifier {
         _weatherFailure(span, e);
         logError('Built-in live sources', error: e);
       }
-      _catalogues = _store!.loadAll();
-      _moveLinkedLists();
+      _catalogues = await _store!.loadAllInBackground();
+      await _moveLinkedLists();
       _readStatus();
       _readHereData();
       _readSaved();
@@ -1081,7 +1081,7 @@ class WeatherState extends ChangeNotifier {
             if (await policy.probe.current() == ConnectionKind.none) throw const NetworkProblem('No connection.');
             final loaded = await _loaderFor(recorder).load(url);
             _store!.save(loaded);
-            _catalogues = _store!.loadAll();
+            _catalogues = await _store!.loadAllInBackground();
             _weatherEnd(entry, DiagnosticOutcome.succeeded);
           } on CatalogueException catch (e) {
             _weatherEnd(entry, DiagnosticOutcome.failed, e is NetworkProblem ? DiagnosticReason.transport : DiagnosticReason.decode);
@@ -1094,7 +1094,7 @@ class WeatherState extends ChangeNotifier {
       } finally {
         _refreshing = false;
       }
-      _moveLinkedLists();
+      await _moveLinkedLists();
       await _readKeys(diagnostics: () => recorder);
       await _keepDefaultsOn();
       await _applyAll(diagnostics: () => recorder);
@@ -1167,7 +1167,7 @@ class WeatherState extends ChangeNotifier {
   Future<void> reloadOwn() async {
     final store = _store;
     if (store == null) return;
-    final fresh = store.loadAll().where((c) => c.url == ownListUrl).firstOrNull;
+    final fresh = (await store.loadAllInBackground()).where((c) => c.url == ownListUrl).firstOrNull;
     _catalogues = [for (final c in _catalogues) if (c.url != ownListUrl) c, ?fresh];
     await _readKeys();
     await _applyAll();
@@ -1190,7 +1190,7 @@ class WeatherState extends ChangeNotifier {
         defs[e.id] = x['definition'] as String;
       } catch (_) {}
     }
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     await _readKeys();
     await _applyAll();
     notifyListeners();
@@ -1225,7 +1225,7 @@ class WeatherState extends ChangeNotifier {
   }
 
   /// Replaces the collection with [entries] and their [defs].
-  void _saveOwn(List<CatalogueEntry> entries, Map<String, String> defs) {
+  Future<void> _saveOwn(List<CatalogueEntry> entries, Map<String, String> defs) async {
     final cat = Catalogue(
       id: ownListId,
       title: ownListTitle,
@@ -1236,7 +1236,7 @@ class WeatherState extends ChangeNotifier {
       entries: entries,
     );
     _store!.save(LoadedCatalogue(url: ownListUrl, catalogue: cat, definitions: {for (final e in entries) e.id: defs[e.id]!}, skipped: const {}, at: _now()));
-    _catalogues = _store!.loadAll();
+    _catalogues = await _store!.loadAllInBackground();
   }
 
   /// [e] as an entry of the collection: listed under "Your own" (not featured, not switched on by default), its definition beside it.
@@ -1286,7 +1286,7 @@ class WeatherState extends ChangeNotifier {
   /// Links an earlier version added under "Add sources from a link" become part of "Your own": every source the kept copy holds is
   /// moved (its switch and its key stay, the ids are the same), and the link is dropped. A link not downloaded yet stays until a
   /// refresh brings its copy. A source the main list also has is the main list's. True when something moved.
-  bool _moveLinkedLists() {
+  Future<bool> _moveLinkedLists() async {
     final store = _store;
     if (store == null) return false;
     final links = [for (final u in settings.extraCatalogues) if (u != catalogueUrl) u];
@@ -1317,7 +1317,7 @@ class WeatherState extends ChangeNotifier {
       moved = true;
     }
     if (!moved) return false;
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     return true;
   }
 
@@ -1373,7 +1373,7 @@ class WeatherState extends ChangeNotifier {
     final own = _own;
     final entries = [for (final e in own?.catalogue.entries ?? const <CatalogueEntry>[]) if (e.id != id) e, _entryOf(c)];
     final defs = {...?own?.definitions, id: text};
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     settings.setLiveSourcesOn({id}, true);
     await _readKeys();
     await _applyAll();
@@ -1386,7 +1386,7 @@ class WeatherState extends ChangeNotifier {
     if (own == null || !own.catalogue.entries.any((e) => e.id == id)) return;
     final alias = sourceById(id)?.keyAlias;
     settings.setLiveSourcesOn(_same(id), false);
-    _saveOwn([for (final e in own.catalogue.entries) if (e.id != id) e], own.definitions);
+    await _saveOwn([for (final e in own.catalogue.entries) if (e.id != id) e], own.definitions);
     if (alias != null && sourcesUsingKey(alias).isEmpty) {
       try {
         await secrets.delete(secretName(alias));
@@ -1471,7 +1471,7 @@ class WeatherState extends ChangeNotifier {
       entries.add(_ownEntry(e));
       defs[e.id] = t;
     }
-    _saveOwn(entries, defs);
+    await _saveOwn(entries, defs);
     await _readKeys();
     await _applyAll();
   }
@@ -1483,7 +1483,7 @@ class WeatherState extends ChangeNotifier {
     settings.setCatalogueUrl(address);
     if (catalogueUrl == old) return;
     _store?.remove(old);
-    _catalogues = _store?.loadAll() ?? [];
+    _catalogues = await _store?.loadAllInBackground() ?? [];
     await _applyAll();
     await refreshCatalogues();
   }

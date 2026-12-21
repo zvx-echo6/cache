@@ -20,6 +20,7 @@ import 'platform/bench_options.dart';
 import 'platform/memory.dart';
 import 'models/gguf_header.dart' show readGgufGeneralName;
 import 'platform/memory_need.dart';
+import 'platform/file_worker.dart';
 import 'theme.dart';
 import 'video/format.dart' show formatBytes;
 import 'platform/app_log.dart';
@@ -38,6 +39,14 @@ class ModelEntry {
 
   /// Identifies this exact file for the "not supported" memory.
   String get key => '$fileName|$size';
+}
+
+List<ModelEntry> _readModelDirectory(String path) {
+  final models = [
+    for (final file in Directory(path).listSync().whereType<File>())
+      if (file.path.toLowerCase().endsWith('.gguf')) ModelEntry(path: file.path, size: file.lengthSync()),
+  ];
+  return models..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 }
 
 /// Why a model that is on this device did not load (Ask shows the fix for it).
@@ -218,6 +227,7 @@ class AppState extends ChangeNotifier {
 
   @override
   void dispose() {
+    _modelInventoryGeneration++;
     _followed?.removeListener(_listArrived);
     super.dispose();
   }
@@ -266,10 +276,12 @@ class AppState extends ChangeNotifier {
   ModelSettings activeSettings = ModelSettings.none;
 
   Future<void> init({VoidCallback? onPreferencesRead}) async {
+    final clock = Stopwatch()..start();
     final fs = createAppFs(supportOverride: settingsDirOverride);
     await fs.mkdir(AppRoot.support, '');
     _fs = fs;
     await _readSettings();
+    logInfo('App startup: preferences read ${clock.elapsedMilliseconds} ms');
     onPreferencesRead?.call();
 
     if (plat.isWeb) {
@@ -291,7 +303,9 @@ class AppState extends ChangeNotifier {
     } on FileSystemException {
       // Reported by refreshModels below.
     }
+    final modelsClock = Stopwatch()..start();
     await refreshModels();
+    logInfo('App startup: models listed ${modelsClock.elapsedMilliseconds} ms (${models.length} models)');
     started = true;
     notifyListeners();
 
@@ -403,8 +417,11 @@ class AppState extends ChangeNotifier {
     await _writeSettings();
   }
 
+  int _modelInventoryGeneration = 0;
+
   Future<void> refreshModels() async {
     if (_server != null) return _refreshServerModels();
+    final generation = ++_modelInventoryGeneration;
     final found = <ModelEntry>[];
     ModelEntry? search;
     if (modelsDir == null) {
@@ -414,24 +431,23 @@ class AppState extends ChangeNotifier {
       return;
     }
     try {
-      for (final f in modelsDir!.listSync().whereType<File>()) {
-        if (f.path.toLowerCase().endsWith('.gguf')) {
-          final e = ModelEntry(path: f.path, size: f.lengthSync());
-          // The search model is not a chat model: it is never listed or loaded as one.
-          if (isSearchModelFile(e.fileName)) {
-            search = e;
-          } else {
-            found.add(e);
-          }
+      final entries = await inventoryFileWorker.run(modelsDir!.path, _readModelDirectory);
+      if (generation != _modelInventoryGeneration) return;
+      for (final e in entries) {
+        // The search model is not a chat model.
+        if (isSearchModelFile(e.fileName)) {
+          search = e;
+        } else {
+          found.add(e);
         }
       }
       modelsError = null;
     } on FileSystemException {
+      if (generation != _modelInventoryGeneration) return;
       found.clear();
       search = null;
       modelsError = "Can't read the models folder";
     }
-    found.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
     models = found;
     searchModel = search;
     if (failed != null && !found.any((m) => m.path == failed!.path)) {

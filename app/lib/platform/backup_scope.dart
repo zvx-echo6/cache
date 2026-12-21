@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 
 import '../sharing/settings_files.dart' show kOwnSourcesFolder;
 import 'app_log.dart';
+import 'file_worker.dart';
 import '../platform.dart' as plat;
 
 // What a phone's own backup keeps (Android automatic backup, Android phone-to-phone transfer, iPhone iCloud and device backup):
@@ -85,25 +86,32 @@ Future<List<String>> sweepBackupFlags({required Directory support, Directory? do
     }
   }
 
-  List<String> names(Directory d) {
+  Future<List<String>> names(String path) async {
     try {
-      return d.existsSync() ? d.listSync(followLinks: false).map((e) => e.path.split(RegExp(r'[\\/]')).last).toList() : const [];
+      return await inventoryFileWorker.run(path, _backupNames);
     } catch (e) {
-      logError('Backup: a folder could not be listed', error: e, detail: d.path);
+      logError('Backup: a folder could not be listed', error: e, detail: path);
       return const [];
     }
   }
 
   final sep = Platform.pathSeparator;
-  for (final rel in backupExclusions(names(support), names(Directory('${support.path}$sep$kCataloguesFolder')))) {
+  for (final rel in backupExclusions(await names(support.path), await names('${support.path}$sep$kCataloguesFolder'))) {
     await flag('${support.path}$sep$rel');
   }
   if (docs != null) {
-    for (final n in names(docs)) {
+    for (final n in await names(docs.path)) {
       await flag('${docs.path}$sep$n');
     }
   }
   return flagged;
+}
+
+List<String> _backupNames(String path) {
+  final folder = Directory(path);
+  return folder.existsSync()
+      ? folder.listSync(followLinks: false).map((e) => e.path.split(RegExp(r'[\\/]')).last).toList()
+      : const [];
 }
 
 /// iPhone: runs the sweep at start and each time the app goes to the background. Does nothing elsewhere.

@@ -513,10 +513,12 @@ void main() {
     expect(File('${r.modelsDir.path}/other.gguf').existsSync(), isTrue);
     await tester.tap(find.byKey(const ValueKey('delete-model-other.gguf')));
     await tester.pumpAndSettle();
-    await tester.runAsync(() async {
-      await tester.tap(find.byKey(const ValueKey('confirm-delete')));
-      await Future<void>.delayed(const Duration(milliseconds: 100));
-    });
+    await tester.tap(find.byKey(const ValueKey('confirm-delete')));
+    await tester.pump();
+    for (var i = 0; i < 80 && r.app.models.isNotEmpty; i++) {
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 25)));
+      await tester.pump();
+    }
     await tester.pumpAndSettle();
     expect(File('${r.modelsDir.path}/other.gguf').existsSync(), isFalse);
     expect(r.app.models, isEmpty);

@@ -1335,6 +1335,12 @@ void main() {
           ]);
       final found = (await fromCar('search', {'query': 'stop'})) as List;
       List<Object?> named() => [for (final s in lastTrip()['stops'] as List) (s as Map)['name']];
+      Future<void> waitForStops(int count) async {
+        final wait = Stopwatch()..start();
+        while (named().length != count && wait.elapsed < const Duration(seconds: 5)) {
+          await settle(5);
+        }
+      }
       await preview();
       expect(await fromCar('addStop', {'id': (found[0] as Map)['id']}), isTrue);
       expect(await fromCar('addStop', {'id': (found[1] as Map)['id']}), isTrue);
@@ -1353,14 +1359,14 @@ void main() {
       expect(numbers(), [1, 2]);
       reached = 1;
       gps.controller.add(fixAt(42.5, -113.75, heading: 90));
-      await settle();
+      await waitForStops(1);
       expect(named(), ['Quartz Fuel']);
       // The stop that is left keeps its number: it is the route's second stop, and the turn card will say "Stop 2 reached"
       // for it (the car's overview called it Stop 1).
       expect(numbers(), [2]);
       reached = 2;
       gps.controller.add(fixAt(42.5, -113.75, heading: 90));
-      await settle();
+      await waitForStops(0);
       expect(named(), isEmpty);
     });
 
