@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert' show utf8;
+import 'dart:math' show Random;
 
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
@@ -35,9 +36,10 @@ String _why(Object e) => e is CacheSearchException ? e.message : 'That did not w
 /// The Groups screen: what Groups is for while there are none, the requests and this device's own waiting joins, each group with what
 /// this device's location is doing there, then "Join a group" and "Create a group".
 class GroupsSection extends StatefulWidget {
-  const GroupsSection({super.key, required this.env});
+  const GroupsSection({super.key, required this.env, this.openJoin});
 
   final GroupsEnv env;
+  final Future<void> Function(BuildContext)? openJoin;
 
   @override
   State<GroupsSection> createState() => _GroupsSectionState();
@@ -106,7 +108,12 @@ class _GroupsSectionState extends State<GroupsSection> {
                   key: const ValueKey('join-group'),
                   icon: Icons.group_add_outlined,
                   title: 'Join a group',
-                  onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env))),
+                  onTap: () {
+                    final open = widget.openJoin;
+                    unawaited(open != null
+                        ? open(context)
+                        : Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env))));
+                  },
                 ),
                 SettingsRow(
                   key: const ValueKey('create-group'),
@@ -260,11 +267,13 @@ class _CreateGroupPageState extends State<CreateGroupPage> {
 /// "Join a group": scan a member's QR code or type the code; then a confirm, the wait while the engine finds a member, and the group
 /// page after a member approves.
 class JoinGroupPage extends StatefulWidget {
-  const JoinGroupPage({super.key, required this.env, this.initialCode, this.groupName, this.initialAnchor, this.beforeJoin});
+  const JoinGroupPage({super.key, required this.env, this.invite, this.initialCode, this.groupName, this.initialAnchor, this.beforeJoin, this.turnsOnGroups});
 
   final GroupsEnv env;
+  final GroupInviteLink? invite;
   final String? initialCode;
   final Future<void> Function()? beforeJoin;
+  final bool Function()? turnsOnGroups;
 
   /// What the group is called, when the invite said (the code alone does not): the confirm names it. Null: "this group".
   final String? groupName;
@@ -278,7 +287,11 @@ class JoinGroupPage extends StatefulWidget {
 
 class _JoinGroupPageState extends State<JoinGroupPage> {
   late final _code = TextEditingController(text: widget.initialCode ?? '');
-  late final _me = TextEditingController(text: widget.env.groups.hasOwnName ? widget.env.groups.myName : '');
+  late final _me = TextEditingController(text: widget.env.groups.hasOwnName
+      ? widget.env.groups.myName
+      : widget.invite != null ? _suggestName() : '');
+  late GroupInviteLink? _candidate = widget.invite ?? _initialCandidate();
+  late bool _inviteOnly = widget.invite != null;
   bool _busy = false;
   /// The request waiting for a member's answer (null: none yet), what the group is called, how it stands, and the poll that asks.
   String? _request;
@@ -298,28 +311,19 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     super.dispose();
   }
 
-  bool get _valid => isShortLinkCode(_code.text.trim());
-
-  /// The name a scanned QR or an opened link carried, and the code it came with (a different code typed later does not use it).
-  String? _linkName, _linkNameFor, _linkAnchor;
-
-  /// The anchor for the code now in the box: the one its QR carried, or the one the page was given with this same code. A typed code
-  /// has none.
-  String? get _knownAnchor {
-    final c = _code.text.trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
-    if (_linkNameFor == c) return _linkAnchor;
-    final first = (widget.initialCode ?? '').trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
-    return widget.initialCode != null && first == c ? widget.initialAnchor : null;
+  GroupInviteLink? _initialCandidate() {
+    final code = widget.initialCode;
+    if (code == null || !isGroupInviteCode(code)) return null;
+    return GroupInviteLink(code: code, name: widget.groupName, anchor: widget.initialAnchor);
   }
 
-  /// The name for the code now in the box: the one the page was given, or the one its link or QR carried for this same code.
-  String get _knownName {
-    final c = _code.text.trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
-    if (_linkName != null && _linkNameFor == c) return _linkName!;
-    final given = widget.groupName?.trim() ?? '';
-    final first = (widget.initialCode ?? '').trim().replaceAll(RegExp(r'\s'), '').toUpperCase();
-    return given.isNotEmpty && (widget.initialCode == null || first == c) ? given : '';
+  static String _suggestName() {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    final random = Random.secure();
+    return 'Member ${List.generate(4, (_) => alphabet[random.nextInt(alphabet.length)]).join()}';
   }
+
+  String get _knownName => _candidate?.name ?? '';
 
   String get _confirmTitle {
     final n = _knownName;
@@ -329,16 +333,33 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   Future<void> _scan() async {
     final scanner = _scanner;
     if (scanner == null) return;
-    String? name, anchor;
-    final read = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner, onGroupName: (n) => name = n, onAnchor: (a) => anchor = a)));
-    if (read != null && mounted) {
-      setState(() {
-        _code.text = read;
-        _linkName = name;
-        _linkAnchor = anchor;
-        _linkNameFor = read.replaceAll(RegExp(r'\s'), '').toUpperCase();
-      });
-    }
+    final read = await Navigator.of(context).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner)));
+    if (read != null && mounted) _readCode(read, scanned: true);
+  }
+
+  void _readCode(String text, {bool scanned = false}) {
+    setState(() {
+      _askFresh = false;
+      _problem = null;
+      _candidate = null;
+      _inviteOnly = false;
+      try {
+        final invite = groupInviteFrom(text);
+        if (invite == null) {
+          if (scanned || isLinkUrl(text) || isShortLinkCode(text) && linkCodeFrom(text).replaceAll('-', '').length == 39) {
+            _problem = 'This is a device link code. Use Sharing and sync to link devices.';
+          }
+          return;
+        }
+        _candidate = invite;
+        _inviteOnly = scanned || isLinkUrl(text) || text.startsWith(groupInvitePrefix);
+        if (_inviteOnly && _me.text.trim().isEmpty) {
+          _me.text = widget.env.groups.hasOwnName ? widget.env.groups.myName : _suggestName();
+        }
+      } on BadLinkCode catch (e) {
+        _problem = e.message;
+      }
+    });
   }
 
   Future<void> _nearby() async {
@@ -356,19 +377,15 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
   }
 
   Future<void> _join() async {
-    if (_busy || !nameOk(_me.text)) return;
+    final candidate = _candidate;
+    if (_busy || candidate == null || !nameOk(_me.text)) return;
     setState(() {
       _busy = true;
       _problem = null;
       _askFresh = false;
     });
     try {
-      final code = _checked(_code.text);
-      await widget.beforeJoin?.call();
-      if (!mounted) return;
-      // The request carries this device's name, and the group keeps it: it is set before asking.
-      await widget.env.groups.setMyName(_me.text);
-      final r = await widget.env.groups.join(code, anchor: _knownAnchor);
+      final r = await widget.env.groups.joinWithName(candidate.code, _me.text, anchor: candidate.anchor, beforeJoin: widget.beforeJoin);
       if (!mounted) return;
       if (r.pending) {
         setState(() {
@@ -399,55 +416,61 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
     await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => GroupPage(env: widget.env, groupId: id, justJoined: true)));
   }
 
-  /// "Back" on the rejected and expired screens: back to the code.
+  /// "Back" on the rejected and expired screens, or Cancel before joining.
   void _again() => setState(() {
     _request = null;
+    _candidate = null;
+    _inviteOnly = false;
+    _problem = null;
+    _askFresh = false;
     _code.clear();
   });
 
-  static String _checked(String text) {
-    final c = linkCodeFrom(text.trim());
-    if (!isShortLinkCode(c)) throw const BadLinkCode('That is not a group invite code. It starts with CACHE-.');
-    return c;
+  void _cancel() {
+    if (widget.invite != null && _inviteOnly) {
+      Navigator.of(context).pop();
+    } else {
+      _again();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final scanner = _scanner;
-    return SettingsPage(
-      title: 'Join a group',
-      children: _request != null ? [JoinWaitingCard(env: widget.env, request: _request!, groupName: _asked, expires: _expires, onJoined: _open, onBack: _again)] : [
-        NoteText(scanner != null ? 'Scan the QR code on a member\'s phone, or type the invite code.' : 'Type the invite code a member shows you.'),
-        if (scanner != null)
-          FilledButton.icon(
+    final enabling = widget.turnsOnGroups?.call() == true;
+    final children = _request != null
+      ? <Widget>[JoinWaitingCard(env: widget.env, request: _request!, groupName: _asked, expires: _expires, onJoined: _open, onBack: _again)]
+      : <Widget>[
+        if (!_inviteOnly) ...[
+          NoteText(scanner != null
+              ? "Scan the QR code on a member's phone, or type the invite code."
+              : 'Type the invite code a member shows you.'),
+          if (scanner != null) FilledButton.icon(
             key: const ValueKey('join-scan'),
             style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(52)),
             onPressed: _busy ? null : _scan,
             icon: const Icon(Icons.qr_code_scanner),
             label: const Text('Scan a code'),
           ),
-        TextField(
-          key: const ValueKey('join-code'),
-          controller: _code,
-          autofocus: widget.initialCode == null,
-          enabled: !_busy,
-          autocorrect: false,
-          textCapitalization: TextCapitalization.characters,
-          style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
-          onChanged: (_) => setState(() {
-            _problem = null;
-            _askFresh = false;
-          }),
-          decoration: const InputDecoration(hintText: 'CACHE-…', border: OutlineInputBorder()),
-        ),
-        if (widget.initialCode == null && !_valid)
-          TextButton.icon(
+          TextField(
+            key: const ValueKey('join-code'),
+            controller: _code,
+            autofocus: widget.initialCode == null,
+            enabled: !_busy,
+            autocorrect: false,
+            textCapitalization: TextCapitalization.none,
+            style: const TextStyle(fontFamily: 'monospace', fontSize: 18),
+            onChanged: _readCode,
+            decoration: const InputDecoration(hintText: 'Invite link or CACHE-…', border: OutlineInputBorder()),
+          ),
+          if (widget.initialCode == null && _candidate == null) TextButton.icon(
             key: const ValueKey('join-nearby'),
             onPressed: _busy ? null : _nearby,
             icon: const Icon(Icons.wifi_tethering),
             label: const Text('Find a phone nearby'),
           ),
+        ],
         if (_problem != null) Text(_problem!, key: const ValueKey('join-problem'), style: TextStyle(color: k.emergency)),
         if (_problem != null && _askFresh)
           OutlinedButton.icon(
@@ -456,7 +479,7 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
             icon: const Icon(Icons.send_outlined),
             label: const Text('Ask for a fresh invite'),
           ),
-        if (_valid)
+        if (_candidate != null)
           Container(
             key: const ValueKey('join-confirm'),
             padding: const EdgeInsets.all(16),
@@ -466,16 +489,26 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
               children: [
                 Text(_confirmTitle, key: const ValueKey('join-confirm-title'), style: Theme.of(context).textTheme.titleLarge),
                 const SizedBox(height: 6),
-                Text(_busy ? kLookingForGroup : 'Your location stays off until you turn it on.', style: TextStyle(color: k.secondary)),
+                Text(_busy ? kLookingForGroup : enabling
+                    ? 'Joining turns on Groups. Your location stays off for this group.'
+                    : 'Your location stays off until you turn it on.', style: TextStyle(color: k.secondary)),
+                if (enabling) ...[
+                  const SizedBox(height: 6),
+                  Text('Sync resumes for existing groups. Any location sharing stays paused until you resume it.', style: TextStyle(color: k.secondary)),
+                ],
                 const SizedBox(height: 14),
                 YourGroupNameField(controller: _me, enabled: !_busy, onChanged: (_) => setState(() {})),
+                if (_inviteOnly) ...[
+                  const SizedBox(height: 6),
+                  Text('This name is also used in Sharing and sync.', style: TextStyle(color: k.secondary)),
+                ],
                 const SizedBox(height: 14),
                 if (_busy)
                   const LinearProgressIndicator()
                 else
                   Row(
                     children: [
-                      Expanded(child: OutlinedButton(key: const ValueKey('join-cancel'), onPressed: () => setState(_code.clear), child: const Text('Cancel'))),
+                      Expanded(child: OutlinedButton(key: const ValueKey('join-cancel'), onPressed: _cancel, child: const Text('Cancel'))),
                       const SizedBox(width: 12),
                       Expanded(child: FilledButton(key: const ValueKey('join-go'), onPressed: !nameOk(_me.text) ? null : _join, child: const Text('Join'))),
                     ],
@@ -483,7 +516,10 @@ class _JoinGroupPageState extends State<JoinGroupPage> {
               ],
             ),
           ),
-      ],
+      ];
+    return PopScope(
+      canPop: !_busy,
+      child: SettingsPage(title: 'Join a group', children: children),
     );
   }
 }
@@ -1690,15 +1726,16 @@ class _InviteDialogState extends State<_InviteDialog> {
 /// The Groups module's screen (its tile in Modules, and the bar spot when it takes one): what the Groups section of Sharing and sync
 /// held, each group with what this device's location is doing there, then "Join with a code" and "Create a group".
 class GroupsScreen extends StatelessWidget {
-  const GroupsScreen({super.key, required this.env});
+  const GroupsScreen({super.key, required this.env, this.openJoin});
 
   /// The groups this device is in; null where the app has none (tests).
   final GroupsEnv? env;
+  final Future<void> Function(BuildContext)? openJoin;
 
   @override
   Widget build(BuildContext context) {
     final e = env;
     if (e == null) return Scaffold(appBar: AppBar(title: const Text('Groups')), body: const Center(child: Text('Groups are not available on this device')));
-    return SettingsPage(title: 'Groups', children: [GroupsSection(env: e)]);
+    return SettingsPage(title: 'Groups', children: [GroupsSection(env: e, openJoin: openJoin)]);
   }
 }

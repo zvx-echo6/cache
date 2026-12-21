@@ -256,6 +256,20 @@ class GroupsController extends ChangeNotifier {
   /// Joins with a code (typed or scanned): the group when it is in, or the request that waits for a member's yes.
   Future<GroupJoin> join(String code, {String? anchor}) => _then(sharing.joinGroupWithCode(code.trim(), anchor: anchor));
 
+  bool _joiningByCode = false;
+
+  Future<GroupJoin> joinWithName(String code, String name, {String? anchor, Future<void> Function()? beforeJoin}) async {
+    if (_joiningByCode) throw const CacheSearchException('sync', 'Another join is already in progress.');
+    _joiningByCode = true;
+    try {
+      await beforeJoin?.call();
+      await setMyName(name);
+      return await join(code, anchor: anchor);
+    } finally {
+      _joiningByCode = false;
+    }
+  }
+
   /// Closes the card of a request that was refused or ran out, or cancels one that still waits (the engine withdraws it at the group in
   /// the background). The card goes at once; asked twice, the second does nothing.
   Future<void> dismissJoining(String request) async {
@@ -389,11 +403,12 @@ class GroupsController extends ChangeNotifier {
   /// Why Groups could not be turned off: the engine that keeps the choice is not running.
   static const String kOffNeedsSharing = 'the sharing engine is not running, so it cannot keep the choice yet. Turn on Sharing and sync, then try again';
 
-  Future<void> _untilRunning(Duration limit) async {
-    if (sharing.running) return;
+  Future<void> _untilRunning(Duration limit, {bool waitForStartup = false}) async {
+    bool ready() => sharing.running && (!waitForStartup || !sharing.starting);
+    if (ready()) return;
     final done = Completer<void>();
     void look() {
-      if (sharing.running && !done.isCompleted) done.complete();
+      if (ready() && !done.isCompleted) done.complete();
     }
     sharing.addListener(look);
     try {
@@ -423,9 +438,27 @@ class GroupsController extends ChangeNotifier {
     endModuleChange();
   }
 
-  Future<void> setUpModule() async {
-    if (!sharing.enabled) await sharing.setUp();
-    await moduleOn();
+  Future<void> setUpModule({Future<void> Function()? enableForJoin}) async {
+    if (enableForJoin == null) {
+      if (!sharing.enabled) await sharing.setUp();
+      await moduleOn();
+      return;
+    }
+    if (_moduleChanging) throw const CacheSearchException('sync', 'Groups settings are changing. Try again.');
+    beginModuleChange();
+    try {
+      await _reconciling?.future;
+      _wantOn = false;
+      if (!sharing.running && !sharing.starting) await sharing.setUp().timeout(kEngineWait);
+      if (sharing.starting) await _untilRunning(kEngineWait, waitForStartup: true);
+      if (!sharing.running || sharing.starting || sharing.error != null) {
+        throw const CacheSearchException('sync', 'Sharing and sync could not start. Try again.');
+      }
+      await enableForJoin();
+      offError = null;
+    } finally {
+      endModuleChange();
+    }
   }
 
   /// Turns Groups on in the engine for the module switch, before the switch moves (a refusal leaves it off).
@@ -452,8 +485,20 @@ class GroupsController extends ChangeNotifier {
   ///    refusal is kept in [offError] (and shown), and tried again a minute later at the earliest;
   ///  - Groups was turned on while the engine could not be told: the engine is told on.
   /// Nothing happens while the switch is being moved, while sharing is not running, or when the engine does not say (an older engine).
+  Completer<void>? _reconciling;
+
   Future<void> reconcileModule({required bool moduleOn, required void Function(bool on) setModuleOn}) async {
-    if (_disposed || !sharing.running || _moduleChanging) return;
+    if (_disposed || !sharing.running || _moduleChanging || _reconciling != null) return;
+    final done = _reconciling = Completer<void>();
+    try {
+      await _reconcileModule(moduleOn, setModuleOn);
+    } finally {
+      _reconciling = null;
+      done.complete();
+    }
+  }
+
+  Future<void> _reconcileModule(bool moduleOn, void Function(bool on) setModuleOn) async {
     final off = sharing.groupsOff;
     if (off == null) return;
     if (_wantOn && moduleOn && off) {

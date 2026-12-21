@@ -559,6 +559,12 @@ String freshInviteAsk(String group) =>
   final m = engineMessage.trim().toLowerCase();
   if (m.contains(kEngineStaleInvite)) return (text: kStaleInvite, askFresh: true);
   if (m.contains(kEngineWrongGroup)) return (text: kWrongGroupInvite, askFresh: true);
+  if (m.contains('not being shown any more') || m.contains('that code is not right')) {
+    return (text: 'This code has expired or been replaced. Ask the person who invited you for a fresh invite.', askFresh: true);
+  }
+  if (m.contains('no device announcing that code was heard')) {
+    return (text: 'Cache could not reach the device that sent this invite. Ask the sender to come online, then try again.', askFresh: false);
+  }
   return (text: engineMessage, askFresh: false);
 }
 

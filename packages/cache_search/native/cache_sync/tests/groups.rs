@@ -2784,6 +2784,53 @@ fn turning_groups_off_stops_all_sharing_and_lasts_a_restart() {
     }
 }
 
+#[test]
+fn joining_enables_groups_with_previous_location_paused_atomically_and_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, _, _]) = family_on(tmp.path(), hub.clone());
+    for e in [&a, &b] {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact", "background": true}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    call(&a, "groups_set_enabled", json!({"on": false}));
+    wait("B sees A off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    let global = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    call(&a, "group_pause_all", json!({"paused_until": global}));
+    call(&a, "groups_set_hold", json!({"hold": true}));
+    assert!(a.call("groups_enable_for_join", &json!({})).is_err());
+    call(&a, "groups_set_hold", json!({"hold": false}));
+    std::fs::create_dir(dir.join("groups.tmp")).unwrap();
+    assert!(a.call("groups_enable_for_join", &json!({})).is_err());
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], true);
+    std::fs::remove_dir(dir.join("groups.tmp")).unwrap();
+    assert_eq!(call(&a, "groups_enable_for_join", json!({})), json!({"ok": true, "off": false}));
+    let disk = cache_groups::store::Saved::load(&dir.join("groups.json")).unwrap();
+    assert_eq!(disk.paused_until, Some(global));
+    assert!(disk.groups[0].location.on && disk.groups[0].location.background);
+    assert_eq!(disk.groups[0].location.precision, cache_groups::store::Precision::Exact);
+    assert_eq!(disk.groups[0].location.paused_until, Some(u64::MAX));
+    assert!(!disk.off);
+    report(&a, 43.7, -116.3);
+    wait("B sees A paused without coordinates", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused" && r["lat"].is_null()));
+    a.close();
+    let a = engine_on(&dir, "Desk", hub);
+    call(&a, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], false);
+    // Clearing only the global pause still cannot resume this feed after restart.
+    call(&a, "group_pause_all", json!({"paused_until": null}));
+    call(&a, "group_report_position", json!({"lat": 43.8, "lon": -116.4, "acc": 6.0, "background": true}));
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["state"], "paused");
+    std::thread::sleep(std::time::Duration::from_millis(5 * R_MS));
+    assert!(row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused" && r["lat"].is_null()));
+    for e in [a, b, c] {
+        e.close();
+    }
+}
+
 
 /// A location event waiting for a member that was away is told as the sharer shares now: no finer than the grid after a switch to
 /// Approximate, and not at all after sharing was turned off (an ended stop is still closed, by its id, without its place).

@@ -1426,7 +1426,7 @@ class SharingHost {
     'groups', 'group_members', 'group_invites', 'group_join_requests', 'group_joining', 'group_join_status', 'group_activity',
     'group_positions', 'group_place_events', 'group_create', 'group_invite_code', 'group_join_code', 'group_invite_nearby',
     'group_invite_confirm', 'group_add_linked', 'group_answer', 'group_join_answer', 'group_join_dismiss', 'group_rename',
-    'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled',
+    'group_remove', 'group_leave', 'group_set_location', 'group_pause_all', 'group_place_settings', 'groups_set_enabled', 'groups_enable_for_join',
     ...groupInventoryReads, ...groupPreferenceBrowserMethods, ..._fileRecoveryWrites, 'group_delete_item',
   };
 

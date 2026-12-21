@@ -1238,6 +1238,9 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
     if method == "groups_set_enabled" {
         return positions::set_enabled(inner, args);
     }
+    if method == "groups_enable_for_join" {
+        return positions::enable_for_join(inner);
+    }
     if method == "groups_set_hold" {
         return positions::set_hold(inner, args);
     }

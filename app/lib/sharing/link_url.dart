@@ -327,16 +327,29 @@ GroupInviteLink _decodeGroupInviteUrl(String text) {
   }
 }
 
-/// Null for device codes and ordinary text. A supplied but damaged group invite throws.
+/// Null for device links and ordinary text. A damaged, recognized group invite throws.
 GroupInviteLink? groupInviteFrom(String text) {
-  if (text.length > kLinkMaxPayload + kLinkPrefix.length) throw const BadLinkCode(kNotACode);
-  final input = text.trimLeft().toLowerCase();
-  if (input.startsWith('https:') || input.startsWith('http:')) return _decodeGroupInviteUrl(text);
+  final input = text.trimLeft();
+  final scheme = (input.length > 6 ? input.substring(0, 6) : input).toLowerCase();
+  if (scheme.startsWith('https:') || scheme.startsWith('http:')) return _decodeGroupInviteUrl(text);
+  if (text.length > kLinkMaxPayload + kLinkPrefix.length) return null;
 
   final legacy = isLinkUrl(text);
-  final code = legacy ? linkCodeFrom(text) : text;
+  final String code;
+  try {
+    code = legacy ? linkCodeFrom(text) : text;
+  } on BadLinkCode {
+    // An unreadable legacy payload cannot be classified as a group code. Sharing still says why it cannot be read.
+    return null;
+  }
   final body = _groupBody(code);
-  if (body == null) return null;
+  if (body == null) {
+    final compact = code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
+    if (isShortLinkCode(code) && (compact.length == 21 || compact.length == 25)) {
+      throw const BadLinkCode('This group invite code is damaged. Ask for a fresh invite.');
+    }
+    return null;
+  }
 
   String? anchor;
   if (legacy) {

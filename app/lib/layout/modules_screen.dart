@@ -1,10 +1,15 @@
+import 'dart:async';
+
+import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/material.dart';
 
 import '../app_state.dart';
 import '../groups/groups_env.dart';
 import '../groups/groups_pages.dart' show JoinGroupPage;
+import '../groups/groups_controller.dart' show GroupsController;
 import '../models/model_downloads.dart';
 import '../screens/ask_off.dart' show askOffDetail;
+import '../sharing/link_url.dart' show GroupInviteLink;
 import '../theme.dart';
 import 'layout_state.dart';
 import 'modules.dart';
@@ -21,15 +26,47 @@ void addToHome(BuildContext context, LayoutState layout, Shortcut s) {
   _say(context, layout.addShortcut(s) ? 'Added to Home' : 'Already on Home');
 }
 
-Future<void> openGroupJoin(BuildContext context, GroupsEnv env, LayoutState layout) =>
+Future<void> openGroupJoin(BuildContext context, GroupsEnv env, LayoutState layout, {GroupInviteLink? invite}) =>
     Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => JoinGroupPage(env: env, beforeJoin: () async {
-        final sharing = env.groups.sharing;
-        if (layout.optionalOn(OptionalModule.groups) && sharing.running && sharing.groupsOff != true) return;
-        await env.groups.setUpModule();
-        layout.setOptionalOn(OptionalModule.groups, true);
-      }),
+      builder: (_) => JoinGroupPage(
+        env: env,
+        invite: invite,
+        turnsOnGroups: () => !layout.modulesSeeded || !layout.optionalOn(OptionalModule.groups) || env.groups.sharing.groupsOff == true,
+        beforeJoin: () => _setUpGroupJoin(env.groups, layout),
+      ),
     ));
+
+const _joinSettingsUnavailable = CacheSearchException('sync', 'Groups settings could not be read. Try again.');
+
+Future<void> _setUpGroupJoin(GroupsController groups, LayoutState layout) async {
+  if (!layout.ready) await layout.reload();
+  if (!layout.ready) throw _joinSettingsUnavailable;
+  final sharing = groups.sharing;
+  await groups.setUpModule(enableForJoin: () async {
+    final settings = Listenable.merge([layout, sharing]);
+    bool ready() => layout.ready && layout.modulesSeeded && !sharing.groupsHeldForLayout;
+    if (!ready()) {
+      final done = Completer<void>();
+      void changed() {
+        if (ready() && !done.isCompleted) done.complete();
+      }
+      settings.addListener(changed);
+      try {
+        await done.future.timeout(GroupsController.kEngineWait, onTimeout: () => throw _joinSettingsUnavailable);
+      } finally {
+        settings.removeListener(changed);
+      }
+    }
+    if (layout.optionalOn(OptionalModule.groups) && sharing.groupsOff == false) return;
+    await sharing.enableGroupsForJoin();
+    try {
+      await layout.persistOptionalOn(OptionalModule.groups, true);
+    } catch (_) {
+      await sharing.setGroupsEnabled(false);
+      throw const CacheSearchException('sync', 'The Groups setting could not be saved. Try again.');
+    }
+  });
+}
 
 /// The Modules screen: a grid of app icons, each the module's line icon (the one the bottom bar shows) on a rounded square.
 /// A tap opens the module; tap and hold offers Pin to bar / Unpin from bar and Add to Home. A dot under the name marks the

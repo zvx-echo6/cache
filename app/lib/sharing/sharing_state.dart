@@ -917,6 +917,13 @@ class SharingState extends ChangeNotifier {
   /// Turns Groups off or on in the engine (durable; see [groupsOff]).
   Future<void> setGroupsEnabled(bool on) => _call('groups_set_enabled', {'on': on});
 
+  Future<void> enableGroupsForJoin() async {
+    final reply = await _call('groups_enable_for_join');
+    if (reply['ok'] != true || reply['off'] != false) {
+      throw const CacheSearchException('sync', 'Groups could not start with location sharing paused. Try again.');
+    }
+  }
+
   /// How often [positions] asks the engine whether the positions changed while someone listens.
   static const kPositionsEvery = Duration(seconds: 2);
 

@@ -1,82 +1,273 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:cache/groups/groups_env.dart';
+import 'package:cache/layout/adaptive.dart';
+import 'package:cache/layout/layout_state.dart';
+import 'package:cache/layout/modules.dart';
+import 'package:cache/nav/nav_state.dart';
+import 'package:cache/nav/units.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
+import 'package:cache/screens/shell.dart';
+import 'package:cache/settings/hub.dart';
 import 'package:cache/sharing/link_inbox.dart';
 import 'package:cache/sharing/link_url.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'nav_fakes.dart';
 import 'support/groups_rig.dart';
 
-// A group invite code is `CACHE-` and 16 characters; a device link code is `CACHE-` and 34.
-const _group = 'CACHE-AAAA-BBBB-CCCC-DDDD';
+const _group = 'CACHE-AAAA-BBBB-CCCC-DDDD-EEEE';
 const _device = 'CACHE-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG-HHHH-II';
+final _anchor = '0123456789abcdef' * 6;
+final _https = buildGroupInviteUrl(_group, groupName: 'Family', anchor: _anchor)!;
+const _join = ValueKey('join-go');
+const _name = ValueKey('your-name');
 
-// The dialog (the Sharing page has a row with the same words).
-final _linkDialog = find.descendant(of: find.byType(AlertDialog), matching: find.text('Enter a link code'));
+class _InviteRig {
+  _InviteRig(this.g, this.layout, this.dir, this.nav, this.hub);
 
-Future<GroupsRig> _open(WidgetTester tester, String link) async {
-  final g = await GroupsRig.create(tester);
-  await g.start(tester);
-  final inbox = LinkInbox(channel: const MethodChannel('co.cache/group-link-test'));
-  await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: SharingPage(sharing: g.sharing, groups: g.env, inbox: inbox)));
-  await g.settle(tester);
-  inbox.offer(link);
-  await g.settle(tester);
-  return g;
+  final GroupsRig g;
+  final LayoutState layout;
+  final Directory dir;
+  final NavState nav;
+  final SettingsHub hub;
+  final navigator = GlobalKey<NavigatorState>();
+
+  static Future<_InviteRig> create(WidgetTester tester, {
+    GroupsFake? fake, bool startSharing = true, Set<OptionalModule>? seed, bool corrupt = false, FakeLinkScanner? camera,
+  }) async {
+    linkInbox.take();
+    final g = await GroupsRig.create(tester, fake: fake, startSharing: startSharing);
+    await g.start(tester, makeEnv: (groups) => GroupsEnv(groups: groups, scanner: camera, ios: false));
+    final r = g.r;
+    final dir = Directory('${r.dir.path}/layout')..createSync();
+    if (corrupt) File('${dir.path}/layout.json').writeAsStringSync('unreadable');
+    PanePrefs.testDir = dir;
+    addTearDown(() => PanePrefs.testDir = null);
+    final layout = LayoutState(settingsDirOverride: dir);
+    await tester.runAsync(layout.init);
+    if (seed != null) layout.seedModules(seed);
+    final nav = NavState(backend: FakeBackend(), location: r.location, speaker: FakeSpeaker(), positionSource: FakeNavPosition(), fmt: const Fmt(UnitSystem.imperial));
+    final hub = SettingsHub(sharing: g.sharing, groups: g.env, settings: r.settings, policy: r.policy, webSearch: r.webSearch, storage: r.storage, weather: r.weather);
+    return _InviteRig(g, layout, dir, nav, hub);
+  }
+
+  Future<void> launch(WidgetTester tester, {bool locked = false, bool firstRunMaps = false}) async {
+    final r = g.r;
+    await tester.pumpWidget(MaterialApp(
+      navigatorKey: navigator,
+      theme: buildTheme(CacheThemeId.light),
+      home: locked ? const Scaffold(body: Text('Locked')) : Shell(
+        app: r.app, chat: r.chat, sources: r.sources, location: r.location, maps: r.maps,
+        video: r.video, browse: r.browse, nav: nav, layout: layout, hub: hub, railPrefs: RailPrefs(dirOverride: dir),
+        startFirstRunOnMaps: firstRunMaps,
+      ),
+    ));
+    await g.settle(tester);
+  }
+
+  Future<void> showSharing(WidgetTester tester, {FakeLinkScanner? camera}) async {
+    unawaited(navigator.currentState!.push(MaterialPageRoute<void>(
+      builder: (_) => SharingPage(sharing: g.sharing, groups: g.env, scanner: camera),
+    )));
+    await g.settle(tester);
+  }
+
+  Future<void> close(WidgetTester tester) async {
+    await tester.pumpWidget(const SizedBox.shrink());
+    linkInbox.take();
+    nav.dispose();
+    layout.dispose();
+    await g.dispose(tester);
+  }
 }
 
 void main() {
-  test('a group invite code is told from a device link code by its length', () {
-    expect(isGroupInviteCode(_group), isTrue);
-    expect(isGroupInviteCode(_group.toLowerCase()), isTrue);
-    expect(isGroupInviteCode(_device), isFalse);
-    expect(isGroupInviteCode('CACHE1-TESTCODE'), isFalse);
-    expect(isGroupInviteCode('hello'), isFalse);
-  });
-
-  testWidgets('a group invite link from outside opens the group invite, not "Enter a link code"', (tester) async {
-    final g = await _open(tester, buildLinkUrl(_group));
-    expect(find.byKey(const ValueKey('join-code')), findsOneWidget);
-    expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget, reason: 'the code is a group code');
-    expect(_linkDialog, findsNothing);
-    await g.dispose(tester);
-  });
-
-  test('the link carries the group name as ?n=, clipped to 64 bytes; an older build reads it without the name and keeps the code', () {
-    final link = buildLinkUrl(_group, groupName: 'Family trip & Co');
-    expect(link, 'cachelink://link/$_group?n=Family+trip+%26+Co');
-    expect(linkGroupNameFrom(link), 'Family trip & Co');
-    // linkCodeFrom is what every build runs on a link: it cuts from the first ? so the code stands alone.
-    expect(linkCodeFrom(link), _group);
-    expect(buildLinkUrl(_group), 'cachelink://link/$_group', reason: 'no name: the link is as it was');
-    expect(buildLinkUrl(_group, groupName: '  '), buildLinkUrl(_group));
-    expect(linkGroupNameFrom(buildLinkUrl(_group)), isNull);
-    expect(linkGroupNameFrom(_group), isNull, reason: 'a typed code never carries a name');
-    final long = 'é' * 50;
-    final clipped = linkGroupNameFrom(buildLinkUrl(_group, groupName: long))!;
-    expect(clipped, 'é' * 32);
-    expect(clipLinkName('a' * 100).length, 64);
-    expect(linkGroupNameFrom('cachelink://link/$_group?n=%E0%A4%A'), isNull, reason: 'a damaged name is no name');
-  });
-
-  testWidgets('a group invite link with a name opens the join confirm naming the group', (tester) async {
-    final g = await _open(tester, buildLinkUrl(_group, groupName: 'Family trip'));
-    expect(find.text('Join Family trip?'), findsOneWidget);
-    expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget);
-    await g.dispose(tester);
-  });
-
-  testWidgets('a link with no name still says "this group", and so does the typed code', (tester) async {
-    final g = await _open(tester, buildLinkUrl(_group));
-    expect(find.text('Join this group?'), findsOneWidget);
-    await g.dispose(tester);
-  });
-
-  testWidgets('a device link code from outside still opens "Enter a link code"', (tester) async {
-    final g = await _open(tester, buildLinkUrl(_device));
-    expect(_linkDialog, findsOneWidget);
+  testWidgets('cold invite waits for unlock, launches above first run, and Cancel changes nothing', (tester) async {
+    final rig = await _InviteRig.create(tester, startSharing: false);
+    await rig.launch(tester, locked: true);
+    linkInbox.offer(_https);
+    await rig.g.settle(tester);
+    expect(linkInbox.pending, _https);
+    expect(find.text('Join Family?'), findsNothing);
+    await rig.launch(tester, firstRunMaps: true);
+    expect(find.text('Join Family?'), findsOneWidget);
     expect(find.byKey(const ValueKey('join-code')), findsNothing);
-    await g.dispose(tester);
+    expect(find.byKey(const ValueKey('join-scan')), findsNothing);
+    expect(find.byType(SharingPage), findsNothing);
+    expect(linkInbox.pending, isNull);
+    linkInbox.offer(_https);
+    await rig.g.settle(tester);
+    expect(linkInbox.pending, isNull, reason: 'immediate native duplicate');
+    await tester.tap(find.byKey(const ValueKey('join-cancel')));
+    await rig.g.settle(tester);
+    expect(find.text('Join Family?'), findsNothing);
+    expect(rig.g.sharing.enabled, isFalse);
+    expect(rig.g.fake.argsOf['set_name'], isNull);
+    expect(rig.g.fake.argsOf['group_join_code'], isNull);
+    await rig.close(tester);
+  });
+
+  testWidgets('one Join starts Sharing, seeds only Groups on, saves the edited name and sends one anchored request', (tester) async {
+    final starting = Completer<void>.sync();
+    final fake = GroupsFake()
+      ..name = 'Cache device'
+      ..before = (method, _) async {
+        if (method == 'status') await starting.future;
+      };
+    final rig = await _InviteRig.create(tester, startSharing: false, fake: fake);
+    await rig.launch(tester);
+    expect(rig.layout.modulesSeeded, isFalse);
+    linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Trail group', anchor: _anchor)!);
+    await rig.g.settle(tester);
+    final name = tester.widget<TextField>(find.byKey(_name)).controller!.text;
+    expect(name, matches(r'^Member [A-Z2-9]{4}$'));
+    expect(rig.g.fake.argsOf['set_name'], isNull);
+    await tester.enterText(find.byKey(_name), 'Trail Member');
+    await tester.runAsync(() async {
+      await tester.tap(find.byKey(_join));
+      await tester.tap(find.byKey(_join)); // second tap before rebuilding the button
+    });
+    await rig.g.settle(tester);
+    expect(fake.argsOf['group_join_code'], isNull);
+    expect(fake.argsOf['set_name'], isNull);
+    expect(rig.layout.modulesSeeded && rig.layout.optionalOn(OptionalModule.groups), isFalse);
+    starting.complete();
+    for (var attempt = 0; attempt < 12 && fake.argsOf['group_join_code'] == null; attempt++) {
+      await rig.g.settle(tester, ms: 80);
+    }
+    expect(rig.layout.optionalOnCount, 1);
+    expect(rig.layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(rig.g.fake.argsOf['groups_enable_for_join'], hasLength(1));
+    expect(rig.g.fake.argsOf['set_name']!.single['name'], 'Trail Member');
+    expect(rig.g.fake.argsOf['group_join_code']!.single, {'code': _group, 'anchor': _anchor});
+    expect(rig.g.fake.argsOf['link'], isNull);
+    expect(rig.g.fake.argsOf['group_set_location'], isNull);
+    expect(rig.g.fake.argsOf['group_report_position'], isNull);
+    final reopened = LayoutState(settingsDirOverride: rig.dir);
+    await tester.runAsync(reopened.init);
+    expect(reopened.optionalOnCount, 1);
+    expect(reopened.optionalOn(OptionalModule.groups), isTrue);
+    reopened.dispose();
+    await rig.close(tester);
+  });
+
+  testWidgets('a failed location guard leaves Groups off and allows an explicit retry', (tester) async {
+    final fake = GroupsFake()..groupsOff = true;
+    fake.refuse['groups_enable_for_join'] = 'The Groups settings could not be saved. Try again.';
+    final rig = await _InviteRig.create(tester, fake: fake, seed: {});
+    await rig.launch(tester);
+    linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Retry group', anchor: _anchor)!);
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester);
+    expect(find.text('The Groups settings could not be saved. Try again.'), findsOneWidget);
+    expect(rig.layout.optionalOn(OptionalModule.groups), isFalse);
+    expect(fake.groupsOff, isTrue);
+    expect(fake.argsOf['group_join_code'], isNull);
+    fake.refuse.remove('groups_enable_for_join');
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester);
+    expect(rig.layout.optionalOn(OptionalModule.groups), isTrue);
+    expect(fake.argsOf['group_join_code'], hasLength(1));
+    await rig.close(tester);
+  });
+
+  testWidgets('a warm invite supersedes stopped Sharing and rejects a damaged legacy anchor', (tester) async {
+    final rig = await _InviteRig.create(tester, startSharing: false);
+    await rig.launch(tester);
+    await rig.showSharing(tester);
+    linkInbox.offer('cachelink://link/$_group?a=broken');
+    await rig.g.settle(tester);
+    expect(find.textContaining('damaged roster anchor'), findsOneWidget);
+    expect(find.byKey(_join), findsNothing);
+    linkInbox.offer(buildLinkUrl(_group, groupName: 'Family', anchor: _anchor));
+    await rig.g.settle(tester);
+    expect(find.text('Join Family?'), findsOneWidget);
+    expect(rig.g.sharing.enabled, isFalse);
+    await tester.tap(find.byKey(const ValueKey('join-cancel')));
+    await rig.g.settle(tester);
+    expect(find.byType(SharingPage), findsOneWidget);
+    await rig.close(tester);
+  });
+
+  testWidgets('a scan in Sharing goes through the shell and pauses previous location before a returning user joins', (tester) async {
+    final fake = GroupsFake()..groupsOff = true;
+    fake.add('old', 'Old group', state: 'sharing', precision: 'exact');
+    fake.pausedAll = DateTime.now().add(const Duration(hours: 2)).millisecondsSinceEpoch ~/ 1000;
+    final cam = FakeLinkScanner('cachelink:$_group?n=Family&a=$_anchor');
+    final rig = await _InviteRig.create(tester, fake: fake, seed: {}, camera: cam);
+    await rig.launch(tester);
+    await rig.showSharing(tester, camera: cam);
+    await tester.tap(find.text('Enter a link code').last);
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(const ValueKey('scan-code')));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await rig.g.settle(tester);
+    expect(find.text('Join Family?'), findsOneWidget);
+    expect(find.textContaining('sharing stays paused'), findsOneWidget);
+    expect(tester.widget<TextField>(find.byKey(_name)).controller!.text, fake.name);
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester);
+    expect(fake.calls.indexOf('groups_enable_for_join'), lessThan(fake.calls.indexOf('group_join_code')));
+    expect(fake.argsOf['group_join_code']!.single, {'code': _group, 'anchor': _anchor});
+    expect(fake.argsOf['set_name'], isNull);
+    expect(fake.argsOf['group_pause_all'], isNull);
+    expect(fake.argsOf['group_set_location'], isNull);
+    expect((fake.groups.single['location']! as Map)['state'], 'paused');
+    await rig.close(tester);
+  });
+
+  testWidgets('an already-on module accepts a pasted invite without changing location settings', (tester) async {
+    final fake = GroupsFake()..groupsOff = false;
+    fake.add('old', 'Old group', state: 'sharing');
+    final rig = await _InviteRig.create(tester, fake: fake, seed: {OptionalModule.groups});
+    await rig.launch(tester);
+    await tester.tap(find.text('Modules').last);
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(const ValueKey('module-groups')));
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(const ValueKey('join-group')));
+    await rig.g.settle(tester);
+    await tester.enterText(find.byKey(const ValueKey('join-code')), _https);
+    await rig.g.settle(tester);
+    expect(find.text('Join Family?'), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-code')), findsNothing);
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester);
+    expect(fake.argsOf['groups_enable_for_join'], isNull);
+    expect(fake.argsOf['group_join_code']!.single, {'code': _group, 'anchor': _anchor});
+    expect(fake.argsOf['group_set_location'], isNull);
+    await rig.close(tester);
+  });
+
+  testWidgets('unreadable layout fails closed before any name or request is sent', (tester) async {
+    final rig = await _InviteRig.create(tester, corrupt: true, startSharing: false);
+    await rig.launch(tester);
+    linkInbox.offer(_https);
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(_join));
+    await rig.g.settle(tester, ms: 160);
+    expect(find.text('Groups settings could not be read. Try again.'), findsOneWidget);
+    expect(rig.g.sharing.enabled, isFalse);
+    expect(rig.layout.modulesSeeded, isFalse);
+    expect(rig.g.fake.argsOf['group_join_code'], isNull);
+    expect(rig.g.fake.argsOf['set_name'], isNull);
+    await rig.close(tester);
+  });
+
+  testWidgets('a warm device link still opens the device code dialog', (tester) async {
+    final rig = await _InviteRig.create(tester);
+    await rig.launch(tester);
+    linkInbox.offer(buildLinkUrl(_device));
+    await rig.g.settle(tester);
+    expect(find.descendant(of: find.byType(AlertDialog), matching: find.text('Enter a link code')), findsOneWidget);
+    expect(find.byKey(_join), findsNothing);
+    await rig.close(tester);
   });
 }

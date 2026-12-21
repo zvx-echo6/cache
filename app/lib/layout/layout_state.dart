@@ -203,8 +203,12 @@ class LayoutState extends ChangeNotifier {
   /// Turns [o] on or off. Turning on puts its module in the free bar spot when there is one; otherwise it is only in the Modules
   /// list. Turning off hides it and takes it off the bar (its data stays).
   void setOptionalOn(OptionalModule o, bool on) {
+    if (_changeOptionalOn(o, on)) _save();
+  }
+
+  bool _changeOptionalOn(OptionalModule o, bool on) {
     final set = _modulesOn ??= OptionalModule.values.where(optionalOn).toSet();
-    if (on ? !set.add(o) : !set.remove(o)) return;
+    if (on ? !set.add(o) : !set.remove(o)) return false;
     final m = o.module;
     if (m != null) {
       if (!on) {
@@ -213,7 +217,23 @@ class LayoutState extends ChangeNotifier {
         _pinned.add(m);
       }
     }
-    _save();
+    return true;
+  }
+
+  /// Joining requires a durable switch before the membership request is sent.
+  Future<void> persistOptionalOn(OptionalModule module, bool on) async {
+    if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
+    final savedModules = Set<OptionalModule>.of(_modulesOn!);
+    final savedPinned = List<ModuleId>.of(_pinned);
+    if (!_changeOptionalOn(module, on)) return;
+    try {
+      await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
+    } catch (_) {
+      _modulesOn = savedModules;
+      _pinned = savedPinned;
+      rethrow;
+    }
+    notifyListeners();
   }
 
   /// Every Home block, in the order Home shows them.

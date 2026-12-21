@@ -20,7 +20,6 @@ import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/notification_access.dart';
 import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/screens/settings/more_modules_page.dart' show moduleWhy;
-import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/link_url.dart';
@@ -829,26 +828,6 @@ void main() {
     expect(opened, 2);
   });
 
-  testWidgets('a group invite scanned from the Sharing screen\'s Enter a link code keeps its anchor and group name for the join', (tester) async {
-    final g = await GroupsRig.create(tester);
-    g.fake.name = 'Matt\'s Pixel';
-    await g.start(tester);
-    await tester.runAsync(g.sharing.refresh);
-    final cam = FakeLinkScanner('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor');
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env, scanner: cam));
-    await tester.tap(find.text('Enter a link code'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('scan-code')));
-    await tester.pump();
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    await g.settle(tester);
-    expect(cam.opened, isTrue);
-    expect(find.byType(JoinGroupPage), findsOneWidget);
-    await tapKey(tester, g, 'join-go');
-    expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'anchor': anchor});
-    await g.dispose(tester);
-  });
 
   testWidgets('a car-only cold start (no phone screen has come) reads as background until the phone\'s screen is actually in front', (tester) async {
     final g = await GroupsRig.create(tester);
