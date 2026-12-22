@@ -5,6 +5,7 @@
 //! answers them first, with `today` taken from the tool's `now` (never the system clock).
 
 mod dates;
+mod rf;
 
 use cache_tool::{Tool, ToolCtx, ToolError, ToolOutput};
 use serde_json::{json, Value};
@@ -148,7 +149,7 @@ impl Tool for CalculateTool {
             "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.",
             "parameters": {"type": "object", "properties": {
                 "expression": {"type": "string", "minLength": 1, "maxLength": 300,
-                               "description": "Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},
+                               "description": "Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. RF: fspl(d, f), fresnel(d, f[, from_start]), horizon(h1, h2), w_to_dbm(W), dbm_to_w(dBm), eirp(power, gain, loss). Use units, e.g. fspl(1 km, 915 MHz)."}},
                 "required": ["expression"], "additionalProperties": false}}}))
     }
 
@@ -178,6 +179,9 @@ impl Tool for CalculateTool {
         }
 
         let deadline = Deadline { end: Instant::now() + TIME_LIMIT, fired: AtomicBool::new(false) };
+        if let Some(result) = rf::evaluate(expression, &deadline) {
+            return result.map(ToolOutput::Json).map_err(|detail| err("calc_failed", detail));
+        }
         let mut ctx = context();
         let res = fend_core::evaluate_with_interrupt(expression, &mut ctx, &deadline);
         if deadline.fired.load(Ordering::Relaxed) {
@@ -226,11 +230,52 @@ mod tests {
     }
 
     #[test]
+    fn rf_formulas_with_units() {
+        for (expression, expected, unit) in [
+            ("fspl(1 km, 915 MHz)", 91.6762, "dB"),
+            ("fspl((500 m + 500 m), 0.915 GHz)", 91.6762, "dB"),
+            ("fspl(1 mi, 146 MHz)", 79.8672, "dB"),
+            ("fresnel(1 km, 915 MHz)", 9.0505, "m"),
+            ("fresnel(1 km, 915 MHz, 250 m)", 7.8377, "m"),
+            ("fresnel(1 km, 915 MHz, 0 m)", 0.0, "m"),
+            ("horizon(10 m, 32.8084 ft)", 26.0687, "km"),
+            ("horizon(0 m, 0 m)", 0.0, "km"),
+            ("w_to_dbm(5 W)", 36.9897, "dBm"),
+            ("w_to_dbm(500 mW)", 26.9897, "dBm"),
+            ("dbm_to_w(30 dBm)", 1.0, "W"),
+            ("dbm_to_w(-30 dBm)", 0.000001, "W"),
+            ("eirp(5 W, 6 dBi, 2 dB)", 40.9897, "dBm"),
+            ("eirp(20 dBm, 6, 2)", 24.0, "dBm"),
+        ] {
+            let reply: Value = serde_json::from_str(&call(expression)).unwrap();
+            assert_eq!(reply["ok"], true, "{expression}: {reply}");
+            assert_eq!(reply["exact"], false);
+            assert!(!reply["formula"].as_str().unwrap().is_empty());
+            let result = reply["result"].as_str().unwrap();
+            let value = result.strip_suffix(unit).unwrap().trim().parse::<f64>().unwrap();
+            assert!((value - expected).abs() <= (expected.abs() * 0.00003).max(1e-9), "{expression}: {value} != {expected}");
+        }
+    }
+
+    #[test]
+    fn rf_formula_argument_errors() {
+        for expression in [
+            "fspl(0 m, 915 MHz)", "fspl(1 W, 915 MHz)", "fspl(1 km)",
+            "fresnel(1 km, 915 MHz, 2 km)", "horizon(-1 m, 2 m)",
+            "w_to_dbm(0 W)", "dbm_to_w(1 W)", "eirp(5 W, 6 dBi, -2 dB)",
+            "fspl(1 km, 915 MHz", "horizon(1 m, 2 m) + 1 km",
+        ] {
+            let reply: Value = serde_json::from_str(&call(expression)).unwrap();
+            assert_eq!(reply["error"]["type"], "calc_failed", "{expression}: {reply}");
+        }
+    }
+
+    #[test]
     fn schema_json_bytes() {
         assert_eq!(CalculateTool.name(), "calculate");
         assert_eq!(
             serde_json::to_string(&CalculateTool.schema().unwrap()).unwrap(),
-            r#"{"type":"function","function":{"name":"calculate","description":"Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.","parameters":{"type":"object","properties":{"expression":{"type":"string","minLength":1,"maxLength":300,"description":"Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},"required":["expression"],"additionalProperties":false}}}"#
+            r#"{"type":"function","function":{"name":"calculate","description":"Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.","parameters":{"type":"object","properties":{"expression":{"type":"string","minLength":1,"maxLength":300,"description":"Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. RF: fspl(d, f), fresnel(d, f[, from_start]), horizon(h1, h2), w_to_dbm(W), dbm_to_w(dBm), eirp(power, gain, loss). Use units, e.g. fspl(1 km, 915 MHz)."}},"required":["expression"],"additionalProperties":false}}}"#
         );
     }
 

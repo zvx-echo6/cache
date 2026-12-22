@@ -16,6 +16,7 @@ pub mod geo;
 pub mod geocoder;
 pub mod hours;
 pub mod kind;
+mod line_of_sight;
 pub mod locate;
 pub mod map;
 pub mod merged;

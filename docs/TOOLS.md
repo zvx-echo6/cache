@@ -306,12 +306,15 @@ same files. Private layers are shown like the rest.
 ```json
 {"type": "function", "function": {
   "name": "locate",
-  "description": "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.",
+  "description": "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.",
   "parameters": {"type": "object", "properties": {
     "place": {"type": "string", "minLength": 1, "maxLength": 300,
               "description": "Place name, with its town or state when known, e.g. \"Borah Peak, Idaho\". Omit for the phone's current location."},
     "from": {"type": "string", "minLength": 1, "maxLength": 300,
-             "description": "Optional starting place name for straight-line distance and direction to the named place. Omit to use the phone's location."}},
+             "description": "Starting place for distance, direction and terrain line of sight. Omit for distance from the phone."},
+    "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna metres above ground (default 2)."},
+    "to_height_m": {"type": "number", "minimum": 0, "description": "Destination antenna metres above ground (default 2)."},
+    "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."}},
     "required": [], "additionalProperties": false}}}
 ```
 
@@ -326,6 +329,8 @@ The place's OSM `ele` takes precedence. The local elevation layer or the configu
 Without a sample, the result includes `"elevation_unavailable": "terrain data for this area is not on this phone"`.
 
 For a named destination, `distance_mi` (one decimal), `direction` (N, NE, E, SE, S, SW, W or NW) and `distance_note` describe the great-circle line from the phone's fix or the named `from` place. Named origins work without a fix. The phone-only result has no such distance. The retired `near` argument is ignored.
+
+With `from`, `line_of_sight` samples installed terrain along the great-circle path at intervals of up to 10 m and corrects for curvature with a 4/3 effective Earth radius. It gives the path's `distance_m`, sampled ground elevations at both ends and antenna heights above them. Its `status` is `clear` or `blocked`, with `worst_at_m` measured from the start and `shortfall_m` giving the clearance deficit (zero when clear). A positive `frequency_mhz` adds a separate `fresnel_60` result with the same status and measurements for 60% of the first Fresnel zone. Both checks cover terrain as represented by the elevation grid. When the grid has a gap, the status is `terrain_missing`, with any available endpoint elevations and the distance of the missing sample. The optional heights and frequency require `from`.
 
 `place` and `from` resolve saved places first, then exact names of user layer points, then the places data. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
 
@@ -517,7 +522,7 @@ behaviour generalises to sources added later.
   "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.",
   "parameters": {"type": "object", "properties": {
     "expression": {"type": "string", "minLength": 1, "maxLength": 300,
-                   "description": "Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},
+                   "description": "Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. RF: fspl(d, f), fresnel(d, f[, from_start]), horizon(h1, h2), w_to_dbm(W), dbm_to_w(dBm), eirp(power, gain, loss). Use units, e.g. fspl(1 km, 915 MHz)."}},
     "required": ["expression"], "additionalProperties": false}}}
 ```
 
@@ -534,6 +539,16 @@ When the calculator marks the answer as approximate, `exact` is false and `resul
 otherwise `exact` is true and the answer is unchanged. The calculator is fend (fend-core, MIT). A fresh one serves every
 call, so nothing carries over from an earlier call, and it has no exchange rates, random numbers or clock: currency
 (`5 USD to EUR`) and dice (`roll d6`) fail. A calculation that runs longer than half a second is stopped.
+
+RF calls take fend expressions with units, such as `fspl(1 km, 915 MHz)`, and return an approximate `result` and a `formula` the answer can quote. Use underscores or parentheses to group digits inside arguments because commas separate arguments.
+
+| Call | Result |
+| --- | --- |
+| `fspl(distance, frequency)` | Free-space path loss in dB |
+| `fresnel(distance, frequency[, from_start])` | First Fresnel radius in m at the midpoint or the given distance from the start |
+| `horizon(height1, height2)` | Combined radio horizon in km using a 4/3 effective Earth radius |
+| `w_to_dbm(power)`, `dbm_to_w(power)` | Power in dBm from watts, or watts from dBm |
+| `eirp(power, gain, loss)` | EIRP in dBm from power in W or dBm, gain in dBi, and positive or zero loss in dB |
 
 Dates. Before the expression goes to fend, a date layer answers these forms, and only these:
 

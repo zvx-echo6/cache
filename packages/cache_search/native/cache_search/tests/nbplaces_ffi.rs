@@ -174,7 +174,10 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     assert_eq!(layer_words(&ours), layer_words(&recorded));
     let o = b.schemas().into_iter().find(|s| s["function"]["name"] == "locate").unwrap();
     let properties = o["function"]["parameters"]["properties"].as_object().unwrap();
-    assert_eq!(properties.keys().map(String::as_str).collect::<Vec<_>>(), ["place", "from"]);
+    assert_eq!(
+        properties.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["place", "from", "from_height_m", "to_height_m", "frequency_mhz"],
+    );
 
     // every tool answer, byte for byte (numbering included)
     for (tool, args) in [

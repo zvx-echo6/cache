@@ -1,6 +1,6 @@
 //! Distance, direction and degree formats.
 
-pub const EARTH_KM: f64 = 6371.0088;
+pub const EARTH_KM: f64 = cache_tool::rf::EARTH_RADIUS_M / 1000.0;
 pub const KM_PER_MI: f64 = 1.609344;
 
 /// Plausible land elevations, in metres. The range also excludes Terrarium's nodata value.

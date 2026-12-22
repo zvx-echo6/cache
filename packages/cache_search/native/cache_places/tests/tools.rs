@@ -321,12 +321,16 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     let properties = &schema["function"]["parameters"]["properties"];
     assert!(properties.get("near").is_none());
     assert_eq!(properties["from"]["type"], "string");
+    for name in ["from_height_m", "to_height_m", "frequency_mhz"] {
+        assert_eq!(properties[name]["type"], "number");
+    }
 
     let fix = loc(43.615, -116.202);
     let args = json!({"place": "Burley, Idaho"});
     let v = run(tool, Some(&fix), args.clone());
     assert_eq!(v["direction"], "SE");
     assert_eq!(v["distance_note"], "straight-line from the phone's location");
+    assert!(v.get("line_of_sight").is_none());
     assert!(v["population"].as_i64().unwrap() > 0);
     assert_eq!(v, run(tool, Some(&fix), json!({"place": "Burley, Idaho", "near": "ignored"})));
     assert!(run(tool, None, args).get("distance_mi").is_none());
@@ -336,8 +340,82 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     assert_eq!(v["direction"], "NW");
     assert_eq!(v["distance_note"], "straight-line from Burley, ID");
     assert_eq!(v["distance_mi"], 142.6);
+    assert_eq!(v["line_of_sight"]["status"], "terrain_missing");
     assert_eq!(run(tool, Some(&fix), json!({"place": "Boise", "from": "Nowhereville"}))["error"]["type"], "geocode_empty");
     assert_eq!(run(tool, Some(&fix), json!({"from": "Boise"}))["error"]["type"], "bad_arguments");
+}
+
+#[test]
+fn locate_samples_installed_terrain_for_line_of_sight() {
+    use cache_tool::places::{PointElevation, PointElevationSlot};
+
+    struct Endpoints(f64);
+    impl SavedPlaces for Endpoints {
+        fn resolve(&self, name: &str) -> Option<SavedPlace> {
+            let lon = match name {
+                "Start" => 0.0,
+                "End" => self.0,
+                _ => return None,
+            };
+            Some(SavedPlace { key: name.into(), name: name.into(), lat: 0.0, lon, label: None })
+        }
+
+        fn list(&self) -> Vec<SavedPlace> {
+            Vec::new()
+        }
+    }
+
+    struct Terrain(Option<f64>);
+    impl PointElevation for Terrain {
+        fn elevation_m(&self, _lat: f64, lon: f64) -> Option<f64> {
+            if (0.0044..=0.0046).contains(&lon) {
+                self.0
+            } else {
+                Some(100.0)
+            }
+        }
+    }
+
+    let evaluate = |end_lon, ridge, options: Value| {
+        let packs = Arc::new(PackSet::new(Vec::new(), None));
+        let geo = Arc::new(PackGeocoder::new(packs.clone()));
+        let slot: PointElevationSlot = Arc::new(std::sync::RwLock::new(Some(Arc::new(Terrain(ridge)))));
+        let locate = cache_places::LocateTool::new(packs, geo).with_elevation(slot);
+        let places = Endpoints(end_lon);
+        let ctx = ToolCtx { location: None, places: &places, now: FIXTURE_NOW, geocoder: None, live_fetcher: None };
+        let mut args = json!({"place": "End", "from": "Start"});
+        args.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+        let ToolOutput::Json(answer) = locate.run(&ctx, &args).unwrap() else { panic!("expected JSON") };
+        let path = &answer["line_of_sight"];
+        assert_eq!(path["from_elevation_m"], 100.0);
+        assert_eq!(path["to_elevation_m"], 100.0);
+        path.clone()
+    };
+
+    let ridge = evaluate(0.009, Some(115.0), json!({}));
+    assert_eq!(ridge["status"], "blocked");
+    assert_eq!(ridge["from_height_m"], 2.0);
+    assert!((495.0..505.0).contains(&ridge["worst_at_m"].as_f64().unwrap()), "{ridge}");
+    assert!((13.0..13.1).contains(&ridge["shortfall_m"].as_f64().unwrap()), "{ridge}");
+    let raised = evaluate(0.009, Some(115.0), json!({"from_height_m": 20, "to_height_m": 20}));
+    assert_eq!(raised["status"], "clear");
+    assert_eq!(raised["shortfall_m"], 0.0);
+
+    let flat = evaluate(0.009, Some(100.0), json!({"frequency_mhz": 915}));
+    assert_eq!(flat["status"], "clear");
+    assert_eq!(flat["fresnel_60"]["status"], "blocked");
+    assert!((3.4..3.5).contains(&flat["fresnel_60"]["shortfall_m"].as_f64().unwrap()), "{flat}");
+
+    let curvature = evaluate(0.27, Some(100.0), json!({}));
+    assert_eq!(curvature["status"], "blocked");
+    assert!((14_990.0..15_030.0).contains(&curvature["worst_at_m"].as_f64().unwrap()), "{curvature}");
+    assert!((11.2..11.4).contains(&curvature["shortfall_m"].as_f64().unwrap()), "{curvature}");
+
+    let missing = evaluate(0.009, None, json!({"frequency_mhz": 915}));
+    assert_eq!(missing["status"], "terrain_missing");
+    assert!(missing.get("fresnel_60").is_none());
+    assert!(missing.get("shortfall_m").is_none());
+    assert!((480.0..510.0).contains(&missing["missing_at_m"].as_f64().unwrap()), "{missing}");
 }
 
 #[test]

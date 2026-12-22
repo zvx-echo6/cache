@@ -3,6 +3,7 @@
 use crate::coord::{plus_code, usng};
 use crate::geo::{bearing_deg, compass8, dms, haversine_km, km_to_mi, round_to, valid_elevation_m};
 use crate::geocoder::named_hit;
+use crate::line_of_sight;
 use crate::{resolve_center, Geocoder, PackSet};
 use cache_tool::places::PointElevationSlot;
 use cache_tool::user::UserPointsSlot;
@@ -119,7 +120,10 @@ impl Tool for LocateTool {
                 "place": {"type": "string", "minLength": 1, "maxLength": 300,
                           "description": "Place name, with its town or state when known, e.g. \"Borah Peak, Idaho\". Omit for the phone's current location."},
                 "from": {"type": "string", "minLength": 1, "maxLength": 300,
-                         "description": "Optional starting place name for straight-line distance and direction to the named place. Omit to use the phone's location."}},
+                         "description": "Starting place for distance, direction and terrain line of sight. Omit for distance from the phone."},
+                "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna metres above ground (default 2)."},
+                "to_height_m": {"type": "number", "minimum": 0, "description": "Destination antenna metres above ground (default 2)."},
+                "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."}},
                 "required": [], "additionalProperties": false}}}))
     }
 
@@ -138,6 +142,7 @@ impl Tool for LocateTool {
         if from.is_some() && place.is_none() {
             return Err(bad("place is required when from is given".into()));
         }
+        let path_options = line_of_sight::Options::from_args(obj, from.is_some())?;
 
         let fix = ctx.location.map(|l| (l.lat, l.lon));
         let origin = from.map(|name| self.named(ctx, name, fix)).transpose()?;
@@ -178,6 +183,12 @@ impl Tool for LocateTool {
                 |p| format!("straight-line from {}", p.name),
             );
             out.insert("distance_note".into(), json!(note));
+        }
+        if let Some(origin) = origin {
+            let terrain = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone();
+            out.insert("line_of_sight".into(), line_of_sight::check(
+                terrain.as_deref(), (origin.lat, origin.lon), (lat, lon), &path_options,
+            ));
         }
         if let Some(l) = ctx.location.filter(|_| place.is_none()) {
             if let Some(a) = l.accuracy_m {
