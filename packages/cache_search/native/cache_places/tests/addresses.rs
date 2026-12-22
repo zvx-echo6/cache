@@ -265,6 +265,7 @@ fn common_street_word_timing_on_a_large_region() {
                 street_count = v["results"].as_array().unwrap().iter().filter(|r| r["type"] == "street").count();
             }
             samples.sort_unstable();
+            assert_eq!(street_count > 0, meaning, "{word}, meaning={meaning}");
             eprintln!("120,000 street rows, {word}, meaning={meaning}, street rows returned={street_count}, p95 {:.3} ms",
                 samples[28].as_secs_f64() * 1000.0);
         }

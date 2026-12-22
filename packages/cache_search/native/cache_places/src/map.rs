@@ -918,7 +918,7 @@ impl PlacesCore {
         remaining -= place_count;
         if opts.map_items {
             let trailing_town = anchor.as_ref().map(|(town, rest)| (rest.as_str(), town.name.as_str()));
-            let street_hits = crate::geocoder::street_names(&packs, q, centre, trailing_town);
+            let street_hits = crate::geocoder::street_names(&packs, q, centre, trailing_town, !opts.meaning);
             for street in street_hits {
                 let [south, west, north, east] = street.bbox;
                 let (lat, lon) = ((south + north) / 2.0, (west + east) / 2.0);

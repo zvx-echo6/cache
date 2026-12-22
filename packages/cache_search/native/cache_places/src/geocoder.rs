@@ -338,6 +338,7 @@ pub(crate) struct StreetMatch {
 /// Map-only street names. Uses the address index without reading any house-number blobs.
 pub(crate) fn street_names(
     packs: &[Arc<crate::pack::Pack>], query: &str, near: Option<(f64, f64)>, trailing_town: Option<(&str, &str)>,
+    fast: bool,
 ) -> Vec<StreetMatch> {
     if address::split_house_number(query).is_some() {
         return Vec::new();
@@ -351,16 +352,16 @@ pub(crate) fn street_names(
         let has_town = norm(query).ends_with(&format!(" {}", norm(town)));
         if has_town {
             let scoped = Query { head: head.to_string(), state: None, area: Some(town.to_string()) };
-            let found = street_matches(packs, scoped, near);
+            let found = street_matches(packs, scoped, near, fast);
             if !found.is_empty() {
                 return found;
             }
         }
     }
-    street_matches(packs, whole, near)
+    street_matches(packs, whole, near, fast)
 }
 
-fn street_matches(packs: &[Arc<crate::pack::Pack>], query: Query, near: Option<(f64, f64)>) -> Vec<StreetMatch> {
+fn street_matches(packs: &[Arc<crate::pack::Pack>], query: Query, near: Option<(f64, f64)>, fast: bool) -> Vec<StreetMatch> {
     let Query { head, state, area } = query;
     let ws = words(&head);
     if ws.iter().map(|w| w.chars().count()).sum::<usize>() < 3 {
@@ -371,6 +372,10 @@ fn street_matches(packs: &[Arc<crate::pack::Pack>], query: Query, near: Option<(
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for p in packs.iter().filter(|p| p.has_addresses()) {
+        // The debounced meaning pass can afford to rank very broad one-word matches.
+        if fast && ws.len() == 1 && area.is_none() && p.fts_streets_exceed(&expr, 1024).unwrap_or(false) {
+            continue;
+        }
         let mut rows = p.fts_streets_columns(&expr, ADDRESS_ROWS, false).unwrap_or_default();
         if let Some((lat, lon)) = near.filter(|_| rows.len() == ADDRESS_ROWS) {
             rows.extend(p.fts_streets_near_columns(&expr, lat, lon, ADDRESS_ROWS, false).unwrap_or_default());

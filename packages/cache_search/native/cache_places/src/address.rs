@@ -104,6 +104,13 @@ impl Pack {
         self.fts_streets_columns(fts, limit, true)
     }
 
+    /// Test whether the match runs past a budget without scoring or sorting any streets.
+    pub(crate) fn fts_streets_exceed(&self, fts: &str, limit: usize) -> Result<bool> {
+        let conn = self.conn();
+        let mut st = conn.prepare_cached("SELECT 1 FROM addr_fts WHERE addr_fts MATCH ?1 LIMIT 1 OFFSET ?2")?;
+        Ok(st.exists(params![fts, limit as i64])?)
+    }
+
     pub(crate) fn fts_streets_columns(&self, fts: &str, limit: usize, numbers: bool) -> Result<Vec<StreetRow>> {
         let conn = self.conn();
         let numbers = if numbers { "s.numbers" } else { "X''" };
