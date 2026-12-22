@@ -1,0 +1,10 @@
+{
+  "applinks": {
+    "details": [
+      {
+        "appIDs": ["7G87LQAK4J.com.happylittle.cache"],
+        "components": [{"/": "/join"}]
+      }
+    ]
+  }
+}

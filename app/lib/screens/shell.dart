@@ -94,6 +94,7 @@ import 'settings/more_modules_page.dart' show AskModule;
 import 'settings/notifications_page.dart';
 import 'settings/own_source_pages.dart' show OwnSourceFormPage;
 import '../sharing/link_inbox.dart';
+import '../sharing/link_url.dart';
 import '../nav/open_maps.dart';
 import 'settings/sharing_page.dart';
 import 'settings/deps.dart';
@@ -527,7 +528,7 @@ class _ShellState extends State<Shell> {
     DiscoverState.shared = _discover;
     discoverLinks = _discoverLinks;
     unawaited(_startDiscover());
-    // A cachelink: link from outside (a camera scanning a device's link code) opens Sharing and sync, which fills in the code.
+    // The shell exists only after unlock. Let it claim group invites before Sharing handles device links.
     linkInbox.addListener(_openIncomingLink);
     widget.hub.openShareItem = _shareItemOpener;
     WidgetsBinding.instance.addPostFrameCallback((_) => _openIncomingLink());
@@ -558,6 +559,7 @@ class _ShellState extends State<Shell> {
   }
 
   bool _linkPageUp = false;
+  bool _invitePageUp = false;
 
   /// A row of Sharing and sync opens its item where the app has a page for it: a notebook opens its own screen. (Map layers,
   /// libraries and ZIMs have no page of their own to go to, so their rows keep toggling.)
@@ -570,8 +572,32 @@ class _ShellState extends State<Shell> {
   }
 
   void _openIncomingLink() {
+    final pending = linkInbox.pending;
+    if (!mounted || pending == null || _invitePageUp) return;
+    final GroupInviteLink? invite;
+    try {
+      invite = groupInviteFrom(pending);
+    } on BadLinkCode catch (error) {
+      linkInbox.take();
+      _say(error.message);
+      return;
+    }
+    if (invite != null) {
+      linkInbox.take();
+      final env = widget.hub.groups;
+      if (env == null) {
+        _say('Groups is unavailable on this device.');
+        return;
+      }
+      _invitePageUp = true;
+      unawaited(openGroupJoin(context, env, widget.layout, invite: invite).whenComplete(() {
+        _invitePageUp = false;
+        _openIncomingLink();
+      }));
+      return;
+    }
     final sharing = widget.hub.sharing;
-    if (!mounted || sharing == null || _linkPageUp || linkInbox.pending == null || linkInbox.pageOpen) return;
+    if (sharing == null || _linkPageUp || linkInbox.pageOpen) return;
     _linkPageUp = true;
     Navigator.of(context)
         .push(MaterialPageRoute<void>(builder: (_) => SharingPage(sharing: sharing, settingsSync: widget.hub.settingsSync, onOpenItem: widget.hub.openShareItem, groups: widget.hub.groups)))
@@ -615,7 +641,7 @@ class _ShellState extends State<Shell> {
     await _discover.init(setUpBefore: setUpBefore);
     if (widget.startFirstRunOnMaps && !_discover.firstRunDone && mounted) {
       // A deep link or a tab the person has already opened takes precedence.
-      if (_module == null && !_onModules && ModalRoute.of(context)?.isCurrent == true) {
+      if (linkInbox.pending == null && _module == null && !_onModules && ModalRoute.of(context)?.isCurrent == true) {
         _offerFirstArea = true;
         _goModule(ModuleId.maps);
       }
@@ -663,7 +689,7 @@ class _ShellState extends State<Shell> {
 
   /// "What's new" once after an update, on Home only, never over another screen or pop-up (it waits until Home is back).
   Future<void> _whatsNew() async {
-    if (_whatsNewAsked || !mounted) return;
+    if (_whatsNewAsked || !mounted || linkInbox.pending != null) return;
     final guard = whatsNewGuard(moduleOpen: _module != null, onModules: _onModules, homeIsCurrent: ModalRoute.of(context)?.isCurrent ?? true);
     if (guard != null) {
       logInfo('whats-new: guard: $guard');
@@ -672,7 +698,7 @@ class _ShellState extends State<Shell> {
     _whatsNewAsked = true;
     // The shell is built before the models folder is read: wait for the start, or every phone looks like a first install.
     await whenStarted(widget.app, () => widget.app.started);
-    if (!mounted) return;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true || linkInbox.pending != null) return;
     await maybeShowWhatsNew(context, seen: WhatsNewSeen(), firstInstall: widget.app.models.isEmpty);
   }
 
@@ -1577,7 +1603,10 @@ class _ShellState extends State<Shell> {
         ModuleId.library => _coreFeature('Library', () => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub), libraries: widget.browse.libraries),
         ModuleId.maps => MapsScreen(tracks: widget.tracks, paces: widget.paces, offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
-        ModuleId.groups => GroupsScreen(env: widget.hub.groups),
+        ModuleId.groups => GroupsScreen(
+          env: widget.hub.groups,
+          openJoin: widget.hub.groups == null ? null : (context) => openGroupJoin(context, widget.hub.groups!, widget.layout),
+        ),
         // "Ask about this" is not drawn with no model (hidden, not greyed: Modules is the one place that explains).
         ModuleId.weather => WeatherScreen(weather: widget.hub.weather, active: !_onModules && _module == ModuleId.weather, onAsk: _askOn ? askAbout : null, onOpenSettings: _openWeatherSettings, turnOn: _weatherTurnOn),
         ModuleId.discover => DiscoverScreen(discover: _discover),

@@ -140,6 +140,21 @@ class Shortcut {
   }
 }
 
+/// Membership and request IDs present before an invite temporarily enabled Groups.
+class InviteGroupsActivation {
+  const InviteGroupsActivation(this.groupsBefore, this.requestsBefore);
+
+  final Set<String> groupsBefore;
+  final Set<String> requestsBefore;
+
+  factory InviteGroupsActivation.fromJson(Map<String, dynamic> json) => InviteGroupsActivation(
+    (json['groupsBefore'] as List).cast<String>().toSet(),
+    (json['requestsBefore'] as List).cast<String>().toSet(),
+  );
+
+  Map<String, Object?> toJson() => {'groupsBefore': groupsBefore.toList(), 'requestsBefore': requestsBefore.toList()};
+}
+
 /// How the app is laid out, and what the person changed: which modules sit in the bottom bar, which blocks Home shows and in
 /// what order, and the Shortcuts. Saved on the phone (layout.json beside the app's settings) and read back at start.
 class LayoutState extends ChangeNotifier {
@@ -160,6 +175,10 @@ class LayoutState extends ChangeNotifier {
   final List<Shortcut> _shortcuts = [];
   AppFs? _fs;
   bool? _groupsReadFailed;
+  InviteGroupsActivation? _inviteGroupsActivation;
+  bool _inviteActivationLoaded = false;
+
+  InviteGroupsActivation? get inviteGroupsActivation => _inviteGroupsActivation;
 
   /// Only an established On or a readable legacy layout may preserve the engine's previous setting.
   bool? get groupsOffAtStart => !ready || !optionalOn(OptionalModule.groups) ? true : null;
@@ -203,8 +222,22 @@ class LayoutState extends ChangeNotifier {
   /// Turns [o] on or off. Turning on puts its module in the free bar spot when there is one; otherwise it is only in the Modules
   /// list. Turning off hides it and takes it off the bar (its data stays).
   void setOptionalOn(OptionalModule o, bool on) {
+    if (_changeOptionalOn(o, on)) {
+      if (o == OptionalModule.groups && _inviteGroupsActivation != null) {
+        try {
+          _fs!.writeStringAtomicSync(AppRoot.support, _inviteActivationFile, 'null');
+          _inviteGroupsActivation = null;
+        } catch (_) {
+          // Keep the durable marker so the controller can reconcile it again.
+        }
+      }
+      _save();
+    }
+  }
+
+  bool _changeOptionalOn(OptionalModule o, bool on) {
     final set = _modulesOn ??= OptionalModule.values.where(optionalOn).toSet();
-    if (on ? !set.add(o) : !set.remove(o)) return;
+    if (on ? !set.add(o) : !set.remove(o)) return false;
     final m = o.module;
     if (m != null) {
       if (!on) {
@@ -213,7 +246,38 @@ class LayoutState extends ChangeNotifier {
         _pinned.add(m);
       }
     }
-    _save();
+    return true;
+  }
+
+  /// Joining requires a durable switch before the membership request is sent.
+  Future<void> persistOptionalOn(OptionalModule module, bool on, {bool finishInviteActivation = false}) async {
+    if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
+    final savedModules = Set<OptionalModule>.of(_modulesOn!);
+    final savedPinned = List<ModuleId>.of(_pinned);
+    final changed = _changeOptionalOn(module, on);
+    if (changed) {
+      try {
+        await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
+      } catch (_) {
+        _modulesOn = savedModules;
+        _pinned = savedPinned;
+        rethrow;
+      }
+      notifyListeners();
+    }
+    if (finishInviteActivation && _inviteGroupsActivation != null) {
+      await _writeInviteActivation(null);
+    }
+  }
+
+  Future<void> persistInviteGroupsActivation(InviteGroupsActivation activation) async {
+    if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
+    await _writeInviteActivation(activation);
+  }
+
+  Future<void> _writeInviteActivation(InviteGroupsActivation? activation) async {
+    await _fs!.writeStringAtomic(AppRoot.support, _inviteActivationFile, jsonEncode(activation?.toJson()));
+    _inviteGroupsActivation = activation;
   }
 
   /// Every Home block, in the order Home shows them.
@@ -248,15 +312,31 @@ class LayoutState extends ChangeNotifier {
   }
 
   static const String _name = 'layout.json';
+  static const String _inviteActivationFile = 'invite-groups-activation.json';
 
   Future<void> _read() async {
     try {
       final text = await readSettingsString(_fs!, _name);
+      final j = text == null ? <String, dynamic>{} : jsonDecode(text) as Map<String, dynamic>;
+      final legacyActivation = j['inviteGroupsActivation'];
+      if (!_inviteActivationLoaded) {
+        // This file is device-local, outside the backup and settings-sync allow-lists.
+        final stored = await _fs!.readString(AppRoot.support, _inviteActivationFile);
+        final value = stored == null ? legacyActivation : jsonDecode(stored);
+        if (value is Map<String, dynamic>) {
+          final activation = InviteGroupsActivation.fromJson(value);
+          if (stored == null) {
+            await _writeInviteActivation(activation);
+          } else {
+            _inviteGroupsActivation = activation;
+          }
+        }
+      }
       if (text == null) {
+        _inviteActivationLoaded = true;
         _groupsReadFailed = false;
         return;
       }
-      final j = jsonDecode(text) as Map<String, dynamic>;
       final pinned = <ModuleId>[];
       for (final n in (j['pinned'] as List? ?? const [])) {
         final m = ModuleId.byName(n as String?);
@@ -292,6 +372,10 @@ class LayoutState extends ChangeNotifier {
       _shortcuts
         ..clear()
         ..addAll(shortcuts);
+      if (!_inviteActivationLoaded && j.containsKey('inviteGroupsActivation')) {
+        await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
+      }
+      _inviteActivationLoaded = true;
       _groupsReadFailed = false;
     } catch (_) {
       // A damaged or inaccessible layout might be the only saved record of Groups being off.

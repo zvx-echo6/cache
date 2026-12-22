@@ -325,7 +325,9 @@ void main() {
   testWidgets('Modules offers a focused invite, enables Groups on submit and leaves location off on admission', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
-    final layout = LayoutState(settingsDirOverride: g.r.dir)..seedModules({});
+    final layout = LayoutState(settingsDirOverride: g.r.dir);
+    await tester.runAsync(layout.init);
+    layout.seedModules({});
     await show(tester, g, ModulesScreen(layout: layout, groups: g.env, app: g.r.app, onOpen: (_) {}));
     await tapKey(tester, g, 'modules-join-group');
     expect(tester.testTextInput.isVisible, isTrue);
@@ -335,11 +337,15 @@ void main() {
     await tester.enterText(find.byKey(const ValueKey('join-code')), 'CACHE-AAAA-BBBB-CCCC-DDDD');
     await tester.pump();
     expect(find.text('Join this group?'), findsOneWidget);
-    expect(find.text('Your location stays off until you turn it on.'), findsOneWidget);
-    await tapKey(tester, g, 'join-go');
+    expect(find.text('Joining turns on Groups. Your location stays off for this group.'), findsOneWidget);
+    await tester.runAsync(() => tester.tap(find.byKey(const ValueKey('join-go'))));
+    await g.settle(tester, ms: 120);
     expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget, reason: 'the members are asked first');
     expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing, reason: 'not in yet');
+    // Deliver approval in the real I/O zone before the card's fake-clock poll.
+    g.fake.joinState = 'joined';
+    await tester.runAsync(() => g.groups.joinStatus('req1'));
     await letIn(tester, g);
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
     expect(layout.optionalOn(OptionalModule.groups), isTrue);
@@ -680,7 +686,7 @@ void main() {
 }
 
 void _extra() {
-  testWidgets('Scan a code reads the QR and fills the box', (tester) async {
+  testWidgets('Scan a code reads the QR and opens the confirmation card', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
     final scanner = FakeLinkScanner('CACHE-AAAA-BBBB-CCCC-DDDD');
@@ -690,7 +696,7 @@ void _extra() {
     await tester.tap(find.byKey(const ValueKey('join-scan')));
     await g.settle(tester, ms: 600);
     expect(scanner.opened, isTrue);
-    expect(find.text('CACHE-AAAA-BBBB-CCCC-DDDD'), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-code')), findsNothing);
     expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget);
     await g.dispose(tester);
   });

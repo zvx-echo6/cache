@@ -142,6 +142,7 @@ import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
 import 'groups/groups_pages.dart';
+import 'groups/invite_share.dart';
 import 'groups/groups_text.dart' show kDefaultAndroidName, kDefaultIPhoneName;
 import 'platform/fresh_auth.dart' show confirmServerPassword;
 import 'settings/location_access.dart';
@@ -695,7 +696,7 @@ class _CacheAppState extends State<CacheApp> {
 
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
   // engine this phone's position while location is shared with any group (the app's one location plumbing; no background location).
-  late final GroupsController groupsController = GroupsController(sharing);
+  late final GroupsController groupsController = GroupsController(sharing, inviteLayout: layout);
   // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(
     access: GeolocatorAccessProbe(),
@@ -1730,7 +1731,13 @@ class _CacheAppState extends State<CacheApp> {
     // switched on, and the place the background runs use is kept up to date.
     // path_provider has no browser side: there the folders stay unknown (null), which the code below already treats as "not here".
     final Future<void> supportRead = plat.isWeb ? Future.value() : appSupportPath().then((p) => _supportPath = p);
-    if (!plat.isWeb) appTempPath().then((p) => _tempPath = p).catchError((_) => '');
+    if (!plat.isWeb) {
+      appTempPath().then((p) {
+        _tempPath = p;
+        if (plat.isAndroid || plat.isIOS) unawaited(InviteShareFiles(p, android: plat.isAndroid).removeStale());
+        return p;
+      }).catchError((_) => '');
+    }
     if (!plat.isWeb) appDocumentsPath().then((p) => _documentsPath = p).catchError((_) => '');
     if (!plat.isWeb) appFilesPath().then((p) => _filesPath = p).catchError((_) => '');
     if (!plat.isWeb) {

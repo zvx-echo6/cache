@@ -20,7 +20,6 @@ import 'package:cache/location/position_source.dart';
 import 'package:cache/nav/notification_access.dart';
 import 'package:cache/platform/fresh_auth.dart';
 import 'package:cache/screens/settings/more_modules_page.dart' show moduleWhy;
-import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/settings/location_access.dart';
 import 'package:cache/sharing/groups_models.dart';
 import 'package:cache/sharing/link_url.dart';
@@ -314,6 +313,7 @@ void main() {
     expect(kCreateNote, contains('When there is someone else in the group, another member says yes first.'));
     expect(inviteCodeNote(DateTime(2026, 12, 9, 15, 15), now, alone: true), contains('You say yes to each one, as you are the only member.'));
     expect(inviteCodeNote(DateTime(2026, 12, 9, 15, 15), now), contains('or until you make another code on this phone'));
+    expect(inviteCodeNote(DateTime(2026, 12, 9, 15, 15), now, perGroup: true), contains('another code for this group on this phone'));
     expect(linkedJoinNote(alone: true), contains('it joins once it says yes'));
   });
 
@@ -654,12 +654,15 @@ void main() {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     g.fake.inviteAnchor = anchor;
+    g.fake.inviteCode = 'CACHE-AAAA-BBBB-CCCC-DDDD-EEEE';
     final sent = <String>[];
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, confirmLock: null, ios: false, share: (t) async => sent.add(t)));
     await show(tester, g, InviteCodePage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-link');
-    expect(sent.single, contains('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor'));
-    expect(sent.single, contains('type CACHE-AAAA-BBBB-CCCC-DDDD.'), reason: 'the typed code stays the plain code');
+    final link = buildGroupInviteUrl(g.fake.inviteCode, groupName: 'Family', anchor: anchor)!;
+    expect(sent.single, 'Join Family in Cache.\n$link');
+    expect(groupInviteFrom(sent.single.split('\n').last)!.anchor, anchor);
+    expect(find.text(g.fake.inviteCode), findsOneWidget);
     await g.dispose(tester);
   });
 
@@ -829,26 +832,6 @@ void main() {
     expect(opened, 2);
   });
 
-  testWidgets('a group invite scanned from the Sharing screen\'s Enter a link code keeps its anchor and group name for the join', (tester) async {
-    final g = await GroupsRig.create(tester);
-    g.fake.name = 'Matt\'s Pixel';
-    await g.start(tester);
-    await tester.runAsync(g.sharing.refresh);
-    final cam = FakeLinkScanner('cachelink://link/CACHE-AAAA-BBBB-CCCC-DDDD?n=Family&a=$anchor');
-    await show(tester, g, SharingPage(sharing: g.sharing, groups: g.env, scanner: cam));
-    await tester.tap(find.text('Enter a link code'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('scan-code')));
-    await tester.pump();
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 500));
-    await g.settle(tester);
-    expect(cam.opened, isTrue);
-    expect(find.byType(JoinGroupPage), findsOneWidget);
-    await tapKey(tester, g, 'join-go');
-    expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'anchor': anchor});
-    await g.dispose(tester);
-  });
 
   testWidgets('a car-only cold start (no phone screen has come) reads as background until the phone\'s screen is actually in front', (tester) async {
     final g = await GroupsRig.create(tester);

@@ -4,20 +4,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../sharing/link_scan.dart';
-import '../../sharing/link_url.dart' show linkAnchorFrom, linkGroupNameFrom;
 
 /// "Scan a code": the camera, full screen, reading the QR code another device shows for linking. Pops with the link code it read
-/// (from a `cachelink://link/<code>` link or a bare code), or with nothing when the person cancels. A QR code that is not a Cache
+/// or the original group invite (which keeps the code with its anchor), or with nothing when the person cancels. A QR code that is not a Cache
 /// link code is said and scanning goes on. A refused camera is said, and typing or pasting the code stays available behind it.
 class LinkScanScreen extends StatefulWidget {
-  const LinkScanScreen({super.key, required this.scanner, this.onGroupName, this.onAnchor});
+  const LinkScanScreen({super.key, required this.scanner});
   final LinkScanner scanner;
-
-  /// Told the group name a scanned group invite link carries (before the screen pops with the code), when it carries one.
-  final void Function(String name)? onGroupName;
-
-  /// Told the anchor a scanned group invite link carries (see link_url.dart kLinkAnchorKey), when it carries one.
-  final void Function(String anchor)? onAnchor;
 
   @override
   State<LinkScanScreen> createState() => _LinkScanScreenState();
@@ -31,8 +24,8 @@ class _LinkScanScreenState extends State<LinkScanScreen> {
 
   void _onText(String text) {
     if (_read || !mounted) return;
-    final code = scannedLinkCode(text);
-    if (code == null) {
+    final scan = scannedCacheLink(text);
+    if (scan == null) {
       if (!_notCode) setState(() => _notCode = true);
       return;
     }
@@ -40,14 +33,12 @@ class _LinkScanScreenState extends State<LinkScanScreen> {
       _read = true;
       _notCode = false;
     });
-    final name = linkGroupNameFrom(text);
-    if (name != null) widget.onGroupName?.call(name);
-    final anchor = linkAnchorFrom(text);
-    if (anchor != null) widget.onAnchor?.call(anchor);
     HapticFeedback.mediumImpact();
     // "Code read" stays on screen a moment so the person sees it was taken.
     Future<void>.delayed(const Duration(milliseconds: 400), () {
-      if (mounted) Navigator.pop(context, code);
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.pop(context, scan.invite == null ? scan.code : text);
+      }
     });
   }
 

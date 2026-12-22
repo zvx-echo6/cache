@@ -81,6 +81,13 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="cachelink"/>
             </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https"/>
+                <data android:host="cached.info" android:path="/join"/>
+            </intent-filter>
         </activity>
         <service
             android:name=".location.SharedLocationService"

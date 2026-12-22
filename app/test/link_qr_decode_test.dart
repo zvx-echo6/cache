@@ -2,12 +2,14 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:cache/groups/invite_share.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/sharing/link_url.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:image/image.dart' as image;
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:zxing2/qrcode.dart';
 
@@ -140,6 +142,23 @@ int _quietPx(_Pic p) {
 
 void main() {
   final link = buildLinkUrl(_short);
+
+  test('the actual invite PNG keeps the full HTTPS URL through resize and JPEG compression', () async {
+    final url = buildGroupInviteUrl('CACHE-AAAA-BBBB-CCCC-DDDD-EEEE', groupName: 'Café — Family', anchor: '0123456789abcdef' * 6)!;
+    final png = image.decodePng(await renderInviteQr(url))!;
+    expect(png.width, inInclusiveRange(970, 1024));
+    final encoded = image.encodeJpg(image.copyResize(png, width: 320, interpolation: image.Interpolation.average), quality: 65);
+    for (final picture in [png, image.decodeJpg(encoded)!]) {
+      final gray = Float64List.fromList([for (final pixel in picture) pixel.r.toDouble()]);
+      final decoded = _decode(_Pic(picture.width, picture.height, gray));
+      expect(decoded?.text, url);
+      expect(_ec(decoded!), 'Q');
+    }
+    final scale = png.width ~/ (LinkQr.modulesFor(url) + 8);
+    expect(png.getPixel(scale * 4 - 1, scale * 4).r, 255);
+    expect(png.getPixel(scale * 4, scale * 4).r, 0);
+    expect(png.getPixel(0, 0).a, 255);
+  });
 
   group('the short link code QR, drawn by LinkQr and read back', () {
     testWidgets('settings: Q, version and module size at 390 wide', (tester) async {
