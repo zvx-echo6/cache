@@ -4,6 +4,7 @@ import 'package:cache_search/cache_search.dart' show GeoPoint;
 import 'package:flutter/material.dart';
 
 import '../../maps/layers/layer_def.dart';
+import '../../maps/layers/layer_engine.dart' show TerrainSelection;
 import '../../maps/ui/format.dart';
 import '../../screens/download_confirm.dart';
 import '../../settings/data_policy.dart';
@@ -85,6 +86,8 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
   var onDevice = 0, download = 0;
   var includedSharedDirections = false;
   final notes = <String>[];
+  final terrain = <TerrainSelection>[];
+  final packs = <String>{};
   for (final (rec, o) in list) {
     try {
       final p = await (list.length == 1 && singlePlan != null ? singlePlan : regions.plan(rec));
@@ -93,6 +96,11 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
         if (r == null || p.routingProblem != null || (o.places && p.placesProblem != null)) return null;
         onDevice += r.bytes;
         download += r.downloadBytes;
+        if (p.directionsTerrain case final heights?) {
+          terrain.add(heights.selection);
+          download -= heights.estimate.bytes;
+          onDevice -= heights.estimate.bytes + heights.estimate.bytesAlready;
+        }
         if (includedSharedDirections) {
           onDevice -= r.sharedDirectionsDiskBytes;
           download -= r.sharedDirectionsBytes;
@@ -111,16 +119,33 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
         for (final n in regionMapNotes(p)) {
           if (!notes.contains(n)) notes.add(n);
         }
-        onDevice += p.mapBytes + p.mapBytesAlready - (o.routing ? p.sharedMapTerrainDiskBytes : 0);
-        download += p.mapBytes - (o.routing ? p.sharedMapTerrainBytes : 0);
+        onDevice += p.mapBytes + p.mapBytesAlready;
+        download += p.mapBytes;
+        if (p.mapTerrain case final heights?) {
+          terrain.add(heights.selection);
+          download -= heights.estimate.bytes;
+          onDevice -= heights.estimate.bytes + heights.estimate.bytesAlready;
+        }
       }
       if (o.offroad && p.offroadAllowed) {
-        onDevice += p.offroad!.downloadBytes + p.offroad!.bytesAlready - (o.routing ? p.sharedOffroadTerrainDiskBytes : 0);
-        download += p.offroad!.downloadBytes - (o.routing ? p.sharedOffroadTerrainBytes : 0);
+        for (final pack in p.offroad!.packs) {
+          terrain.add(pack.selection);
+          if (packs.add(pack.pack.relativePath())) {
+            onDevice += pack.pack.bytes;
+            if (!pack.onPhone) download += pack.pack.bytes;
+          }
+        }
       }
     } catch (_) {
       return null;
     }
+  }
+  try {
+    final heights = await regions.terrainSize(terrain);
+    download += heights.download;
+    onDevice += heights.disk;
+  } catch (_) {
+    return null;
   }
   // Nothing planned (a country whose roads are not published and whose map is too big): never "0 B"; the catalogue's figure stays.
   if (onDevice <= 0) return null;
@@ -145,7 +170,7 @@ Future<void> openRegionOffer(BuildContext context, RegionsState regions, RegionR
   var offer = regions.offer(rec);
   // Add off-road where no pack covers the region: no offer to confirm, but never silent either: it says why (the same words as the
   // greyed rows), whichever row or button asked.
-  if (offer.kind == RegionOfferKind.addParts && offer.offroad && !offer.places) {
+  if (offer.kind == RegionOfferKind.addParts && offer.offroad && !offer.places && !offer.map) {
     final covered = await regions.offroadCoveredNow(rec.id);
     if (!context.mounted) return;
     if (covered == false) {
@@ -183,10 +208,13 @@ Future<int?> drawnSizeOf(BuildContext context, RegionsState regions, RegionRecor
   final m = ScaffoldMessenger.of(context);
   tell(m, 'Working out the size of the area');
   try {
-    final p = await regions.plan(rec);
+    final planning = regions.plan(rec);
+    final p = await planning;
+    final size = await planSizeOf(regions, [(rec, RegionOffer(RegionOfferKind.download,
+        routing: p.routing != null && p.routingProblem == null, map: p.mapAllowed.isNotEmpty, offroad: p.offroadAllowed))],
+        singlePlan: planning);
     m.hideCurrentSnackBar();
-    return (p.routing?.downloadBytes ?? 0) + p.mapBytes - p.sharedMapTerrainBytes +
-        (p.offroadAllowed ? p.offroad!.downloadBytes - p.sharedOffroadTerrainBytes : 0);
+    return size?.download;
   } catch (_) {
     m.hideCurrentSnackBar();
     return null;
@@ -233,8 +261,10 @@ Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOf
   // A region without catalogue sizes can still be queued offline. Keep directions
   // in its request unless the plan establishes that there is no coverage.
   var routing = o.routing || (rec.sizes == null && regions.routingAvailable);
+  var mapUnavailable = false;
   try {
     final p = await (plan ?? regions.plan(rec));
+    mapUnavailable = regions.maps.engine.online && p.mapAllowed.isEmpty;
     final r = p.routing;
     if (r != null) {
       // A terrain estimate can fail even when the region's roads are confirmed.
@@ -248,13 +278,15 @@ Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOf
     covered = await regions.offroadCoveredNow(rec.id);
   } catch (_) {}
   final offroad = covered ?? o.offroad;
-  return _with(o, routing: routing, offroad: offroad);
+  final mapDeferred = o.map && mapUnavailable && (routing || o.places || offroad);
+  return _with(o, routing: routing, offroad: offroad, mapDeferred: mapDeferred || o.mapDeferred);
 }
 
-RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad}) => RegionOffer(
+RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad, bool? mapDeferred}) => RegionOffer(
   o.kind,
   routing: routing,
-  map: o.map,
+  map: o.map && mapDeferred != true,
+  mapDeferred: mapDeferred ?? o.mapDeferred,
   places: o.places,
   offroad: offroad,
   bytes: o.bytes,
@@ -306,7 +338,7 @@ Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List
         planned != null ? regionSizeLine(onDevice: planned.onDevice, download: planned.download) : (bytes != null && sameParts ? regionSizeLine(download: bytes) : sizeWords(null)),
         planned?.notes ?? const [],
       ),
-      bytes: planned != null ? planned.onDevice : (sameParts ? bytes : null),
+      bytes: planned != null ? planned.download : (sameParts ? bytes : null),
     );
   }());
   final m = ScaffoldMessenger.of(context);
@@ -328,9 +360,9 @@ Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List
   for (final (rec, o) in await checked) {
     unawaited(_run(m, 'download ${rec.name}', () async {
       if (choice == DownloadChoice.now) {
-        await regions.download(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, anyway: true);
+        await regions.download(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, mapDeferred: o.mapDeferred, anyway: true);
       } else {
-        await regions.downloadOnWifi(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad);
+        await regions.downloadOnWifi(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, mapDeferred: o.mapDeferred);
       }
     }, retry: () => askDownloadRegions(context, regions, [rec]), resume: (e) => regions.resumeAndStart(e.region)));
   }
@@ -395,11 +427,11 @@ Future<void> _askAddParts(BuildContext context, RegionsState regions, RegionReco
   if (!context.mounted) return;
   final l = regions.regionOf(rec.id);
   final have = l == null ? '' : partsSentence(map: l.hasMap, routing: l.hasRouting, places: l.hasPlaces).replaceFirst(RegExp(r'\.$'), '');
-  final adds = [if (o.offroad) 'off-road', if (o.places) 'places'].join(' and ');
+  final adds = [if (o.map) 'map', if (o.offroad) 'off-road', if (o.places) 'places'].join(' and ');
   final m = ScaffoldMessenger.of(context);
   if (o.bytes == 0) {
     tell(m, 'Adding $adds to ${rec.name}');
-    await _run(m, 'add $adds to ${rec.name}', () => regions.addParts(rec, offroad: o.offroad, places: o.places));
+    await _run(m, 'add $adds to ${rec.name}', () => regions.addParts(rec, map: o.map, offroad: o.offroad, places: o.places));
     return;
   }
   final choice = await askToDownload(
@@ -417,8 +449,17 @@ Future<void> _askAddParts(BuildContext context, RegionsState regions, RegionReco
   );
   if (choice == DownloadChoice.cancel) return;
   tell(m, 'Adding $adds to ${rec.name}');
-  await _run(m, 'add $adds to ${rec.name}', () => regions.addParts(rec, offroad: o.offroad, places: o.places, anyway: choice == DownloadChoice.now),
+  await _run(m, 'add $adds to ${rec.name}', () => choice == DownloadChoice.whenWifi
+      ? regions.downloadOnWifi(rec, routing: false, map: o.map, offroad: o.offroad, places: o.places)
+      : regions.addParts(rec, map: o.map, offroad: o.offroad, places: o.places, anyway: true),
       retry: () => _askAddParts(context, regions, rec, o));
+}
+
+/// Adds a missing Map to an installed region.
+Future<void> askAddMap(BuildContext context, RegionsState regions, String id) async {
+  final rec = await regions.recordOf(id);
+  if (rec == null || !context.mounted) return;
+  await _askAddParts(context, regions, rec, RegionOffer(RegionOfferKind.addParts, map: true, bytes: regions.costOf(rec).map));
 }
 
 /// Adds places to a region downloaded before they were published for its area (its page's "Now available" row).
@@ -432,8 +473,8 @@ Future<void> askAddPlaces(BuildContext context, RegionsState regions, String id)
 Future<void> askAddOffroad(BuildContext context, RegionsState regions, String id) async {
   final rec = await regions.recordOf(id);
   if (rec == null || !context.mounted) return;
-  final o = regions.offer(rec);
-  await _askAddParts(context, regions, rec, RegionOffer(RegionOfferKind.addParts, offroad: true, bytes: o.kind == RegionOfferKind.addParts ? o.bytes : regions.costOf(rec).offroad, offroadShared: o.offroadShared));
+  final cost = regions.costOf(rec);
+  await _askAddParts(context, regions, rec, RegionOffer(RegionOfferKind.addParts, offroad: true, bytes: cost.offroad, offroadShared: cost.offroadShared));
 }
 
 /// "Download this area" under a route that is outside the downloaded maps: of the route's places ([ends], where to first), the

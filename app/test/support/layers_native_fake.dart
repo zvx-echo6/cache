@@ -1,4 +1,4 @@
-import 'dart:io' show sleep;
+import 'dart:io' show File, sleep;
 import 'dart:convert';
 
 import 'package:cache/maps/geo.dart';
@@ -8,7 +8,7 @@ const GeoBounds layersHome = GeoBounds(south: 42.50, west: -113.80, north: 42.60
 
 /// The core's layer engine as far as the app can tell: a stateful stand-in for the cs_layers_* calls and layer_download
 /// jobs, living in the core's worker isolate (so it holds its state there). It answers like cache_search.h says.
-class LayersNative implements CsNative {
+class LayersNative implements CsNative, CsJobNative {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 
@@ -16,6 +16,9 @@ class LayersNative implements CsNative {
   int scale = 1;
   int plans = 0;
   int planMs = 0;
+  String? startMarker;
+  bool holdForCancellation = false;
+  bool failBasemapBeforeInventory = false;
 
   /// After a job has reported done, every list call takes this long (a call that queues behind a long one at the server).
   int listBlockMs = 0;
@@ -86,6 +89,9 @@ class LayersNative implements CsNative {
     port = ((jsonDecode(configJson) as Map)['test_port'] as num?)?.toInt() ?? 4321;
     scale = ((jsonDecode(configJson) as Map)['test_scale'] as num?)?.toInt() ?? 1;
     planMs = ((jsonDecode(configJson) as Map)['test_plan_ms'] as num?)?.toInt() ?? 0;
+    startMarker = (jsonDecode(configJson) as Map)['test_start_marker'] as String?;
+    holdForCancellation = (jsonDecode(configJson) as Map)['test_hold_for_cancellation'] == true;
+    failBasemapBeforeInventory = (jsonDecode(configJson) as Map)['test_fail_basemap_before_inventory'] == true;
     listBlockMs = ((jsonDecode(configJson) as Map)['test_list_block_ms'] as num?)?.toInt() ?? 0;
     initialListMs = ((jsonDecode(configJson) as Map)['test_initial_list_ms'] as num?)?.toInt() ?? 0;
     supportsDefinitions = (jsonDecode(configJson) as Map)['test_definitions'] == true;
@@ -151,6 +157,11 @@ class LayersNative implements CsNative {
         });
       case 'delete':
         final r = (jsonDecode(arg!) as Map).cast<String, dynamic>();
+        if (holdForCancellation && jobs.values.any((j) => j['hold'] == true && j['cancelled'] != true)) {
+          // Model the synchronous delete waiting for the running download's store lock.
+          sleep(const Duration(milliseconds: 400));
+        }
+        calls.add('deleteFinished');
         areas.removeWhere((a) => a['id'] == r['area']);
         return jsonEncode({'layer': r['layer'], 'removed': [r['area']]});
       case 'save':
@@ -173,8 +184,14 @@ class LayersNative implements CsNative {
     final p = (jsonDecode(paramsJson) as Map).cast<String, dynamic>();
     calls.add('job:$kind:${jsonEncode({for (final e in p.entries) if (e.key != 'layers') e.key: e.value})}');
     final id = ++_job;
+    if (kind == 'layer_delete') {
+      jobs[id] = {'delete': true, 'layer': p['layer'], 'area': p['area']};
+      return id;
+    }
     // A resumed download (the same area id) carries on the unfinished one.
-    if (p['update'] != true && !areas.any((a) => a['id'] == p['area'])) {
+    final failPlanning = failBasemapBeforeInventory && p['layer'] == 'basemap';
+    if (failPlanning) failBasemapBeforeInventory = false;
+    if (!failPlanning && p['update'] != true && p['name'] != 'before inventory' && !areas.any((a) => a['id'] == p['area'])) {
       areas.add({
         'id': p['area'],
         'name': p['name'],
@@ -189,15 +206,34 @@ class LayersNative implements CsNative {
         'partial': true,
       });
     }
-    jobs[id] = {'area': p['area'], 'update': p['update'] == true, 'polls': 0, 'cancelled': false, 'fail': p['name'] == 'fails'};
+    jobs[id] = {'area': p['area'], 'update': p['update'] == true, 'polls': 0, 'cancelled': false, 'fail': p['name'] == 'fails',
+      'paused': p['start_paused'] == true, 'hold': holdForCancellation && p['name'] == 'automatic fill', 'failPlanning': failPlanning};
+    if (startMarker case final marker?) {
+      File(marker).writeAsStringSync('started');
+      sleep(const Duration(milliseconds: 250));
+    }
     return id;
   }
 
   @override
   String? jobProgress(int job) {
     final j = jobs[job]!;
-    j['polls'] = (j['polls'] as int) + 1;
+    if (j['delete'] == true) {
+      if (jobs.values.any((j) => j['hold'] == true && j['cancelled'] != true)) {
+        return jsonEncode({'state': 'running', 'done': 0, 'total': 0});
+      }
+      areas.removeWhere((a) => a['id'] == j['area']);
+      calls.add('deleteFinished');
+      return jsonEncode({'state': 'done', 'done': 0, 'total': 0, 'result': {'layer': j['layer'], 'removed': [j['area']]}});
+    }
     if (j['cancelled'] == true) return jsonEncode({'state': 'cancelled', 'done': 3, 'total': 20, 'error': null});
+    if (j['failPlanning'] == true) {
+      return jsonEncode({'state': 'failed', 'done': 0, 'total': 0, 'error': {'code': 'no_space', 'message': 'No room at launch'}});
+    }
+    if (j['paused'] == true || j['hold'] == true) {
+      return jsonEncode({'state': 'running', 'done': 0, 'total': 0, 'error': null, 'paused': j['paused']});
+    }
+    j['polls'] = (j['polls'] as int) + 1;
     if (j['fail'] == true && (j['polls'] as int) > 1) {
       return jsonEncode({'state': 'failed', 'done': 3, 'total': 20, 'error': {'code': 'offline', 'message': 'x'}});
     }
@@ -216,12 +252,20 @@ class LayersNative implements CsNative {
 
   @override
   int jobCancel(int job) {
+    calls.add('jobCancel:$job');
     jobs[job]!['cancelled'] = true;
     return 0;
   }
 
   @override
   void jobFree(int job) => frees++;
+
+  @override
+  String? jobSet(int job, String json) {
+    calls.add('jobSet:$job:$json');
+    jobs[job]!['paused'] = (jsonDecode(json) as Map)['paused'];
+    return json;
+  }
 }
 
 CsNative makeLayersNative() => LayersNative();

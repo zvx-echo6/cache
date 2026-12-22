@@ -19,6 +19,7 @@ class FakeRegions implements RegionsCoreLike {
   final policies = <Map<String, dynamic>>[];
   final added = <Map<String, dynamic>>[];
   final regions = <String, Map<String, dynamic>>{};
+  Future<void> Function()? beforeAdd;
 
   /// Bytes a region's routing takes, by id (default 120 MB); what of it is already on the phone (default 40 MB).
   final Map<String, int> sizes = {};
@@ -172,6 +173,7 @@ class FakeRegions implements RegionsCoreLike {
           },
         };
       case 'add':
+        await beforeAdd?.call();
         added.add(Map.of(args));
         final id = args['id'] as String;
         if (placesEnabled) {

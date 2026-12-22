@@ -15,6 +15,7 @@ import '../files.dart';
 import '../platform/file_worker.dart';
 import '../search/indexes_fetch.dart' show encodeSourceId;
 import '../sharing/share_rules.dart';
+import 'region_request.dart';
 
 /// The folder beside the region engine's database.
 const String kRegionsShareDir = 'regions-share';
@@ -62,12 +63,10 @@ class PeerRegion {
     required this.name,
     required this.device,
     required this.added,
+    required this.request,
     this.kind,
     this.bbox,
-    this.routing = false,
-    this.places = false,
     this.areas = const [],
-    this.offroad = const [],
     this.terrain = const [],
     this.directionsTerrain = const [],
     this.routingPart,
@@ -82,10 +81,8 @@ class PeerRegion {
   final int added;
   final String? kind;
   final List<double>? bbox;
-  final bool routing;
-  final bool places;
+  final RegionRequest request;
   final List<String> areas;
-  final List<Map<String, dynamic>> offroad;
   final List<String> terrain;
   final List<String> directionsTerrain;
 
@@ -100,10 +97,8 @@ class PeerRegion {
     added: (j['added'] as num?)?.toInt() ?? 0,
     kind: j['kind'] as String?,
     bbox: j['bbox'] is List && (j['bbox'] as List).length == 4 ? [for (final v in j['bbox'] as List) (v as num).toDouble()] : null,
-    routing: j['routing'] == true,
-    places: j['places'] == true,
+    request: RegionRequest.fromJson(j),
     areas: [for (final a in (j['areas'] as List? ?? const [])) a as String],
-    offroad: [for (final p in (j['offroad'] as List? ?? const [])) if (p is Map) p.cast<String, dynamic>()],
     terrain: [for (final a in (j['terrain'] as List? ?? const [])) a as String],
     directionsTerrain: [for (final a in (j['directionsTerrain'] as List? ?? const [])) a as String],
     routingPart: (j['routingPart'] as Map?)?.cast<String, dynamic>(),
