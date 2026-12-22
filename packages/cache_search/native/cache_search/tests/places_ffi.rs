@@ -241,10 +241,15 @@ fn map_items_timing_fixture() {
                 '2026-12-21T16:00:00', '2026-12-21', 0, 0, 0, 1, 'Camp '||n, 42.5, -113.7 FROM seq;
          INSERT INTO entries_fts(rowid, title, notebook_name) SELECT rowid, title, 'Fixture notes' FROM entries WHERE id LIKE 'fixture-%';"
     ).unwrap();
+    let broad_name = h.notebook("map_search", json!({"query": "Camp"}));
+    assert_eq!(broad_name["hits"].as_array().unwrap().len(), 50);
+    let broad_text = h.notebook("map_search", json!({"query": "Fixture"}));
+    assert_eq!(broad_text["hits"].as_array().unwrap().len(), 50);
+    let notes = "Trail notes for the northwest ridge near the creek. ".repeat(40);
     for list in 0..20 {
         let path = t.0.join(format!("list-{list}.geojson"));
         let features: Vec<_> = (0..500).map(|n| json!({
-            "type": "Feature", "properties": {"name": format!("Rally {}", list * 500 + n)},
+            "type": "Feature", "properties": {"name": format!("Rally {}", list * 500 + n), "description": notes},
             "geometry": {"type": "Point", "coordinates": [-113.7, 42.5]}
         })).collect();
         std::fs::write(&path, json!({"type": "FeatureCollection", "features": features}).to_string()).unwrap();
@@ -261,7 +266,7 @@ fn map_items_timing_fixture() {
             let mut baseline = Vec::new();
             let mut interactive = Vec::new();
             for i in 0..100 {
-                let q = ["Camp 100", "Rally 456", "Walgreens", "No Result", "Camp", "Rally"][i % 6];
+                let q = ["Camp 100", "Rally 456", "Walgreens", "No Result", "Camp", "Rally", "Fixture", "Northwest ridge"][i % 8];
                 let mut req = map_items_request(q);
                 req["meaning"] = json!(meaning);
                 if meaning {

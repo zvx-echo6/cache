@@ -1068,6 +1068,8 @@ pub struct MapEntry {
 pub fn map_search(c: &Connection, q: &str) -> Result<Vec<MapEntry>> {
     let Some(m) = fts_query(q) else { return Ok(Vec::new()) };
     let saved = saved_places_id(c)?;
+    let name = format!("{{title place_label}} : ({m})");
+    let text = format!("({m}) NOT ({name})");
     // Places and repeater notebooks are themselves switchable layers. Other notebooks must be on the map.
     // Private is a sharing switch. Local map reads include private entries, like pins.
     let mut st = c.prepare_cached(&format!(
@@ -1076,10 +1078,12 @@ pub fn map_search(c: &Connection, q: &str) -> Result<Vec<MapEntry>> {
                 CASE WHEN COALESCE(e.title, '') = '' THEN substr(e.body, 1, 200) END,
                 COALESCE(json_extract(e.app_props, '$.color'), json_extract(n.def_json, '$.color'))
          FROM entries_fts JOIN entries e ON e.rowid=entries_fts.rowid JOIN notebooks n ON n.id=e.notebook_id
-         WHERE entries_fts MATCH ?1 AND (n.map=1 OR n.template IN ('places', 'repeaters')) AND {PIN_ENTRY}"
+         WHERE entries_fts MATCH ?1 AND (n.map=1 OR n.template IN ('places', 'repeaters')) AND {PIN_ENTRY}
+         ORDER BY entries_fts.rank LIMIT 50"
     ))?;
-    let rows = st.query_map(params![m, saved], |r| {
-        Ok(MapEntry {
+    let mut matches = Vec::new();
+    for expr in [name, text] {
+        let rows = st.query_map(params![expr, saved], |r| Ok(MapEntry {
             id: r.get(0)?,
             title: r.get(1)?,
             label: r.get(2)?,
@@ -1092,9 +1096,12 @@ pub fn map_search(c: &Connection, q: &str) -> Result<Vec<MapEntry>> {
             preview: r.get(9)?,
             pin_color: r.get(10)?,
             bbox: None,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        }))?;
+        for row in rows {
+            matches.push(row?);
+        }
+    }
+    Ok(matches)
 }
 
 pub fn map_search_op(c: &Connection, args: &Value) -> Result<Value> {
