@@ -112,7 +112,7 @@ fn outdoor_categories_show_a_feature_at_its_nearest_mapped_point() {
     write_fixture_pack(&d.pack());
     let db = Connection::open(d.pack()).unwrap();
     for (i, category, kind, name, lat, elevation) in [
-        (1001, "river_stream", "stream", "Cottonwood Creek", 43.68, None),
+        (1001, "river_stream", "stream", "Cottonwood Creek", 43.64, None),
         (1002, "river_stream", "stream", "Cottonwood Creek", 43.61, None),
         (1003, "river_stream", "river", "Boise River", 43.55, None),
         (1004, "lake", "reservoir", "Lucky Peak Lake", 43.52, None),

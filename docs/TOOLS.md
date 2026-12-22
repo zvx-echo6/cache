@@ -161,9 +161,9 @@ Result:
  "map_region": "Idaho", "map_region_age": "12 days old"}
 ```
 
-The outdoor search keeps the closest mapped row per kind and normalized name. A river or trail can have many mapped way segments. Results describe the closest point kept in the pack. `distance_note` follows `places` in successful results.
+The outdoor search keeps the closest of nearby rows with the same kind and normalized name. River and stream segments of the same name can match within 5 km, as can same-name trail segments. Same-kind lake rows can match within 1 km. Each mapped peak keeps its own row. `distance_note` follows `places` in successful results.
 
-A row with an OSM elevation includes `elevation_ft` and `elevation_m`, rounded to whole units. When any row has elevation, the result includes `"elevation_source": "map data (surveyed summit elevation)"`. Lake results include `"coverage_note": "Very large lakes and reservoirs can be missing from this list."`
+A row with a valid OSM elevation includes `elevation_ft` and `elevation_m`, rounded to whole units. Its `elevation_source` identifies mapped elevation or, for a summit, surveyed summit elevation. Lake results include `"coverage_note": "Very large lakes and reservoirs can be missing from this list."`
 
 `town`, `peak`, `river_stream`, `lake` and `trail` omit opening hours and `open_status`. On `emergency_room` rows, `er_tier` is `"confirmed"` for a recorded emergency department or `"likely"` for a hospital with a pack note indicating a likely emergency room.
 
@@ -319,7 +319,7 @@ A result has a numbered citation, `place_name`, `lat`, `lon`, `lat_lon_dms`, and
 
 The place's OSM `ele` takes precedence. The local elevation layer or the configured desktop PMTiles supplies terrain elevation when no OSM value exists. `elevation_ft` and `elevation_m` are whole numbers. The source is one of:
 
-- `map data (surveyed summit elevation)` for an OSM value.
+- `map data (surveyed summit elevation)` for an OSM summit value and `map data (mapped elevation)` for other OSM elevations.
 - `terrain data (about 15 m grid)` for the terrain layer.
 - `terrain data (about 15 m grid); a summit can read low` for a peak, volcano or saddle sampled from terrain.
 
