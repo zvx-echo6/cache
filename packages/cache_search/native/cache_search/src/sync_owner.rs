@@ -79,9 +79,10 @@ impl SyncHandle {
             engine.close();
             return Err(io::Error::other("sync handle space exhausted"));
         };
-        let (cancel, watchdog) = if let Some(deadline) = deadline {
+        let startup = engine.network_start_deadline();
+        let (cancel, watchdog) = if startup.or(deadline).is_some() {
             let (send, receive) = mpsc::channel();
-            (Some(send), Some((deadline, receive)))
+            (Some(send), Some(receive))
         } else {
             (None, None)
         };
@@ -90,10 +91,22 @@ impl SyncHandle {
             closing: AtomicBool::new(false),
             teardown: Mutex::new(cancel),
         }));
-        if let Some((deadline, receiver)) = watchdog {
+        if let Some(receiver) = watchdog {
             if let Err(error) = std::thread::Builder::new().name("cache-sync-expiry".into()).spawn(move || {
-                if receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
-                    close(token);
+                let wait = |end: Instant| {
+                    receiver.recv_timeout(end.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout)
+                };
+                if let Some(end) = startup {
+                    if !wait(end) {
+                        return;
+                    }
+                    if lookup(token).and_then(|session| session.with_engine(SyncEngine::network_start_pending)) == Some(true) {
+                        close(token);
+                        return;
+                    }
+                }
+                if deadline.is_some_and(wait) {
+                    close(token)
                 }
             }) {
                 close(token);

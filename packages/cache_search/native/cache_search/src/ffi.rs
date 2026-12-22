@@ -5,7 +5,7 @@
 //! returned by `cs_last_error(NULL)`.
 
 use crate::conv::Conversation;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::handle::Handle;
 use crate::job::Job;
 pub use crate::sync_owner::SyncHandle;
@@ -1165,10 +1165,10 @@ pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut SyncHa
 type SyncReservation = Option<cache_sync::SyncFolderLease>;
 
 fn sync_open_error(kind: Option<&str>, message: String) -> Error {
-    if kind == Some("sync_busy") {
-        Error::busy(message)
-    } else {
-        Error::internal(message)
+    match kind {
+        Some("sync_busy") => Error::busy(message),
+        Some("startup_timeout") => Error::new(ErrorCode::Expired, message),
+        _ => Error::internal(message),
     }
 }
 

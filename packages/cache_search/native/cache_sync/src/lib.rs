@@ -303,6 +303,9 @@ pub struct Config {
     /// Open local state first. The background job admits networking with set_policy after checking foreground intent.
     #[serde(default)]
     defer_network_start: bool,
+    /// Bounds local open and deferred carrier startup together, from native open.
+    #[serde(default)]
+    startup_timeout_ms: Option<u64>,
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
@@ -1093,6 +1096,7 @@ fn inventory_root_path(path: &Path, device: &Path) -> Result<PathBuf> {
 }
 
 struct Inner {
+    startup_stop: Notify,
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
     deferred_carrier: Mutex<Option<StartupCarrier>>,
     #[cfg(feature = "diagnostics")]
@@ -1306,7 +1310,33 @@ pub struct SyncEngine {
     /// Drop after the runtime and its workers have finished with the store.
     _folder: SyncFolderLease,
     _diagnostic: diagnostics::EngineGuard,
-    deferred_workers: Mutex<Option<(Duration, Option<Instant>)>>,
+    deferred_workers: Mutex<Option<Duration>>,
+    network_start_deadline: Option<Instant>,
+    network_start_pending: AtomicBool,
+}
+
+#[derive(Debug)]
+enum StartupFailure {
+    TimedOut,
+    Cancelled,
+}
+
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TimedOut => "sync session expired while opening",
+            Self::Cancelled => "sync startup was cancelled",
+        })
+    }
+}
+
+impl std::error::Error for StartupFailure {}
+
+fn check_startup_deadline(deadline: Option<Instant>) -> std::result::Result<(), StartupFailure> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(StartupFailure::TimedOut);
+    }
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
@@ -1319,14 +1349,35 @@ struct StartupCarrier {
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
 impl StartupCarrier {
     async fn start(self, inner: &Arc<Inner>, deadline: Option<Instant>) -> Result<()> {
-        let start = self.transport.start_rns(
-            inner.device.clone(), inner.store.raw(), inner.clone(), self.interfaces, self.pair_local_tcp,
-        );
-        if let Some(end) = deadline {
-            // Cancelling startup joins any reactor it had already spawned.
-            tokio::time::timeout_at(end.into(), start).await?
-        } else {
-            start.await
+        let start = async {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            {
+                let hold = inner.dir.join("test-hold-carrier");
+                if hold.exists() {
+                    std::fs::write(inner.dir.join("test-carrier-admitting"), b"waiting")?;
+                    while hold.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            self.transport.start_rns(
+                inner.device.clone(), inner.store.raw(), inner.clone(), self.interfaces, self.pair_local_tcp,
+            ).await
+        };
+        // Dropping startup joins any reactor it had already spawned.
+        tokio::select! {
+            biased;
+            _ = inner.startup_stop.notified() => {
+                check_startup_deadline(deadline)?;
+                Err(StartupFailure::Cancelled.into())
+            }
+            result = async {
+                if let Some(end) = deadline {
+                    tokio::time::timeout_at(end.into(), start).await.map_err(|_| StartupFailure::TimedOut)?
+                } else {
+                    start.await
+                }
+            } => result,
         }
     }
 }
@@ -1416,6 +1467,10 @@ pub fn error_kind(e: &anyhow::Error) -> Option<&'static str> {
     e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind)
         .or_else(|| e.downcast_ref::<LinkFailure>().map(LinkFailure::kind))
         .or_else(|| e.is::<folder_lease::Busy>().then_some("sync_busy"))
+        .or_else(|| e.downcast_ref::<StartupFailure>().map(|failure| match failure {
+            StartupFailure::TimedOut => "startup_timeout",
+            StartupFailure::Cancelled => "cancelled",
+        }))
 }
 
 /// The short code's prefix, and how long its base32 body is (21 bytes: the 16 byte destination, the 5 byte secret).
@@ -5378,7 +5433,11 @@ impl SyncEngine {
     }
 
     fn open_using(cfg: Config, lease: Option<SyncFolderLease>, deadline: Option<Instant>, runtime: impl FnOnce() -> Result<tokio::runtime::Runtime>) -> Result<SyncEngine> {
-        anyhow::ensure!(deadline.is_none_or(|end| Instant::now() < end), "sync session expired while opening");
+        let startup_deadline = cfg.startup_timeout_ms.map(|ms| {
+            Instant::now().checked_add(Duration::from_millis(ms)).context("sync startup timeout is out of range")
+        }).transpose()?;
+        let deadline = deadline.into_iter().chain(startup_deadline).min();
+        check_startup_deadline(deadline)?;
         let diagnostic = diagnostics::EngineGuard::new();
         let steps = OpenSteps(Instant::now());
         steps.step("started");
@@ -5399,7 +5458,7 @@ impl SyncEngine {
         };
         std::fs::create_dir_all(&cfg.dir)?;
         let rt = runtime()?;
-        anyhow::ensure!(deadline.is_none_or(|end| Instant::now() < end), "sync session expired while opening");
+        check_startup_deadline(deadline)?;
         let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation(), deadline)) {
             Ok(v) => v,
             Err(e) => {
@@ -5410,11 +5469,13 @@ impl SyncEngine {
         let every = Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5));
         let engine = SyncEngine {
             rt, inner, _folder: folder, _diagnostic: diagnostic,
-            deferred_workers: Mutex::new(cfg.defer_network_start.then_some((every, deadline))),
+            deferred_workers: Mutex::new(cfg.defer_network_start.then_some(every)),
+            network_start_deadline: deadline.filter(|_| cfg.defer_network_start),
+            network_start_pending: AtomicBool::new(cfg.defer_network_start),
         };
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+        if let Err(error) = check_startup_deadline(deadline) {
             engine.close();
-            bail!("sync session expired while opening");
+            return Err(error.into());
         }
         if !cfg.defer_network_start {
             engine.start_sync_workers(every);
@@ -5428,6 +5489,7 @@ impl SyncEngine {
                 if inner4.stop.swap(true, Ordering::Relaxed) {
                     return;
                 }
+                inner4.startup_stop.notify_one();
                 inner4.round_reports.lock().unwrap().stopped();
                 inner4.note("Stopped: the time limit of this run was reached");
                 inner4.wake.notify_one();
@@ -5437,6 +5499,14 @@ impl SyncEngine {
         }
         steps.step("done");
         Ok(engine)
+    }
+
+    pub fn network_start_deadline(&self) -> Option<Instant> {
+        self.network_start_deadline
+    }
+
+    pub fn network_start_pending(&self) -> bool {
+        self.network_start_pending.load(Ordering::Acquire)
     }
 
     fn start_sync_workers(&self, every: Duration) {
@@ -5708,6 +5778,7 @@ impl SyncEngine {
             round: tokio::sync::Mutex::new(()),
             round_reports: Mutex::new(sync_request::Reports::default()),
             stop: AtomicBool::new(false),
+            startup_stop: Notify::new(),
             settle_again: Arc::default(),
             settling: Mutex::new(HashMap::new()),
             recovered: AtomicBool::new(false),
@@ -6949,6 +7020,10 @@ impl SyncEngine {
                 }
                 Ok(json!({"ok": true, "relay": on}))
             }
+            "cancel_startup" => {
+                self.request_stop();
+                Ok(json!({"ok": true}))
+            }
             "set_policy" => {
                 let mut deferred = self.deferred_workers.lock().unwrap();
                 let network = args.get("network").and_then(|v| v.as_bool());
@@ -6975,23 +7050,38 @@ impl SyncEngine {
                 if let Some(r) = args.get("reserve_bytes").and_then(|v| v.as_u64()) {
                     inner.reserve.store(r, Ordering::Relaxed);
                 }
-                if let Some((every, deadline)) = *deferred {
+                if let Some(every) = *deferred {
                     if network == Some(true) {
-                        let active = || !inner.stop.load(Ordering::Relaxed) && deadline.is_none_or(|end| Instant::now() < end);
-                        anyhow::ensure!(active(), "sync session expired before network admission");
+                        let deadline = self.network_start_deadline;
+                        let check = || {
+                            check_startup_deadline(deadline)?;
+                            if inner.stop.load(Ordering::Relaxed) {
+                                return Err(StartupFailure::Cancelled);
+                            }
+                            Ok(())
+                        };
+                        check()?;
                         #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
                         {
                             let carrier = inner.deferred_carrier.lock().unwrap().take();
                             if let Some(carrier) = carrier {
                                 if let Err(e) = self.rt.block_on(carrier.start(inner, deadline)) {
+                                    if e.is::<StartupFailure>() {
+                                        self.rt.block_on(inner.net.shutdown());
+                                        return Err(e);
+                                    }
                                     inner.note(format!("Reticulum did not start: {e:#}"));
                                 }
                             }
                         }
-                        anyhow::ensure!(active(), "sync session expired during network admission");
+                        if let Err(e) = check() {
+                            self.rt.block_on(inner.net.shutdown());
+                            return Err(e.into());
+                        }
                         inner.network.store(true, Ordering::Relaxed);
                         self.start_sync_workers(every);
                         *deferred = None;
+                        self.network_start_pending.store(false, Ordering::Release);
                     }
                     return Ok(json!({"ok": true}));
                 }
@@ -7143,6 +7233,7 @@ impl SyncEngine {
     /// Stop new work and wake admitted calls so an owner can drain them.
     pub fn request_stop(&self) {
         self.inner.stop.store(true, Ordering::Relaxed);
+        self.inner.startup_stop.notify_one();
         self.inner.round_reports.lock().unwrap_or_else(|e| e.into_inner()).stopped();
         if let Some(task) = self.inner.route_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
             task.abort();

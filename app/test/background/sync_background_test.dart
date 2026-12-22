@@ -348,6 +348,49 @@ void main() {
       expect(drains, greaterThanOrEqualTo(3), reason: 'two timer drains while it hung, one at the end');
     });
 
+    test('carrier admission shares the local open deadline', () async {
+      appLeaves();
+      final core = _SlowCarrier();
+      final result = run(core, openLimit: const Duration(seconds: 1), opener: (_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 450));
+        return core;
+      });
+      Timer? later;
+      try {
+        await core.admitting.future;
+        // The carrier would be ready within a fresh one-second timer, but
+        // past the deadline that includes opening local state.
+        later = Timer(const Duration(milliseconds: 750), core.unblock);
+        expect(await result.timeout(const Duration(seconds: 2)), 'skipped: the engine did not open in time');
+        expect(core.calls, ['set_policy', 'cancel_startup']);
+        expect(core.closed, isTrue);
+        expect(lock.runs(kSyncWork), isFalse);
+      } finally {
+        later?.cancel();
+        core.unblock();
+        await result;
+      }
+    });
+
+    test('foreground intent cancels stalled carrier admission', () async {
+      appLeaves();
+      final core = _SlowCarrier();
+      final result = run(core);
+      try {
+        await core.admitting.future;
+        lock.appOpened();
+        expect(await result.timeout(const Duration(seconds: 2)),
+            'skipped: sync admission changed while the engine opened');
+        expect(core.calls, ['set_policy', 'cancel_startup']);
+        expect(core.closed, isTrue);
+        expect(lock.runs(kSyncWork), isFalse);
+      } finally {
+        lock.appClosed();
+        core.unblock();
+        await result;
+      }
+    });
+
     test('opens nothing when the app is open, its own engine runs, Add PDF runs, or another run holds it', () async {
       appLeaves();
       var opens = 0;
@@ -721,6 +764,28 @@ void main() {
       expect(syncBackgroundNote(android: false, ios: false), isNull);
     });
   });
+}
+
+class _SlowCarrier extends RoundCore {
+  final admitting = Completer<void>();
+  final _policy = Completer<Map<String, dynamic>>();
+
+  void unblock() {
+    if (!_policy.isCompleted) _policy.complete({'ok': true});
+  }
+
+  @override
+  Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    if (method == 'set_policy') {
+      calls.add(method);
+      admitting.complete();
+      return _policy.future;
+    }
+    if (method == 'cancel_startup' && !_policy.isCompleted) {
+      _policy.completeError(const CacheSearchException('cancelled', 'carrier stopped'));
+    }
+    return super.call(method, args);
+  }
 }
 
 class _SlowClose implements SyncCoreLike {
