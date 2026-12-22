@@ -176,6 +176,7 @@ class LayoutState extends ChangeNotifier {
   AppFs? _fs;
   bool? _groupsReadFailed;
   InviteGroupsActivation? _inviteGroupsActivation;
+  bool _inviteActivationLoaded = false;
 
   InviteGroupsActivation? get inviteGroupsActivation => _inviteGroupsActivation;
 
@@ -222,7 +223,14 @@ class LayoutState extends ChangeNotifier {
   /// list. Turning off hides it and takes it off the bar (its data stays).
   void setOptionalOn(OptionalModule o, bool on) {
     if (_changeOptionalOn(o, on)) {
-      if (o == OptionalModule.groups) _inviteGroupsActivation = null;
+      if (o == OptionalModule.groups && _inviteGroupsActivation != null) {
+        try {
+          _fs!.writeStringAtomicSync(AppRoot.support, _inviteActivationFile, 'null');
+          _inviteGroupsActivation = null;
+        } catch (_) {
+          // Keep the durable marker so the controller can reconcile it again.
+        }
+      }
       _save();
     }
   }
@@ -246,31 +254,30 @@ class LayoutState extends ChangeNotifier {
     if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
     final savedModules = Set<OptionalModule>.of(_modulesOn!);
     final savedPinned = List<ModuleId>.of(_pinned);
-    final savedActivation = _inviteGroupsActivation;
     final changed = _changeOptionalOn(module, on);
-    if (finishInviteActivation) _inviteGroupsActivation = null;
-    if (!changed && identical(savedActivation, _inviteGroupsActivation)) return;
-    try {
-      await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
-    } catch (_) {
-      _modulesOn = savedModules;
-      _pinned = savedPinned;
-      _inviteGroupsActivation = savedActivation;
-      rethrow;
+    if (changed) {
+      try {
+        await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
+      } catch (_) {
+        _modulesOn = savedModules;
+        _pinned = savedPinned;
+        rethrow;
+      }
+      notifyListeners();
     }
-    notifyListeners();
+    if (finishInviteActivation && _inviteGroupsActivation != null) {
+      await _writeInviteActivation(null);
+    }
   }
 
   Future<void> persistInviteGroupsActivation(InviteGroupsActivation activation) async {
     if (!ready || !modulesSeeded) throw StateError('Module settings are not ready');
-    final saved = _inviteGroupsActivation;
+    await _writeInviteActivation(activation);
+  }
+
+  Future<void> _writeInviteActivation(InviteGroupsActivation? activation) async {
+    await _fs!.writeStringAtomic(AppRoot.support, _inviteActivationFile, jsonEncode(activation?.toJson()));
     _inviteGroupsActivation = activation;
-    try {
-      await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
-    } catch (_) {
-      _inviteGroupsActivation = saved;
-      rethrow;
-    }
   }
 
   /// Every Home block, in the order Home shows them.
@@ -305,15 +312,31 @@ class LayoutState extends ChangeNotifier {
   }
 
   static const String _name = 'layout.json';
+  static const String _inviteActivationFile = 'invite-groups-activation.json';
 
   Future<void> _read() async {
     try {
       final text = await readSettingsString(_fs!, _name);
+      final j = text == null ? <String, dynamic>{} : jsonDecode(text) as Map<String, dynamic>;
+      final legacyActivation = j['inviteGroupsActivation'];
+      if (!_inviteActivationLoaded) {
+        // This file is device-local, outside the backup and settings-sync allow-lists.
+        final stored = await _fs!.readString(AppRoot.support, _inviteActivationFile);
+        final value = stored == null ? legacyActivation : jsonDecode(stored);
+        if (value is Map<String, dynamic>) {
+          final activation = InviteGroupsActivation.fromJson(value);
+          if (stored == null) {
+            await _writeInviteActivation(activation);
+          } else {
+            _inviteGroupsActivation = activation;
+          }
+        }
+      }
       if (text == null) {
+        _inviteActivationLoaded = true;
         _groupsReadFailed = false;
         return;
       }
-      final j = jsonDecode(text) as Map<String, dynamic>;
       final pinned = <ModuleId>[];
       for (final n in (j['pinned'] as List? ?? const [])) {
         final m = ModuleId.byName(n as String?);
@@ -332,8 +355,6 @@ class LayoutState extends ChangeNotifier {
       final modules = j.containsKey('modulesOn')
           ? {for (final n in (j['modulesOn'] as List? ?? const [])) ?OptionalModule.byName(n as String?)}
           : _modulesOn;
-      final activation = j['inviteGroupsActivation'];
-      _inviteGroupsActivation = activation is Map<String, dynamic> ? InviteGroupsActivation.fromJson(activation) : null;
       final off = {for (final n in (j['off'] as List? ?? const [])) ?HomeBlock.byName(n as String?)};
       final shortcuts = <Shortcut>[];
       for (final s in (j['shortcuts'] as List? ?? const [])) {
@@ -351,6 +372,10 @@ class LayoutState extends ChangeNotifier {
       _shortcuts
         ..clear()
         ..addAll(shortcuts);
+      if (!_inviteActivationLoaded && j.containsKey('inviteGroupsActivation')) {
+        await _fs!.writeStringAtomic(AppRoot.support, _name, jsonEncode(_layoutJson()));
+      }
+      _inviteActivationLoaded = true;
       _groupsReadFailed = false;
     } catch (_) {
       // A damaged or inaccessible layout might be the only saved record of Groups being off.
@@ -368,7 +393,6 @@ class LayoutState extends ChangeNotifier {
   Map<String, dynamic> _layoutJson() => {
         'pinned': [for (final m in _pinned) m.name],
         if (_modulesOn != null) 'modulesOn': [for (final o in _modulesOn!) o.name],
-        if (_inviteGroupsActivation case final activation?) 'inviteGroupsActivation': activation.toJson(),
         'blocks': [for (final b in _order) b.name],
         'off': [for (final b in _off) b.name],
         'shortcuts': [for (final s in _shortcuts) s.toJson()],

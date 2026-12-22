@@ -29,7 +29,6 @@ Future<void> openGroupJoin(BuildContext context, GroupsEnv env, LayoutState layo
         invite: invite,
         turnsOnGroups: () => !layout.modulesSeeded || !layout.optionalOn(OptionalModule.groups) || env.groups.sharing.groupsOff == true,
         beforeJoin: () => env.groups.prepareInviteJoin(layout),
-        beforeNearby: () => env.groups.prepareInviteJoin(layout, provisional: false),
       ),
     ));
 

@@ -422,7 +422,7 @@ const String kStillHeldByAll = 'Still paused: all your groups are paused. Resume
 String yourLocationLine(GroupSharing s, String group, DateTime now) {
   if (s.isSharing) return 'Only people in $group see it.';
   if (s.isPaused) {
-    final when = s.pausedUntil == null ? 'Paused' : 'Paused until ${untilText(s.pausedUntil!, now)}';
+    final when = s.pausedUntil == null ? 'Paused. Tap “Share again now” to resume' : 'Paused until ${untilText(s.pausedUntil!, now)}';
     return '$when. Nothing new goes to $group; members may still see your last shared location.';
   }
   return "Off. You're not sending your location to $group.";

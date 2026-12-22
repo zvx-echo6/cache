@@ -268,7 +268,7 @@ class GroupsController extends ChangeNotifier {
 
   static const _joinSettingsUnavailable = CacheSearchException('sync', 'Groups settings could not be read. Try again.');
 
-  Future<void> prepareInviteJoin(LayoutState layout, {bool provisional = true}) async {
+  Future<void> prepareInviteJoin(LayoutState layout) async {
     _inviteLayout = layout;
     if (!layout.ready) await layout.reload();
     if (!layout.ready) throw _joinSettingsUnavailable;
@@ -288,7 +288,7 @@ class GroupsController extends ChangeNotifier {
         }
       }
       if (layout.optionalOn(OptionalModule.groups) && sharing.groupsOff == false) return;
-      if (provisional && layout.inviteGroupsActivation == null) {
+      if (layout.inviteGroupsActivation == null) {
         final held = await sharing.groups();
         final waiting = await sharing.groupJoining();
         await layout.persistInviteGroupsActivation(InviteGroupsActivation(
@@ -344,34 +344,43 @@ class GroupsController extends ChangeNotifier {
     String? anchor,
     Future<void> Function()? beforeJoin,
     VoidCallback? onNameSaveFailed,
-  }) async {
+  }) => _whileJoining<GroupJoin>(() async {
+    await beforeJoin?.call();
+    final n = name.trim();
+    final newName = n.isEmpty || n == myName ? null : n;
+    final result = await join(code, anchor: anchor, name: newName);
+    if (newName != null && (result.pending || result.group != null)) {
+      try {
+        await setMyName(newName);
+      } catch (_) {
+        onNameSaveFailed?.call();
+      }
+    }
+    final layout = _inviteLayout;
+    final activation = layout?.inviteGroupsActivation;
+    // A retry can return a request that was already waiting when the switch was turned on.
+    if (layout != null && activation != null && activation.requestsBefore.contains(result.request)) {
+      await layout.persistInviteGroupsActivation(InviteGroupsActivation(
+        activation.groupsBefore, {...activation.requestsBefore}..remove(result.request),
+      ));
+    }
+    return result;
+  });
+
+  Future<void> joinNearbyFromInvite(Future<void> Function() openNearby) =>
+      _whileJoining<void>(openNearby);
+
+  Future<T> _whileJoining<T>(Future<T> Function() join) async {
     if (_joiningByCode || _settlingInviteActivation) throw const CacheSearchException('sync', 'Another join is already in progress.');
     _joiningByCode = true;
     GroupJoin? result;
     try {
-      await beforeJoin?.call();
-      final n = name.trim();
-      final newName = n.isEmpty || n == myName ? null : n;
-      result = await join(code, anchor: anchor, name: newName);
-      if (newName != null && (result.pending || result.group != null)) {
-        try {
-          await setMyName(newName);
-        } catch (_) {
-          onNameSaveFailed?.call();
-        }
-      }
-      final layout = _inviteLayout;
-      final activation = layout?.inviteGroupsActivation;
-      // A retry can return a request that was already waiting when the switch was turned on.
-      if (layout != null && activation != null && activation.requestsBefore.contains(result.request)) {
-        await layout.persistInviteGroupsActivation(InviteGroupsActivation(
-          activation.groupsBefore, {...activation.requestsBefore}..remove(result.request),
-        ));
-      }
-      return result;
+      final value = await join();
+      if (value is GroupJoin) result = value;
+      return value;
     } finally {
       _joiningByCode = false;
-      if (result?.pending != true) await _settleInviteActivation(joined: result?.group != null);
+      await _settleInviteActivation(joined: result?.group != null);
     }
   }
 

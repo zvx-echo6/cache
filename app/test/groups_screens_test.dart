@@ -338,10 +338,14 @@ void main() {
     await tester.pump();
     expect(find.text('Join this group?'), findsOneWidget);
     expect(find.text('Joining turns on Groups. Your location stays off for this group.'), findsOneWidget);
-    await tapKey(tester, g, 'join-go');
+    await tester.runAsync(() => tester.tap(find.byKey(const ValueKey('join-go'))));
+    await g.settle(tester, ms: 120);
     expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget, reason: 'the members are asked first');
     expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing, reason: 'not in yet');
+    // Deliver approval in the real I/O zone before the card's fake-clock poll.
+    g.fake.joinState = 'joined';
+    await tester.runAsync(() => g.groups.joinStatus('req1'));
     await letIn(tester, g);
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
     expect(layout.optionalOn(OptionalModule.groups), isTrue);

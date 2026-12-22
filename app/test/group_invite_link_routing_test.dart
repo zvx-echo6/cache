@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:cache/groups/groups_env.dart';
+import 'package:cache/groups/groups_pages.dart';
 import 'package:cache/layout/adaptive.dart';
 import 'package:cache/layout/layout_state.dart';
 import 'package:cache/layout/modules.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
+import 'package:cache/platform/backup_scope.dart';
 import 'package:cache/screens/settings/sharing_page.dart';
 import 'package:cache/screens/shell.dart';
 import 'package:cache/settings/hub.dart';
@@ -25,6 +27,11 @@ final _anchor = '0123456789abcdef' * 6;
 final _https = buildGroupInviteUrl(_group, groupName: 'Family', anchor: _anchor)!;
 const _join = ValueKey('join-go');
 const _name = ValueKey('your-name');
+
+Future<void> _tapWritingActivation(WidgetTester tester, Key key) async {
+  // The device-local marker uses the real asynchronous file worker.
+  await tester.runAsync(() => tester.tap(find.byKey(key)));
+}
 
 class _InviteRig {
   _InviteRig(this.g, this.layout, this.dir, this.nav, this.hub);
@@ -95,7 +102,7 @@ void main() {
     linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Unreachable group', anchor: _anchor)!);
     await rig.g.settle(tester);
     await tester.enterText(find.byKey(_name), 'Edited Name');
-    await tester.tap(find.byKey(_join));
+    await _tapWritingActivation(tester, _join);
     await rig.g.settle(tester, ms: 120);
     expect(find.textContaining('could not reach the device'), findsOneWidget);
     expect(fake.name, 'Test phone');
@@ -106,6 +113,56 @@ void main() {
     final reopened = LayoutState(settingsDirOverride: rig.dir);
     await tester.runAsync(reopened.init);
     expect(reopened.optionalOn(OptionalModule.groups), isFalse);
+    expect(reopened.inviteGroupsActivation, isNull);
+    reopened.dispose();
+    rig.layout.setOptionalOn(OptionalModule.groups, true);
+    await tester.runAsync(() => rig.g.sharing.setGroupsEnabled(true));
+    await rig.g.settle(tester);
+    unawaited(rig.navigator.currentState!.push(MaterialPageRoute<void>(
+      builder: (_) => GroupPage(env: rig.g.env, groupId: 'old'),
+    )));
+    await rig.g.settle(tester);
+    expect(find.textContaining('Paused. Tap “Share again now” to resume'), findsOneWidget);
+    expect(find.byKey(const ValueKey('resume')), findsOneWidget);
+    expect(fake.argsOf['group_set_location'], isNull);
+    await rig.close(tester);
+  });
+
+  testWidgets('Nearby discovery from Groups off holds a provisional switch until the page is closed', (tester) async {
+    final fake = GroupsFake()..groupsOff = true;
+    fake.add('old', 'Old group', state: 'sharing');
+    final rig = await _InviteRig.create(tester, fake: fake, seed: {});
+    await rig.launch(tester);
+    await tester.tap(find.text('Modules').last);
+    await rig.g.settle(tester);
+    await tester.tap(find.byKey(const ValueKey('modules-join-group')));
+    await rig.g.settle(tester);
+    await _tapWritingActivation(tester, const ValueKey('join-nearby'));
+    await rig.g.settle(tester);
+    expect(find.byType(JoinNearbyPage), findsOneWidget);
+    expect(fake.groupsOff, isFalse);
+    expect(rig.layout.inviteGroupsActivation?.groupsBefore, {'old'});
+    final marker = File('${rig.dir.path}/invite-groups-activation.json');
+    expect(marker.readAsStringSync(), contains('old'));
+    expect(isBackedUp('invite-groups-activation.json'), isFalse);
+    expect(File('${rig.dir.path}/layout.json').readAsStringSync(), isNot(contains('inviteGroupsActivation')));
+    rig.navigator.currentState!.pop();
+    await rig.g.settle(tester, ms: 120);
+    expect(fake.groupsOff, isTrue);
+    expect(rig.layout.optionalOn(OptionalModule.groups), isFalse);
+    expect(marker.readAsStringSync(), 'null');
+    await rig.close(tester);
+  });
+
+  testWidgets('the former layout marker is migrated once and removed from layout backups', (tester) async {
+    final rig = await _InviteRig.create(tester, seed: {});
+    final file = File('${rig.dir.path}/layout.json');
+    file.writeAsStringSync('{"modulesOn":["groups"],"inviteGroupsActivation":{"groupsBefore":["old"],"requestsBefore":[]}}');
+    final reopened = LayoutState(settingsDirOverride: rig.dir);
+    await tester.runAsync(reopened.init);
+    expect(reopened.inviteGroupsActivation?.groupsBefore, {'old'});
+    expect(file.readAsStringSync(), isNot(contains('inviteGroupsActivation')));
+    await tester.runAsync(() => reopened.persistOptionalOn(OptionalModule.groups, false, finishInviteActivation: true));
     expect(reopened.inviteGroupsActivation, isNull);
     reopened.dispose();
     await rig.close(tester);
@@ -119,7 +176,7 @@ void main() {
       await rig.launch(tester);
       linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Result $ending', anchor: _anchor)!);
       await rig.g.settle(tester);
-      await tester.tap(find.byKey(_join));
+      await _tapWritingActivation(tester, _join);
       await rig.g.settle(tester, ms: 120);
       expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget);
       final reopened = LayoutState(settingsDirOverride: rig.dir);
@@ -128,7 +185,7 @@ void main() {
       reopened.dispose();
 
       if (ending == 'cancelled') {
-        await tester.tap(find.byKey(const ValueKey('join-cancel')));
+        await _tapWritingActivation(tester, const ValueKey('join-cancel'));
       } else if (ending == 'joined') {
         fake.joinState = 'joined';
         await tester.runAsync(() => rig.g.groups.joinStatus('req1'));
@@ -242,7 +299,7 @@ void main() {
     linkInbox.offer(_https);
     await rig.g.settle(tester);
     await tester.enterText(find.byKey(_name), 'New Name');
-    await tester.tap(find.byKey(_join));
+    await _tapWritingActivation(tester, _join);
     await rig.g.settle(tester);
     expect(find.text('Old group'), findsWidgets);
     expect(find.text('Your device name could not be saved.'), findsOneWidget);
@@ -259,14 +316,14 @@ void main() {
     await rig.launch(tester);
     linkInbox.offer(buildGroupInviteUrl(_group, groupName: 'Retry group', anchor: _anchor)!);
     await rig.g.settle(tester);
-    await tester.tap(find.byKey(_join));
+    await _tapWritingActivation(tester, _join);
     await rig.g.settle(tester);
     expect(find.text('The Groups settings could not be saved. Try again.'), findsOneWidget);
     expect(rig.layout.optionalOn(OptionalModule.groups), isFalse);
     expect(fake.groupsOff, isTrue);
     expect(fake.argsOf['group_join_code'], isNull);
     fake.refuse.remove('groups_enable_for_join');
-    await tester.tap(find.byKey(_join));
+    await _tapWritingActivation(tester, _join);
     await rig.g.settle(tester);
     expect(rig.layout.optionalOn(OptionalModule.groups), isTrue);
     expect(fake.argsOf['group_join_code'], hasLength(1));
@@ -309,7 +366,7 @@ void main() {
     expect(find.text('Join Family?'), findsOneWidget);
     expect(find.textContaining('sharing stays paused'), findsOneWidget);
     expect(tester.widget<TextField>(find.byKey(_name)).controller!.text, fake.name);
-    await tester.tap(find.byKey(_join));
+    await _tapWritingActivation(tester, _join);
     await rig.g.settle(tester);
     expect(fake.calls.indexOf('groups_enable_for_join'), lessThan(fake.calls.indexOf('group_join_code')));
     expect(fake.argsOf['group_join_code']!.single, {'code': _group, 'anchor': _anchor});
