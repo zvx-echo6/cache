@@ -66,7 +66,8 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   Fix? _fix;
   Future<void>? _cancelling;
   Timer? _retry;
-  int _retrySeconds = 1, _streamGeneration = 0;
+  int _retrySeconds = 1, _streamGeneration = 0, _resumeGeneration = 0;
+  bool _waitingForResume = false;
   bool _enabled = true, _androidRequested = false;
   bool _busy = false, _again = false, _observing = false;
 
@@ -108,7 +109,10 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(apply());
+    if (state != AppLifecycleState.resumed) return;
+    _resumeGeneration++;
+    _waitingForResume = false;
+    unawaited(apply());
   }
 
   /// Starts or stops the service to match: running while sharing is on and the phone has given "all the time". Call it when sharing
@@ -125,7 +129,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
         _again = false;
         final should = _enabled && wanted() && await access.read() == LocationAccess.always;
         if (should && _enabled && wanted()) {
-          if (_sub == null && _retry == null) {
+          if (_sub == null && _retry == null && !_waitingForResume) {
             await _cancelling;
             if (_enabled && wanted()) _start();
           }
@@ -154,6 +158,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             allowBackgroundLocationUpdates: true,
           );
     final generation = ++_streamGeneration;
+    final resumeGeneration = _resumeGeneration;
     try {
       final positions = _positions?.call(settings) ?? (_android ? _androidPositions() :
           _iosEvents.receiveBroadcastStream(settings.toJson()).map(Position.fromMap));
@@ -165,7 +170,11 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
           _fix = Fix(lat: p.latitude, lon: p.longitude, accuracyM: p.accuracy, time: p.timestamp);
           notifyListeners();
         },
-        onError: (Object _) => _streamEnded(generation),
+        onError: (Object error) => _streamEnded(
+          generation,
+          waitForResume: _android && error is PlatformException &&
+              error.code == 'group_location_resume_needed' && resumeGeneration == _resumeGeneration,
+        ),
         onDone: () => _streamEnded(generation),
       );
     } catch (_) {
@@ -173,14 +182,18 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     }
   }
 
-  void _streamEnded(int generation) {
+  void _streamEnded(int generation, {bool waitForResume = false}) {
     if (!_enabled || generation != _streamGeneration) return;
+    _cancelling = _cancelStream();
+    if (waitForResume) {
+      _waitingForResume = true;
+      return;
+    }
     _retry = _retryTimer(Duration(seconds: _retrySeconds), () {
       _retry = null;
       unawaited(apply());
     });
     _retrySeconds = (_retrySeconds * 2).clamp(1, 60);
-    _cancelling = _cancelStream();
   }
 
   Future<void> _cancelStream() async {

@@ -33,6 +33,7 @@ import com.happylittlellc.cache.car.SharedEngine
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** The group stream has its own provider registration, independent of map and guidance subscriptions. */
 class GroupLocationService : Service(), LocationListenerCompat {
@@ -54,7 +55,7 @@ class GroupLocationService : Service(), LocationListenerCompat {
     private val main = Handler(Looper.getMainLooper())
     private val restoreDeadline = Runnable {
         if (sink == null) {
-            if (GroupLocationRestartReceiver.wanted(this)) notifyResumeNeeded(this)
+            if (GroupLocationRestartReceiver.wanted(this)) deferStart(this)
             stopSelf()
         }
     }
@@ -64,6 +65,14 @@ class GroupLocationService : Service(), LocationListenerCompat {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val restoring = intent?.action == GroupLocationRestartReceiver.RESTORE
         if (!hasAlwaysPermission(this)) {
+            // A grant may disappear after startForegroundService. Complete the foreground handshake
+            // without a location service type, which Android 14+ would reject without the grant.
+            val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE else 0
+            try {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(this, resume = true), type)
+            } catch (e: RuntimeException) {
+                Log.w(TAG, "Android declined the foreground handoff", e)
+            }
             fail("Location permission changed")
             stopSelf()
             return START_NOT_STICKY
@@ -72,15 +81,15 @@ class GroupLocationService : Service(), LocationListenerCompat {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(this), ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             active = this
             if (restoring) {
-                SharedEngine.forBackgroundSharing(this)
                 main.removeCallbacks(restoreDeadline)
-                main.postDelayed(restoreDeadline, 90_000)
+                main.postDelayed(restoreDeadline, RESTORE_TIMEOUT_MS)
+                SharedEngine.forBackgroundSharing(this)
             }
             startUpdates()
         } catch (e: RuntimeException) {
             Log.w(TAG, "Location foreground service could not start", e)
-            fail("Android declined to start location sharing")
-            if (restoring) notifyResumeNeeded(this)
+            deferStart(this)
+            failUntilResumed()
             stopSelf()
         }
         return START_NOT_STICKY
@@ -88,7 +97,9 @@ class GroupLocationService : Service(), LocationListenerCompat {
 
     @SuppressLint("MissingPermission")
     private fun startUpdates() {
-        if (sink == null || provider != null) return
+        if (sink == null) return
+        main.removeCallbacks(restoreDeadline)
+        if (provider != null) return
         if (!hasAlwaysPermission(this)) {
             fail("Location permission changed")
             return
@@ -173,9 +184,16 @@ class GroupLocationService : Service(), LocationListenerCompat {
         private const val FIX_INTERVAL_MS = 30_000L
         private const val SEND_WINDOW_MS = 8_000L
         private const val HEARTBEAT_MS = 15 * 60_000L
+        private const val RESTORE_TIMEOUT_MS = 30_000L
         private var sink: EventChannel.EventSink? = null
         private var active: GroupLocationService? = null
+        private val resumeRequired = AtomicBoolean(false)
         val running get() = active != null
+        internal val waitingForResume get() = resumeRequired.get()
+
+        internal fun cacheResumed() {
+            resumeRequired.set(false)
+        }
 
         internal fun hasAlwaysPermission(context: Context): Boolean =
             (hasFinePermission(context) || granted(context, Manifest.permission.ACCESS_COARSE_LOCATION)) &&
@@ -189,6 +207,10 @@ class GroupLocationService : Service(), LocationListenerCompat {
             sink?.error("group_location_unavailable", message, null)
         }
 
+        private fun failUntilResumed() {
+            sink?.error("group_location_resume_needed", "Open Cache to resume location sharing", null)
+        }
+
         internal fun dispatchHeartbeat() {
             active?.onHeartbeat()
         }
@@ -199,14 +221,17 @@ class GroupLocationService : Service(), LocationListenerCompat {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
                     sink = events
                     val service = active
-                    if (service != null) {
+                    if (waitingForResume) {
+                        failUntilResumed()
+                    } else if (service != null) {
                         service.startUpdates()
                     } else {
                         try {
                             ContextCompat.startForegroundService(app, Intent(app, GroupLocationService::class.java))
                         } catch (e: RuntimeException) {
                             Log.w(TAG, "Location service launch was declined", e)
-                            fail("Android declined to start location sharing")
+                            deferStart(app)
+                            failUntilResumed()
                         }
                     }
                 }
@@ -227,7 +252,11 @@ class GroupLocationService : Service(), LocationListenerCompat {
             }
         }
 
-        internal fun notifyResumeNeeded(context: Context) {
+        internal fun deferStart(context: Context) {
+            if (resumeRequired.compareAndSet(false, true)) notifyResumeNeeded(context)
+        }
+
+        private fun notifyResumeNeeded(context: Context) {
             val manager = context.getSystemService(NotificationManager::class.java)
             if (!manager.areNotificationsEnabled()) return
             try {

@@ -160,6 +160,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onResume() {
+        GroupLocationService.cacheResumed()
         super.onResume()
         window.decorView.removeCallbacks(leaveCheck)
         FgsAddArm.resumed()

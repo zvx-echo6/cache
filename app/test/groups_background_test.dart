@@ -2,6 +2,8 @@ import 'dart:async';
 
 import 'package:cache/groups/groups_background_location.dart';
 import 'package:cache/settings/location_access.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -184,6 +186,46 @@ void main() {
     retry.fire();
     await _settle();
     expect(streams, hasLength(2));
+    b.dispose();
+    for (final stream in streams) {
+      await stream.close();
+    }
+  });
+
+  test('an Android background start refusal waits for Cache to resume', () async {
+    final streams = <StreamController<Position>>[];
+    final retries = <_Retry>[];
+    final b = GroupsBackgroundLocation(
+      access: FakeAccess(LocationAccess.always),
+      wanted: () => true,
+      positions: (_) {
+        streams.add(StreamController<Position>());
+        return streams.last.stream;
+      },
+      retryTimer: (delay, run) {
+        final retry = _Retry(delay, run);
+        retries.add(retry);
+        return retry;
+      },
+      android: true,
+      ios: false,
+    );
+    await b.apply();
+    streams.single.addError(PlatformException(code: 'group_location_resume_needed'));
+    await _settle();
+    expect(b.running, isFalse);
+    expect(retries, isEmpty);
+    await b.apply();
+    b.didChangeAppLifecycleState(AppLifecycleState.paused);
+    await _settle();
+    expect(streams, hasLength(1));
+
+    b.didChangeAppLifecycleState(AppLifecycleState.resumed);
+    await _settle();
+    expect(streams, hasLength(2));
+    streams.last.add(_pos(43.6));
+    await _settle();
+    expect(b.fix?.lat, 43.6);
     b.dispose();
     for (final stream in streams) {
       await stream.close();

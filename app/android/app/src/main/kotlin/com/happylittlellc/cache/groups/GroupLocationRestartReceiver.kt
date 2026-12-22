@@ -13,7 +13,7 @@ class GroupLocationRestartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val app = context.applicationContext
-        if (!GroupLocationService.hasAlwaysPermission(app)) return
+        if (GroupLocationService.waitingForResume || !GroupLocationService.hasAlwaysPermission(app)) return
         val receipt = goAsync()
         Thread({
             try {
@@ -22,7 +22,7 @@ class GroupLocationRestartReceiver : BroadcastReceiver() {
                 }
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Android declined to restore location sharing", e)
-                GroupLocationService.notifyResumeNeeded(app)
+                GroupLocationService.deferStart(app)
             } finally {
                 receipt.finish()
             }

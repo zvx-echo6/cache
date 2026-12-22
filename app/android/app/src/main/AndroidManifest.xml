@@ -93,7 +93,7 @@
         <service
             android:name=".groups.GroupLocationService"
             android:exported="false"
-            android:foregroundServiceType="location" />
+            android:foregroundServiceType="location|shortService" />
         <receiver android:name=".groups.GroupLocationHeartbeatReceiver" android:exported="false" />
         <receiver android:name=".groups.GroupLocationRestartReceiver" android:exported="false">
             <intent-filter>
