@@ -999,12 +999,14 @@ void _screenTests() {
         ..add('g1', 'Family', who: [member('sam', 'Sam')])
         ..positions['g1'] = [position('sam', 'Sam', precision: 'approx', at: g.clock.subtract(const Duration(minutes: 3)))];
       await g.start(tester);
-      final notebooks = fakeNotebook(FakeNotebookBackend());
+      final notebookBackend = FakeNotebookBackend();
+      final notebooks = fakeNotebook(notebookBackend);
       final book = await notebooks.ensureSavedPlaces();
       final pin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
         title: 'Quiet spring', place: const NbPlace(lat: 42.5, lon: -113.5, key: 'k0'));
       final oldPin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
         title: 'Quiet camp', place: const NbPlace(lat: 42.5, lon: -113.5));
+      (notebookBackend.entries.singleWhere((e) => e['id'] == oldPin.id)['place'] as Map).remove('key');
       final m = _Maps()
         ..groups = g.map
         ..notebooks = notebooks;
