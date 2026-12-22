@@ -163,32 +163,35 @@ fn fts_expr(ws: &[String], any: bool) -> Option<String> {
 struct Query {
     head: String,
     state: Option<String>,
-    area: Option<String>,
+    areas: Vec<String>,
 }
 
-/// Splits "Walgreens, Burley, Idaho" into the name, a state filter and an area. Qualifiers are matched against the
-/// states and town names in the packs; a trailing state (full name or two-letter code, in any letter case) also counts.
+impl Query {
+    fn matches_state(&self, state: Option<&str>) -> bool {
+        self.state.as_deref().is_none_or(|want| state == Some(want))
+    }
+
+    fn matches_admin<const N: usize>(&self, state: Option<&str>, fields: [Option<&str>; N]) -> bool {
+        self.matches_state(state) && self.areas.iter().all(|area| matches_admin_area(area, fields))
+    }
+}
+
+fn matches_admin_area<const N: usize>(area: &str, fields: [Option<&str>; N]) -> bool {
+    fields.into_iter().flatten().any(|value| norm(value) == area)
+}
+
+/// Splits "Walgreens, Burley, Idaho" into a name and geographic qualifiers. State names and codes come from pack
+/// metadata. Every other comma qualifier must match a row's administrative fields.
 fn parse_query(q: &str, states: &[(String, String)]) -> Query {
     let find_state = |s: &str| -> Option<String> {
-        let t = s.trim();
-        let t = t.to_lowercase();
-        states.iter().find(|(c, n)| c.to_lowercase() == t || n.to_lowercase() == t).map(|(c, _)| c.clone())
+        let t = norm(s);
+        states.iter().find(|(c, n)| norm(c) == t || norm(n) == t).map(|(c, _)| c.clone())
     };
-    let parts: Vec<&str> = q.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
-    if parts.is_empty() {
-        return Query { head: String::new(), state: None, area: None };
-    }
+    let mut parts = q.split(',').map(str::trim).filter(|p| !p.is_empty()).peekable();
+    let mut head = parts.next().unwrap_or_default().to_string();
     let mut state = None;
-    let mut area = None;
-    for p in &parts[1..] {
-        if let Some(c) = find_state(p) {
-            state = Some(c);
-        } else if area.is_none() {
-            area = Some(p.to_string());
-        }
-    }
-    let mut head = parts[0].to_string();
-    if parts.len() == 1 {
+    let mut areas = Vec::new();
+    if parts.peek().is_none() {
         // "Stanley Idaho": strip a trailing state name (one to three words) or code, whatever its letter case.
         let toks: Vec<&str> = head.split_whitespace().collect();
         for take in (1..=3.min(toks.len().saturating_sub(1))).rev() {
@@ -199,8 +202,15 @@ fn parse_query(q: &str, states: &[(String, String)]) -> Query {
                 break;
             }
         }
+    } else {
+        for part in parts {
+            match find_state(part) {
+                Some(code) if state.is_none() || state.as_ref() == Some(&code) => state = Some(code),
+                _ => areas.push(norm(part)),
+            }
+        }
     }
-    Query { head, state, area }
+    Query { head, state, areas }
 }
 
 /// (code, name) of every state the packs know, once each.
@@ -354,12 +364,12 @@ pub(crate) fn street_names(
     let whole = if query.contains(',') {
         parse_query(query, &states_of(packs))
     } else {
-        Query { head: query.to_string(), state: None, area: None }
+        Query { head: query.to_string(), state: None, areas: Vec::new() }
     };
-    if let Some((head, town)) = trailing_town.filter(|_| whole.area.is_none() && !query.contains(',')) {
+    if let Some((head, town)) = trailing_town.filter(|_| !query.contains(',')) {
         let has_town = norm(query).ends_with(&format!(" {}", norm(town)));
         if has_town {
-            let scoped = Query { head: head.to_string(), state: None, area: Some(town.to_string()) };
+            let scoped = Query { head: head.to_string(), state: None, areas: vec![norm(town)] };
             let found = street_matches(packs, scoped, near, fast);
             if !found.is_empty() {
                 return found;
@@ -370,29 +380,23 @@ pub(crate) fn street_names(
 }
 
 fn street_matches(packs: &[Arc<crate::pack::Pack>], query: Query, near: Option<(f64, f64)>, fast: bool) -> Vec<StreetMatch> {
-    let Query { head, state, area } = query;
-    let ws = words(&head);
+    let ws = words(&query.head);
     if ws.iter().map(|w| w.chars().count()).sum::<usize>() < 3 {
         return Vec::new();
     }
     let expr = ws.iter().map(|w| format!("\"{w}\"*")).collect::<Vec<_>>().join(" ");
-    let area = area.as_deref().map(norm);
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for p in packs.iter().filter(|p| p.has_addresses()) {
         // The debounced meaning pass can afford to rank very broad one-word matches.
-        if fast && ws.len() == 1 && area.is_none() && p.fts_streets_exceed(&expr, 1024).unwrap_or(false) {
+        if fast && ws.len() == 1 && query.areas.is_empty() && p.fts_streets_exceed(&expr, 1024).unwrap_or(false) {
             continue;
         }
         let mut rows = p.fts_streets_columns(&expr, ADDRESS_ROWS, false).unwrap_or_default();
         if let Some((lat, lon)) = near.filter(|_| rows.len() == ADDRESS_ROWS) {
             rows.extend(p.fts_streets_near_columns(&expr, lat, lon, ADDRESS_ROWS, false).unwrap_or_default());
         }
-        rows.retain(|r| {
-            state.as_ref().is_none_or(|s| r.state.as_ref() == Some(s))
-                && area.as_ref().is_none_or(|a| [r.locality.as_deref(), r.postal_city.as_deref()]
-                    .into_iter().flatten().any(|t| norm(t) == *a))
-        });
+        rows.retain(|r| query.matches_admin(r.state.as_deref(), [r.locality.as_deref(), r.postal_city.as_deref(), r.country.as_deref()]));
         for group in address::join(rows) {
             let r = &group[0];
             let uid = group.iter().map(|row| row.uid.as_str()).min().unwrap_or(&r.uid);
@@ -424,7 +428,7 @@ impl PackGeocoder {
             return Vec::new();
         }
         let q = parse_query(rest, &states_of(&all));
-        if q.area.is_none() {
+        if q.areas.is_empty() {
             // "123 Main St Boise": a run of the last words that is a town's name is the town, as after a comma (the longest
             // run first; the street keeps at least one word). When none gives an address, the whole text is the street.
             let toks: Vec<&str> = q.head.split_whitespace().collect();
@@ -433,7 +437,7 @@ impl PackGeocoder {
                 if !self.is_town(&all, &town, q.state.as_deref()) {
                     continue;
                 }
-                let split = Query { head: toks[..toks.len() - take].join(" "), state: q.state.clone(), area: Some(town) };
+                let split = Query { head: toks[..toks.len() - take].join(" "), state: q.state.clone(), areas: vec![norm(&town)] };
                 let hits = self.addresses_on(&packs, number, &split, near, limit);
                 if !hits.is_empty() {
                     return hits;
@@ -443,7 +447,7 @@ impl PackGeocoder {
         let mut hits = self.addresses_on(&packs, number, &q, near, limit);
         if hits.is_empty() && q.state.is_some() && !rest.contains(',') {
             // A street whose last word is also a state's code ("Oak Ct", "Main St NE"): the whole text is the street.
-            hits = self.addresses_on(&packs, number, &Query { head: rest.to_string(), state: None, area: None }, near, limit);
+            hits = self.addresses_on(&packs, number, &Query { head: rest.to_string(), state: None, areas: Vec::new() }, near, limit);
         }
         hits
     }
@@ -456,7 +460,7 @@ impl PackGeocoder {
         let expr = ws.iter().map(|w| format!("\"{}\"*", w.replace('"', ""))).collect::<Vec<_>>().join(" ");
         // the best text matches, and, when there are more of them than that, the matches nearest the town after the comma
         // (else the bias point): a street name many towns share is otherwise cut before the town or the distance is looked at
-        let town = q.area.as_ref().and_then(|area| self.area_town(area, q.state.as_deref(), near));
+        let town = q.areas.first().and_then(|area| self.area_town(area, q.state.as_deref(), near));
         let mut rows: Vec<address::StreetRow> = Vec::new();
         for p in packs {
             let best = p.fts_streets(&expr, ADDRESS_ROWS).unwrap_or_default();
@@ -467,14 +471,12 @@ impl PackGeocoder {
                 rows.extend(p.fts_streets_near(&expr, la, lo, ADDRESS_ROWS).unwrap_or_default().into_iter().filter(|r| !have.contains(&r.id)));
             }
         }
-        rows.retain(|r| q.state.as_ref().is_none_or(|s| r.state.as_ref().is_none_or(|rs| rs == s)));
-        if let Some(area) = &q.area {
-            let want = norm(area);
-            rows.retain(|r| {
-                [r.locality.as_deref(), r.postal_city.as_deref()].into_iter().flatten().any(|t| norm(t) == want)
-                    || town.is_some_and(|(la, lo)| haversine_km(la, lo, r.lat, r.lon) <= ADDRESS_AREA_KM)
-            });
-        }
+        rows.retain(|r| {
+            q.matches_state(r.state.as_deref()) && q.areas.iter().enumerate().all(|(i, area)| {
+                matches_admin_area(area, [r.locality.as_deref(), r.postal_city.as_deref(), r.country.as_deref()])
+                    || (i == 0 && town.is_some_and(|(la, lo)| haversine_km(la, lo, r.lat, r.lon) <= ADDRESS_AREA_KM))
+            })
+        });
         let mut hits: Vec<GeoHit> = Vec::new();
         for group in address::join(rows) {
             let Some(f) = address::find_number(&group, number) else { continue };
@@ -563,13 +565,13 @@ impl PackGeocoder {
 
         // A town named after the comma ("Walgreens, Burley") pulls ties toward that town.
         let mut bias = near;
-        if let Some(area) = &q.area {
+        if let Some(area) = q.areas.first() {
             let aw = words(area);
             if let Some(expr) = fts_expr(&aw, false) {
                 'outer: for p in &packs {
                     for (id, _) in p.fts_localities(&expr, 5).unwrap_or_default() {
                         if let Ok(Some(l)) = p.locality(id) {
-                            if q.state.as_ref().is_none_or(|s| l.state.as_ref() == Some(s)) && norm(&l.name) == norm(area) {
+                            if q.matches_state(l.state.as_deref()) && norm(&l.name) == *area {
                                 bias = Some((l.lat, l.lon));
                                 break 'outer;
                             }
@@ -591,7 +593,7 @@ impl PackGeocoder {
             for p in &packs {
                 for (id, bm25) in p.fts_localities(&expr, 60).unwrap_or_default() {
                     let Ok(Some(l)) = p.locality(id) else { continue };
-                    if q.state.as_ref().is_some_and(|s| l.state.as_ref() != Some(s)) {
+                    if !q.matches_admin(l.state.as_deref(), [l.county.as_deref(), l.country.as_deref()]) {
                         continue;
                     }
                     let alts = p.alt_names(true, id).unwrap_or_default();
@@ -644,7 +646,7 @@ impl PackGeocoder {
                 for (id, bm25) in found {
                     let Ok(Some(r)) = p.place(id) else { continue };
                     let Some(name) = r.name.clone() else { continue };
-                    if q.state.as_ref().is_some_and(|s| r.state.as_ref() != Some(s)) {
+                    if !q.matches_admin(r.state.as_deref(), [r.locality.as_deref(), r.county.as_deref(), r.country.as_deref()]) {
                         continue;
                     }
                     let alts = p.alt_names(false, id).unwrap_or_default();
@@ -734,7 +736,7 @@ impl PackGeocoder {
                     continue; // an exact name is `forward`'s business
                 }
                 let Ok(Some(l)) = p.locality(id) else { continue };
-                if q.state.as_ref().is_some_and(|s| l.state.as_ref() != Some(s)) {
+                if !q.matches_admin(l.state.as_deref(), [l.county.as_deref(), l.country.as_deref()]) {
                     continue;
                 }
                 let better = match &best {
@@ -858,9 +860,11 @@ mod tests {
     #[test]
     fn query_with_commas() {
         let q = parse_query("Stanley, Idaho", &st());
-        assert_eq!((q.head.as_str(), q.state.as_deref(), q.area), ("Stanley", Some("ID"), None));
-        let q = parse_query("Walgreens, Burley, ID", &st());
-        assert_eq!((q.head.as_str(), q.state.as_deref(), q.area.as_deref()), ("Walgreens", Some("ID"), Some("Burley")));
+        assert_eq!((q.head.as_str(), q.state.as_deref()), ("Stanley", Some("ID")));
+        assert!(q.areas.is_empty());
+        let q = parse_query("Walgreens, Burley, ID, US", &st());
+        assert_eq!((q.head.as_str(), q.state.as_deref()), ("Walgreens", Some("ID")));
+        assert_eq!(q.areas, ["burley", "us"]);
     }
 
     #[test]

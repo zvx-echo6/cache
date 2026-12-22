@@ -654,16 +654,52 @@ fn open_status_examples_and_no_note_without_hours() {
     assert!(v["places"].as_array().unwrap().iter().all(|p| p["open_status"] == "Hours not known" && p.get("hours").is_none()));
 }
 
-// A `near` that names nothing: the geocoder's any-word fallback must not become the centre.
-const WEAK_LABEL: &str = "current location (nothing found named \"Regional location\")";
+#[test]
+fn locate_and_search_require_the_named_region() {
+    use cache_tool::places::GeocodeQuery;
+
+    let (_d, ts, path) = setup("named-region");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT INTO places(id, name, locality, state, lat, lon, source, source_id)
+         VALUES (1001, 'Taos', 'Garden City', 'ID', 43.62, -116.24, 'osm', 'osm:n1001')",
+        [],
+    ).unwrap();
+    db.execute("INSERT INTO places_fts(rowid, name) VALUES (1001, 'Taos')", []).unwrap();
+    drop(db);
+
+    let cfg = PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None };
+    let (_, source) = cache_places::tools_and_source(&cfg);
+    let locate = tool(&ts, "locate");
+    let phone = loc(43.62, -116.24);
+    for name in ["Taos, New Mexico", "Taos, NM", "Taos, Garden City, New Mexico", "Bosie, New Mexico"] {
+        let found = run(locate, Some(&phone), json!({"place": name}));
+        assert_eq!(found["error"]["type"], "geocode_empty", "{found}");
+        assert_eq!(found["error"]["query"], name);
+        let searched = source.geocode(&GeocodeQuery {
+            text: name, near: None, bias: Some((phone.lat, phone.lon)), limit: 5,
+        }).unwrap();
+        assert!(searched.matches.is_empty(), "{name}");
+    }
+    for name in ["Taos", "Taos, Garden City", "Taos, Garden City, Idaho"] {
+        let found = run(locate, Some(&phone), json!({"place": name}));
+        assert_eq!(found["place_name"], "Taos (Garden City, ID)", "{found}");
+    }
+    let found = run(locate, Some(&phone), json!({"place": "Bosie, Idaho"}));
+    assert_eq!(found["place_name"], "Boise, ID", "{found}");
+}
 
 #[test]
-fn nearby_weak_near_falls_back_to_the_phone_when_the_location_is_known() {
+fn nearby_weak_near_is_geocode_empty_even_with_a_phone_location() {
     let (_d, ts, _) = setup("w1");
     let l = loc(42.5400, -113.7900);
-    let v = run(tool(&ts, "nearby"), Some(&l), json!({"category": "fuel", "near": " Regional location "}));
-    assert_eq!(v["center"], WEAK_LABEL);
-    assert_eq!(v["places"][0]["name"], "Chevron");
+    let nearby = tool(&ts, "nearby");
+    let e = run(nearby, Some(&l), json!({"category": "fuel", "near": " Regional location "}));
+    assert_eq!(e["error"]["type"], "geocode_empty", "{e}");
+    assert_eq!(e["error"]["query"], "Regional location");
+    let around_phone = run(nearby, Some(&l), json!({"category": "fuel"}));
+    assert_eq!(around_phone["center"], "current location");
+    assert_eq!(around_phone["places"][0]["name"], "Chevron");
 }
 
 #[test]

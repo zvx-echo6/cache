@@ -114,6 +114,11 @@ pub(crate) struct Center {
     pub origin_town: Option<String>,
 }
 
+pub(crate) fn place_not_found(name: &str) -> ToolError {
+    let query = name.trim();
+    ToolError::new("geocode_empty", format!("no place matches {query:?} in the downloaded maps")).with("query", query)
+}
+
 pub(crate) fn resolve_center(ctx: &ToolCtx, packs: &PackSet, geo: &dyn Geocoder, near: Option<&str>) -> Result<Center, ToolError> {
     match near {
         Some(name) => {
@@ -124,22 +129,11 @@ pub(crate) fn resolve_center(ctx: &ToolCtx, packs: &PackSet, geo: &dyn Geocoder,
                 return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
             }
             let bias = ctx.location.map(|l| (l.lat, l.lon));
-            // Only a hit the geocoder itself rates as the place the query named; an any-word match is not one.
-            match geocoder::named_hit(geo, name, bias) {
-                Some(h) => Ok(Center {
-                    lat: h.lat, lon: h.lon, label: h.label,
-                    origin_town: h.address.strip_prefix("town:").map(str::to_owned),
-                }),
-                None => match ctx.location {
-                    Some(l) => Ok(Center {
-                        lat: l.lat,
-                        lon: l.lon,
-                        label: format!("current location (nothing found named \"{}\")", name.trim()),
-                        origin_town: None,
-                    }),
-                    None => Err(ToolError::new("geocode_empty", format!("no place matches {:?}", name.trim())).with("query", name.trim())),
-                },
-            }
+            let hit = geocoder::named_hit(geo, name, bias).ok_or_else(|| place_not_found(name))?;
+            Ok(Center {
+                lat: hit.lat, lon: hit.lon, label: hit.label,
+                origin_town: hit.address.strip_prefix("town:").map(str::to_owned),
+            })
         }
         None => match ctx.location {
             Some(l) => Ok(Center { lat: l.lat, lon: l.lon, label: "current location".into(), origin_town: None }),
