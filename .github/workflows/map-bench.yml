@@ -1,172 +1,192 @@
-name: Places pack for one region
-run-name: Places pack for ${{ inputs.region_id }} from Overture ${{ inputs.overture_release }}
+# The route mini map's costs, measured on an Android emulator (no phone needed): the whole-route picture's render time and memory
+# (the app's own snapshotter, app/android/.../RouteSnapshot.kt) and the frame, CPU and memory cost of the live map with the picture
+# and its position dot (the app's distance rule, app/lib/nav/overview/overview_camera.dart). The bench app is tools/map_bench; the
+# workflow makes a Flutter project around it, copies the app's snapshotter and camera code in, builds it in profile mode and runs
+# it. The emulator draws with SwiftShader (software), so absolute frame and CPU numbers are worse than a phone's; the comparison
+# between the modes is what it is for. A second job builds the iOS snapshotter against the app's pinned MapLibre pod. Runs on a push to a branch named map-bench-* (a new workflow cannot be run by hand until it
+# is on the default branch), or by hand once it is. No secrets are used.
+name: Map bench
 
 on:
+  push:
+    branches: ['map-bench-*']
   workflow_dispatch:
-    inputs:
-      region_id:
-        description: 'Region id (idaho)'
-        required: true
-        type: string
-      geofabrik_url:
-        description: 'Dated Geofabrik .osm.pbf URL (YYMMDD)'
-        required: true
-        type: string
-      overture_release:
-        description: 'Overture release (YYYY-MM-DD.N)'
-        required: true
-        type: string
 
 permissions:
   contents: read
 
+concurrency:
+  group: map-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: 3.44.8
+
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: bash
-    env:
-      REGION_ID: ${{ inputs.region_id }}
-      GEOFABRIK_URL: ${{ inputs.geofabrik_url }}
-      OVERTURE_RELEASE: ${{ inputs.overture_release }}
-      DUCKDB_VERSION: '1.5.1'
-      RUST_VERSION: '1.99.1'
-      VALHALLA_IMAGE: ghcr.io/valhalla/valhalla:3.7.0-amd64@sha256:77398f0ebced99d3b9e7fb9b4fa385a60ce05e5c49c2d09b9fe8f901dac9b8c6
-      NATIVE: packages/cache_search/native
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
     steps:
-      - name: Check inputs
-        run: |
-          case "$REGION_ID" in
-            idaho) admin_state=Idaho ;;
-            *) echo "Unsupported region id: $REGION_ID" >&2; exit 1 ;;
-          esac
-          if [[ ! "$GEOFABRIK_URL" =~ ^https://download\.geofabrik\.de/north-america/us/idaho/idaho-[0-9]{6}\.osm\.pbf$ ]]; then
-            echo "Use a dated Geofabrik extract for Idaho" >&2
-            exit 1
-          fi
-          if [[ ! "$OVERTURE_RELEASE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\.[0-9]+$ ]]; then
-            echo "Use a pinned Overture release in YYYY-MM-DD.N format" >&2
-            exit 1
-          fi
-          input_dir="$RUNNER_TEMP/places-input"
-          output_dir="$RUNNER_TEMP/places-output"
-          mkdir -p "$input_dir" "$output_dir"
-          printf 'ADMIN_STATE=%s\nINPUT_DIR=%s\nOUTPUT_DIR=%s\n' \
-            "$admin_state" "$input_dir" "$output_dir" >> "$GITHUB_ENV"
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@v4
         with:
-          persist-credentials: false
-
-      - name: Install runner tools
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends osmium-tool sqlite3
-          python3 -m venv "$RUNNER_TEMP/places-venv"
-          "$RUNNER_TEMP/places-venv/bin/pip" install --no-cache-dir "duckdb==$DUCKDB_VERSION"
-          rustup toolchain install "$RUST_VERSION" --profile minimal
-
-      - name: Download and verify the Geofabrik snapshot
-        run: |
-          cd "$INPUT_DIR"
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
-            --output extract.osm.pbf.md5 "$GEOFABRIK_URL.md5"
-          read -r md5 _ < extract.osm.pbf.md5
-          [[ "$md5" =~ ^[0-9a-fA-F]{32}$ ]]
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
-            --output extract.osm.pbf "$GEOFABRIK_URL"
-          printf '%s  extract.osm.pbf\n' "$md5" | md5sum --check -
-          osmium fileinfo --json extract.osm.pbf > osm-fileinfo.json
-          bbox=$(jq -er '.header.boxes[0] | select(length == 4) | join(",")' osm-fileinfo.json)
-          printf 'OSM_MD5=%s\nREGION_BBOX=%s\n' "$md5" "$bbox" >> "$GITHUB_ENV"
-
-      - name: Export Overture places in the extract bounding box
-        run: |
-          "$RUNNER_TEMP/places-venv/bin/python" "$NATIVE/places_pack/scripts/overture_extract.py" \
-            --release "$OVERTURE_RELEASE" --bbox="$REGION_BBOX" --out "$INPUT_DIR" \
-            --places-only --threads "$(nproc)" --memory 4GB
-
-      - name: Build admin polygons from the verified snapshot
-        run: |
-          cd "$INPUT_DIR"
-          build_admins() {
-            docker run --rm --user "$(id -u):$(id -g)" --entrypoint /bin/sh \
-              --volume "$INPUT_DIR:/inputs" --workdir /inputs "$VALHALLA_IMAGE" -ceu '
-                valhalla_build_config --mjolnir-admin /inputs/admins.sqlite > valhalla.json
-                valhalla_build_admins --config valhalla.json "$1"
-              ' sh "$1"
-          }
-          has_idaho_boundary() {
-            [[ $(sqlite3 admins.sqlite "SELECT count(*) FROM admins WHERE admin_level = 4 AND name = 'Idaho' AND geom IS NOT NULL") -gt 0 ]]
-          }
-          active_pbf=extract.osm.pbf
-          build_admins "$active_pbf"
-          if ! has_idaho_boundary; then
-            # Regional Geofabrik files can omit ways of the state's boundary relation.
-            # Complete only that relation using the original snapshot's replication timestamp.
-            osm_at=$(jq -er '.header.option.osmosis_replication_timestamp' osm-fileinfo.json)
-            [[ "$osm_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
-            boundary_url=https://overpass-api.de/api/interpreter
-            query="[out:xml][timeout:120][date:\"$osm_at\"];relation(162116);(._;>>;);out meta;"
-            curl --fail --silent --show-error --retry 2 --max-time 180 --proto '=https' \
-              --user-agent "Cache places pack (https://github.com/$GITHUB_REPOSITORY)" \
-              --data-urlencode "data=$query" --output idaho-boundary.osm "$boundary_url"
-            osmium sort idaho-boundary.osm --output idaho-boundary.osm.pbf
-            osmium check-refs --check-relations idaho-boundary.osm.pbf
-            # Keep all objects already in the verified extract. getid returns 1
-            # for missing IDs, which are precisely what needs to be added.
-            osmium getid --id-osm-file idaho-boundary.osm.pbf --output existing-boundary.osm.pbf extract.osm.pbf \
-              || [[ $? == 1 && -s existing-boundary.osm.pbf ]]
-            osmium removeid --id-osm-file existing-boundary.osm.pbf --output missing-boundary.osm.pbf idaho-boundary.osm.pbf
-            osmium merge extract.osm.pbf missing-boundary.osm.pbf --output extract-with-boundary.osm.pbf
-            [[ $(osmium fileinfo --extended --get data.multiple_versions extract-with-boundary.osm.pbf) == no ]]
-            active_pbf=extract-with-boundary.osm.pbf
-            rm admins.sqlite
-            build_admins "$active_pbf"
-            jq -n --arg url "$boundary_url" --arg query "$query" --arg timestamp "$osm_at" \
-              --arg sha256 "$(sha256sum idaho-boundary.osm | cut -d ' ' -f1)" \
-              '{relation: 162116, url: $url, query: $query, snapshot: $timestamp, sha256: $sha256}' \
-              > "$OUTPUT_DIR/boundary-provenance.json"
-          fi
-          has_idaho_boundary
-          printf 'ACTIVE_PBF=%s\n' "$active_pbf" >> "$GITHUB_ENV"
-
-      - name: Build and inspect the region pack
-        run: |
-          cargo "+$RUST_VERSION" build --release --locked --manifest-path "$NATIVE/Cargo.toml" -p places_pack
-          builder="$NATIVE/target/release/places_pack"
-          "$builder" build --id "$REGION_ID" --name "$ADMIN_STATE" --admin-state "$ADMIN_STATE" \
-            --overture-csv "$INPUT_DIR/overture_places.csv" --osm-pbf "$INPUT_DIR/$ACTIVE_PBF" \
-            --admins "$INPUT_DIR/admins.sqlite" --out "$OUTPUT_DIR/places.sqlite"
-          "$builder" inspect "$OUTPUT_DIR/places.sqlite" | tee "$OUTPUT_DIR/inspect.txt"
-
-      - name: Record inputs and checksums
-        run: |
-          cd "$INPUT_DIR"
-          sha256sum extract.osm.pbf overture_places.csv admins.sqlite > "$OUTPUT_DIR/inputs.sha256"
-          if [[ "$ACTIVE_PBF" != extract.osm.pbf ]]; then
-            sha256sum "$ACTIVE_PBF" idaho-boundary.osm missing-boundary.osm.pbf >> "$OUTPUT_DIR/inputs.sha256"
-          fi
-          cp extract.osm.pbf.md5 osm-fileinfo.json "$OUTPUT_DIR/"
-          jq -n --arg region "$REGION_ID" --arg state "$ADMIN_STATE" \
-            --arg commit "$GITHUB_SHA" --arg workflow "$GITHUB_WORKFLOW_REF" \
-            --arg url "$GEOFABRIK_URL" --arg md5 "$OSM_MD5" --arg pbf "$ACTIVE_PBF" \
-            --argjson bbox "[$REGION_BBOX]" --argjson bytes "$(stat -c %s extract.osm.pbf)" \
-            --arg release "$OVERTURE_RELEASE" --arg duckdb "$DUCKDB_VERSION" \
-            --arg valhalla "$VALHALLA_IMAGE" --arg rust "$RUST_VERSION" \
-            '{region: $region, state: $state, builder_commit: $commit, workflow: $workflow,
-              osm: {url: $url, md5_url: ($url + ".md5"), md5: $md5, bytes: $bytes, bbox: $bbox, builder_input: $pbf},
-              overture: {release: $release, url: ("s3://overturemaps-us-west-2/release/" + $release +
-                "/theme=places/type=place/"), duckdb: $duckdb}, valhalla_image: $valhalla, rust: $rust}' \
-            > "$OUTPUT_DIR/provenance.json"
-          cd "$OUTPUT_DIR"
-          sha256sum -- *.sqlite *.txt *.sha256 *.md5 *.json > SHA256SUMS
-
-      - uses: actions/upload-artifact@v4
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
-          name: places-pack-${{ inputs.region_id }}
-          path: ${{ runner.temp }}/places-output
-          if-no-files-found: error
-          retention-days: 7
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rel-1.1') }}
+      - name: The bench project
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/map_bench"
+          flutter create --org co.cache.bench --project-name map_bench --platforms android "$B" > /dev/null
+          cd "$B"
+          # The same maplibre_gl as the app (its lock file's version).
+          V=$(awk '/^  maplibre_gl:/{f=1;next} f&&/version:/{gsub(/"/,"",$2);print $2;exit}' "$GITHUB_WORKSPACE/app/pubspec.lock")
+          echo "maplibre_gl $V"
+          flutter pub add "maplibre_gl:$V"
+          cp "$GITHUB_WORKSPACE/tools/map_bench/lib/main.dart" lib/main.dart
+          cp "$GITHUB_WORKSPACE/app/lib/nav/overview/overview_camera.dart" lib/overview_camera.dart
+          K=android/app/src/main/kotlin/co/cache/bench/map_bench
+          sed 's/^package com.happylittlellc.cache$/package co.cache.bench.map_bench/' \
+            "$GITHUB_WORKSPACE/app/android/app/src/main/kotlin/com/happylittlellc/cache/RouteSnapshot.kt" > "$K/RouteSnapshot.kt"
+          cat > "$K/MainActivity.kt" <<'KT'
+          package co.cache.bench.map_bench
+
+          import android.os.Debug
+          import android.os.Process
+          import io.flutter.embedding.android.FlutterActivity
+          import io.flutter.embedding.engine.FlutterEngine
+          import io.flutter.plugin.common.MethodChannel
+
+          class MainActivity : FlutterActivity() {
+              private var snapshot: RouteSnapshot? = null
+
+              override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+                  super.configureFlutterEngine(flutterEngine)
+                  snapshot = RouteSnapshot(this, flutterEngine.dartExecutor.binaryMessenger)
+                  MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache.bench/stats").setMethodCallHandler { call, result ->
+                      if (call.method != "read") return@setMethodCallHandler result.notImplemented()
+                      val mi = Debug.MemoryInfo()
+                      Debug.getMemoryInfo(mi)
+                      result.success(mapOf(
+                          "pssKb" to mi.totalPss,
+                          "graphicsKb" to (mi.getMemoryStat("summary.graphics")?.toIntOrNull() ?: -1),
+                          "nativeHeapKb" to (Debug.getNativeHeapAllocatedSize() / 1024),
+                          "cpuMs" to Process.getElapsedCpuTime(),
+                      ))
+                  }
+              }
+          }
+          KT
+          # The snapshotter's MapLibre SDK, as the app declares it (tools/check_maplibre_pin.py keeps it the plugin's).
+          DEP=$(grep -o 'org.maplibre.gl:android-sdk-opengl:[0-9.]*' "$GITHUB_WORKSPACE/app/android/app/build.gradle.kts")
+          cat >> android/app/build.gradle.kts <<GRADLE
+
+          dependencies {
+              implementation("$DEP") {
+                  exclude(group = "org.maplibre.gl", module = "android-sdk")
+              }
+          }
+          GRADLE
+          # The plugin needs API 21+, Java 21 and the network.
+          sed -i 's/minSdk = flutter.minSdkVersion/minSdk = 24/' android/app/build.gradle.kts
+          grep -q INTERNET android/app/src/main/AndroidManifest.xml || sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <application#' android/app/src/main/AndroidManifest.xml
+          flutter build apk --profile --target-platform android-x64
+          ls -l build/app/outputs/flutter-apk/
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Emulator
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          # One place for the AVD, for avdmanager and the emulator alike (they look in different places by default).
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          # (yes ends with a broken pipe once the licences are taken; that is not a failure)
+          { yes 2> /dev/null || true; } | "$SDKM" --install "emulator" "platform-tools" "system-images;android-34;google_apis;x86_64" > /dev/null
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n bench -k "system-images;android-34;google_apis;x86_64" -d pixel_6 --force
+          nohup "$ANDROID_HOME/emulator/emulator" -avd bench -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          ADB="$ANDROID_HOME/platform-tools/adb"
+          if ! timeout 600 "$ADB" wait-for-device; then
+            echo "::error::the emulator did not start"; tail -n 40 "$RUNNER_TEMP/emulator.log"; exit 1
+          fi
+          for i in $(seq 1 120); do
+            [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break
+            sleep 5
+          done
+          "$ADB" shell getprop ro.build.version.release
+          "$ADB" shell settings put global window_animation_scale 0
+          "$ADB" shell wm size
+          "$ADB" shell wm density
+      - name: Run the bench
+        run: |
+          set -uo pipefail
+          ADB="$ANDROID_HOME/platform-tools/adb"
+          "$ADB" install -r "$RUNNER_TEMP/map_bench/build/app/outputs/flutter-apk/app-profile.apk"
+          "$ADB" logcat -c
+          "$ADB" shell am start -n co.cache.bench.map_bench/.MainActivity
+          for i in $(seq 1 180); do
+            "$ADB" logcat -d -s flutter:I | grep -q 'BENCH DONE' && break
+            sleep 5
+          done
+          "$ADB" logcat -d -s flutter:I | grep 'BENCH' | sed 's/^.*BENCH /BENCH /' | tee "$RUNNER_TEMP/bench.txt"
+          "$ADB" shell dumpsys meminfo co.cache.bench.map_bench | tee "$RUNNER_TEMP/meminfo.txt"
+          "$ADB" logcat -d > "$RUNNER_TEMP/logcat.txt"
+          grep -q 'BENCH DONE' "$RUNNER_TEMP/bench.txt"
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: map-bench-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/bench.txt
+            ${{ runner.temp }}/meminfo.txt
+            ${{ runner.temp }}/logcat.txt
+            ${{ runner.temp }}/emulator.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The app's iOS snapshotter (RouteSnapshot in app/ios/Runner/AppDelegate.swift) built against the MapLibre pod the app pins, in a
+  # small project of its own: the full iOS build needs the native core, which takes longer than one job may run.
+  ios-snapshot-compile:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/rel-1.1') }}
+      - name: Build it
+        run: |
+          set -euo pipefail
+          B="$RUNNER_TEMP/snapcheck"
+          # CocoaPods, as the app (its ios/Podfile), not Swift Package Manager.
+          flutter config --no-enable-swift-package-manager
+          flutter create --org co.cache.check --project-name snapcheck --platforms ios "$B" > /dev/null
+          cd "$B"
+          V=$(awk '/^  maplibre_gl:/{f=1;next} f&&/version:/{gsub(/"/,"",$2);print $2;exit}' "$GITHUB_WORKSPACE/app/pubspec.lock")
+          flutter pub add "maplibre_gl:$V"
+          # The class exactly as the app has it, at the end of AppDelegate.swift, with the app's import.
+          sed -n '/^\/\/\/ The whole-route picture during guidance (lib\/nav\/overview/,$p' "$GITHUB_WORKSPACE/app/ios/Runner/AppDelegate.swift" > "$RUNNER_TEMP/snapshot.swift"
+          grep -q 'final class RouteSnapshot' "$RUNNER_TEMP/snapshot.swift"
+          { echo 'import MapLibre'; cat ios/Runner/AppDelegate.swift; echo; cat "$RUNNER_TEMP/snapshot.swift"; echo 'let routeSnapshotForTheBuild = RouteSnapshot()'; } > "$RUNNER_TEMP/AppDelegate.swift"
+          cp "$RUNNER_TEMP/AppDelegate.swift" ios/Runner/AppDelegate.swift
+          flutter build ios --config-only --simulator --debug
+          # The app's Podfile settings: iOS 16.3, static frameworks, and a MapLibre pod (this scratch project builds with CocoaPods, as the
+          # app's own Podfile no longer declares one).
+          # Must equal the maplibre_gl plugin's Swift package version; tools/check_maplibre_pin.py enforces it.
+          POD="pod 'MapLibre', '6.28.0'"
+          sed -i '' "s/^# platform :ios.*/platform :ios, '16.3'/" ios/Podfile
+          sed -i '' "s/^  use_frameworks!$/  use_frameworks! :linkage => :static/" ios/Podfile
+          awk -v pod="$POD" '{print} /flutter_install_all_ios_pods/{print pod}' ios/Podfile > "$RUNNER_TEMP/Podfile" && cp "$RUNNER_TEMP/Podfile" ios/Podfile
+          cat ios/Podfile
+          flutter build ios --simulator --debug
