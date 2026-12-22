@@ -26,7 +26,8 @@ class PaceCounter extends ChangeNotifier {
   Future<void> _tail = Future.value();
   Future<void>? _load;
   StreamSubscription<StepReading>? _readings;
-  Timer? _writer;
+  int? _lastStepCheckpoint;
+  bool _checkpointQueued = false, _checkpointAgain = false;
   StepInterval? _interval;
   String? _track;
   String? _intervalTrack;
@@ -171,17 +172,8 @@ class PaceCounter extends ChangeNotifier {
     _intervalTrack = track;
     _readings ??= source.readings.listen(_sample, onError: (Object _) => _sensorError());
     try {
+      _lastStepCheckpoint = track == null ? null : await recorder.bootMilliseconds();
       await source.start(interval.epoch);
-      if (track != null) {
-        _writer = Timer.periodic(TrackRecorder.checkpointEvery, (_) {
-          unawaited(_run(() async {
-            final current = _interval;
-            final id = _intervalTrack;
-            if (current == null || id == null) return;
-            await _writeInterval(id, current, current.latest ?? _now());
-          }));
-        });
-      }
     } catch (_) {
       _interval = null;
       _intervalTrack = null;
@@ -199,9 +191,11 @@ class PaceCounter extends ChangeNotifier {
     }
     final previous = interval.steps;
     if (!interval.add(sample)) return;
-    if (_intervalTrack != null) {
+    final track = _intervalTrack;
+    if (track != null) {
       gap.add((steps: _previousSteps + interval.steps, at: sample.at));
       if (interval.steps > previous) recorder.noteWalkingSteps(interval.steps - previous, sample.at);
+      _checkpointFromSample(track, interval);
     }
     final start = _calibrationStarted, end = _calibrationEnd;
     if (start != null && !sample.at.isBefore(start) && (end == null || !sample.at.isAfter(end))) {
@@ -210,6 +204,35 @@ class PaceCounter extends ChangeNotifier {
       _calibrationLast = interval.steps;
     }
     _notify();
+  }
+
+  void _checkpointFromSample(String track, StepInterval interval) {
+    if (_checkpointQueued) {
+      _checkpointAgain = true;
+      return;
+    }
+    _checkpointQueued = true;
+    unawaited(_run(() async {
+      try {
+        final writtenAt = _lastStepCheckpoint;
+        if (_disposed || _interval != interval || writtenAt == null) return;
+        final boot = await recorder.bootMilliseconds();
+        if (_disposed || _interval != interval || boot - writtenAt < TrackRecorder.checkpointEvery.inMilliseconds) return;
+        _lastStepCheckpoint = boot;
+        await _writeInterval(track, interval, interval.latest ?? _now());
+      } catch (_) {
+        problem = 'Walking totals could not be saved just now.';
+        _notify();
+      } finally {
+        final again = _checkpointAgain;
+        _checkpointQueued = false;
+        _checkpointAgain = false;
+        final current = _interval, currentTrack = _intervalTrack;
+        if (again && !_disposed && current != null && currentTrack != null) {
+          _checkpointFromSample(currentTrack, current);
+        }
+      }
+    }));
   }
 
   void _sensorError() {
@@ -238,8 +261,7 @@ class PaceCounter extends ChangeNotifier {
   Future<void> _closeInterval(DateTime cutoff) async {
     final interval = _interval, track = _intervalTrack;
     if (interval == null) return;
-    _writer?.cancel();
-    _writer = null;
+    _lastStepCheckpoint = null;
     _interval = null;
     _intervalTrack = null;
     interval.clip(cutoff);
@@ -349,7 +371,6 @@ class PaceCounter extends ChangeNotifier {
   void dispose() {
     if (_attached) recorder.removeListener(_trackChanged);
     _disposed = true;
-    _writer?.cancel();
     unawaited(_closeInterval(_now()).whenComplete(() => _readings?.cancel()));
     super.dispose();
   }

@@ -67,7 +67,8 @@ void main() {
     final origin = DateTime.utc(2026, 12, 21, 22);
     var elapsed = 0;
     DateTime now() => origin.add(Duration(seconds: elapsed));
-    final recorder = TrackRecorder(backend: CoreNotebookBackend(() async => core),
+    final backend = _ObservedBackend(CoreNotebookBackend(() async => core));
+    final recorder = TrackRecorder(backend: backend,
       position: _Permission(), stream: (_) => gps.stream, serviceChanges: () => const Stream.empty(),
       foreground: () => true, android: true, ios: false, now: now, elapsedMs: () async => elapsed * 1000);
     addTearDown(recorder.dispose);
@@ -92,11 +93,30 @@ void main() {
     elapsed = 2;
     steps.controller.add(StepReading(epoch: steps.epoch, count: 1000, at: now(), bootMs: 2000));
     await fix(.001, 7);
+    backend.startedWalk = Completer<void>();
+    backend.resumeWalk = Completer<void>();
+    addTearDown(() {
+      if (!backend.resumeWalk!.isCompleted) backend.resumeWalk!.complete();
+    });
+    elapsed = 15;
+    steps.controller.add(StepReading(epoch: steps.epoch, count: 1005, at: now(), bootMs: 15000));
+    await backend.startedWalk!.future.timeout(const Duration(seconds: 2), onTimeout: () {
+      fail('The first walking checkpoint never entered storage: ${paces.problem}');
+    });
     elapsed = 42;
+    backend.walkCheckpoint = Completer<Map<String, dynamic>>();
     steps.controller.add(StepReading(epoch: steps.epoch, count: 1040, at: now(), bootMs: 42000));
-    await gap.future.timeout(const Duration(seconds: 2));
+    await gap.future.timeout(const Duration(seconds: 2), onTimeout: () {
+      fail('Weak GPS did not open the estimate: weak=${recorder.weakGps}, active=${recorder.active}, '
+        'lastFix=${recorder.lastReliableFix}, steps=${paces.sessionSteps}, recording=${recorder.recording}');
+    });
     expect(recorder.weakGps, isTrue);
     expect(paces.gap.steps, 40);
+    backend.resumeWalk!.complete();
+    final walking = await backend.walkCheckpoint!.future.timeout(const Duration(seconds: 2), onTimeout: () {
+      fail('Walking checkpoint missing: ${paces.problem}');
+    });
+    expect(walking['steps'], 40, reason: 'a delivered sample checkpoints before any Dart timer fires');
     await recorder.pause();
     expect(recorder.summary?.partial, isTrue);
     await paces.enable(false);
@@ -266,10 +286,16 @@ class _ObservedBackend implements NotebookBackend {
   _ObservedBackend(this.inner);
   final NotebookBackend inner;
   Completer<Map<String, dynamic>>? checkpoint;
+  Completer<Map<String, dynamic>>? walkCheckpoint;
+  Completer<void>? startedWalk, resumeWalk;
   bool rejectNext = false;
 
   @override
   Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    if (op == 'track_walk' && args['steps'] == 5 && startedWalk != null) {
+      startedWalk!.complete();
+      await resumeWalk!.future;
+    }
     if (rejectNext && (op == 'track_checkpoint' || op == 'track_pause') && (args['points'] as List).isNotEmpty) {
       rejectNext = false;
       return inner.call(op, {...args, 'count': -1});
@@ -277,6 +303,9 @@ class _ObservedBackend implements NotebookBackend {
     final result = await inner.call(op, args);
     if (checkpoint case final waiting? when op == 'track_checkpoint' && !waiting.isCompleted) {
       waiting.complete(result);
+    }
+    if (walkCheckpoint case final waiting? when op == 'track_walk' && args['steps'] == 40 && !waiting.isCompleted) {
+      waiting.complete(args);
     }
     return result;
   }

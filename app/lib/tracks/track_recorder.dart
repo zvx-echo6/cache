@@ -77,6 +77,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   bool get acquiring => _filter?.acquiring ?? false;
   bool get weakGps => _filter?.weak ?? false;
   DateTime? get lastReliableFix => _filter?.lastReliableFix;
+  Future<int> bootMilliseconds() => _elapsedMs();
   void noteWalkingSteps(int steps, DateTime at) {
     if (recording && (_filter?.noteSteps(steps, at) ?? false)) _tick();
   }
