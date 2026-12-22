@@ -48,6 +48,7 @@ import '../platform/phone_window.dart';
 import '../maps/measure.dart';
 import '../maps/ui/ring_menu.dart';
 import '../maps/user_layers.dart';
+import '../notebook/places.dart' show distanceM;
 import '../roads/road_chips.dart';
 import '../roads/road_event.dart' show RoadEventKind;
 import '../roads/road_event_card.dart';
@@ -2337,6 +2338,11 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final seq = ++_tapSeq;
     final query = nav.query;
     bool current() => mounted && seq == _tapSeq && nav.searchOpen && query == nav.query && nav.phase == NavPhase.browsing;
+    void unavailable() {
+      if (!current()) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('No longer available')));
+    }
+
     void close() {
       nav.closeSearch();
       nav.clearSelection();
@@ -2345,17 +2351,35 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     if (place.isMember) {
       final groups = widget.groupsMap;
       final member = groups?.searchMembers.where((m) => m.key == ref).firstOrNull;
-      if (groups == null || member == null) return;
+      if (groups == null || member == null) {
+        unavailable();
+        return;
+      }
       close();
       if (member.approximate) {
         _showMemberArea(member);
       } else {
-        unawaited(_showSpot(member.position.lat!, member.position.lon!));
+        final lat = member.position.lat!, lon = member.position.lon!;
+        if (member.hidden) {
+          _searchSheetPin = MapPlace.pin(lat, lon, name: member.name);
+          unawaited(_pushNav());
+        }
+        unawaited(_showSpot(lat, lon));
       }
-      await _memberCard(groups, member);
+      try {
+        await _memberCard(groups, member);
+      } finally {
+        if (member.hidden && !member.approximate) {
+          _searchSheetPin = null;
+          if (mounted) unawaited(_pushNav());
+        }
+      }
       return;
     }
-    if (ref == null) return;
+    if (ref == null) {
+      unavailable();
+      return;
+    }
     if (ref.startsWith('entry:') || book != null) {
       NbEntry? entry;
       try {
@@ -2368,33 +2392,56 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         logError('Map search notebook entry', error: e);
       }
       final picked = entry;
-      final at = picked?.place;
-      if (picked == null || picked.draft || !picked.onMap || at == null || !current()) return;
+      if (!current()) return;
+      if (picked == null || picked.draft || !picked.onMap || picked.place == null) {
+        unavailable();
+        return;
+      }
       close();
       await _notebookCard(picked, fromSearch: true);
       return;
     }
-    if (!ref.startsWith('item:')) return;
+    if (!ref.startsWith('item:')) {
+      unavailable();
+      return;
+    }
     final parts = ref.substring(5).split('/');
-    if (parts.length != 2) return;
+    if (parts.length != 2) {
+      unavailable();
+      return;
+    }
     final ord = int.tryParse(parts.last);
     final layers = widget.userLayers;
-    if (layers == null || ord == null) return;
+    if (layers == null || ord == null) {
+      unavailable();
+      return;
+    }
     try {
       if (place.type == 'repeater') {
         final r = layers.repeaterAt(parts.first, ord) ??
             (await layers.repeaterSource(parts.first))?.rows.where((r) => r.item == ord).firstOrNull;
-        if (r == null || !current()) return;
+        if (!current()) return;
+        if (r == null || !r.located) {
+          unavailable();
+          return;
+        }
         close();
         layers.showRepeater(r);
         return;
       }
       final found = await layers.layerFeature(parts.first, ord);
-      if (found == null || !current()) return;
+      if (!current()) return;
+      if (found == null) {
+        unavailable();
+        return;
+      }
       final (layer, feature) = found;
       final hit = tapFeatureFrom(feature, source: TapSource.imported, kind: layer.name,
         tapLat: place.lat, tapLon: place.lon, notebookId: layer.notebookId);
-      if (hit == null) return;
+      if (hit == null) {
+        unavailable();
+        return;
+      }
       final choice = tapChoiceFor(hit, bbox: place.bbox, itemRef: ref);
       final geometry = feature['geometry'];
       if (!layer.visible && place.bbox != null && geometry is Map) {
@@ -2404,6 +2451,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       _openTapChoice(choice);
     } catch (e) {
       logError('Map search selection', error: e);
+      unavailable();
     }
   }
 
@@ -2411,6 +2459,10 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final b = place.bbox;
     final c = _controller;
     if (b == null || c == null) return;
+    if ((b[3] - b[1]).abs() < 1 && distanceM(b[0], b[1], b[2], b[3]) < 5) {
+      await _showSpot(place.lat, place.lon);
+      return;
+    }
     maps.setFollow(FollowMode.free);
     WidgetsBinding.instance.ensureVisualUpdate();
     await WidgetsBinding.instance.endOfFrame;

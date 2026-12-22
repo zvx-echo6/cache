@@ -926,6 +926,16 @@ void _screenTests() {
         expect(m.nav.selected?.bbox, spec.$4);
       }
       expect(m.camera.cameras.whereType<List>().any((u) => u.first == 'newLatLngBounds'), isTrue);
+      m.camera.cameras.clear();
+      m.layerFeatures.add({..._raw('LineString', [[-113.5, 42.5], [-113.5, 42.5]], {'name': 'Single spot'}), 'id': 4});
+      await pick(const MapPlace(id: 'item:y2/4', ref: 'item:y2/4', type: 'line', name: 'Single spot', kind: '',
+        lat: 42.5, lon: -113.5, source: 'mine', bbox: [42.5, -113.5, 42.5, -113.5]));
+      expect(m.camera.cameras.whereType<List>().map((u) => u.first), contains('newCameraPosition'));
+      expect(m.camera.cameras.whereType<List>().map((u) => u.first), isNot(contains('newLatLngBounds')));
+      await pick(const MapPlace(id: 'item:y2/5', ref: 'item:y2/5', type: 'line', name: 'Removed route', kind: '',
+        lat: 42.5, lon: -113.5, source: 'mine'));
+      expect(find.text('No longer available'), findsOneWidget);
+      expect(m.nav.searchOpen, isTrue);
       await pick(const MapPlace(id: 'item:l3/1', ref: 'item:l3/1', type: 'repeater', name: 'KM7ABC',
         kind: '', source: 'mine', lat: 42.5, lon: -113.5, detail: 'Camp radio', hidden: true));
       expect(m.userLayers.selectedRepeater.value?.name, 'KM7ABC');
@@ -1010,11 +1020,13 @@ void _screenTests() {
       expect(tester.widget<NotebookPinSheet>(find.byType(NotebookPinSheet)).entry.id, pin.id);
       Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
       await g.settle(tester);
+      g.map.setMemberShown('sam', false);
       await pick(const MapPlace(id: 'member:sam', ref: 'sam', source: 'member', type: 'member',
-        name: 'Sam', kind: 'Group', lat: 43.6, lon: -116.2, approximate: true, detail: 'Family · 3 min ago · Approximate area'));
+        name: 'Sam', kind: 'Group', lat: 43.6, lon: -116.2, hidden: true, approximate: true, detail: 'Family · 3 min ago · Approximate area'));
       expect(find.byKey(const ValueKey('member-sheet-name')), findsOneWidget);
       expect(find.byKey(const ValueKey('member-show-area')), findsOneWidget);
       expect(find.byKey(const ValueKey('member-directions')), findsNothing);
+      expect(g.map.memberShown('sam'), isFalse);
       await m.finish(tester);
       notebooks.dispose();
       await g.dispose(tester);
