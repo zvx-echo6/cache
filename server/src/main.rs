@@ -10,6 +10,15 @@ use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[cfg(target_os = "linux")]
+mod watchdog;
+
+const STOP_BUDGET: Duration = Duration::from_secs(15);
+const RUNTIME_STOP_WAIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const WATCHDOG_WAIT: Duration = Duration::from_secs(20);
 
 const USAGE: &str = "usage:
   cache serve --data <dir> --web <dir> [--listen 0.0.0.0:8443] [--no-tls] [--public-origin https://host[:port]] [--helper <exe>] [--core-lib <lib>] [--embed-lib <lib>] [--valhalla-shim <lib>]
@@ -159,6 +168,7 @@ fn keys(argv: &[String]) -> Result<(), String> {
 }
 
 fn serve(argv: &[String]) -> Result<(), String> {
+    let started = Instant::now();
     let a = Args::parse(argv, &["data", "web", "listen", "helper", "core-lib", "embed-lib", "valhalla-shim", "public-origin"], &["no-tls"])?;
     let data = PathBuf::from(a.req("data")?);
     let web = PathBuf::from(a.req("web")?);
@@ -211,7 +221,11 @@ fn serve(argv: &[String]) -> Result<(), String> {
     helper_cfg.data_dir = Some(data.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    rt.block_on(async move {
+    let mut stop_timing = None;
+    // Leave the watchdog armed through process teardown, even if this handle drops during an unwind.
+    #[cfg(target_os = "linux")]
+    let mut _watchdog = None;
+    let result = rt.block_on(async {
         let publication_recovery = cache_server::libbuild::BuildService::recover_shards(&data)?;
         let helper = Helper::start_excluding(helper_cfg, publication_recovery.unavailable.clone()).await;
         let library = Library::new(data.clone(), Some(helper.clone()));
@@ -248,9 +262,9 @@ fn serve(argv: &[String]) -> Result<(), String> {
         eprintln!("listening on {scheme}://{listen}/");
         let stop = shutdown();
         tokio::pin!(stop);
-        loop {
+        let stopped_at = loop {
             tokio::select! {
-                _ = &mut stop => break,
+                _ = &mut stop => break Instant::now(),
                 accepted = listener.accept() => {
                     let Ok((tcp, peer)) = accepted else { continue };
                     let (app, acceptor) = (app.clone(), tls_config.clone());
@@ -265,12 +279,40 @@ fn serve(argv: &[String]) -> Result<(), String> {
                     });
                 }
             }
+        };
+        drop(listener);
+        let deadline = stopped_at + STOP_BUDGET;
+        stop_timing = Some((stopped_at, deadline));
+        #[cfg(target_os = "linux")]
+        {
+            let watchdog_wait = std::env::var("CACHE_TEST_SHUTDOWN_WATCHDOG_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+                .map(Duration::from_millis)
+                .filter(|wait| *wait < WATCHDOG_WAIT)
+                .unwrap_or(WATCHDOG_WAIT);
+            let message = format!("cache: shutdown watchdog expired ({watchdog_wait:?} deadline)\n");
+            match watchdog::Watchdog::arm(stopped_at + watchdog_wait, move || watchdog::exit_process(&message)) {
+                Ok(armed) => _watchdog = Some(armed),
+                Err(e) => eprintln!("cache: could not arm shutdown watchdog: {e}"),
+            }
         }
-        // stopped on purpose: a book in the middle of being built is not counted as having crashed the service
-        app.build.shutdown();
-        helper.shutdown().await;
+        eprintln!("cache: stop received (elapsed {:?})", stopped_at.elapsed());
+        let builder = app.build.shutdown_until(deadline).await;
+        let outcome = builder.as_ref().err().map_or("done", String::as_str);
+        eprintln!("cache: builder shutdown {outcome} (elapsed {:?})", stopped_at.elapsed());
+        helper.shutdown_until(stopped_at, deadline).await;
         Ok::<(), String>(())
-    })
+    });
+    let elapsed_from = stop_timing.map_or(started, |(stopped_at, _)| stopped_at);
+    eprintln!("cache: waiting for runtime shutdown (elapsed {:?})", elapsed_from.elapsed());
+    // Running blocking tasks can outlive the wait. Process exit will end them.
+    let runtime_wait = stop_timing.map_or(RUNTIME_STOP_WAIT, |(_, deadline)| {
+        RUNTIME_STOP_WAIT.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    rt.shutdown_timeout(runtime_wait);
+    eprintln!("cache: runtime shutdown wait ended (elapsed {:?})", elapsed_from.elapsed());
+    result
 }
 
 /// Resolves when the process is asked to stop (Ctrl-C, or SIGTERM from systemd).
