@@ -10,6 +10,7 @@ use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "usage:
   cache serve --data <dir> --web <dir> [--listen 0.0.0.0:8443] [--no-tls] [--public-origin https://host[:port]] [--helper <exe>] [--core-lib <lib>] [--embed-lib <lib>] [--valhalla-shim <lib>]
@@ -159,6 +160,7 @@ fn keys(argv: &[String]) -> Result<(), String> {
 }
 
 fn serve(argv: &[String]) -> Result<(), String> {
+    let started = Instant::now();
     let a = Args::parse(argv, &["data", "web", "listen", "helper", "core-lib", "embed-lib", "valhalla-shim", "public-origin"], &["no-tls"])?;
     let data = PathBuf::from(a.req("data")?);
     let web = PathBuf::from(a.req("web")?);
@@ -211,7 +213,7 @@ fn serve(argv: &[String]) -> Result<(), String> {
     helper_cfg.data_dir = Some(data.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let publication_recovery = cache_server::libbuild::BuildService::recover_shards(&data)?;
         let helper = Helper::start_excluding(helper_cfg, publication_recovery.unavailable.clone()).await;
         let library = Library::new(data.clone(), Some(helper.clone()));
@@ -266,11 +268,17 @@ fn serve(argv: &[String]) -> Result<(), String> {
                 }
             }
         }
+        eprintln!("cache: stop received (server elapsed {:?})", started.elapsed());
         // stopped on purpose: a book in the middle of being built is not counted as having crashed the service
         app.build.shutdown();
         helper.shutdown().await;
         Ok::<(), String>(())
-    })
+    });
+    eprintln!("cache: waiting for runtime shutdown (server elapsed {:?})", started.elapsed());
+    // Running blocking tasks can outlive the wait. Process exit will end them.
+    rt.shutdown_timeout(Duration::from_secs(2));
+    eprintln!("cache: runtime shutdown wait ended (server elapsed {:?})", started.elapsed());
+    result
 }
 
 /// Resolves when the process is asked to stop (Ctrl-C, or SIGTERM from systemd).
