@@ -372,6 +372,7 @@ Search finds places, towns, streets, addresses, coordinates and offline regions.
 3. Tap a name for its map card. For a route, tap the directions arrow beside its name ("Directions to [place]"). The route preview opens straight away.
 
 Exact place names and categories appear ahead of pins and other personal results. You can look up a street by name, add the town if you know it, or paste plain UTM such as `11T 563412 4812345`. A group result shows the age of its position and marks a last known position. Results for hidden layers and hidden members are marked "hidden". Tapping one shows the result and leaves it hidden on the map.
+For a map-margin pair such as `563412mE 4812345mN`, center Maps in the same UTM zone and hemisphere before searching, or include the zone and band.
 
 To download a different region, type its name in the same box. Tap the result marked "Offline region", check the area and size, then tap "Download". Region search needs a connection the first time.
 

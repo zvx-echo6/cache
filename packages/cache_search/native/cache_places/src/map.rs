@@ -603,6 +603,9 @@ impl PlacesCore {
 
         // 1. coordinates (a short Plus Code followed by a town name takes that town as its reference)
         let mut parsed = coord::parse(q, opts.near);
+        if parsed.is_none() && opts.map_items {
+            parsed = coord::parse_local_utm(q, opts.near);
+        }
         if parsed.is_none() {
             if let Some((code, town)) = q.split_once(char::is_whitespace) {
                 if code.contains('+') && !town.trim().is_empty() {

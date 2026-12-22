@@ -224,6 +224,26 @@ pub fn parse_utm(text: &str) -> Option<Parsed> {
     if band == 'S' { in_band.or_else(|| parse(true)) } else { in_band }
 }
 
+/// A map margin labels easting and northing in metres and prints the grid zone elsewhere.
+/// With a map centre, use its UTM zone and hemisphere for the two explicitly labelled values.
+pub(crate) fn parse_local_utm(text: &str, reference: Option<(f64, f64)>) -> Option<Parsed> {
+    let (lat, lon) = reference?;
+    lat_band(lat)?;
+    if !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let text = text.to_ascii_uppercase();
+    let mut fields = text.split_whitespace();
+    let e = fields.next()?.strip_suffix("ME")?;
+    let n = fields.next()?.strip_suffix("MN")?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let zone = utm_zone(lat, lon);
+    let hemisphere = if lat < 0.0 { "South" } else { "North" };
+    parse_utm(&format!("{zone} {hemisphere} {e} {n}"))
+}
+
 /// Degrees and decimal minutes, rounding through a degree boundary when needed.
 pub fn ddm(lat: f64, lon: f64) -> String {
     let part = |v: f64, positive: char, negative: char| {
@@ -649,7 +669,10 @@ mod tests {
         near(parse(&format!("56 S {e:.2}mE {n:.2}mN"), None).unwrap(), sydney.0, sydney.1, 0.02);
         let p = parse("11T 563412 4812345", None).unwrap();
         near(parse("11T 563412mE 4812345mN", None).unwrap(), p.lat, p.lon, 0.001);
-        assert!(parse("563412mE 4812345mN", None).is_none());
+        near(parse_local_utm("563412mE 4812345mN", Some((43.6, -116.2))).unwrap(), p.lat, p.lon, 0.001);
+        near(parse_local_utm(&format!("{e:.2}mE {n:.2}mN"), Some(sydney)).unwrap(), sydney.0, sydney.1, 0.02);
+        assert!(parse_local_utm("563412mE 4812345mN", None).is_none());
+        assert!(parse_local_utm("563412 4812345", Some((43.6, -116.2))).is_none());
     }
 
     #[test]
