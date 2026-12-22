@@ -16,6 +16,8 @@ def accepts_invite_entitlement(entitlements, application_identifier, *, signed):
     domains = entitlements.get(ENTITLEMENT)
     if signed:
         return domains == [DOMAIN]
+    if domains in ("*", "applinks:*", DOMAIN):
+        return True
     return isinstance(domains, list) and any(
         domain in (DOMAIN, "*", "applinks:*") for domain in domains
     )
