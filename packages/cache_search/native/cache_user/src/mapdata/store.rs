@@ -873,7 +873,7 @@ impl MapStore {
 
     /// Search imported map items, including those in hidden or private layers.
     pub fn map_search(
-        &self, terms: &[String], score: impl Fn(bool, bool, f64, f64) -> f64, limit: usize,
+        &self, terms: &[String], score: impl Fn(bool, f64, f64) -> f64, limit: usize,
     ) -> Result<Vec<MapItemMatch>> {
         let mut search = self.search.lock().unwrap_or_else(|e| e.into_inner());
         if search.is_none() {
@@ -947,7 +947,7 @@ mod tests {
             </Placemark></Document></kml>"#).unwrap();
         let imported = import(&writer, json!({"kind": "layer", "paths": [path]})).unwrap();
         let id = imported["id"].as_str().unwrap();
-        let search = || store.map_search(&["café".into(), "nor".into()], |_, _, _, _| 1.0, 8).unwrap();
+        let search = || store.map_search(&["café".into(), "nor".into()], |_, _, _| 1.0, 8).unwrap();
         let first = search();
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].kind, "line");

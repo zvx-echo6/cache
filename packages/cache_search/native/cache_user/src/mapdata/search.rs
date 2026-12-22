@@ -143,7 +143,7 @@ impl MapItemSearch {
     }
 
     pub(super) fn search(
-        &mut self, terms: &[String], score: impl Fn(bool, bool, f64, f64) -> f64, limit: usize,
+        &mut self, terms: &[String], score: impl Fn(bool, f64, f64) -> f64, limit: usize,
     ) -> Result<Vec<MapItemMatch>> {
         let before: i64 = self.db.pragma_query_value(None, "data_version", |r| r.get(0))?;
         let db = self.db.transaction()?;
@@ -171,7 +171,7 @@ impl MapItemSearch {
                     None => continue,
                 },
             };
-            let rank = score(name_match, name_match && item.name_key.starts_with(&query_key), position.lat, position.lon);
+            let rank = score(name_match && item.name_key.starts_with(&query_key), position.lat, position.lon);
             let i = found.partition_point(|(s, _)| *s >= rank);
             if i >= limit {
                 continue;

@@ -53,9 +53,9 @@ impl Ext {
         }
         if let Some(map_data) = &self.map_data {
             // Keep the same name starts the core can promote before trimming the layer candidates.
-            let score = |name, starts_name, lat, lon| {
+            let score = |starts_name, lat, lon| {
                 let close = centre.map_or(0.5, |(la, lo)| (-haversine_km(la, lo, lat, lon) / 25.0).exp());
-                if starts_name { 2.0 + close } else if name { 1.0 + close } else { close }
+                if starts_name { 1.0 + close } else { close }
             };
             match map_data.map_search(&needles, score, 8) {
                 Ok(items) => hits.extend(items.into_iter().map(|item| PersonalHit {

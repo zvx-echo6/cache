@@ -639,9 +639,13 @@ impl PlacesCore {
         let query_name = norm(q);
         let starts_name = |hit: &PersonalHit| hit.name_rank > 0 && !query_name.is_empty() && norm(&hit.name).starts_with(&query_name);
         let mine = personal(q, centre);
-        let mut mine: Vec<_> = mine.into_iter().map(|hit| (hit.score(centre), hit)).collect();
-        let compare = |(a_score, a): &(f64, PersonalHit), (b_score, b): &(f64, PersonalHit)| {
-            starts_name(b).cmp(&starts_name(a)).then_with(|| b.name_rank.cmp(&a.name_rank))
+        let mut mine: Vec<_> = mine.into_iter().map(|hit| {
+            let starts = starts_name(&hit);
+            let score = if starts { hit.score(centre) } else { map_score(0.6, centre, hit.lat, hit.lon) };
+            (starts, score, hit)
+        }).collect();
+        let compare = |(a_starts, a_score, a): &(bool, f64, PersonalHit), (b_starts, b_score, b): &(bool, f64, PersonalHit)| {
+            b_starts.cmp(a_starts).then_with(|| if *a_starts { b.name_rank.cmp(&a.name_rank) } else { std::cmp::Ordering::Equal })
                 .then_with(|| b_score.total_cmp(a_score)).then_with(|| a.key.cmp(&b.key))
         };
         let cap = limit.min(8);
@@ -853,7 +857,7 @@ impl PlacesCore {
         let mut scored: Vec<(bool, f64, Value)> = Vec::new();
         let mut keep: Vec<(f64, Cand)> = Vec::new();
         for c in uniq {
-            if mine.iter().all(|(_, item)| !(item.matches_place(&c)
+            if mine.iter().all(|(_, _, item)| !(item.matches_place(&c)
                 && (item.key.starts_with("entry:") || !exact_names.contains(&c.id)))) {
                 keep.push((map_score(c.rel, centre, c.lat, c.lon), c));
             }
@@ -888,12 +892,12 @@ impl PlacesCore {
             results.extend(exact.into_iter().take(exact_count).map(|(_, row)| row));
             remaining -= exact_count;
         }
-        let lead = mine.iter().take_while(|(_, hit)| starts_name(hit)).count().min(3).min(remaining);
-        for (score, hit) in mine.iter().take(lead) {
+        let lead = mine.iter().take_while(|(starts, _, _)| *starts).count().min(3).min(remaining);
+        for (_, score, hit) in mine.iter().take(lead) {
             results.push(hit.to_json(opts.near, *score));
         }
         remaining -= lead;
-        for (_, hit) in mine.iter().skip(lead) {
+        for (_, _, hit) in mine.iter().skip(lead) {
             let score = map_score(0.6, centre, hit.lat, hit.lon);
             scored.push((false, score, hit.to_json(opts.near, score)));
         }
