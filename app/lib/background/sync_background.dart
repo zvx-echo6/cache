@@ -432,6 +432,7 @@ Future<String> syncBackgroundJob({
         // multicast runs without it. Bluetooth is not started here either.
         'reticulum': 'entries',
         'network': false,
+        'defer_network_start': true,
         // The default entry point is offered here too (once, as in the app).
         'default_entry': true,
         'dir': '$support${Platform.pathSeparator}sync',

@@ -294,6 +294,7 @@ void main() {
       expect(opened!['interval_secs'], 3600, reason: 'one round, not one every 30 seconds');
       expect(opened!['lifetime_secs'], 240 + 90, reason: 'the engine ends itself if the run is cut off');
       expect(opened!['reticulum'], 'entries', reason: 'the stored entry points, and no Wi-Fi discovery: no multicast runs without the lock, which only the app holds');
+      expect(opened!['defer_network_start'], isTrue);
       expect(opened!['only'], {'indexes': <String>[]});
       expect(opened!.containsKey('group_only'), isFalse);
       expect(core.calls, contains('set_policy'));

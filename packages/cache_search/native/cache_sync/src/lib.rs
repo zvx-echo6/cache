@@ -300,6 +300,9 @@ pub struct Config {
     /// Foreground UI bootstrap can hold package work while the authenticated roster opens.
     #[serde(default)]
     defer_group_inventory: bool,
+    /// Open local state first. The background job admits networking with set_policy after checking foreground intent.
+    #[serde(default)]
+    defer_network_start: bool,
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
@@ -1090,6 +1093,8 @@ fn inventory_root_path(path: &Path, device: &Path) -> Result<PathBuf> {
 }
 
 struct Inner {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+    deferred_carrier: Mutex<Option<StartupCarrier>>,
     #[cfg(feature = "diagnostics")]
     diagnostic_generation: u64,
     dir: PathBuf,
@@ -1301,6 +1306,29 @@ pub struct SyncEngine {
     /// Drop after the runtime and its workers have finished with the store.
     _folder: SyncFolderLease,
     _diagnostic: diagnostics::EngineGuard,
+    deferred_workers: Mutex<Option<(Duration, Option<Instant>)>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+struct StartupCarrier {
+    transport: Arc<rns_transport::MultiTransport>,
+    interfaces: Vec<cache_rns::Iface>,
+    pair_local_tcp: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+impl StartupCarrier {
+    async fn start(self, inner: &Arc<Inner>, deadline: Option<Instant>) -> Result<()> {
+        let start = self.transport.start_rns(
+            inner.device.clone(), inner.store.raw(), inner.clone(), self.interfaces, self.pair_local_tcp,
+        );
+        if let Some(end) = deadline {
+            // Cancelling startup joins any reactor it had already spawned.
+            tokio::time::timeout_at(end.into(), start).await?
+        } else {
+            start.await
+        }
+    }
 }
 
 mod folder_lease;
@@ -5379,12 +5407,42 @@ impl SyncEngine {
                 return Err(e);
             }
         };
+        let every = Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5));
+        let engine = SyncEngine {
+            rt, inner, _folder: folder, _diagnostic: diagnostic,
+            deferred_workers: Mutex::new(cfg.defer_network_start.then_some((every, deadline))),
+        };
         if deadline.is_some_and(|end| Instant::now() >= end) {
-            SyncEngine { rt, inner, _folder: folder, _diagnostic: diagnostic }.close();
+            engine.close();
             bail!("sync session expired while opening");
         }
+        if !cfg.defer_network_start {
+            engine.start_sync_workers(every);
+        }
+        if let Some(secs) = cfg.lifetime_secs {
+            let inner4 = engine.inner.clone();
+            let net4 = engine.inner.net.clone();
+            engine.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                // Closed already (close sets `stop` first): nothing left to do.
+                if inner4.stop.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                inner4.round_reports.lock().unwrap().stopped();
+                inner4.note("Stopped: the time limit of this run was reached");
+                inner4.wake.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), net4.shutdown()).await;
+                let _ = inner4.store.shutdown().await;
+            });
+        }
+        steps.step("done");
+        Ok(engine)
+    }
+
+    fn start_sync_workers(&self, every: Duration) {
+        let rt = &self.rt;
+        let inner = &self.inner;
         let inner2 = inner.clone();
-        let every = Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5));
         rt.spawn(async move {
             if inner2.group_only { return; }
             // What woke the loop: a round asked for (the first, a change, Sync now, a device that asked) covers every device; the
@@ -5487,24 +5545,6 @@ impl SyncEngine {
             rt.spawn(inner.clone().resume_loop());
             rt.spawn(inner.clone().liveness_loop());
         }
-        if let Some(secs) = cfg.lifetime_secs {
-            let inner4 = inner.clone();
-            let net4 = inner.net.clone();
-            rt.spawn(async move {
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-                // Closed already (close sets `stop` first): nothing left to do.
-                if inner4.stop.swap(true, Ordering::Relaxed) {
-                    return;
-                }
-                inner4.round_reports.lock().unwrap().stopped();
-                inner4.note("Stopped: the time limit of this run was reached");
-                inner4.wake.notify_one();
-                let _ = tokio::time::timeout(Duration::from_secs(5), net4.shutdown()).await;
-                let _ = inner4.store.shutdown().await;
-            });
-        }
-        steps.step("done");
-        Ok(SyncEngine { rt, inner, _folder: folder, _diagnostic: diagnostic })
     }
 
     async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64, deadline: Option<Instant>) -> Result<Arc<Inner>> {
@@ -5659,7 +5699,9 @@ impl SyncEngine {
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
             asked_at: Mutex::new(HashMap::new()),
             held_from: Mutex::new(HashMap::new()),
-            network: AtomicBool::new(true),
+            network: AtomicBool::new(!cfg.defer_network_start),
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+            deferred_carrier: Mutex::default(),
             metered: AtomicBool::new(cfg.metered),
             relay_for_others: AtomicBool::new(cfg.relay_for_others),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
@@ -5793,17 +5835,10 @@ impl SyncEngine {
             if let Some(ms) = cfg.speed_probe_ms {
                 m.set_probe_every(Duration::from_millis(ms));
             }
-            let start = m.start_rns(secret.clone(), inner.store.raw(), inner.clone(), ifaces, pair_local_tcp);
-            let result = if let Some(end) = deadline {
-                match tokio::time::timeout_at(end.into(), start).await {
-                    Ok(result) => result,
-                    // Dropping the start future joins any reactor it had spawned.
-                    Err(_) => return Ok(inner),
-                }
-            } else {
-                start.await
-            };
-            if let Err(e) = result {
+            let carrier = StartupCarrier { transport: m.clone(), interfaces: ifaces, pair_local_tcp };
+            if cfg.defer_network_start {
+                *inner.deferred_carrier.lock().unwrap() = Some(carrier);
+            } else if let Err(e) = carrier.start(&inner, deadline).await {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
         }
@@ -6915,7 +6950,9 @@ impl SyncEngine {
                 Ok(json!({"ok": true, "relay": on}))
             }
             "set_policy" => {
-                if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
+                let mut deferred = self.deferred_workers.lock().unwrap();
+                let network = args.get("network").and_then(|v| v.as_bool());
+                if let Some(n) = network.filter(|_| deferred.is_none()) {
                     if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
                 }
                 if let Some(m) = args.get("metered").and_then(|v| v.as_bool()) {
@@ -6937,6 +6974,26 @@ impl SyncEngine {
                 }
                 if let Some(r) = args.get("reserve_bytes").and_then(|v| v.as_u64()) {
                     inner.reserve.store(r, Ordering::Relaxed);
+                }
+                if let Some((every, deadline)) = *deferred {
+                    if network == Some(true) {
+                        let active = || !inner.stop.load(Ordering::Relaxed) && deadline.is_none_or(|end| Instant::now() < end);
+                        anyhow::ensure!(active(), "sync session expired before network admission");
+                        #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+                        {
+                            let carrier = inner.deferred_carrier.lock().unwrap().take();
+                            if let Some(carrier) = carrier {
+                                if let Err(e) = self.rt.block_on(carrier.start(inner, deadline)) {
+                                    inner.note(format!("Reticulum did not start: {e:#}"));
+                                }
+                            }
+                        }
+                        anyhow::ensure!(active(), "sync session expired during network admission");
+                        inner.network.store(true, Ordering::Relaxed);
+                        self.start_sync_workers(every);
+                        *deferred = None;
+                    }
+                    return Ok(json!({"ok": true}));
                 }
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
