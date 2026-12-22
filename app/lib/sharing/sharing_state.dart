@@ -1630,9 +1630,9 @@ class _PhoneDriver implements SharingDriver {
       _ownershipTimer = Timer.periodic(BackgroundLock.refreshEvery, (_) => lock.engineStarted(kSyncWork));
       if (lock.runs(kSyncWork)) {
         logInfo('Sync: a background round is running; asking it to stop');
-        while (!_disposed && !await lock.takeOver(kSyncWork, cancelled: () => _disposed)) {
-          logInfo('Sync: waiting for the background round to close');
-        }
+        // The mark signals a possible holder. The native lease determines
+        // whether an open can proceed, including after a process kill.
+        await lock.takeOver(kSyncWork, wait: Duration.zero);
       }
       if (_disposed) return;
       // What each device builds for itself inside a shared folder never syncs (a library's search index).
@@ -1705,6 +1705,8 @@ class _PhoneDriver implements SharingDriver {
         if (!await s._multicast!.acquire()) logInfo('Sharing: the multicast lock was not held; Wi-Fi discovery will be quiet');
       }
       SyncCoreLike? opened;
+      const busyLimit = Duration(seconds: 30);
+      final busyWait = Stopwatch()..start();
       while (!_disposed && opened == null) {
         try {
           final opener = s._opener;
@@ -1712,10 +1714,10 @@ class _PhoneDriver implements SharingDriver {
               ? await openSyncCore(config, prepare: marker == null ? null : prepare)
               : await opener(marker == null ? config : await prepare());
         } on CacheSearchException catch (e) {
-          if (e.code != 'busy') rethrow;
+          if (e.code != 'busy' || busyWait.elapsed >= busyLimit) rethrow;
           // An expired mark or timed-out background open can still own the
           // native lease. The reservation fails before identity preparation.
-          await Future<void>.delayed(const Duration(milliseconds: 250));
+          await lock.waitForSyncRelease(const Duration(milliseconds: 250));
         }
       }
       if (_disposed || opened == null) {

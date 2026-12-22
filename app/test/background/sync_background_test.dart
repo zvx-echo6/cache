@@ -533,16 +533,26 @@ void main() {
     test('a background round is asked to stop and given its time before the engine opens', () async {
       File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
       expect(lock.hold(kSyncWork, bump: false), isTrue);
+      final s = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        opener: (_) async {
+          if (lock.runs(kSyncWork)) throw const CacheSearchException('busy', 'background still owns the native lease');
+          return core;
+        },
+      );
+      addTearDown(s.dispose);
       var asked = false;
       Timer(const Duration(milliseconds: 300), () {
         asked = lock.stopAsked(kSyncWork);
         expect(lock.engineRuns(kSyncWork), isTrue, reason: 'foreground intent is already reserved');
         lock.release(kSyncWork);
       });
-      await sharing.init();
+      await s.init();
       expect(asked, isTrue, reason: 'it was asked, not killed');
-      expect(sharing.running, isTrue);
-      expect(sharing.error, isNull);
+      expect(s.running, isTrue);
+      expect(s.error, isNull);
     });
 
     test('a busy folder is retried while the foreground admits no new background round', () async {
@@ -570,6 +580,31 @@ void main() {
       await init;
       expect(attempts, 2);
       expect(s.running, isTrue);
+    });
+
+    test('a fresh background mark cannot delay a free native folder', () async {
+      File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
+      expect(lock.hold(kSyncWork, bump: false), isTrue);
+      var openedWhileMarked = false;
+      final s = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        opener: (_) async {
+          openedWhileMarked = lock.runs(kSyncWork);
+          return core;
+        },
+      );
+      final release = Timer(const Duration(milliseconds: 600), () => lock.release(kSyncWork));
+      try {
+        await s.init();
+        expect(openedWhileMarked, isTrue);
+        expect(s.running, isTrue);
+      } finally {
+        release.cancel();
+        lock.release(kSyncWork);
+        s.dispose();
+      }
     });
   });
 

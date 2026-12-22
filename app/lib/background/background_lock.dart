@@ -132,6 +132,12 @@ class BackgroundLock {
   /// Sleep between background status checks, waking immediately for a handoff.
   Future<void> waitForSyncStop(Duration wait) => _waitFor(() => stopAsked(kSyncWork), wait, wait);
 
+  /// After a busy native open, a live run can wake the caller as it releases.
+  /// With no mark, the holder may still be closing its native engine.
+  Future<void> waitForSyncRelease(Duration wait) => runs(kSyncWork)
+      ? _waitFor(() => !runs(kSyncWork), wait, wait)
+      : Future<void>.delayed(wait);
+
   Future<void> _waitFor(bool Function() ready, Duration wait, Duration look) async {
     if (ready() || wait <= Duration.zero) return;
     final finished = Completer<void>();
