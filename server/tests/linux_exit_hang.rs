@@ -16,8 +16,9 @@ use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+const FORCED_EXIT_TIMEOUT: Duration = Duration::from_secs(9);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
-const HELPER_STOPPED: &str = "cache: helper stopped";
+const HELPER_STOPPED: &str = "cache: helper stopped (confirmed exit ";
 
 struct Dir(PathBuf);
 
@@ -142,25 +143,31 @@ impl Server {
         .unwrap_or_else(|_| panic!("fake helper did not open\n{}", self.log()))
     }
 
-    async fn assert_clean_sigterm(&mut self, helper: u32, upstream: Option<TcpStream>) {
+    async fn assert_clean_sigterm(
+        &mut self,
+        helper: u32,
+        upstream: Option<TcpStream>,
+        exit_timeout: Duration,
+        eof_marker: &str,
+    ) {
         let pid = self.child.id().unwrap();
         let start = Instant::now();
         // SAFETY: pid is the positive PID of the unreaped server child owned by this test.
         let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         assert_eq!(sent, 0, "sending SIGTERM: {}", io::Error::last_os_error());
-        let exit = timeout_at(start + EXIT_TIMEOUT, self.child.wait()).await;
+        let exit = timeout_at(start + exit_timeout, self.child.wait()).await;
         let elapsed = start.elapsed();
         if exit.is_err() {
             // Capture proof of the stall before unblocking the tile worker.
             eprintln!(
-                "SIGTERM timeout after {elapsed:?}, server PID {pid}, status {:?}, helper stopped {:?}\n{}",
+                "SIGTERM timeout after {elapsed:?}, server PID {pid}, status {:?}, {eof_marker} {:?}\n{}",
                 self.child.try_wait().unwrap(),
-                marker_pids(&self.control, "stopped"),
+                marker_pids(&self.control, eof_marker),
                 self.log()
             );
         }
         let log_at_deadline = self.log();
-        let stopped = marker_pids(&self.control, "stopped");
+        let observed_eof = marker_pids(&self.control, eof_marker);
         drop(upstream);
 
         if exit.is_err() {
@@ -172,15 +179,21 @@ impl Server {
                 }
             }
         }
+        let helper_gone = cache_temp::process_gone(helper);
+        // Release the stubborn fixture on failure so it can still close its stderr and exit.
+        if !helper_gone && eof_marker == "ignored-eof" {
+            fs::remove_file(self.control.join("ignore-eof")).unwrap();
+        }
         timeout(CLEANUP_TIMEOUT, &mut self.drain).await.expect("draining stderr").unwrap().unwrap();
         let log = if exit.is_err() { log_at_deadline } else { self.log() };
-        assert_eq!(stopped, [helper], "fake helper did not finish its EOF path by the deadline\n{log}");
-        assert!(log.lines().any(|line| line == HELPER_STOPPED), "server did not report the helper stopped\n{log}");
+        assert_eq!(observed_eof, [helper], "fake helper did not record {eof_marker} by the deadline\n{log}");
+        assert!(log.lines().any(|line| line.starts_with(HELPER_STOPPED)), "server did not confirm the helper exit\n{log}");
+        assert!(!log.contains("shutdown watchdog expired"), "watchdog fired during shutdown\n{log}");
         assert_eq!(marker_pids(&self.control, "started"), [helper], "helper restarted during shutdown\n{log}");
-        assert!(cache_temp::process_gone(helper), "fake helper {helper} survived shutdown");
-        let status = exit.expect("server exceeded the five-second SIGTERM deadline after helper stopped").unwrap();
+        assert!(helper_gone, "fake helper {helper} survived shutdown\n{log}");
+        let status = exit.unwrap_or_else(|_| panic!("server exceeded the {exit_timeout:?} SIGTERM deadline\n{log}")).unwrap();
         assert_eq!(status.code(), Some(0), "expected a normal zero exit, got {status}\n{log}");
-        assert!(elapsed <= EXIT_TIMEOUT, "server exited after {elapsed:?}\n{log}");
+        assert!(elapsed <= exit_timeout, "server exited after {elapsed:?}\n{log}");
         eprintln!("Server PID {pid} exited 0 after {elapsed:?}; helper PID {helper} stopped without replacement\n{log}");
     }
 }
@@ -230,7 +243,7 @@ async fn sigterm_exits_with_stalled_tile_read() {
     .await
     .expect("authenticated tile request did not reach the upstream fixture");
     drop(listener);
-    server.assert_clean_sigterm(helper, Some(upstream)).await;
+    server.assert_clean_sigterm(helper, Some(upstream), EXIT_TIMEOUT, "stopped").await;
 }
 
 #[tokio::test]
@@ -245,5 +258,14 @@ async fn sigterm_exits_with_idle_keep_alive() {
         "expected an open connection waiting for its next request"
     );
     eprintln!("Idle keep-alive barrier verified: HTTP/1.1 login complete and connection still open");
-    server.assert_clean_sigterm(helper, None).await;
+    server.assert_clean_sigterm(helper, None, EXIT_TIMEOUT, "stopped").await;
+}
+
+#[tokio::test]
+async fn sigterm_reaps_helper_that_ignores_stdin_eof() {
+    let mut server = Server::start("ignore-eof", None);
+    let (_idle, _) = server.login().await;
+    let helper = server.ready_helper().await;
+    fs::write(server.control.join("ignore-eof"), b"").unwrap();
+    server.assert_clean_sigterm(helper, None, FORCED_EXIT_TIMEOUT, "ignored-eof").await;
 }

@@ -837,9 +837,34 @@ impl BuildService {
     /// Ask the threads to end (used by tests and at shutdown). A book being worked on when the service is stopped on purpose
     /// (`systemctl stop` or `restart`) has its attempt taken back and saved, so only a real crash counts toward the two-strike rule.
     pub fn shutdown(&self) {
-        if self.stopping.swap(true, Ordering::Relaxed) {
-            return;
+        if self.begin_shutdown() {
+            self.finish_shutdown();
         }
+    }
+
+    /// Set the stop flag immediately and bound the wait for the queue lock, save and wake.
+    pub async fn shutdown_until(self: &Arc<Self>, deadline: Instant) -> Result<(), String> {
+        if !self.begin_shutdown() {
+            return Ok(());
+        }
+        let wait_until = deadline.min(Instant::now() + Duration::from_secs(2));
+        let build = self.clone();
+        let mut task = tokio::task::spawn_blocking(move || build.finish_shutdown());
+        match tokio::time::timeout_at(wait_until.into(), &mut task).await {
+            Ok(result) => result.map_err(|e| format!("failed: {e}")),
+            Err(_) => {
+                // This cancels a queued closure. One that has started can continue while the server stops.
+                task.abort();
+                Err("timed out".into())
+            }
+        }
+    }
+
+    fn begin_shutdown(&self) -> bool {
+        !self.stopping.swap(true, Ordering::Relaxed)
+    }
+
+    fn finish_shutdown(&self) {
         {
             let mut st = lock(&self.st);
             let mut any = false;

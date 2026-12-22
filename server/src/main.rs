@@ -12,6 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod watchdog;
+
+const STOP_BUDGET: Duration = Duration::from_secs(15);
+const RUNTIME_STOP_WAIT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const WATCHDOG_WAIT: Duration = Duration::from_secs(20);
+
 const USAGE: &str = "usage:
   cache serve --data <dir> --web <dir> [--listen 0.0.0.0:8443] [--no-tls] [--public-origin https://host[:port]] [--helper <exe>] [--core-lib <lib>] [--embed-lib <lib>] [--valhalla-shim <lib>]
       (--helper defaults to <this program's folder>/helper/cache-core-helper, --core-lib to <folder>/lib/libcache_search.so,
@@ -213,7 +221,10 @@ fn serve(argv: &[String]) -> Result<(), String> {
     helper_cfg.data_dir = Some(data.clone());
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let result = rt.block_on(async move {
+    let mut stop_timing = None;
+    #[cfg(target_os = "linux")]
+    let mut watchdog = None;
+    let result = rt.block_on(async {
         let publication_recovery = cache_server::libbuild::BuildService::recover_shards(&data)?;
         let helper = Helper::start_excluding(helper_cfg, publication_recovery.unavailable.clone()).await;
         let library = Library::new(data.clone(), Some(helper.clone()));
@@ -250,9 +261,9 @@ fn serve(argv: &[String]) -> Result<(), String> {
         eprintln!("listening on {scheme}://{listen}/");
         let stop = shutdown();
         tokio::pin!(stop);
-        loop {
+        let stopped_at = loop {
             tokio::select! {
-                _ = &mut stop => break,
+                _ = &mut stop => break Instant::now(),
                 accepted = listener.accept() => {
                     let Ok((tcp, peer)) = accepted else { continue };
                     let (app, acceptor) = (app.clone(), tls_config.clone());
@@ -267,17 +278,36 @@ fn serve(argv: &[String]) -> Result<(), String> {
                     });
                 }
             }
+        };
+        drop(listener);
+        let deadline = stopped_at + STOP_BUDGET;
+        stop_timing = Some((stopped_at, deadline));
+        #[cfg(target_os = "linux")]
+        {
+            match watchdog::Watchdog::arm(stopped_at + WATCHDOG_WAIT, watchdog::exit_process) {
+                Ok(armed) => watchdog = Some(armed),
+                Err(e) => eprintln!("cache: could not arm shutdown watchdog: {e}"),
+            }
         }
-        eprintln!("cache: stop received (server elapsed {:?})", started.elapsed());
-        // stopped on purpose: a book in the middle of being built is not counted as having crashed the service
-        app.build.shutdown();
-        helper.shutdown().await;
+        eprintln!("cache: stop received (elapsed {:?})", stopped_at.elapsed());
+        let builder = app.build.shutdown_until(deadline).await;
+        let outcome = builder.as_ref().err().map_or("done", String::as_str);
+        eprintln!("cache: builder shutdown {outcome} (elapsed {:?})", stopped_at.elapsed());
+        helper.shutdown_until(stopped_at, deadline).await;
         Ok::<(), String>(())
     });
-    eprintln!("cache: waiting for runtime shutdown (server elapsed {:?})", started.elapsed());
+    let elapsed_from = stop_timing.map_or(started, |(stopped_at, _)| stopped_at);
+    eprintln!("cache: waiting for runtime shutdown (elapsed {:?})", elapsed_from.elapsed());
     // Running blocking tasks can outlive the wait. Process exit will end them.
-    rt.shutdown_timeout(Duration::from_secs(2));
-    eprintln!("cache: runtime shutdown wait ended (server elapsed {:?})", started.elapsed());
+    let runtime_wait = stop_timing.map_or(RUNTIME_STOP_WAIT, |(_, deadline)| {
+        RUNTIME_STOP_WAIT.min(deadline.saturating_duration_since(Instant::now()))
+    });
+    rt.shutdown_timeout(runtime_wait);
+    eprintln!("cache: runtime shutdown wait ended (elapsed {:?})", elapsed_from.elapsed());
+    #[cfg(target_os = "linux")]
+    if let Some(watchdog) = watchdog {
+        watchdog.disarm();
+    }
     result
 }
 
