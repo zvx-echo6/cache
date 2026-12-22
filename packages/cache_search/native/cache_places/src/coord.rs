@@ -179,28 +179,22 @@ pub fn parse_utm(text: &str) -> Option<Parsed> {
     if !(1..=60).contains(&zone) {
         return None;
     }
-    let separate = zone_len == first.len();
-    let band = if separate { fields.next()? } else { &first[zone_len..] };
-    let [band] = *band.as_bytes() else { return None };
-    let band = band as char;
-    let index = "CDEFGHJKLMNPQRSTUVWX".find(band)?;
-    let mut read = |suffix: char| {
+    let designation = if zone_len == first.len() { fields.next()? } else { &first[zone_len..] };
+    let mut read = |suffix: &str, metres: &str| {
         let raw = fields.next()?;
-        let (digits, suffixed) = if let Some(digits) = raw.strip_suffix(suffix) {
-            (digits, true)
-        } else {
-            let has_suffix = fields.next_if_eq(&if suffix == 'E' { "E" } else { "N" }).is_some();
-            (raw, has_suffix)
-        };
+        let digits = raw.strip_suffix(metres).or_else(|| raw.strip_suffix(suffix)).unwrap_or_else(|| {
+            fields.next_if(|unit| *unit == suffix || *unit == metres);
+            raw
+        });
         if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
             || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
             return None;
         }
         let decimals = digits.split_once('.').map_or(0, |(_, tail)| tail.len());
-        Some((digits.parse::<f64>().ok()?, decimals, suffixed))
+        Some((digits.parse::<f64>().ok()?, decimals))
     };
-    let (e, ed, es) = read('E')?;
-    let (n, nd, ns) = read('N')?;
+    let (e, ed) = read("E", "ME")?;
+    let (n, nd) = read("N", "MN")?;
     if fields.next().is_some() || !(100_000.0..=900_000.0).contains(&e) || !(0.0..=10_000_000.0).contains(&n) {
         return None;
     }
@@ -213,11 +207,17 @@ pub fn parse_utm(text: &str) -> Option<Parsed> {
         let lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
         Some(Parsed { lat: lat.clamp(-80.0, 84.0), lon, format: "utm", precision_m })
     };
-    // A spaced N/S or explicit E/N units denote a hemisphere. A compact S without units
-    // denotes band S when the northing fits it, and the southern hemisphere otherwise.
-    if band == 'N' || (band == 'S' && (separate || es || ns)) {
-        return parse(band == 'S');
+    if matches!(designation, "NORTH" | "SOUTH") {
+        return parse(designation == "SOUTH");
     }
+    let [band] = *designation.as_bytes() else { return None };
+    let band = band as char;
+    // Both readings of N use the northern projection. For S the band has priority,
+    // including with spaces and units. "South" disambiguates a southern northing in band S's range.
+    if band == 'N' {
+        return parse(false);
+    }
+    let index = "CDEFGHJKLMNPQRSTUVWX".find(band)?;
     let min = index as f64 * 8.0 - 80.0;
     let max = if band == 'X' { 84.0 } else { min + 8.0 };
     let in_band = parse(band < 'N').filter(|p| (min - 0.00001..=max + 0.00001).contains(&p.lat));
@@ -634,6 +634,22 @@ mod tests {
         for invalid in ["0T 563412 4812345", "11I 563412 4812345", "11T 999999 4812345", "11T 563412 10000001", "11T 563412 2345", "11T 563412N 4812345E"] {
             assert!(parse(invalid, None).is_none(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn utm_band_s_is_north_with_spaces_and_units() {
+        let reference = from_utm(482795.0, 3761298.0, 11, false);
+        for query in ["11 S 0482795 3761298", "11S 482795E 3761298N", "11S 482795 3761298"] {
+            near(parse(query, None).unwrap(), reference.0, reference.1, 0.001);
+        }
+        let south = from_utm(482795.0, 3761298.0, 11, true);
+        near(parse("11 South 482795mE 3761298mN", None).unwrap(), south.0, south.1, 0.001);
+        let sydney = (-33.8688, 151.2093);
+        let (e, n) = to_utm(sydney.0, sydney.1, 56);
+        near(parse(&format!("56 S {e:.2}mE {n:.2}mN"), None).unwrap(), sydney.0, sydney.1, 0.02);
+        let p = parse("11T 563412 4812345", None).unwrap();
+        near(parse("11T 563412mE 4812345mN", None).unwrap(), p.lat, p.lon, 0.001);
+        assert!(parse("563412mE 4812345mN", None).is_none());
     }
 
     #[test]
