@@ -476,24 +476,32 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(len(self.events("batch_terminal")), 1)
 
     def test_window_boundaries_in_mountain_time_and_utc(self):
+        operations = ("submit", "collect", "closeout")
+        cases = (
+            (boise(7, 59), ()), (boise(8), ("submit", "collect")),
+            (boise(22), ("submit", "collect")), (boise(23, 29), ("submit", "collect")),
+            (boise(23, 30), ("collect", "closeout")), (boise(23, 45), ("collect", "closeout")),
+            (boise(23, 59), ("collect", "closeout")),
+            (boise(0) + timedelta(days=1), ()), (boise(0, 30) + timedelta(days=1), ()),
+            (boise(1) + timedelta(days=1), ()),
+        )
         with self.ledger() as ledger:
-            for operation, instant in (("submit", boise(7, 59)), ("submit", boise(21)),
-                                       ("collect", boise(1)), ("collect", boise(7, 59)),
-                                       ("collect", boise(21, 30)), ("closeout", boise(20, 59))):
-                with self.subTest(operation=operation, instant=instant):
-                    with self.assertRaises(Stop):
-                        check_window(ledger, operation, instant.astimezone(timezone.utc))
-            for operation, instant in (("submit", boise(8)), ("submit", boise(20, 59)),
-                                       ("collect", boise(8)), ("collect", boise(21, 29)),
-                                       ("closeout", boise(21))):
-                check_window(ledger, operation, instant.astimezone(timezone.utc))
+            for instant, allowed in cases:
+                utc = instant.astimezone(timezone.utc)
+                for operation in operations:
+                    with self.subTest(operation=operation, instant=instant):
+                        if operation in allowed:
+                            check_window(ledger, operation, utc)
+                        else:
+                            with self.assertRaises(Stop):
+                                check_window(ledger, operation, utc)
             summer = datetime(2026, 7, 1, 14, tzinfo=timezone.utc)
             check_window(ledger, "submit", summer)
-        self.assertEqual(len(self.events("window_refusal")), 6)
+        self.assertEqual(len(self.events("window_refusal")), 18)
         self.assertEqual(self.events("window_refusal")[0]["at"], "2026-12-20T07:59:00-07:00")
 
     def test_window_closes_after_upload_and_open_hold_resumes(self):
-        times = iter([boise(20, 59), boise(20, 59), boise(20, 59), boise(21)])
+        times = iter([boise(23, 29), boise(23, 29), boise(23, 29), boise(23, 30)])
         with self.ledger() as ledger:
             with self.assertRaisesRegex(Stop, "window closed"):
                 self.session(ledger, clock=lambda: next(times)).fetch("cal/luna", rows(1), 1)
@@ -518,7 +526,7 @@ class BatchTest(unittest.TestCase):
         with self.ledger() as ledger:
             self.submit(ledger, "cal/luna", items)
         self.api.jobs["batch_0"]["status"] = "in_progress"
-        current = boise(21)
+        current = boise(23, 30)
 
         def wait(seconds):
             nonlocal current
@@ -563,7 +571,7 @@ class BatchTest(unittest.TestCase):
     def test_closeout_deadline_records_unconfirmed_provider_state(self):
         with self.ledger() as ledger:
             self.submit(ledger, "cal/luna", rows(1))
-            current = boise(21, 28)
+            current = boise(23, 59)
 
             def wait(seconds):
                 nonlocal current
@@ -574,7 +582,8 @@ class BatchTest(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "window closed"):
                 session.collect(closeout=True)
             self.assertIsNotNone(ledger.pending_batch)
-            self.assertEqual(len(self.events("batch_closeout_unconfirmed")), 1)
+            event, = self.events("batch_closeout_unconfirmed")
+            self.assertEqual(event["at"], (boise(0) + timedelta(days=1)).isoformat())
             self.assertEqual([call for call in self.api.calls if call[0] == "cancel"], [("cancel", "batch_0")])
 
     def test_closeout_attempts_cancel_when_initial_retrieve_is_unavailable(self):
@@ -582,7 +591,7 @@ class BatchTest(unittest.TestCase):
             self.submit(ledger, "cal/luna", rows(1))
             self.api.jobs["batch_0"]["status"] = "in_progress"
             retrieve = self.api.retrieve
-            session = self.session(ledger, clock=lambda: boise(21))
+            session = self.session(ledger, clock=lambda: boise(23, 30))
             session.sleep = lambda _: self.api.complete("batch_0", omit=(0,), state="cancelled")
             failures = iter([True])
 
@@ -1073,7 +1082,7 @@ class BatchTest(unittest.TestCase):
                     self.submit(ledger, "cal/luna", rows(1))
                 provider.jobs["batch_0"]["status"] = "in_progress"
                 with self.ledger() as ledger:
-                    session = self.session(ledger, clock=lambda: boise(21))
+                    session = self.session(ledger, clock=lambda: boise(23, 30))
                     session.sleep = lambda _: provider.complete("batch_0", state="cancelled")
                     session.collect(closeout=True)
                     self.assertEqual(ledger.actual, 14100)

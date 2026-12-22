@@ -8,7 +8,7 @@
 # If the lookup is already available, supply --published-readings and --kokoro-tokens together
 # for published-first dispatch. Keep that input choice fixed for every session on the ledger.
 # Otherwise start Batch without either input and apply the finished lookup when building the pack.
-# Start the end-of-day pass at 21:00 MT and before 21:29 MT using --collect-and-cancel.
+# Start the end-of-day pass at 23:30 MT using --collect-and-cancel. Collection closes at midnight.
 # Keep the pass open until all provider jobs are terminal and their receipts are settled.
 # Use the same arguments during the next daytime session to pick up unfinished IDs.
 # For Haiku, pass --haiku-key-env VARIABLE_NAME using the name supplied by cache-pm.

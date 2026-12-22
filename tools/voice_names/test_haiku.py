@@ -219,7 +219,7 @@ class HaikuTest(unittest.TestCase):
         with self.ledger() as ledger:
             self.submit(ledger, items)
             self.assertGreater(ledger.spent, 0)
-        clock = boise(21)
+        clock = boise(23, 30)
 
         def wait(seconds):
             nonlocal clock
@@ -312,7 +312,7 @@ class HaikuTest(unittest.TestCase):
             try:
                 with self.ledger() as ledger:
                     self.submit(ledger, work(1))
-                    self.session(ledger, clock=lambda: boise(21),
+                    self.session(ledger, clock=lambda: boise(23, 30),
                                  sleep=lambda _: provider.finish("msgbatch_0")).collect(closeout=True)
             finally:
                 server.shutdown()

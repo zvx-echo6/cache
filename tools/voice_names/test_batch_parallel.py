@@ -33,14 +33,14 @@ class ParallelBatchTest(unittest.TestCase):
     def ledger(self, limit=2):
         return generate.open_batch_ledger(self.path, self.contract, self.pricing, max_in_flight=limit)
 
-    def session(self, ledger, hour=10, sleep=None, request_count=1):
+    def session(self, ledger, hour=10, minute=0, sleep=None, request_count=1):
         return BatchSession(
             ledger, self.api,
             lambda stage, group, choices: generate.batch_request_body(stage, group, 128, choices),
-            generate.accept_batch_reply, request_count, clock=lambda: boise(hour), sleep=sleep,
+            generate.accept_batch_reply, request_count, clock=lambda: boise(hour, minute), sleep=sleep,
         )
 
-    def invoke(self, *args, sample=()):
+    def invoke(self, *args, sample=(), hour=10, minute=0):
         argv = ["generate.py", "--mode", "batch", "--items", str(self.feed), "--ledger", str(self.path),
                 "--out", str(self.root / "decisions.jsonl"), "--batch-size", "1", "--batch-requests", "1",
                 "--max-in-flight", "2", *args]
@@ -49,7 +49,7 @@ class ParallelBatchTest(unittest.TestCase):
             patch.object(generate.sys, "argv", argv),
             patch.object(generate, "BatchAPI", return_value=self.api),
             patch.object(generate, "stdin_key", return_value=TEST_BEARER),
-            patch.object(batch.BatchSession, "now", return_value=boise(10)),
+            patch.object(batch.BatchSession, "now", return_value=boise(hour, minute)),
             patch("pipeline.calibration_sample", return_value=list(sample)),
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()),
         ):
@@ -60,6 +60,23 @@ class ParallelBatchTest(unittest.TestCase):
     def events(self, kind):
         return [event for line in self.path.read_bytes().splitlines()
                 if (event := strict_json(line))["event"] == kind]
+
+    def test_cli_dispatches_at_22_and_automatically_closes_at_2330(self):
+        self.assertEqual(self.invoke(hour=22), 0)
+        self.assertEqual(len(self.api.jobs), 2)
+        self.assertEqual(self.invoke(hour=23, minute=29), 0)
+        self.assertFalse(self.events("batch_cancel_requested"))
+        cancel = self.api.cancel
+
+        def finish(batch_id):
+            cancel(batch_id)
+            self.api.complete(batch_id, omit=(0,), state="cancelled")
+            return self.api.jobs[batch_id].copy()
+
+        with patch.object(self.api, "cancel", side_effect=finish):
+            self.assertEqual(self.invoke(hour=23, minute=30), 0)
+        self.assertEqual(len(self.events("batch_cancel_requested")), 2)
+        self.assertEqual(len(self.api.jobs), 2)
 
     def test_cli_fills_slots_collects_out_of_order_and_respects_dependencies(self):
         self.assertEqual(self.invoke(), 0)
@@ -179,7 +196,7 @@ class ParallelBatchTest(unittest.TestCase):
                 self.api.complete("batch_0", state="cancelled", omit=(1,))
                 self.api.complete("batch_2", state="cancelled", omit=(0, 1))
 
-            session = self.session(ledger, hour=21, sleep=finish)
+            session = self.session(ledger, hour=23, minute=30, sleep=finish)
             collect_pending(ledger, lambda _: session, session, closeout=True)
             self.assertFalse(ledger.pending_batches)
             accepted, blocked = ledger.stage_progress("full/luna")

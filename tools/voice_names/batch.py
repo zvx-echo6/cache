@@ -9,9 +9,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from spend import BOISE, COLLECTION_END_HOUR, COLLECTION_END_MINUTE, Stop, check_window, encode, tokens
+from spend import BOISE, COLLECTION_END_MINUTE, Stop, check_window, closeout_started, encode, tokens
 
 RESPONSES_PATH = "/v1/responses"
 API_ROOT = "https://api.openai.com/v1"
@@ -36,7 +36,7 @@ def batch_groups(rows, size):
 
 
 def collection_deadline(local):
-    return local.replace(hour=COLLECTION_END_HOUR, minute=COLLECTION_END_MINUTE, second=0, microsecond=0)
+    return local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(minutes=COLLECTION_END_MINUTE)
 
 
 def digest(value):
@@ -344,7 +344,7 @@ class BatchSession:
             return
         submitted = batch["batch_create_intent"].get("at")
         overdue = self.overdue(batch)
-        closing = closeout or self.now().hour >= 21 or overdue
+        closing = closeout or closeout_started(self.now()) or overdue
         batch_id = None
         try:
             if closeout:
@@ -360,7 +360,7 @@ class BatchSession:
                 self.window("collect")
                 document = self.verify_batch(batch, batch_id, self.api.retrieve(batch_id))
                 if self.status(document) in self.active:
-                    if self.now().hour >= 21:
+                    if closeout_started(self.now()):
                         closing = True
                         document = self.drain(batch, batch_id, document, one_poll=one_poll)
                     else:

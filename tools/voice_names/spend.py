@@ -35,7 +35,8 @@ ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
 HAIKU_REVIEW_STOP = 5
-COLLECTION_END_HOUR, COLLECTION_END_MINUTE = 21, 30
+CLOSEOUT_START_MINUTE = 23 * 60 + 30
+COLLECTION_END_MINUTE = 24 * 60
 
 
 class Stop(Exception):
@@ -60,14 +61,17 @@ def encode(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def closeout_started(local):
+    return local.hour * 60 + local.minute >= CLOSEOUT_START_MINUTE
+
+
 def check_window(ledger, operation, now=None):
     local = datetime.now(BOISE) if now is None else now.astimezone(BOISE)
     minute = local.hour * 60 + local.minute
-    collection_end = COLLECTION_END_HOUR * 60 + COLLECTION_END_MINUTE
     begin, end = {
-        "submit": (8 * 60, 21 * 60),
-        "collect": (8 * 60, collection_end),
-        "closeout": (21 * 60, collection_end),
+        "submit": (8 * 60, CLOSEOUT_START_MINUTE),
+        "collect": (8 * 60, COLLECTION_END_MINUTE),
+        "closeout": (CLOSEOUT_START_MINUTE, COLLECTION_END_MINUTE),
     }[operation]
     if not begin <= minute < end:
         ledger.append({
