@@ -3,7 +3,7 @@
 //! `MERGED_SCHEMA` says: merged ids, FTS, R-trees, vector refs and counts.
 
 use cache_places::fixture::{fake_embed, fixture_tiles, write_fixture_common, write_fixture_pack, write_fixture_shard, FAKE_MODEL, FIXTURE_BUILD, FIXTURE_NOW};
-use cache_places::map::SearchOpts;
+use cache_places::map::{PersonalHit, SearchOpts};
 use cache_places::schema::{merged_id, tile_id_l1, tile_path_l1, tile_rect_l1, MERGED_FORMAT_VERSION, MERGED_SCHEMA};
 use cache_places::{tools, Geocoder, HitKind, PackGeocoder, PackSet, PlacesCfg, PlacesCore, PrepareAnswer};
 use cache_tool::{NoSavedPlaces, ToolCtx, ToolOutput};
@@ -173,6 +173,45 @@ fn street_names_compete_on_a_full_page() {
     let opts = SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
     let v = search(&c, "Overland Ave", opts);
     assert!(v["results"].as_array().unwrap().iter().any(|row| row["type"] == "street"), "{v}");
+}
+
+#[test]
+fn a_chain_name_leaves_room_for_the_personal_pin_and_the_street() {
+    let t = Tmp::new("chain-name");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    for index in 0..12 {
+        let id = 100 + index;
+        let lon = BURLEY.1 + 0.025 * (index + 1) as f64;
+        conn.execute(
+            "INSERT INTO places(id,name,kind,lat,lon,locality,state,source,source_id)
+             VALUES (?1,'Maverik','shop',?2,?3,'Burley','ID','osm',?1)",
+            params![id, BURLEY.0, lon],
+        ).unwrap();
+        conn.execute("INSERT INTO places_fts(rowid,name) VALUES (?1,'Maverik')", [id]).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO addr_streets(id, uid, street, locality, state, lat, lon, min_lat, max_lat, min_lon, max_lon, n, numbers)
+         SELECT 99, 'maverik-street', 'Maverik', 'Burley', 'ID', 42.5357, -113.7928, 42.5357, 42.5357, -113.794, -113.791, n, numbers
+         FROM addr_streets LIMIT 1;
+         INSERT INTO addr_fts(rowid, street) VALUES (99, 'Maverik');",
+    ).unwrap();
+    drop(conn);
+    let opts = SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
+    let core = core(&db);
+    assert_eq!(core.geo.forward("Maverik", Some(BURLEY), 12).len(), 12);
+    let answer = core.search_with_personal("Maverik", &opts, None, |_, _| vec![PersonalHit {
+        key: "entry:mine".into(), kind: "entry", name: "Maverik meetup".into(), detail: "My pins".into(),
+        lat: BURLEY.0, lon: BURLEY.1, hidden: false, bbox: None, pin_color: None, name_rank: 2,
+    }]).unwrap();
+    let rows = answer["results"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "entry:mine", "{answer}");
+    assert!(rows[1..4].iter().all(|row| row["type"] == "place" && row["name"] == "Maverik"), "{answer}");
+    for (offset, row) in rows[1..4].iter().enumerate() {
+        let expected = BURLEY.1 + 0.025 * (offset + 1) as f64;
+        assert!((row["lon"].as_f64().unwrap() - expected).abs() < 0.001, "{answer}");
+    }
+    assert_eq!(rows[4]["type"], "street", "{answer}");
 }
 
 #[test]

@@ -24,7 +24,7 @@ List<MapPlace> memberSearchResults(String query, Iterable<MapMember> members, Ge
       id: 'member:${m.key}', ref: m.key, type: 'member', source: 'member', name: m.name, kind: 'Group',
       detail: [m.groupName, m.lastKnown ? 'Last known $age' : age, if (m.approximate) 'Approximate area'].join(' · '),
       lat: p.lat!, lon: p.lon!, distanceM: away, approximate: m.approximate, hidden: m.hidden,
-      matched: rank == 0 ? 'name' : 'text', score: 0.42 + 0.3 * close,
+      matched: rank <= 1 ? 'name' : 'text', score: 0.42 + 0.3 * close,
     )));
   }
   matches.sort((a, b) {
@@ -36,8 +36,8 @@ List<MapPlace> memberSearchResults(String query, Iterable<MapMember> members, Ge
   return [for (final m in matches.take(3)) m.$2];
 }
 
-/// Keep categories and exact public names visible, then promote up to three personal name starts,
-/// including saved-place matches added by the app. Everything else keeps its relevance score.
+/// After categories and exact towns, promote up to three personal name starts and up to
+/// three exact public places. The remaining rows compete by relevance.
 List<MapPlace> mapSearchResults(String query, List<MapPlace> saved, List<MapPlace> found, List<MapPlace> members) {
   if (found.length == 1 && found.first.isCoordinates) return found;
   String key(String name) => searchWords(name).join();
@@ -50,28 +50,39 @@ List<MapPlace> mapSearchResults(String query, List<MapPlace> saved, List<MapPlac
       if (!coreSaved.any((f) => same(p, f))) p,
   ];
   final priority = <MapPlace>[];
+  final exactPlaces = <MapPlace>[];
+  final pins = <MapPlace>[];
   final own = <MapPlace>[];
   final ordinary = <MapPlace>[];
-  for (final p in [...fallback, ...found]) {
+  final mirrors = [...coreSaved, ...fallback];
+  for (final p in [...fallback, ...found, ...members]) {
     if (p.isCategory) {
       priority.add(p);
-    } else if (p.matched != 'saved' && !p.isMine && [...coreSaved, ...fallback].any((s) => same(s, p))) {
-      continue;
-    } else if (!p.isMine && p.matched != 'saved' && (p.type == 'town' || p.type == 'place') && key(p.name) == wanted) {
+    } else if (p.type == 'town' && key(p.name) == wanted) {
       priority.add(p);
-    } else if ((p.matched == 'saved' || p.isMine && p.matched == 'name') && wanted.isNotEmpty && key(p.name).startsWith(wanted)) {
-      own.add(p);
+    } else if (p.type == 'place' && p.matched != 'saved' && !p.isMine && !p.isMember && mirrors.any((s) => same(s, p))) {
+      continue;
+    } else if ((p.matched == 'saved' || (p.isMine || p.isMember) && p.matched == 'name')
+        && wanted.isNotEmpty && key(p.name).startsWith(wanted)) {
+      (p.matched == 'saved' || p.ref?.startsWith('entry:') == true ? pins : own).add(p);
+    } else if (p.type == 'place' && !p.isMine && !p.isMember && p.matched != 'saved' && key(p.name) == wanted) {
+      exactPlaces.add(p);
     } else {
       ordinary.add(p);
     }
   }
-  final lower = [...own.skip(3), ...ordinary, ...members.where((m) => m.matched != 'name')].indexed.toList()
+  final lead = [...pins, ...own];
+  final exact = exactPlaces.indexed.toList()..sort((a, b) {
+    final distance = (a.$2.distanceM ?? double.infinity).compareTo(b.$2.distanceM ?? double.infinity);
+    return distance != 0 ? distance : a.$1.compareTo(b.$1);
+  });
+  final lower = [...lead.skip(3), for (final (_, p) in exact.skip(3)) p, ...ordinary].indexed.toList()
     ..sort((a, b) {
       double score(MapPlace p) => p.matched == 'saved' && !p.isMine ? 0.57 : p.score;
       final byScore = score(b.$2).compareTo(score(a.$2));
       return byScore != 0 ? byScore : a.$1.compareTo(b.$1);
     });
   return [
-    ...priority, ...own.take(3), ...members.where((m) => m.matched == 'name'), for (final (_, p) in lower) p,
+    ...priority, ...lead.take(3), for (final (_, p) in exact.take(3)) p, for (final (_, p) in lower) p,
   ];
 }

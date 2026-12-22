@@ -82,9 +82,28 @@ void main() {
         hit('nearby', 'places', 'name', 0.8, lon: -113.65),
         hit('weak', 'mine', 'text', 0.5, lon: -113.67),
       ], [hit('member:exact', 'member', 'name', 0.6), hit('member:prefix', 'member', 'text', 0.55)]);
-      expect(rows.map((p) => p.id), ['nearby', 'entry:a', 'entry:b', 'item:y2/1', 'member:exact', 'member:prefix', 'weak']);
+      expect(rows.map((p) => p.id), ['entry:a', 'entry:b', 'item:y2/1', 'nearby', 'member:exact', 'member:prefix', 'weak']);
       final pin = MapPlace.pin(42.5, -113.5);
       expect(mapSearchResults('42.5,-113.5', [saved], [pin], rows), [pin]);
+    });
+
+    test('Maps reserves three personal slots and three nearest exact place slots for a chain name', () {
+      MapPlace hit(String id, String type, {String source = 'places', double score = 0.8, double? metres}) =>
+          MapPlace(id: id, ref: id, type: type, source: source, name: 'Maverik', kind: '',
+            lat: 42.5, lon: -113.5, matched: 'name', score: score, distanceM: metres);
+      final rows = mapSearchResults('Maverik', const [], [
+        for (var i = 12; i >= 1; i--) hit('place:$i', 'place', metres: i * 100.0),
+        hit('item:layer', 'layer_pin', source: 'mine'),
+        hit('entry:pin', 'entry', source: 'mine'),
+        hit('street:maverik', 'street', score: 0.95),
+      ], [
+        hit('member:1', 'member', source: 'member'),
+        hit('member:2', 'member', source: 'member'),
+      ]);
+      expect(rows.take(7).map((p) => p.id), [
+        'entry:pin', 'item:layer', 'member:1', 'place:1', 'place:2', 'place:3', 'street:maverik',
+      ]);
+      expect(rows.where((p) => p.type == 'place'), hasLength(12));
     });
 
     test('Maps protects an exact town and a category, and only promotes three name starts', () {
