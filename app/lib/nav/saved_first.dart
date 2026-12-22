@@ -26,8 +26,9 @@ int? savedMatch(String name, String query) {
 }
 
 /// A saved place as a place to go to.
-MapPlace savedAsPlace(SavedPlaceRecord s) => MapPlace(
-    id: 'place:${s.lat.toStringAsFixed(6)},${s.lon.toStringAsFixed(6)}',
+MapPlace savedAsPlace(SavedPlaceRecord s, {bool forMapSearch = false}) => MapPlace(
+    id: forMapSearch ? 'saved:${s.key}' : 'place:${s.lat.toStringAsFixed(6)},${s.lon.toStringAsFixed(6)}',
+    ref: forMapSearch ? 'saved:${s.key}' : null,
     type: 'place',
     name: s.name,
     kind: 'Saved place',

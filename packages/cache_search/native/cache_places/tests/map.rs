@@ -2,7 +2,7 @@
 //! with a stand-in embedder (plumbing only: real quality is measured with bge-m3 on the Idaho pack).
 
 use cache_places::fixture::{fake_embed, write_fixture_pack, write_fixture_pack_with_vectors, FAKE_MODEL};
-use cache_places::map::{parse_request, SearchOpts};
+use cache_places::map::{parse_request, PersonalHit, SearchOpts};
 use cache_places::{PlacesCfg, PlacesCore};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -38,16 +38,47 @@ const BURLEY: (f64, f64) = (42.5357, -113.7928);
 const STANLEY: (f64, f64) = (44.2210, -114.9360);
 
 #[test]
+fn map_ranking_protects_exact_towns_and_categories_and_promotes_at_most_three_name_starts() {
+    let t = Tmp::new("personal-ranking");
+    write_fixture_pack(&t.pack());
+    let db = Connection::open(t.pack()).unwrap();
+    db.execute("UPDATE categories SET title='Campground', description='Campground campsites' WHERE id='shelter'", []).unwrap();
+    drop(db);
+    let c = core(&t);
+    let opts = SearchOpts { map_items: true, meaning: false, near: Some((43.615, -116.2023)), ..Default::default() };
+    let search = |query: &str| c.search_with_personal(query, &opts, None, |q, _| {
+        (0..8).map(|i| PersonalHit {
+            key: format!("{}:{i}", if i < 4 { "entry" } else { "item" }),
+            kind: if i < 4 { "entry" } else { "layer_pin" },
+            name: if i == 0 { format!("Old {q} pin") } else { format!("{q} pin {i}") },
+            detail: String::new(), lat: 43.615, lon: -116.2023, hidden: false, bbox: None, pin_color: None,
+            name_rank: if i < 4 { 2 } else { 1 },
+        }).collect()
+    }).unwrap();
+    for (q, expected) in [("Boise", "town"), ("campground", "category")] {
+        let answer = search(q);
+        let rows = answer["results"].as_array().unwrap();
+        assert_eq!(rows[0]["type"], expected, "{answer}");
+        let promoted: Vec<_> = rows.iter().filter(|r| r["source"] == "mine" && r["score"].as_f64().unwrap() > 0.8).collect();
+        assert_eq!(promoted.len(), 3, "{answer}");
+        assert!(promoted.iter().all(|r| r["name"].as_str().unwrap().starts_with(q)), "{answer}");
+    }
+}
+
+#[test]
 fn coordinates_in_every_format_give_one_result_with_all_formats() {
     let t = Tmp::new("coords");
     write_fixture_pack(&t.pack());
     let c = core(&t);
     let usng = cache_places::coord::usng(43.6, -116.2).unwrap();
+    let utm = cache_places::coord::utm(43.6, -116.2).unwrap();
     for (q, fmt) in [
         ("43.6,-116.2", "decimal"),
         ("43.6 -116.2", "decimal"),
         ("43\u{b0}36'0\"N 116\u{b0}12'0\"W", "dms"),
         (usng.as_str(), "usng"),
+        (utm.as_str(), "utm"),
+        ("43 36.0 N 116 12.0 W", "ddm"),
     ] {
         let v = search(&c, q, Some(BURLEY));
         let r = &v["results"].as_array().unwrap();
@@ -55,7 +86,7 @@ fn coordinates_in_every_format_give_one_result_with_all_formats() {
         assert_eq!(v["interpreted"]["kind"], "coordinates");
         assert_eq!(r[0]["type"], "coordinates");
         assert_eq!(r[0]["format"], fmt, "{q}");
-        for k in ["decimal", "dms", "usng", "plus_code"] {
+        for k in ["decimal", "dms", "ddm", "utm", "usng", "plus_code"] {
             assert!(r[0]["formats"][k].is_string(), "{q}: {k}");
         }
         assert!(r[0]["distance_m"].as_i64().unwrap() > 100_000);
@@ -64,7 +95,7 @@ fn coordinates_in_every_format_give_one_result_with_all_formats() {
     // the usng and plus code the result prints read back to the same point
     let v = search(&c, "43.6,-116.2", None);
     let formats = &v["results"][0]["formats"];
-    for k in ["usng", "plus_code", "dms"] {
+    for k in ["usng", "plus_code", "dms", "ddm", "utm"] {
         let back = search(&c, formats[k].as_str().unwrap(), None);
         let (la, lo) = (back["results"][0]["lat"].as_f64().unwrap(), back["results"][0]["lon"].as_f64().unwrap());
         assert!((la - 43.6).abs() < 0.001 && (lo + 116.2).abs() < 0.001, "{k}: {la},{lo}");

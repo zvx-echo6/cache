@@ -303,7 +303,7 @@ class PlaceCard extends StatelessWidget {
 
   /// The formats of a point, in the order a person reaches for them.
   static List<(String, String)> _pinFormats(MapPlace p) {
-    const labels = [('decimal', 'Decimal'), ('dms', 'DMS'), ('usng', 'USNG'), ('plus_code', 'Plus Code')];
+    const labels = [('decimal', 'Decimal'), ('dms', 'DMS'), ('ddm', 'DDM'), ('utm', 'UTM'), ('usng', 'USNG'), ('plus_code', 'Plus Code')];
     return [for (final l in labels) if (p.formats[l.$1] != null) (l.$2, p.formats[l.$1]!)];
   }
 }

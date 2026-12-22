@@ -1045,6 +1045,70 @@ pub fn search(c: &mut Connection, args: &Value) -> Result<Value> {
     Ok(json!({"hits": hits}))
 }
 
+const PIN_ENTRY: &str = "e.draft=0 AND e.lat IS NOT NULL AND COALESCE(json_extract(e.app_props, '$.on_map'), 1) != 0";
+
+/// A search projection for a notebook entry, independent of its stored geometry.
+#[derive(serde::Serialize)]
+pub struct MapEntry {
+    pub id: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub preview: Option<String>,
+    pub pin_color: Option<String>,
+    pub notebook: String,
+    pub template: String,
+    pub saved: bool,
+    pub hidden: bool,
+    pub lat: f64,
+    pub lon: f64,
+    /// South, west, north, east. Recorded tracks can supply their bounds here without loading their points.
+    pub bbox: Option<[f64; 4]>,
+}
+
+pub fn map_search(c: &Connection, q: &str) -> Result<Vec<MapEntry>> {
+    let Some(m) = fts_query(q) else { return Ok(Vec::new()) };
+    let saved = saved_places_id(c)?;
+    let name = format!("{{title place_label}} : ({m})");
+    let text = format!("({m}) NOT ({name})");
+    // Places and repeater notebooks are themselves switchable layers. Other notebooks must be on the map.
+    // Private is a sharing switch. Local map reads include private entries, like pins.
+    let mut st = c.prepare_cached(&format!(
+        "SELECT e.id, e.title, e.place_label, json_extract(n.def_json, '$.name'), n.template, n.map, e.lat, e.lon,
+                COALESCE(e.notebook_id = ?2, 0),
+                CASE WHEN COALESCE(e.title, '') = '' THEN substr(e.body, 1, 200) END,
+                COALESCE(json_extract(e.app_props, '$.color'), json_extract(n.def_json, '$.color'))
+         FROM entries_fts JOIN entries e ON e.rowid=entries_fts.rowid JOIN notebooks n ON n.id=e.notebook_id
+         WHERE entries_fts MATCH ?1 AND (n.map=1 OR n.template IN ('places', 'repeaters')) AND {PIN_ENTRY}
+         ORDER BY entries_fts.rank LIMIT 50"
+    ))?;
+    let mut matches = Vec::new();
+    for expr in [name, text] {
+        let rows = st.query_map(params![expr, saved], |r| Ok(MapEntry {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            label: r.get(2)?,
+            notebook: r.get(3)?,
+            template: r.get(4)?,
+            hidden: !r.get::<_, bool>(5)?,
+            lat: r.get(6)?,
+            lon: r.get(7)?,
+            saved: r.get(8)?,
+            preview: r.get(9)?,
+            pin_color: r.get(10)?,
+            bbox: None,
+        }))?;
+        for row in rows {
+            matches.push(row?);
+        }
+    }
+    Ok(matches)
+}
+
+pub fn map_search_op(c: &Connection, args: &Value) -> Result<Value> {
+    check_keys(args, &["query"])?;
+    Ok(json!({"hits": map_search(c, str_arg(args, "query")?)?}))
+}
+
 /// `pins`: `{"notebook_id"?}`: the entries with a place (not drafts, not switched off the map by `props.on_map`) of the
 /// notebooks shown on the map (or of that one notebook), newest first: `{"entries":[...]}`.
 pub fn pins(c: &mut Connection, args: &Value) -> Result<Value> {
@@ -1052,14 +1116,13 @@ pub fn pins(c: &mut Connection, args: &Value) -> Result<Value> {
     let list = match args.get("notebook_id").and_then(Value::as_str) {
         Some(nb) => entry_list(
             c,
-            "SELECT id FROM entries WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND COALESCE(json_extract(app_props, '$.on_map'), 1) != 0
-             ORDER BY occurred_ts DESC, created DESC",
+            &format!("SELECT e.id FROM entries e WHERE e.notebook_id=?1 AND {PIN_ENTRY} ORDER BY e.occurred_ts DESC, e.created DESC"),
             &[&nb],
         )?,
         None => entry_list(
             c,
-            "SELECT e.id FROM entries e JOIN notebooks n ON n.id = e.notebook_id WHERE n.map=1 AND e.draft=0 AND e.lat IS NOT NULL
-             AND COALESCE(json_extract(e.app_props, '$.on_map'), 1) != 0 ORDER BY e.occurred_ts DESC, e.created DESC",
+            &format!("SELECT e.id FROM entries e JOIN notebooks n ON n.id=e.notebook_id WHERE n.map=1 AND {PIN_ENTRY}
+                      ORDER BY e.occurred_ts DESC, e.created DESC"),
             &[],
         )?,
     };

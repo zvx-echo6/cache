@@ -11,6 +11,7 @@
 //! layer's points. Its lines and areas (from a file imported into the notebook) are kept here beside the points.
 
 use super::repeater::{frequency_text, Repeater};
+use super::search::{MapItemMatch, MapItemSearch};
 use super::{bad, collapse, file_kind, geojson, gpx, kml, chirp, slug, unique, utf8, Feature, FileKind, Geom, MAX_FILE_BYTES};
 use crate::{Error, Result};
 use cache_tool::user::{UserCategory, UserPoint, UserPoints};
@@ -18,6 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// The most layers `nearby` offers.
 pub const MAX_LAYER_CATEGORIES: usize = 10;
@@ -58,6 +60,7 @@ pub const REPEATER_DETAILS: &str = "full page on RepeaterBook (opens in the brow
 
 pub struct MapStore {
     path: PathBuf,
+    search: Mutex<Option<MapItemSearch>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,7 +229,7 @@ impl LegacyRepeaterList {
 
 impl MapStore {
     pub fn new(db_path: impl AsRef<Path>) -> MapStore {
-        MapStore { path: db_path.as_ref().to_path_buf() }
+        MapStore { path: db_path.as_ref().to_path_buf(), search: Mutex::new(None) }
     }
 
     fn db(&self) -> Result<Connection> {
@@ -867,6 +870,22 @@ impl MapStore {
         }
         Ok(out)
     }
+
+    /// Search imported map items, including those in hidden or private layers.
+    pub fn map_search(
+        &self, terms: &[String], score: impl Fn(bool, f64, f64) -> f64, limit: usize,
+    ) -> Result<Vec<MapItemMatch>> {
+        let mut search = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        if search.is_none() {
+            *search = Some(MapItemSearch::new(self.db()?));
+        }
+        search.as_mut().expect("opened above").search(terms, score, limit)
+    }
+
+    /// Drop the index and its read connection when the Maps search field closes.
+    pub fn release_map_search(&self) -> bool {
+        self.search.lock().unwrap_or_else(|e| e.into_inner()).take().is_some()
+    }
 }
 
 impl UserPoints for MapStore {
@@ -919,6 +938,31 @@ mod tests {
 
     fn import(s: &MapStore, a: Value) -> Result<Value> {
         s.import(&a.to_string()).map(|r| v(&r))
+    }
+
+    #[test]
+    fn map_search_refreshes_cached_descriptions_and_visibility_after_writes() {
+        let t = Tmp::new("map-search");
+        let store = t.store();
+        let writer = t.store();
+        let path = t.path("trails.kml");
+        std::fs::write(&path, r#"<kml><Document><Placemark><name>Ridge route</name>
+            <description>Meet at the Café du Nord</description>
+            <LineString><coordinates>-113.7,42.5 -113.8,42.6</coordinates></LineString>
+            </Placemark></Document></kml>"#).unwrap();
+        let imported = import(&writer, json!({"kind": "layer", "paths": [path]})).unwrap();
+        let id = imported["id"].as_str().unwrap();
+        let search = || store.map_search(&["café".into(), "nor".into()], |_, _, _| 1.0, 8).unwrap();
+        let first = search();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, "line");
+        assert_eq!(first[0].bbox, Some([42.5, -113.8, 42.6, -113.7]));
+        assert!(!first[0].hidden);
+        assert!(!first[0].name_match);
+        writer.set_visible(&json!({"id": id, "visible": false}).to_string()).unwrap();
+        assert!(search()[0].hidden);
+        writer.delete(id).unwrap();
+        assert!(search().is_empty());
     }
 
     #[test]

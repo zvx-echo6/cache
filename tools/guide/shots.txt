@@ -47,7 +47,7 @@ log-quick-add | The quick add form of the Generator test log with last values fi
 map-measure | The map measuring: dashed line with three points, the running total bar, "Undo" and "Done"
 map-notebook-ring | The map ring after Save: the notebook ring with five notebooks, most used first, and "More"
 maps-find-me | Maps with the user's position shown on the map of a national park, and the locate ("Find me") button
-maps-search | Maps: "Search places or coordinates" with a few results
+maps-search | Maps: search results for a notebook pin and nearby places
 markdown-cheatsheet | The Markdown cheat sheet opened from "?" in an entry
 models-screen | Models: the Recommended cards (one "Fits this phone", one "Too big for this phone"), then "On this phone" with one model Active; "Search Hugging Face" and "Choose a file" below
 models-search-model-row | Models, On this phone: the line "Meaning search needs the search model." with the "Get it" button, search model missing
