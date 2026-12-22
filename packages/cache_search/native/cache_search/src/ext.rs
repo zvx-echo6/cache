@@ -692,6 +692,19 @@ impl crate::handle::Handle {
             .map_places
             .as_ref()
             .ok_or_else(|| Error::new(ErrorCode::NotConfigured, "map search needs \"places\": {\"packs\": [...]} in the cs_open config"))?;
+        if request.as_object().is_some_and(|r| r.len() == 1 && r.get("places_inventory").and_then(|v| v.as_bool()) == Some(true)) {
+            let packs = core.packs.current();
+            let mut names = std::collections::BTreeSet::new();
+            for pack in &packs {
+                if pack.is_merged() {
+                    // The region engine records the downloaded regions' names in this metadata.
+                    names.extend(pack.meta.region_name.split(", ").filter(|name| !name.is_empty()));
+                } else if !pack.meta.region_name.is_empty() {
+                    names.insert(pack.meta.region_name.as_str());
+                }
+            }
+            return Ok(serde_json::json!({"regions": names}).to_string());
+        }
         let (query, mut opts) = cache_places::map::parse_request(&request).map_err(map_err)?;
         if opts.near.is_none() {
             opts.near = self.location.as_ref().map(|l| (l.lat, l.lon));

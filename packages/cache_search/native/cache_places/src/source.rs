@@ -1,6 +1,7 @@
 //! The shared place resolver over the installed packs, with forward lookup and nearest-place queries.
 
 use crate::geo::haversine_km;
+use crate::geocoder::{GeoHit, HitKind, EXACT_NAME_MATCH, GOOD_NAME_MATCH, NAMED_PLACE_CANDIDATES};
 use crate::nearby::{installed_categories, ranked, MAX_KM};
 use crate::kind::shown;
 use crate::feed::{FeedSlot, TOOL_PREPARE_WAIT};
@@ -25,6 +26,21 @@ impl PackPlaceSource {
     pub fn with_feed(mut self, feed: FeedSlot) -> PackPlaceSource {
         self.feed = feed;
         self
+    }
+
+    fn resolved_place(hit: GeoHit, packs: &[Arc<Pack>]) -> ResolvedPlace {
+        let state_name = hit.state.as_deref().and_then(|code| {
+            packs.iter().flat_map(|p| p.states.iter()).find(|s| s.code.eq_ignore_ascii_case(code)).map(|s| s.name.clone())
+        });
+        ResolvedPlace {
+            name: hit.label,
+            lat: hit.lat,
+            lon: hit.lon,
+            state: hit.state,
+            state_name,
+            county: hit.county,
+            country: hit.country,
+        }
     }
 }
 
@@ -68,18 +84,17 @@ impl Geocoder for PackPlaceSource {
             return None;
         }
         let hit = self.geo.forward(text, near, 1).into_iter().next()?;
-        let state_name = hit.state.as_deref().and_then(|code| {
-            packs.iter().flat_map(|p| p.states.iter()).find(|s| s.code.eq_ignore_ascii_case(code)).map(|s| s.name.clone())
-        });
-        Some(ResolvedPlace {
-            name: hit.label,
-            lat: hit.lat,
-            lon: hit.lon,
-            state: hit.state,
-            state_name,
-            county: hit.county,
-            country: hit.country,
-        })
+        Some(Self::resolved_place(hit, &packs))
+    }
+
+    fn resolve_named(&self, text: &str, near: Option<(f64, f64)>) -> Option<ResolvedPlace> {
+        let packs = self.packs.current();
+        // Keep town corrections and street interpolation. A partial hit on a business is not a named forecast location.
+        let hit = self.geo.forward(text, near, NAMED_PLACE_CANDIDATES).into_iter().find(|hit| {
+            hit.name_match >= EXACT_NAME_MATCH
+                || (hit.kind != HitKind::Place && hit.name_match >= GOOD_NAME_MATCH)
+        })?;
+        Some(Self::resolved_place(hit, &packs))
     }
 
     /// "12 mi NE of Stanley": the nearest town (the pack's `reverse`), how far, and the compass point the point lies in from it.

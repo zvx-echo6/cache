@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:cache_search/cache_search.dart';
 import 'package:cache_search/diagnostics.dart';
 
+import '../actions/setup_inventory.dart';
 import '../chat/system_prompt.dart';
 import '../chat/navigation_action.dart';
 import '../chat/tool.dart';
@@ -106,13 +107,15 @@ class CoreToolHost implements ToolHost {
         // A read or open action: the app runs it and the core's answer to the reply is what the model sees, numbered in this chat.
         final before = {for (final i in await conv.ids()) i.n};
         final fields = run['fields'] is Map ? (run['fields'] as Map).cast<String, dynamic>() : <String, dynamic>{};
+        final action = run['action'] as String;
         final result = runAction == null
             ? {'ok': false, 'error': {'type': 'unknown_action', 'detail': 'This action is not installed.'}}
-            : await runAction!(run['action'] as String, fields);
+            : await runAction!(action, fields);
         // Existing action contract fields, not the model-visible tool text.
         if (result['ok'] == false) outcome = DiagnosticOutcome.failed;
         if (result['ok'] == true && result['status'] == 'done') outcome = DiagnosticOutcome.succeeded;
-        content = await conv.actFinish(run['run_id'] as String, finishReply(result));
+        final completed = action == 'app.setup_status' ? await setupWithCoreInventory(core, result) : result;
+        content = await conv.actFinish(run['run_id'] as String, finishReply(completed));
         ids = [for (final i in await conv.ids()) if (!before.contains(i.n)) NumberedAddress(n: i.n, address: i.address, title: i.title, link: i.link, time: i.time, pdfPage: i.pdfPage, quote: i.quote, timeEnd: i.timeEnd, lang: i.lang)];
       }
       final result = HostToolResult(

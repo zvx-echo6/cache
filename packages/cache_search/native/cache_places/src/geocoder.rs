@@ -325,7 +325,7 @@ fn town_label(l: &LocalityRow) -> String {
 /// starts with the query, by how much of it was typed) is the place the query named. Less (a place that has one of the words
 /// in it, or a name of which only its first letters were typed) is not, and a town with a typing slip in it then goes first.
 pub(crate) const GOOD_NAME_MATCH: f64 = 25.0;
-const NAMED_PLACE_CANDIDATES: usize = 12;
+pub(crate) const NAMED_PLACE_CANDIDATES: usize = 12;
 
 /// Preserve geocoder ranking among the hits whose names match the query.
 pub(crate) fn named_hit(geo: &dyn Geocoder, name: &str, bias: Option<(f64, f64)>) -> Option<GeoHit> {
