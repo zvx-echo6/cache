@@ -88,7 +88,7 @@ class PlaceRemoved extends NavEvent {
   final bool recoveryManaged;
 }
 
-/// Something outside the map (the assistant's navigation.start) wants the Maps tab on screen.
+/// Something outside the map (an old chat route or another app action) wants the Maps tab on screen.
 class MapRequested extends NavEvent {
   const MapRequested();
 }

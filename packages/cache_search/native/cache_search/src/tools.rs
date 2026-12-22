@@ -18,7 +18,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 pub type QueryEmbedder = Box<dyn Fn(&str) -> Option<(String, Vec<f32>)> + Send + Sync>;
 
 /// The order of `cs_tool_schemas`. Registered tools with other names follow, in registration order.
-pub const TOOL_ORDER: [&str; 9] = ["search", "read", "navigate", "nearby", "locate", "live_data", "calculate", "act", "web_search"];
+pub const TOOL_ORDER: [&str; 8] = ["search", "read", "nearby", "locate", "live_data", "calculate", "act", "web_search"];
 
 /// Results of the built-in search.
 const SEARCH_K: usize = 5;

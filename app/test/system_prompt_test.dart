@@ -81,7 +81,7 @@ void main() {
   });
 
   test(
-    'all context and voice variants are shorter than the training baseline',
+    'the prompt stays compact apart from the Maps handoff',
     () {
       final now = DateTime(2026, 10, 29, 14, 30);
       for (final loc in [true, false]) {
@@ -94,7 +94,10 @@ void main() {
             locationKnown: loc,
             voice: voice,
           );
-          expect(compact.length, lessThan(baseline.length));
+          const mapsHandoff = 'Never give directions, routes or travel times: name the place and cite it, '
+              'and the person taps it to open it in Maps for directions. ';
+          expect(compact, contains(mapsHandoff));
+          expect(compact.replaceFirst(mapsHandoff, '').length, lessThan(baseline.length));
           expect(compact, contains('2026-10-29 (UTC'));
           expect(compact, isNot(contains('14:30')));
           expect(compact.contains(kVoiceLine), voice);

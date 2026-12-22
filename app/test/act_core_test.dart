@@ -84,7 +84,6 @@ Future<ActionRegistry> _appRegistry() async {
       setWatched: (_, _) {},
     ),
     sources: SourceDeps(available: (_) => true, needsKey: (_) => false, setOn: (_, _) async {}),
-    navigation: NavigationDeps(route: (_) async => throw UnimplementedError(), guiding: () => false, preview: (_) => false, start: () async {}, show: () {}),
   ).publishAll();
   return reg;
 }
@@ -214,10 +213,10 @@ void main() {
           core: core,
           numbering: numbering,
           runAction: (action, fields) async =>
-              {'ok': false, 'status': 'failed', 'action': action, 'error': {'type': 'busy', 'detail': 'Finish or end the route first.'}},
+              {'ok': false, 'status': 'failed', 'action': action, 'error': {'type': 'busy', 'detail': 'Places are busy.'}},
         );
-        expect(jsonDecode((await failing.call('act', {'action': 'navigation.start', 'fields': {'route_id': 'x'}}, DateTime(2026))).content)['reply'],
-            {'ok': false, 'error': {'type': 'busy', 'detail': 'Finish or end the route first.'}});
+        expect(jsonDecode((await failing.call('act', {'action': 'places.list', 'fields': {}}, DateTime(2026))).content)['reply'],
+            {'ok': false, 'error': {'type': 'busy', 'detail': 'Places are busy.'}});
         // Any other tool is passed through as it was.
         expect((await host.call('nearby', {}, DateTime(2026))).content, '{"ok":true}');
       } finally {

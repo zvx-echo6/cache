@@ -1,6 +1,6 @@
 //! The user's own points that tools show beside the places data: imported repeaters and the points of the user's map
 //! layers. `cache_user` implements `UserPoints` over user.sqlite; `nearby` offers one category per kind of point
-//! (`repeater`, `layer_<slug>`), and `navigate` and `locate` match a layer point by its exact name.
+//! (`repeater`, `layer_<slug>`), and the place resolver matches a layer point by its exact name.
 
 use serde_json::{Map, Value};
 use std::sync::{Arc, RwLock};

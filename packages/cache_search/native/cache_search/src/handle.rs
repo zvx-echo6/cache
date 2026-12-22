@@ -42,10 +42,10 @@ struct Config {
     /// Places packs: registers the nearby and locate tools (see ext.rs).
     #[serde(default)]
     places: Option<cache_places::PlacesCfg>,
-    /// The navigate tool: Valhalla tiles and shim, and the off-road pack (see cache_navigate's config.rs).
+    /// Maps routing: Valhalla tiles and shim, and the off-road pack (see cache_navigate's config.rs).
     #[serde(default)]
     routing: Option<cache_navigate::NavigateCfg>,
-    /// Road tiles by region (cache_regions): the navigate tool routes on its folder and has it fetch a route's tiles first.
+    /// Road tiles by region (cache_regions): Maps routes on its folder and has it fetch a route's tiles first.
     #[serde(default)]
     regions: Option<cache_regions::Config>,
     #[serde(default)]

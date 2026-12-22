@@ -73,7 +73,7 @@ pub struct Ext {
     /// The same store as the tools see it: `nearby` (repeater and layer categories), `navigate` and `locate` (layer points).
     pub user_points: cache_tool::user::UserPointsSlot,
     pub live: Option<Live>,
-    /// Where a places pack plugs into the navigate tool (see `Handle::set_place_source`).
+    /// Where a places pack plugs into the place resolver (see `Handle::set_place_source`).
     pub places: cache_navigate::PlaceSlot,
     pub video: Option<Video>,
     pub layers: Option<cache_layers::Layers>,
@@ -81,7 +81,7 @@ pub struct Ext {
     /// The places packs behind the map's search box (`cs_map_search`), from the `places` section.
     pub map_places: Option<std::sync::Arc<cache_places::PlacesCore>>,
     landmark_kinds: std::sync::Mutex<LandmarkKinds>,
-    /// The routing engine the `navigate` tool and the map's route call share, from the `routing` section.
+    /// The Maps routing engine, from the `routing` section.
     pub nav: Option<std::sync::Arc<cache_navigate::NavCore>>,
     /// The routes `cs_map_route` made, which `cs_map_progress` follows.
     pub routes: cache_navigate::map::RouteStore,
@@ -98,7 +98,7 @@ pub struct Ext {
     pub migrate_stop: std::sync::atomic::AtomicU8,
 }
 
-/// The regions engine as the navigate tool's tile stream: its folder is the one to route on, and a route's tiles are fetched
+/// The regions engine as the Maps tile stream: its folder is the one to route on, and a route's tiles are fetched
 /// before it is routed.
 struct RegionStream(std::sync::Arc<cache_regions::Regions>);
 
@@ -171,9 +171,8 @@ impl crate::handle::Handle {
     /// `live`: the `live_data` tool (cache_live) is registered; it leaves itself out of `cs_tool_schemas` while no source
     /// definition is installed in `sources_dir`.
     /// `places`: `{"packs": [...]}` registers `nearby` (cache_places; left out of `cs_tool_schemas` while no pack is installed)
-    /// and `locate` (always available: a GPS fix needs no pack), and plugs the same packs into the navigate tool as its
-    /// `PlaceSource` (names for `to`, `from` and `near`, and the `to_type` categories).
-    /// `routing`: the navigate tool (cache_navigate). `video`: the PeerTube connector and downloader (cache_video).
+    /// and `locate` (always available: a GPS fix needs no pack). The same packs serve the shared place resolver.
+    /// `routing`: the Maps route engine (cache_navigate). `video`: the PeerTube connector and downloader (cache_video).
     pub(crate) fn configure_ext(
         &mut self,
         user: Option<UserCfg>,
@@ -216,7 +215,6 @@ impl crate::handle::Handle {
         if let Some(r) = routing {
             let tool = cache_navigate::NavigateTool::new(r, self.ext.places.clone()).with_user(self.ext.user_points.clone());
             self.ext.nav = Some(tool.core());
-            self.register_tool(Box::new(tool));
         }
         if let Some(v) = video {
             self.ext.video = Some(Video::new(&v));
@@ -225,8 +223,7 @@ impl crate::handle::Handle {
 }
 
 impl crate::handle::Handle {
-    /// Plug the places pack into the navigate tool: it then looks up `to`, `from` and `near` names and finds the
-    /// nearest place of a `to_type`. Without one the tool resolves only saved places and "lat,lon" text.
+    /// Plug the places pack into the place resolver shared by Maps and Ask.
     pub fn set_place_source(&mut self, source: Option<std::sync::Arc<dyn cache_tool::places::PlaceSource>>) {
         *self.ext.places.write().unwrap_or_else(|e| e.into_inner()) = source;
     }
@@ -320,8 +317,8 @@ impl Ext {
         Ok(())
     }
 
-    /// The navigate tool's tile stream is the regions engine, when both are configured. So is the places core's feed (map
-    /// search, `nearby` and the navigate tool's `to_type` fetch the places tiles around them first), and the places core
+    /// The Maps tile stream is the regions engine, when both are configured. So is the places core's feed (map
+    /// search and `nearby` fetch the places tiles around them first), and the places core
     /// reads the regions engine's merged database when the `places` section names no `merged_dir`.
     pub fn plug_regions(&self) {
         if let (Some(nav), Some(r)) = (&self.nav, &self.regions) {

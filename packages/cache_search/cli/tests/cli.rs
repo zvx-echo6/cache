@@ -614,6 +614,22 @@ fn tool_command_search_schemas_and_errors() {
 }
 
 #[test]
+fn routing_config_does_not_offer_or_run_navigate() {
+    let tmp = TempDir::new("routing-without-ask");
+    let config = tmp.0.join("config.json");
+    let tiles = tmp.0.join("tiles.tar");
+    let shim = tmp.0.join("libvalhalla_shim.so");
+    std::fs::write(&tiles, []).unwrap();
+    std::fs::write(&shim, []).unwrap();
+    std::fs::write(&config, json!({"sources": [], "routing": {"valhalla": {"tiles": tiles, "shim": shim}}}).to_string()).unwrap();
+    let config = config.to_str().unwrap();
+    let schemas = j(&cs_ok(&["tool-schemas", "--config", config]));
+    assert!(schemas.as_array().unwrap().iter().all(|s| s["function"]["name"] != "navigate"));
+    let result = j(&cs_ok(&["tool", "navigate", "--config", config, "--json"]));
+    assert_eq!(result["content"], r#"{"ok":false,"error":{"type":"bad_arguments","detail":"no tool named navigate"}}"#);
+}
+
+#[test]
 fn serve_tool_endpoints() {
     let tmp = TempDir::new("servetool");
     let config = tool_fixture(&tmp);

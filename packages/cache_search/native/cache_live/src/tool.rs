@@ -7,7 +7,7 @@
 //! captures reproduce.
 //!
 //! The place asked about is a saved place, "lat,lon" text, a name the places pack's geocoder resolves (`ctx.geocoder`: the
-//! same resolver `navigate` and `locate` use, so "Island Park, Idaho", "island park" and a misspelling find one town), or the
+//! same place resolver that `locate` uses, so "Island Park, Idaho", "island park" and a misspelling find one town), or the
 //! phone's position when none is given. The data is that of the nearest place it was downloaded for within
 //! `live_radius_km`; the result says which place that was and how far it is from the one asked about.
 //!

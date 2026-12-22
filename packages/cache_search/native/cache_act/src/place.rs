@@ -1,4 +1,4 @@
-//! A `place` field: resolved the way `navigate` resolves `to` (docs/ACTIONS.md): "lat,lon" text, then a saved place by key or
+//! A `place` field: resolved by the place resolver (docs/ACTIONS.md): "lat,lon" text, then a saved place by key or
 //! name, then the places pack. What the user sees on the confirm card is built here too.
 
 use cache_tool::places::parse_latlon;

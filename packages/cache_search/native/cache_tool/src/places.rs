@@ -94,7 +94,7 @@ pub struct NearestQuery<'a> {
 }
 
 /// A name to one point: the lookup a tool needs when it only wants to know where a place is (`live_data`). `cache_places`
-/// implements it over the installed places pack, with the same resolver `navigate` and `locate` use.
+/// implements it over the installed places pack, through the shared place resolver.
 pub trait Geocoder: Send + Sync {
     /// The best match for `text` ("Island Park, Idaho", "island park", a close misspelling of a town): its name as it is shown
     /// ("Island Park, ID") and its position. `near` is a point to prefer when several places share the name (the phone's
