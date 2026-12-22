@@ -52,13 +52,12 @@ impl Ext {
             }
         }
         if let Some(map_data) = &self.map_data {
-            // The core can keep at most eight. For layer candidates, name matches precede text
-            // matches, and nearer precedes farther within each group.
-            let score = |name, lat, lon| {
+            // Keep the same name starts the core can promote before trimming the layer candidates.
+            let score = |name, starts_name, lat, lon| {
                 let close = centre.map_or(0.5, |(la, lo)| (-haversine_km(la, lo, lat, lon) / 25.0).exp());
-                if name { 1.0 + close } else { close }
+                if starts_name { 2.0 + close } else if name { 1.0 + close } else { close }
             };
-            match map_data.map_search(matches, score, 8) {
+            match map_data.map_search(&needles, score, 8) {
                 Ok(items) => hits.extend(items.into_iter().map(|item| PersonalHit {
                     key: format!("item:{}", item.key),
                     kind: item.kind,

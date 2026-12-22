@@ -264,6 +264,11 @@ fn map_items_timing_fixture() {
     }
     let pack = t.0.join("idaho.sqlite");
     write_fixture_pack_with_vectors(&pack);
+    let start = std::time::Instant::now();
+    let cold = h.search(map_items_request("Northwest ridge"));
+    let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert!(cold["results"].as_array().unwrap().iter().any(|row| row["type"] == "layer_pin" && row["matched"] == "text"), "{cold}");
+    eprintln!("First query with 10,000 long layer descriptions, no region: {cold_ms:.3} ms");
     for installed in [false, true] {
         if installed {
             h.refresh(Some(&json!({"packs": [pack]}).to_string())).unwrap();

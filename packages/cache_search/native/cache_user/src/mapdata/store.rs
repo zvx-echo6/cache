@@ -11,6 +11,7 @@
 //! layer's points. Its lines and areas (from a file imported into the notebook) are kept here beside the points.
 
 use super::repeater::{frequency_text, Repeater};
+use super::search::{MapItemMatch, MapItemSearch};
 use super::{bad, collapse, file_kind, geojson, gpx, kml, chirp, slug, unique, utf8, Feature, FileKind, Geom, MAX_FILE_BYTES};
 use crate::{Error, Result};
 use cache_tool::user::{UserCategory, UserPoint, UserPoints};
@@ -59,20 +60,7 @@ pub const REPEATER_DETAILS: &str = "full page on RepeaterBook (opens in the brow
 
 pub struct MapStore {
     path: PathBuf,
-    search_db: Mutex<Option<Connection>>,
-}
-
-/// The map position and stable key of a matched item. Shape bounds are south, west, north, east.
-pub struct MapItemMatch {
-    pub key: String,
-    pub name: String,
-    pub detail: String,
-    pub kind: &'static str,
-    pub hidden: bool,
-    pub name_match: bool,
-    pub lat: f64,
-    pub lon: f64,
-    pub bbox: Option<[f64; 4]>,
+    search: Mutex<Option<MapItemSearch>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,7 +229,7 @@ impl LegacyRepeaterList {
 
 impl MapStore {
     pub fn new(db_path: impl AsRef<Path>) -> MapStore {
-        MapStore { path: db_path.as_ref().to_path_buf(), search_db: Mutex::new(None) }
+        MapStore { path: db_path.as_ref().to_path_buf(), search: Mutex::new(None) }
     }
 
     fn db(&self) -> Result<Connection> {
@@ -883,69 +871,15 @@ impl MapStore {
         Ok(out)
     }
 
-    /// Scan user-sized lists, including hidden and local-private layers. Read a line or area's geometry only after a text match.
+    /// Search imported map items, including those in hidden or private layers.
     pub fn map_search(
-        &self, matches: impl Fn(&str) -> bool, score: impl Fn(bool, f64, f64) -> f64, limit: usize,
+        &self, terms: &[String], score: impl Fn(bool, bool, f64, f64) -> f64, limit: usize,
     ) -> Result<Vec<MapItemMatch>> {
-        let mut db = self.search_db.lock().unwrap_or_else(|e| e.into_inner());
-        if db.is_none() {
-            *db = Some(self.db()?);
+        let mut search = self.search.lock().unwrap_or_else(|e| e.into_inner());
+        if search.is_none() {
+            *search = Some(MapItemSearch::new(self.db()?));
         }
-        let c = db.as_ref().expect("opened above");
-        let mut items = c.prepare_cached(
-            "SELECT l.id, l.kind, l.name, l.visible, i.ord, i.name, i.notes, i.lat, i.lon
-             FROM map_items i JOIN map_lists l ON l.id=i.list_id
-             WHERE (l.notebook_id IS NULL OR i.lat IS NULL) AND (l.kind='layer' OR i.lat IS NOT NULL)",
-        )?;
-        let mut geometry = c.prepare_cached("SELECT geom FROM map_items WHERE list_id=?1 AND ord=?2")?;
-        let mut rows = items.query([])?;
-        let mut found: Vec<(f64, MapItemMatch)> = Vec::new();
-        while let Some(row) = rows.next()? {
-            let name = row.get_ref(5)?.as_str().unwrap_or_default();
-            let name_match = matches(name);
-            if !name_match && !matches(row.get_ref(6)?.as_str().unwrap_or_default()) {
-                continue;
-            }
-            let list: i64 = row.get(0)?;
-            let ord: u32 = row.get(4)?;
-            let repeater = row.get_ref(1)?.as_str().unwrap_or_default() == "repeaters";
-            let prefix = if repeater { 'l' } else { 'y' };
-            let (kind, lat, lon, bbox) = if let (Some(lat), Some(lon)) = (row.get(7)?, row.get(8)?) {
-                (if repeater { "repeater" } else { "layer_pin" }, lat, lon, None)
-            } else {
-                let raw: String = geometry.query_row(params![list, ord], |r| r.get(0))?;
-                let (kind, coords) = match serde_json::from_str::<Geom>(&raw) {
-                    Ok(Geom::Line(coords)) => ("line", coords),
-                    Ok(Geom::Area(coords)) => ("area", coords),
-                    _ => continue,
-                };
-                let Some(&(lat, lon)) = coords.first() else { continue };
-                let [south, west, north, east] = coords.iter().fold([lat, lon, lat, lon], |[s, w, n, e], &(lat, lon)| {
-                    [s.min(lat), w.min(lon), n.max(lat), e.max(lon)]
-                });
-                // Use a point on a route as the directions target, even when the box centre is far from it.
-                let (lat, lon) = if kind == "line" { coords[coords.len() / 2] } else { ((south + north) / 2.0, (west + east) / 2.0) };
-                (kind, lat, lon, Some([south, west, north, east]))
-            };
-            let score = score(name_match, lat, lon);
-            let i = found.partition_point(|(s, _)| *s >= score);
-            if i >= limit {
-                continue;
-            }
-            found.insert(i, (score, MapItemMatch {
-                key: format!("{prefix}{list}/{ord}"),
-                name: name.to_owned(),
-                detail: row.get(2)?,
-                kind,
-                hidden: !row.get::<_, bool>(3)?,
-                name_match,
-                lat,
-                lon,
-                bbox,
-            }));
-            found.truncate(limit);
-        }
-        Ok(found.into_iter().map(|(_, item)| item).collect())
+        search.as_mut().expect("opened above").search(terms, score, limit)
     }
 }
 
@@ -999,6 +933,31 @@ mod tests {
 
     fn import(s: &MapStore, a: Value) -> Result<Value> {
         s.import(&a.to_string()).map(|r| v(&r))
+    }
+
+    #[test]
+    fn map_search_refreshes_cached_descriptions_and_visibility_after_writes() {
+        let t = Tmp::new("map-search");
+        let store = t.store();
+        let writer = t.store();
+        let path = t.path("trails.kml");
+        std::fs::write(&path, r#"<kml><Document><Placemark><name>Ridge route</name>
+            <description>Meet at the Café du Nord</description>
+            <LineString><coordinates>-113.7,42.5 -113.8,42.6</coordinates></LineString>
+            </Placemark></Document></kml>"#).unwrap();
+        let imported = import(&writer, json!({"kind": "layer", "paths": [path]})).unwrap();
+        let id = imported["id"].as_str().unwrap();
+        let search = || store.map_search(&["café".into(), "nor".into()], |_, _, _, _| 1.0, 8).unwrap();
+        let first = search();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].kind, "line");
+        assert_eq!(first[0].bbox, Some([42.5, -113.8, 42.6, -113.7]));
+        assert!(!first[0].hidden);
+        assert!(!first[0].name_match);
+        writer.set_visible(&json!({"id": id, "visible": false}).to_string()).unwrap();
+        assert!(search()[0].hidden);
+        writer.delete(id).unwrap();
+        assert!(search().is_empty());
     }
 
     #[test]

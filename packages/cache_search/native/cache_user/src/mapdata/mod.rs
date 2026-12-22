@@ -11,11 +11,13 @@ pub mod geojson;
 pub mod gpx;
 pub mod kml;
 pub mod repeater;
+mod search;
 pub mod store;
 mod xml;
 mod zip;
 
-pub use store::{parse_repeater_files, LegacyRepeaterList, MapItemMatch, MapStore, NotebookLayer, NotebookLayerSnapshot, NotebookPoint, ParsedRepeaters};
+pub use search::MapItemMatch;
+pub use store::{parse_repeater_files, LegacyRepeaterList, MapStore, NotebookLayer, NotebookLayerSnapshot, NotebookPoint, ParsedRepeaters};
 
 use serde::{Deserialize, Serialize};
 
