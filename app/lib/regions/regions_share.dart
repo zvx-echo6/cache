@@ -66,6 +66,8 @@ class PeerRegion {
     this.bbox,
     this.routing = false,
     this.places = false,
+    this.mapRequested,
+    this.mapDeferred = false,
     this.areas = const [],
     this.offroad = const [],
     this.terrain = const [],
@@ -84,6 +86,8 @@ class PeerRegion {
   final List<double>? bbox;
   final bool routing;
   final bool places;
+  final bool? mapRequested;
+  final bool mapDeferred;
   final List<String> areas;
   final List<Map<String, dynamic>> offroad;
   final List<String> terrain;
@@ -102,6 +106,8 @@ class PeerRegion {
     bbox: j['bbox'] is List && (j['bbox'] as List).length == 4 ? [for (final v in j['bbox'] as List) (v as num).toDouble()] : null,
     routing: j['routing'] == true,
     places: j['places'] == true,
+    mapRequested: j['mapRequested'] as bool?,
+    mapDeferred: j['mapDeferred'] == true,
     areas: [for (final a in (j['areas'] as List? ?? const [])) a as String],
     offroad: [for (final p in (j['offroad'] as List? ?? const [])) if (p is Map) p.cast<String, dynamic>()],
     terrain: [for (final a in (j['terrain'] as List? ?? const [])) a as String],

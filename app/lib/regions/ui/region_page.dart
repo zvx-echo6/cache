@@ -274,7 +274,7 @@ class RegionPage extends StatelessWidget {
   List<({String key, String title, RegionPartStatus status})> _layerGroups(LocalRegion l) {
     final engine = regions.maps.engine;
     final groups = <String, List<DownloadedArea>>{};
-    for (final a in l.areas) {
+    for (final a in l.mapAreas) {
       (groups[engine.downloadLayerOf(a.layerId)] ??= []).add(a);
     }
     final cards = regions.maps.catalogueLayers;

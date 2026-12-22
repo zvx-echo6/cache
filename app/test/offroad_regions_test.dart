@@ -16,6 +16,7 @@ import 'package:cache/regions/ui/region_actions.dart';
 import 'package:cache/regions/ui/region_page.dart';
 import 'package:cache/regions/ui/regions_list_sheet.dart';
 import 'package:cache/regions/ui/regions_screen.dart';
+import 'package:cache/settings/data_policy.dart';
 import 'package:cache_search/diagnostics.dart';
 import '../../packages/cache_search/test/component_recording_fixture.dart';
 import 'package:flutter/material.dart';
@@ -372,6 +373,72 @@ void main() {
       await s.dispose(tester);
     }
   });
+
+  for (final (twoPacks, restart, name) in [
+    (false, false, 'needs its missing terrain area'),
+    (true, false, 'packs need each terrain area'),
+    (false, true, 'recovers terrain written before its owner ID was saved'),
+  ]) {
+    testWidgets('installed Off-road $name', (tester) async {
+      final s = await SettingsRig.create(tester);
+      final web = FakeWeb()..files['${kOffroadBaseUrl}current.json'] = utf8.encode(_catalogue(twoPacks ? [
+        _pack('west', 'West', [-115.0, 42.0, -114.3, 43.0], 1000),
+        _pack('east', 'East', [-114.6, 42.0, -114.0, 43.0], 2000),
+      ] : [_idaho]));
+      final catalogue = RegionCatalogue(dir: () async => s.dir, fetch: regionWeb().fetch);
+      final packs = _Packs();
+      RegionsState open() => RegionsState(policy: s.policy, supportDir: () async => s.dir, catalogue: catalogue, maps: s.maps,
+        opener: (_) async => FakeRegions(tileDir: s.dir.path), packDownloader: packs,
+        offroadCatalogue: OffroadCatalogue(dir: () async => s.dir, fetch: web.fetch));
+      var regions = open();
+      final record = RegionRecord.drawn(const GeoBounds(west: -114.8, south: 42.4, east: -114.1, north: 42.7));
+      try {
+        await tester.runAsync(() async {
+          await s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+          await regions.init();
+          await regions.download(record, routing: false, map: false, offroad: true);
+          s.engine.finishAll();
+        });
+        await _settleUntil(tester, () => regions.regionOf(record.id)!.offroad.every((p) => p.done));
+        await tester.runAsync(() async {
+          final before = regions.regionOf(record.id)!;
+          expect(before.parts.single.ready, isTrue);
+          expect(before.terrain, hasLength(twoPacks ? 2 : 1));
+          final lost = before.terrain.first;
+          if (restart) {
+            final file = File('${s.dir.path}/$kRegionsAppFile');
+            final saved = jsonDecode(await file.readAsString()) as Map;
+            final kept = saved['regions'][record.id] as Map;
+            kept['terrain'] = [];
+            (kept['offroad'] as List).single['terrainBounds'] = lost.bounds.toJson();
+            regions.dispose();
+            await file.writeAsString(jsonEncode(saved));
+            s.probe.change(ConnectionKind.mobile);
+            regions = open();
+            await regions.init();
+            final restored = regions.regionOf(record.id)!;
+            expect(restored.areas, isEmpty);
+            expect(restored.terrain.single.id, lost.id);
+            expect(restored.parts.single.ready, isTrue);
+            return;
+          }
+          // The core drops a job that failed before it wrote a durable area row.
+          await s.engine.delete(lost.id);
+          expect(regions.regionOf(record.id)!.parts.single.state, PartState.stopped);
+          await regions.carryOn(record.id);
+          s.engine.finishAll();
+          final after = regions.regionOf(record.id)!;
+          expect(after.parts.single.ready, isTrue);
+          expect(after.terrain.singleWhere((a) => a.bounds == lost.bounds).id, isNot(lost.id));
+          if (twoPacks) expect(after.terrain.map((a) => a.id), contains(before.terrain.last.id));
+          expect(packs.fetched, hasLength(twoPacks ? 2 : 1), reason: 'keep the installed pack files');
+        });
+      } finally {
+        regions.dispose();
+        await s.dispose(tester);
+      }
+    });
+  }
 
   testWidgets('a region download includes its off-road pack (checked) and terrain heights; the row is there only when a pack covers it', (tester) async {
     final s = await SettingsRig.create(tester);

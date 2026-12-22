@@ -363,6 +363,8 @@ class LocalRegion {
     this.awaitingPlaces = false,
     this.offroad = const [],
     this.terrain = const [],
+    this.offroadTerrainMissing = false,
+    this.offroadTerrainReady = true,
     this.directionsTerrain = const [],
     this.terrainPending = false,
     this.terrainBytesPlanned,
@@ -389,6 +391,8 @@ class LocalRegion {
 
   /// The terrain heights its off-road packs read (z12 elevation areas).
   final List<DownloadedArea> terrain;
+  final bool offroadTerrainMissing;
+  final bool offroadTerrainReady;
   final List<DownloadedArea> directionsTerrain;
   final bool terrainPending;
   final int? terrainBytesPlanned;
@@ -506,7 +510,13 @@ class LocalRegion {
       if (offroad.any((p) => p.stopped) || terrain.any((a) => a.phase == AreaPhase.failed)) {
         return RegionPartStatus(RegionPartKind.offroad, PartState.stopped, fraction: f, bytes: bytes, totalBytes: total);
       }
-      if (offroad.every((p) => p.done) && terrain.every((a) => a.phase == AreaPhase.done)) {
+      if (offroad.every((p) => p.done)) {
+        if (offroadTerrainMissing || terrain.isEmpty) {
+          return RegionPartStatus(RegionPartKind.offroad, PartState.stopped, bytes: bytes, totalBytes: total);
+        }
+        if (!offroadTerrainReady || terrain.any((a) => a.phase != AreaPhase.done)) {
+          return RegionPartStatus(RegionPartKind.offroad, PartState.downloading, bytes: bytes, totalBytes: total);
+        }
         return RegionPartStatus(RegionPartKind.offroad, PartState.ready, fraction: 1, bytes: bytes, totalBytes: total);
       }
       return RegionPartStatus(RegionPartKind.offroad, done == 0 ? PartState.waiting : PartState.downloading, fraction: f, bytes: bytes, totalBytes: total);
@@ -811,6 +821,7 @@ class RegionsState extends ChangeNotifier {
     } catch (_) {}
     try {
       // A browser's engine is the server's, which opens it on its own folders: the config is not used there.
+      if (!plat.isWeb) _offroadPath ??= (await offroadDir()).path;
       final core = await _opener(plat.isWeb ? const {} : regionsConfig(await supportDir(), routingBaseUrl: baseUrl, placesBaseUrl: placesBaseUrl));
       if (_disposed) {
         await core.close();
@@ -1210,7 +1221,7 @@ class RegionsState extends ChangeNotifier {
       final path = pack.relativePath();
       if (path == old.path || _packRuns[path]?.running == true) continue;
       if (!_eligible) return;
-      final replacement = _KeptPack(path: path, name: pack.name, url: pack.url, bytes: pack.bytes, sha256: pack.sha256);
+      final replacement = _KeptPack.fromPack(pack);
       if (!_packOnPhone(path)) {
         final space = (spaceOf ?? downloadSpace)((await supportDir()).path);
         if (space.usable == null || space.shortBy(pack.bytes) > 0) continue;
@@ -1228,7 +1239,9 @@ class RegionsState extends ChangeNotifier {
       _stagingPacks.remove(path);
       for (final k in _kept.values) {
         for (var i = 0; i < k.offroad.length; i++) {
-          if (k.offroad[i].path == old.path) k.offroad[i] = replacement;
+          if (k.offroad[i].path == old.path) {
+            k.offroad[i] = _KeptPack.fromPack(pack, terrainBounds: k.offroad[i].terrainBounds);
+          }
         }
       }
       if (_packKept(path)) {
@@ -1311,15 +1324,15 @@ class RegionsState extends ChangeNotifier {
       area.tileRing && (k.mapRequested == false || (k.kind == kAreaRegionKind && k.mapRequested != true));
 
   /// A basemap or ring identifies an older regional Map. A migrated standalone layer keeps its original scope.
-  bool _requestedMap(_Kept? k, String? kind, List<DownloadedArea> areas) =>
-      k?.mapRequested ?? (kind != kAreaRegionKind && areas.any((a) => a.tileRing || _isBasemap(a)));
+  bool _requestedMap(bool? requested, String? kind, List<DownloadedArea> areas) =>
+      requested ?? (kind != kAreaRegionKind && areas.any((a) => a.tileRing || _isBasemap(a)));
 
   bool _needsMapTerrain(_Kept k) {
     if (_mapElevation == null) return false;
     final terrain = _mapTerrainOf(k);
     if (terrain != null && terrain.phase != AreaPhase.failed) return false;
     final areas = _areasOf(k);
-    return _requestedMap(k, k.kind, areas) &&
+    return _requestedMap(k.mapRequested, k.kind, areas) &&
         areas.any((a) => a.sharedFrom == null && _isBasemap(a) && maps.engine.hasInstalledArea(a));
   }
 
@@ -1646,7 +1659,18 @@ class RegionsState extends ChangeNotifier {
     final kind = k?.kind ?? peer?.kind ?? (id.startsWith('drawn-') ? kDrawnRegionKind : null);
     final areas = _areasOfIds([...?k?.areas, ...?peer?.areas]);
     final engine = maps.engine;
-    final packageMap = _requestedMap(k, kind, areas) && (areas.isNotEmpty || k?.mapDeferred != true);
+    final localMap = k != null && _requestedMap(k.mapRequested, k.kind, _areasOf(k)) &&
+        (k.areas.isNotEmpty || !k.mapDeferred);
+    final peerMap = peer != null && _requestedMap(peer.mapRequested, peer.kind, _areasOfIds(peer.areas)) &&
+        (peer.areas.isNotEmpty || !peer.mapDeferred);
+    final packageMap = localMap || peerMap;
+    final requiresMapTerrain = (k?.mapRequested == true && localMap && _mapElevation != null) ||
+        (peer?.mapRequested == true && peerMap);
+    final terrain = _offroadTerrain([...?k?.terrain, ...?peer?.terrain]);
+    final regionBox = packs.isEmpty ? null : boundsOf(id);
+    final terrainByPack = [
+      for (final pack in packs.values) _terrainForPack(pack, terrain, regionBox, singlePack: packs.length == 1),
+    ];
     return LocalRegion(
       id: id,
       name: k?.name ?? r?['name'] as String? ?? peer?.name ?? id,
@@ -1657,8 +1681,7 @@ class RegionsState extends ChangeNotifier {
       areas: areas,
       mapPackageRequested: packageMap,
       basemapMissing: packageMap && !areas.any((a) => _isBasemap(a) && engine.hasInstalledArea(a)),
-      mapTerrainMissing: packageMap && k?.mapRequested == true && _mapElevation != null &&
-          !areas.any((a) => a.tileRing && engine.hasInstalledArea(a)),
+      mapTerrainMissing: requiresMapTerrain && !areas.any((a) => a.tileRing && engine.hasInstalledArea(a)),
       // A part asked for is waited for until the core lists the region; once it does, a part it does not have was never added
       // (1.0.27 waited for places the core had left out, "Places waiting" for ever).
       wantsRouting: (k?.routing ?? false) && (r == null || _routingOf(r) != null),
@@ -1672,7 +1695,9 @@ class RegionsState extends ChangeNotifier {
       terrainProblem: _needsElevation(id) ? _elevationProblems[id] : null,
       directionsTerrain: _areasOfIds([...?k?.directionsTerrain, ...?peer?.directionsTerrain]),
       offroad: [for (final p in packs.values) _packState(p)],
-      terrain: [for (final a in maps.engine.areasOf(kOffroadElevationLayer)) if ({...?k?.terrain, ...?peer?.terrain}.contains(a.id)) a],
+      terrain: terrain,
+      offroadTerrainMissing: terrainByPack.any((areas) => areas.isEmpty),
+      offroadTerrainReady: terrainByPack.every((areas) => areas.any(engine.hasInstalledArea)),
     );
   }
 
@@ -1688,6 +1713,25 @@ class RegionsState extends ChangeNotifier {
       // Not on the phone and not downloading (Cache was closed while it ran): it carries on.
       stopped: run == null && !done,
     );
+  }
+
+  List<DownloadedArea> _offroadTerrain(Iterable<String> ids) {
+    final owned = ids.toSet();
+    return [for (final a in maps.engine.areasOf(kOffroadElevationLayer)) if (owned.contains(a.id)) a];
+  }
+
+  GeoBounds? _offroadTerrainBounds(_KeptPack pack, GeoBounds? regionBox) {
+    final box = pack.terrainBounds;
+    if (box != null || regionBox == null) return box;
+    final id = OffroadPack.idFromPath(pack.path);
+    final source = offroadCatalogue?.knownPacks.where((p) => p.id == id).firstOrNull;
+    return source == null ? null : terrainBox(regionBox, source.bounds);
+  }
+
+  Iterable<DownloadedArea> _terrainForPack(_KeptPack pack, List<DownloadedArea> terrain, GeoBounds? regionBox, {required bool singlePack}) {
+    final box = _offroadTerrainBounds(pack, regionBox);
+    if (box == null && singlePack) return terrain;
+    return terrain.where((a) => a.bounds == (box ?? regionBox));
   }
 
   /// The folder the off-road packs are kept in, `<build>/<id>/offroad.sqlite` (the router reads every pack in it).
@@ -2087,8 +2131,12 @@ class RegionsState extends ChangeNotifier {
     }
     final k = _kept[r.id] ??= _Kept(id: r.id, name: r.name);
     k.bbox ??= r.bbox;
-    if (map) k.mapRequested = true;
     if (r.isDrawn || r.kind == kAreaRegionKind) k.kind ??= r.kind;
+    if (map || mapDeferred) {
+      k.mapRequested = true;
+      k.mapDeferred = mapDeferred || (mapFailure != null && k.areas.isEmpty);
+      await _save(requireDurable: true);
+    }
     // Every part comes from the phone (or the region's centre) outwards, and each tile is used as soon as it is saved.
     final near = nearFor(r);
     // The outlines of the region's counties, towns and state are kept with it, so a tap on the map can name them offline. Quietly:
@@ -2119,6 +2167,7 @@ class RegionsState extends ChangeNotifier {
         try {
           final a = await engine.download(layer.def.id, bounds, label: r.name, anyway: anyway, near: near, outline: outline, tileRing: layer.tileRing);
           k.areas.add(a.id);
+          await _save(requireDurable: true);
           if (held) await engine.pause(a.id);
         } catch (error) {
           mapFailure = error;
@@ -2180,30 +2229,55 @@ class RegionsState extends ChangeNotifier {
     for (final pp in plan.packs) {
       final p = pp.pack;
       final path = p.relativePath();
-      if (!k.offroad.any((x) => x.path == path)) {
-        k.offroad.add(_KeptPack(path: path, name: p.name, url: p.url, bytes: p.bytes, sha256: p.sha256));
-      }
-      // The terrain heights of the region itself (where the pack covers it), not the whole pack: tiles that two regions share are
-      // kept once by the layer engine.
       final box = pp.selection.bounds;
-      final label = 'Off-road terrain for ${r.name}';
-      final have = [
-        for (final a in maps.engine.areasOf(kOffroadElevationLayer))
-          if (k.terrain.contains(a.id) && a.bounds == box && a.phase != AreaPhase.failed) a.id,
-      ].firstOrNull;
-      final String area;
+      final existing = k.offroad.where((x) => x.path == path).firstOrNull;
+      final kept = existing ?? _KeptPack.fromPack(p);
+      if (existing == null) k.offroad.add(kept);
+      kept.terrainBounds = box;
       try {
-        area = have ?? (await maps.engine.download(kOffroadElevationLayer, box, label: label, anyway: anyway, zoom: kOffroadElevationZoom, near: nearFor(r))).id;
+        await _save(requireDurable: true);
+        await _ensureOffroadTerrain(k, r, box, anyway: anyway);
       } on MobileDataBlocked {
         rethrow;
       } catch (e, st) {
         logError('Off-road terrain heights for ${r.id}', error: e, stack: st);
         return "the terrain heights could not be downloaded. Try again.";
       }
-      if (!k.terrain.contains(area)) k.terrain.add(area);
-      unawaited(_fetchPack(k.offroad.firstWhere((x) => x.path == path)));
+      unawaited(_fetchPack(kept));
     }
     return null;
+  }
+
+  /// The pack needs heights over its part of the region. The layer store reuses terrain held by any package.
+  Future<void> _ensureOffroadTerrain(_Kept k, RegionRecord r, GeoBounds box, {required bool anyway}) async {
+    final engine = maps.engine;
+    final area = _offroadTerrain(k.terrain).where((a) => a.bounds == box).firstOrNull;
+    if (area != null) {
+      if (area.phase == AreaPhase.failed) await engine.update(area.id, anyway: anyway);
+      return;
+    }
+    final started = await engine.download(kOffroadElevationLayer, box, label: k.offroadTerrainLabel,
+        anyway: anyway, zoom: kOffroadElevationZoom, near: nearFor(r));
+    if (!k.terrain.contains(started.id)) k.terrain.add(started.id);
+    await _save(requireDurable: true);
+  }
+
+  Future<void> _recoverOffroadTerrain(_Kept k, _KeptPack pack, {required bool anyway}) async {
+    final bounds = boundsOf(k.id);
+    if (_terrainForPack(pack, _offroadTerrain(k.terrain), bounds, singlePack: k.offroad.length == 1).isNotEmpty) return;
+    final rec = await recordOf(k.id);
+    if (rec == null) throw const CacheSearchException('not_found', 'This region could not be read. Connect and try again.');
+    var box = _offroadTerrainBounds(pack, rec.bounds);
+    if (box == null) {
+      await offroadCatalogue?.packs();
+      box = _offroadTerrainBounds(pack, rec.bounds);
+    }
+    if (box == null) throw StateError('Could not work out the terrain area for ${pack.name}.');
+    if (pack.terrainBounds == null) {
+      pack.terrainBounds = box;
+      await _save(requireDurable: true);
+    }
+    await _ensureOffroadTerrain(k, rec, box, anyway: anyway);
   }
 
   /// Downloads one pack into the off-road folder: under a hidden name, checked against its SHA-256 (a file that does not match is
@@ -2600,9 +2674,14 @@ class RegionsState extends ChangeNotifier {
       });
     }
     for (final a in {...l.mapAreas, ...l.terrain, ...l.directionsTerrain}) {
-      if (a.phase == AreaPhase.failed) await attempt(() => maps.engine.update(a.id, anyway: anyway));
+      if (a.sharedFrom == null && a.phase == AreaPhase.failed) await attempt(() => maps.engine.update(a.id, anyway: anyway));
     }
-    if (l.basemapMissing && !l.areas.any(_isBasemap)) {
+    if (k != null) {
+      for (final pack in k.offroad) {
+        await attempt(() => _recoverOffroadTerrain(k, pack, anyway: anyway));
+      }
+    }
+    if (k != null && l.basemapMissing && !l.areas.any(_isBasemap) && _requestedMap(k.mapRequested, k.kind, _areasOf(k))) {
       await attempt(() async {
         final rec = await recordOf(id);
         if (rec == null) throw const CacheSearchException('not_found', 'This region could not be read. Connect and try again.');
@@ -2677,7 +2756,7 @@ class RegionsState extends ChangeNotifier {
   /// the catalogue's (when its country's file is read already). Null when none is known.
   GeoBounds? boundsOf(String id) {
     final k = _kept[id];
-    final b = k?.bbox ?? _boxOfAreas(k) ?? loadedRecord(id)?.bbox;
+    final b = k?.bbox ?? _peerFor(id)?.bbox ?? _boxOfAreas(k) ?? loadedRecord(id)?.bbox;
     return b == null ? null : RegionRecord(id: id, name: id, kind: 'region', bbox: b).bounds;
   }
 
@@ -2856,11 +2935,21 @@ class RegionsState extends ChangeNotifier {
     double size(List<double> b) => (b[2] - b[0]) * (b[3] - b[1]);
     var moved = 0;
     for (final a in loose) {
+      if (engine.downloadLayerOf(a.layerId) == kOffroadElevationLayer &&
+          a.minZoom == kOffroadElevationZoom && a.maxZoom == kOffroadElevationZoom) {
+        final owner = _kept.values.where((k) => k.offroadTerrainLabel == a.label &&
+            k.offroad.any((p) => p.terrainBounds == a.bounds)).firstOrNull;
+        if (owner != null) {
+          owner.terrain.add(a.id);
+          moved++;
+          continue;
+        }
+      }
       final into = [for (final e in boxes.entries) if (inside(a.bounds, e.value)) e]..sort((x, y) => size(x.value).compareTo(size(y.value)));
       if (into.isNotEmpty) {
         final region = _kept[into.first.key]!;
         // Resolve an older record's intent from the areas it already owned.
-        if (region.mapRequested == null && !_requestedMap(region, region.kind, _areasOf(region))) {
+        if (region.mapRequested == null && !_requestedMap(null, region.kind, _areasOf(region))) {
           region.mapRequested = false;
         }
         region.areas.add(a.id);
@@ -3171,16 +3260,21 @@ class RegionsState extends ChangeNotifier {
 
   Future<void>? _saving;
 
-  Future<void> _save() {
+  Future<void> _save({bool requireDurable = false}) {
     final previous = _saving;
-    final next = previous == null ? _writeSavedRegions() : previous.then((_) => _writeSavedRegions());
+    final next = () async {
+      try {
+        await previous;
+      } catch (_) {}
+      await _writeSavedRegions(requireDurable: requireDurable);
+    }();
     _saving = next;
     return next.whenComplete(() {
       if (identical(_saving, next)) _saving = null;
     });
   }
 
-  Future<void> _writeSavedRegions() async {
+  Future<void> _writeSavedRegions({required bool requireDurable}) async {
     try {
       final ready = [for (final r in _routingRegions) if (_routingOf(r)?['state'] == 'ready') r['name'] as String? ?? r['id'] as String];
       final text = jsonEncode({
@@ -3200,7 +3294,9 @@ class RegionsState extends ChangeNotifier {
       final f = await _appFile();
       await f.parent.create(recursive: true);
       await writeStringAtomic(f, text);
-    } catch (_) {}
+    } catch (_) {
+      if (requireDurable) rethrow;
+    }
   }
 
   /// Set by [dispose]: work that was still under way (a refresh, a download step) finishes quietly, with no notice to listeners.
@@ -3242,6 +3338,7 @@ class _Kept {
 
   final String id;
   final String name;
+  String get offroadTerrainLabel => 'Off-road terrain for $name';
 
   /// When this device added the region (milliseconds; 0 for one kept by a version before this was recorded): a delete shared by a
   /// linked device ends the region only when it was made after this (regions_share.dart).
@@ -3307,15 +3404,22 @@ class _Kept {
 
 /// An off-road pack a region downloads: where it goes, where it comes from, and the size and SHA-256 it must have.
 class _KeptPack {
-  const _KeptPack({required this.path, required this.name, required this.url, required this.bytes, required this.sha256});
+  _KeptPack({required this.path, required this.name, required this.url, required this.bytes, required this.sha256, this.terrainBounds});
+
+  factory _KeptPack.fromPack(OffroadPack p, {GeoBounds? terrainBounds}) => _KeptPack(
+    path: p.relativePath(), name: p.name, url: p.url, bytes: p.bytes, sha256: p.sha256, terrainBounds: terrainBounds,
+  );
 
   final String path;
   final String name;
   final String url;
   final int bytes;
   final String sha256;
+  GeoBounds? terrainBounds;
 
-  Map<String, dynamic> toJson() => {'path': path, 'name': name, 'url': url, 'bytes': bytes, 'sha256': sha256};
+  Map<String, dynamic> toJson() => {
+    'path': path, 'name': name, 'url': url, 'bytes': bytes, 'sha256': sha256, 'terrainBounds': ?terrainBounds?.toJson(),
+  };
 
   factory _KeptPack.fromJson(Map<String, dynamic> j) => _KeptPack(
     path: j['path'] as String? ?? '',
@@ -3323,6 +3427,7 @@ class _KeptPack {
     url: j['url'] as String? ?? '',
     bytes: (j['bytes'] as num?)?.toInt() ?? 0,
     sha256: j['sha256'] as String? ?? '',
+    terrainBounds: j['terrainBounds'] is Map<String, dynamic> ? GeoBounds.fromJson(j['terrainBounds'] as Map<String, dynamic>) : null,
   );
 }
 

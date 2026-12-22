@@ -101,6 +101,8 @@ void main() {
       final utah = o.regions.local.singleWhere((l) => l.name == 'Utah');
       final ring = utah.areas.singleWhere((a) => a.tileRing)..phase = AreaPhase.failed;
       expect(o.regions.regionOf(utah.id)!.parts.single.ready, isTrue);
+      await _show(tester, o, RegionPage(regions: o.regions, id: utah.id));
+      expect(find.byKey(ValueKey('layer-${o.s.engine.downloadLayerOf(ring.layerId)}')), findsNothing);
       await tester.runAsync(() async {
         await o.regions.carryOn(utah.id);
         await o.regions.updateMap(utah.id);

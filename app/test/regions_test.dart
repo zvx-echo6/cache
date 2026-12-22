@@ -219,6 +219,35 @@ void main() {
       await r.dispose(tester);
     });
 
+    testWidgets('a linked device keeps a current Map stopped until the terrain inventory arrives', (tester) async {
+      final r = await bootShared(tester);
+      try {
+        await tester.runAsync(() async {
+          await r.regions.download(r.county, routing: true, map: false);
+          final base = await r.s.engine.download('basemap', r.county.bounds!, label: r.county.name);
+          r.s.engine.finishAll();
+          base.sharedFrom = 'peerdev';
+          final snapshot = {'name': r.county.name, 'mapRequested': true, 'areas': [base.id]};
+          peerFile(r, 'peerdev', {_county: snapshot});
+          await r.regions.refresh();
+          RegionPartStatus map() => r.regions.regionOf(_county)!.parts.singleWhere((p) => p.kind == RegionPartKind.map);
+          expect(map().state, PartState.stopped);
+          await r.regions.carryOn(_county);
+          expect(r.s.engine.areasOf('elevation').where((a) => a.tileRing), isEmpty, reason: 'the local Directions owner did not request a Map');
+
+          await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+          final ring = await r.s.engine.download('elevation', r.county.bounds!, label: r.county.name, tileRing: true);
+          r.s.engine.finishAll();
+          ring.sharedFrom = 'peerdev';
+          peerFile(r, 'peerdev', {_county: {...snapshot, 'areas': [base.id, ring.id]}});
+          await r.regions.refresh();
+          expect(map().state, PartState.ready);
+        });
+      } finally {
+        await r.dispose(tester);
+      }
+    });
+
     testWidgets('deleting a region shared by another device deletes it everywhere: a record in this device\'s folder, and a later download stays', (tester) async {
       final r = await bootShared(tester);
       final groupEdits = <String>[];
@@ -1167,6 +1196,27 @@ void main() {
         expect(r.core.added.single['parts'], ['places', 'routing']);
         final saved = jsonDecode(await File('${r.s.dir.path}/$kRegionsAppFile').readAsString()) as Map;
         expect(saved['regions'][other.id]['routing'], isTrue);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('Map intent and basemap ownership are saved at the startup boundaries', (tester) async {
+    final r = await _Rig.boot(tester, connection: ConnectionKind.mobile);
+    try {
+      await tester.runAsync(() async {
+        await r.regions.download(r.county, routing: true, map: false, anyway: true);
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        final snapshots = <String, Map>{};
+        r.s.engine.beforeDownload = (layer) async {
+          final saved = jsonDecode(await File('${r.s.dir.path}/$kRegionsAppFile').readAsString()) as Map;
+          snapshots[layer] = saved['regions'][_county] as Map;
+        };
+        await r.regions.addParts(r.county, map: true, anyway: true);
+        expect(snapshots['basemap']!['mapRequested'], isTrue);
+        expect(snapshots['elevation']!['mapRequested'], isTrue);
+        expect(snapshots['elevation']!['areas'], [r.s.engine.areasOf('basemap').single.id]);
       });
     } finally {
       await r.dispose(tester);
