@@ -248,6 +248,34 @@ void main() {
       }
     });
 
+    testWidgets('Review 6: a peer basemap cannot prevent recovery of an incomplete local Map', (tester) async {
+      final r = await bootShared(tester);
+      try {
+        await tester.runAsync(() async {
+          await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+          await r.regions.download(r.county, routing: false, map: true);
+          r.s.engine.finishAll();
+          for (final area in r.regions.regionOf(_county)!.areas) {
+            await r.s.engine.delete(area.id);
+          }
+          final peer = await r.s.engine.download('basemap', r.county.bounds!, label: r.county.name);
+          r.s.engine.finishAll();
+          peer.sharedFrom = 'peerdev';
+          peerFile(r, 'peerdev', {_county: {'name': r.county.name, 'areas': [peer.id]}});
+          await r.regions.refresh();
+          expect(r.regions.regionOf(_county)!.parts.single.state, PartState.stopped);
+          await r.regions.carryOn(_county);
+          r.s.engine.finishAll();
+          final region = r.regions.regionOf(_county)!;
+          expect(region.areas.any((a) => a.layerId == 'basemap' && a.sharedFrom == null), isTrue);
+          expect(region.areas.any((a) => a.tileRing && a.sharedFrom == null), isTrue);
+          expect(region.parts.single.ready, isTrue);
+        });
+      } finally {
+        await r.dispose(tester);
+      }
+    });
+
     testWidgets('deleting a region shared by another device deletes it everywhere: a record in this device\'s folder, and a later download stays', (tester) async {
       final r = await bootShared(tester);
       final groupEdits = <String>[];
@@ -1189,7 +1217,7 @@ void main() {
         await expectLater(r.regions.download(r.county, routing: false, map: true), throwsStateError);
         r.s.engine.finishAll();
         expect(r.s.engine.allAreas, isEmpty);
-        expect(r.regions.regionOf(_county), isNull);
+        expect(r.regions.regionOf(_county)!.parts.single.state, PartState.stopped);
         await r.s.engine.saveDefinition(jsonEncode(base.raw));
         final other = r.us['us-ut']!;
         await expectLater(r.regions.download(other, routing: true, map: true, places: true), throwsStateError);
@@ -1217,6 +1245,34 @@ void main() {
         expect(snapshots['basemap']!['mapRequested'], isTrue);
         expect(snapshots['elevation']!['mapRequested'], isTrue);
         expect(snapshots['elevation']!['areas'], [r.s.engine.areasOf('basemap').single.id]);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('Review 6: the startup checkpoint preserves all native requests before admission', (tester) async {
+    final r = await _Rig.boot(tester, places: true);
+    try {
+      await tester.runAsync(() async {
+        final base = r.s.engine.layer('basemap')!;
+        await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+        r.core.beforeAdd = () async => throw StateError('Exiting before native admission');
+        await expectLater(r.regions.download(r.county, routing: true, map: true, places: true), throwsStateError);
+        expect(r.core.regions, isEmpty);
+        r.regions.dispose();
+        r.core = FakeRegions(tileDir: r.core.tileDir)..placesEnabled = true;
+        r.regions = RegionsState(
+          policy: r.s.policy, supportDir: () async => r.s.dir, catalogue: r.catalogue,
+          maps: r.s.maps, opener: (_) async => r.core,
+        );
+        await r.regions.init();
+        final stopped = r.regions.regionOf(_county)!;
+        expect(stopped.hasRouting, isTrue);
+        expect(stopped.hasPlaces, isTrue);
+        expect(stopped.phase, RegionPhase.stopped);
+        await r.regions.carryOn(_county);
+        expect(r.core.added.single['parts'], ['places', 'routing']);
       });
     } finally {
       await r.dispose(tester);
