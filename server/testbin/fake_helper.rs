@@ -13,6 +13,7 @@
 //! Every op it receives is appended to the file FAKE_LOG, one `op args` line each. FAKE_NO_READY makes it exit at once.
 //! When CACHE_DATA/fake-helper-control exists, supervision tests get isolated logs and per-process lifecycle markers there.
 //! A file named exit-PID kills that helper without a protocol request; hold-open blocks its open reply until removed.
+//! A file named ignore-eof keeps the helper alive after stdin closes until the file is removed or the helper is killed.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
@@ -138,6 +139,13 @@ fn main() {
         }
     }
     if let Some(dir) = &control {
+        let ignore_eof = dir.join("ignore-eof");
+        if ignore_eof.exists() {
+            mark(dir, "ignored-eof");
+            while ignore_eof.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         mark(dir, "stopped");
     }
 }

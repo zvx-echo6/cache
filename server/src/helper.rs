@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex};
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at};
+
+const FINAL_REAP_WAIT: Duration = Duration::from_secs(1);
 
 pub struct HelperConfig {
     /// The helper program.
@@ -520,18 +522,45 @@ impl Helper {
 
     /// Close the helper's input and wait for it to exit, then kill it.
     pub async fn shutdown(&self) {
+        let started = Instant::now();
+        self.shutdown_until(started, started + self.cfg.stop_wait * 2 + FINAL_REAP_WAIT).await;
+    }
+
+    /// Stop the helper within the server's remaining shutdown budget.
+    pub async fn shutdown_until(&self, started: Instant, deadline: Instant) {
+        let cap = |allowance| deadline.min(Instant::now() + allowance).into();
         self.stopping.send_replace(true);
-        let Ok(mut st) = timeout(self.cfg.stop_wait, self.state.lock()).await else { return };
-        st.restarting = false;
-        *self.tile_port.lock().unwrap() = None;
-        if let Some(run) = st.run.take() {
-            let Running { mut child, stdin, .. } = run;
-            drop(stdin);
-            if timeout(self.cfg.stop_wait, child.wait()).await.is_err() {
-                eprintln!("cache: the helper did not stop; killing it");
-                let _ = child.kill().await;
+        let run = {
+            let Ok(mut st) = timeout_at(cap(self.cfg.stop_wait), self.state.lock()).await else {
+                eprintln!("cache: helper state lock timed out, reap unconfirmed (elapsed {:?})", started.elapsed());
+                return;
+            };
+            st.restarting = false;
+            *self.tile_port.lock().unwrap() = None;
+            st.run.take()
+        };
+        let Some(Running { mut child, stdin, .. }) = run else {
+            eprintln!("cache: helper had no child in state at shutdown (elapsed {:?})", started.elapsed());
+            return;
+        };
+        drop(stdin);
+
+        let reason = match timeout_at(cap(self.cfg.stop_wait), child.wait()).await {
+            Ok(Ok(status)) => {
+                eprintln!("cache: helper stopped (confirmed exit {status}, elapsed {:?})", started.elapsed());
+                return;
             }
-            eprintln!("cache: helper stopped");
+            Ok(Err(e)) => format!("initial wait failed: {e}"),
+            Err(_) => "stdin grace expired".into(),
+        };
+        let action = match child.start_kill() {
+            Ok(()) => format!("kill requested after {reason}"),
+            Err(e) => format!("kill request failed ({e}) after {reason}"),
+        };
+        match timeout_at(cap(FINAL_REAP_WAIT), child.wait()).await {
+            Ok(Ok(status)) => eprintln!("cache: helper stopped (confirmed exit {status}, {action}, elapsed {:?})", started.elapsed()),
+            Ok(Err(e)) => eprintln!("cache: helper reap unconfirmed (final wait failed: {e}, {action}, elapsed {:?})", started.elapsed()),
+            Err(_) => eprintln!("cache: helper reap unconfirmed (final wait timed out, {action}, elapsed {:?})", started.elapsed()),
         }
     }
 }
