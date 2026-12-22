@@ -35,10 +35,12 @@ void main() {
   test('only the exact HTTPS invite path can report a damaged v1 payload', () {
     expect(() => groupInviteFrom('https://cached.info/join'), throwsA(isA<BadLinkCode>()
         .having((e) => e.message, 'message', contains('group invite link is damaged'))));
-    for (final url in ['https://cached.info/', 'https://example.org', 'ftp://cached.info/join', 'mailto:join@example.org']) {
+    for (final url in ['https://cached.info/', 'https://example.org', 'HTTP://cached.info/join']) {
       expect(() => groupInviteFrom(url), throwsA(isA<BadLinkCode>().having((e) => e.message, 'message', kNotACode)));
     }
-    expect(groupInviteFrom('ordinary text'), isNull);
+    for (final text in ['ordinary text', 'Group: Family', 'ftp://cached.info/join', 'mailto:join@example.org']) {
+      expect(groupInviteFrom(text), isNull);
+    }
   });
 
   test('v1 accepts surrounding whitespace from paste', () {

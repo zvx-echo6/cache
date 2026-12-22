@@ -240,7 +240,7 @@ const _inviteCodeBytes = 10;
 const _inviteAnchorBytes = 48;
 const _inviteRequiredBytes = _inviteHeaderBytes + _inviteCodeBytes + _inviteAnchorBytes;
 final _inviteFragment = RegExp(r'^[A-Za-z0-9_-]{82,167}$');
-final _urlScheme = RegExp(r'^[A-Za-z][A-Za-z0-9+.-]*:');
+final _webScheme = RegExp(r'^https?:', caseSensitive: false);
 final _groupCode = RegExp(r'^CACHE([A-Z2-7]{16}(?:[A-Z2-7]{4})?)$');
 final _displayControls = RegExp(r'[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+', unicode: true);
 
@@ -334,7 +334,7 @@ GroupInviteLink? groupInviteFrom(String text) {
   // Match the spelling before a URI parser can normalize the authority or path.
   if (input == _groupInvitePath || input.startsWith(groupInvitePrefix)) return _decodeGroupInviteUrl(input);
   final legacy = isLinkUrl(text);
-  if (!legacy && _urlScheme.hasMatch(input)) throw const BadLinkCode(kNotACode);
+  if (_webScheme.hasMatch(input)) throw const BadLinkCode(kNotACode);
   if (text.length > kLinkMaxPayload + kLinkPrefix.length) return null;
 
   final String code;
