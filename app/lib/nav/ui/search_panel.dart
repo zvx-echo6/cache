@@ -117,7 +117,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
                   style: TextStyle(fontSize: 18, color: k.text),
                   cursorColor: k.accent,
                   decoration: InputDecoration(
-                    hintText: nav.coreStatus ?? 'Search places, your pins, layers or coordinates',
+                    hintText: nav.coreStatus ?? 'Search places and pins',
                     hintStyle: TextStyle(fontSize: 18, color: k.secondary),
                     border: InputBorder.none,
                     enabledBorder: InputBorder.none,

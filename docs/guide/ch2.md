@@ -368,10 +368,10 @@ To delete all chats, open ["Ask settings"](cache://settings/assistant), choose "
 Search finds places, towns, streets, addresses, coordinates and offline regions. It also finds your notebook pins, imported layers and repeater lists, and group members shown on the map.
 
 1. Open "Maps".
-2. Tap "Search places, your pins, layers or coordinates" and type.
+2. Tap "Search places and pins" and type.
 3. Tap a name for its map card. For a route, tap the directions arrow beside its name ("Directions to [place]"). The route preview opens straight away.
 
-Your own name matches appear first. You can look up a street by name and fit it on the map, or paste plain UTM such as `11T 563412 4812345`. A group result shows when its position was shared. A hidden layer's result is marked "hidden". Tapping it shows that item and leaves the layer switched off.
+Exact place names and categories appear ahead of pins and other personal results. You can look up a street by name, add the town if you know it, or paste plain UTM such as `11T 563412 4812345`. A group result shows the age of its position and marks a last known position. Results for hidden layers and hidden members are marked "hidden". Tapping one shows the result and leaves it hidden on the map.
 
 To download a different region, type its name in the same box. Tap the result marked "Offline region", check the area and size, then tap "Download". Region search needs a connection the first time.
 

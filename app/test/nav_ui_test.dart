@@ -157,7 +157,7 @@ void main() {
               const MapPlace(id: 'town:1', type: 'town', name: 'Burley', kind: 'City', address: 'ID', lat: 42.5357, lon: -113.7928),
             ]);
         await tester.pumpWidget(host(theme, NavSearchBar(nav: nav, fmt: fmt)));
-        expect(find.text('Search places, your pins, layers or coordinates'), findsOneWidget);
+        expect(find.text('Search places and pins'), findsOneWidget);
         await tester.enterText(find.byKey(const ValueKey('map-search-field')), 'hosp');
         await tester.pump(const Duration(milliseconds: 20));
         await tester.pump();
