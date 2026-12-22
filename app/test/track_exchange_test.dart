@@ -42,6 +42,7 @@ class _Permission implements PositionSource {
 class _StepSource implements StepSource {
   final controller = StreamController<StepReading>.broadcast(sync: true);
   late int epoch;
+  StepReading? finalReading;
   @override
   Stream<StepReading> get readings => controller.stream;
   @override
@@ -51,7 +52,7 @@ class _StepSource implements StepSource {
   @override
   Future<void> start(int epoch) async => this.epoch = epoch;
   @override
-  Future<StepReading?> stop(DateTime until) async => null;
+  Future<StepReading?> stop(DateTime until) async => finalReading;
 }
 
 void main() {
@@ -117,9 +118,13 @@ void main() {
       fail('Walking checkpoint missing: ${paces.problem}');
     });
     expect(walking['steps'], 40, reason: 'a delivered sample checkpoints before any Dart timer fires');
+    elapsed = 43;
+    steps.finalReading = StepReading(epoch: steps.epoch, count: 1045,
+      at: origin.add(const Duration(milliseconds: 42500)), bootMs: 42500);
     await recorder.pause();
     expect(recorder.summary?.partial, isTrue);
     await paces.enable(false);
+    expect(backend.lastWalk?['steps'], 45, reason: 'the final sensor reading is cumulative, not an interval total');
   }, skip: Platform.environment['CACHE_CORE_LIB'] == null ? 'CACHE_CORE_LIB is not set' : null);
 
   test(
@@ -288,6 +293,7 @@ class _ObservedBackend implements NotebookBackend {
   Completer<Map<String, dynamic>>? checkpoint;
   Completer<Map<String, dynamic>>? walkCheckpoint;
   Completer<void>? startedWalk, resumeWalk;
+  Map<String, dynamic>? lastWalk;
   bool rejectNext = false;
 
   @override
@@ -307,6 +313,7 @@ class _ObservedBackend implements NotebookBackend {
     if (walkCheckpoint case final waiting? when op == 'track_walk' && args['steps'] == 40 && !waiting.isCompleted) {
       waiting.complete(args);
     }
+    if (op == 'track_walk' && args.containsKey('steps')) lastWalk = args;
     return result;
   }
 }

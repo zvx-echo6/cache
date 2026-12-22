@@ -35,6 +35,7 @@ class PaceCounter extends ChangeNotifier {
   bool _approximate = false, _disposed = false, _attached = false, _processing = false;
   bool _finishingCalibration = false;
   DateTime? _calibrationStarted, _calibrationEnd;
+  DateTime? _stepCutoff;
   int? _calibrationBase, _calibrationLast, _calibrationResets;
   double? _course;
   PaceCalibration? calibration, candidate;
@@ -185,6 +186,7 @@ class PaceCounter extends ChangeNotifier {
   void _sample(StepReading sample) {
     final interval = _interval;
     if (_disposed || interval == null || sample.epoch != interval.epoch) return;
+    if (_stepCutoff case final cutoff? when sample.at.isAfter(cutoff)) return;
     if (sample.error != null) {
       _sensorError();
       return;
@@ -260,24 +262,32 @@ class PaceCounter extends ChangeNotifier {
 
   Future<void> _closeInterval(DateTime cutoff) async {
     final interval = _interval, track = _intervalTrack;
-    if (interval == null) return;
+    if (interval == null || _stepCutoff != null) return;
+    _stepCutoff = cutoff;
     _lastStepCheckpoint = null;
-    _interval = null;
-    _intervalTrack = null;
-    interval.clip(cutoff);
     try {
       final total = await source.stop(cutoff).timeout(const Duration(seconds: 5));
-      if (total != null) interval.reconcile(total, cutoff);
+      if (total != null && !total.at.isAfter(cutoff)) {
+        if (android) {
+          interval.add(total);
+        } else {
+          interval.reconcile(total, cutoff);
+        }
+      }
     } catch (_) {
       interval.approximate = true;
     }
+    interval.clip(cutoff);
+    _interval = null;
+    _intervalTrack = null;
+    _stepCutoff = null;
     await _readings?.cancel();
     _readings = null;
     if (track != null) {
       await _writeInterval(track, interval, cutoff);
       _previousSteps += interval.steps;
       _approximate |= interval.approximate;
-    } else if (_finishingCalibration && !android && interval.hasBaseline) {
+    } else if (_finishingCalibration && interval.hasBaseline) {
       _calibrationLast = interval.steps;
     }
     _notify();

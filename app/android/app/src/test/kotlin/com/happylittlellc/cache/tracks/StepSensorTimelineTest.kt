@@ -25,6 +25,15 @@ class StepSensorTimelineTest {
     }
 
     @Test
+    fun flushKeepsTheLatestReadingAtTheStopBoundary() {
+        val capture = StepFlushCapture(cutoff = 10000L)
+        assertEquals(true, capture.accept(mapOf("count" to 511L, "time_ms" to 9998L)))
+        assertEquals(true, capture.accept(mapOf("count" to 512L, "time_ms" to 10000L)))
+        assertEquals(false, capture.accept(mapOf("count" to 513L, "time_ms" to 10001L)))
+        assertEquals(512L, capture.latest?.get("count"))
+    }
+
+    @Test
     fun lateEventChannelReceivesTheBaselineAndLatestCumulativeCountOnce() {
         val readings = StepCounterReadings(epoch = 7, registeredAt = 1_000_000_000L)
         val delivered = mutableListOf<Map<String, Long>>()

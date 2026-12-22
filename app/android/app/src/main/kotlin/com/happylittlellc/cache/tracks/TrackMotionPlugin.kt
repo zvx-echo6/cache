@@ -5,9 +5,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.hardware.Sensor
 import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
+import android.hardware.SensorEventListener2
 import android.hardware.SensorManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.engine.plugins.FlutterPlugin
@@ -29,6 +31,7 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
     private var prompt: MethodChannel.Result? = null
     private var sink: EventChannel.EventSink? = null
     private var counter: CounterRegistration? = null
+    private val main = Handler(Looper.getMainLooper())
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -78,9 +81,14 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
                 }
             }
             "stop" -> {
-                stop()
-                // Android's cumulative sensor has no historical query.
-                result.success(null)
+                val registration = counter
+                val cutoff = call.argument<Number>("until_ms")?.toLong()
+                if (registration == null || cutoff == null) {
+                    stop()
+                    result.success(null)
+                } else {
+                    registration.requestFlush(cutoff, result)
+                }
             }
             else -> result.notImplemented()
         }
@@ -130,21 +138,62 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
     private fun stop() {
         val registration = counter ?: return
         counter = null
-        sensors.unregisterListener(registration)
+        try {
+            sensors.unregisterListener(registration)
+        } finally {
+            registration.completeFlush()
+        }
     }
 
     // The shared engine survives Activity loss. During recording its location
     // service keeps the process alive, and the registered sensor can report a
     // cumulative count when the phone wakes.
-    private inner class CounterRegistration(epoch: Long) : SensorEventListener {
+    private inner class CounterRegistration(epoch: Long) : SensorEventListener2 {
         val readings = StepCounterReadings(epoch, SystemClock.elapsedRealtimeNanos())
+        private var flushResult: MethodChannel.Result? = null
+        private var flushed: StepFlushCapture? = null
+        private val deadline = Runnable { if (counter === this) stop() }
+
+        fun requestFlush(cutoff: Long, result: MethodChannel.Result) {
+            if (flushResult != null) {
+                result.error("motion_busy", "The step counter is already stopping", null)
+                return
+            }
+            flushResult = result
+            flushed = StepFlushCapture(cutoff)
+            val accepted = try {
+                sensors.flush(this)
+            } catch (_: IllegalStateException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+            if (accepted) main.postDelayed(deadline, 750L) else stop()
+        }
+
+        fun completeFlush() {
+            main.removeCallbacks(deadline)
+            val result = flushResult
+            val latest = flushed?.latest
+            flushResult = null
+            flushed = null
+            result?.success(latest)
+        }
 
         override fun onSensorChanged(event: SensorEvent) {
             if (counter !== this || event.sensor.type != Sensor.TYPE_STEP_COUNTER || event.values.isEmpty()) return
+            val capture = flushed
+            val emit: ((Map<String, Long>) -> Unit)? = if (sink == null && capture == null) null else { reading ->
+                if (capture == null || capture.accept(reading)) sink?.success(reading)
+            }
             readings.add(
                 event.values[0], event.timestamp, SystemClock.elapsedRealtimeNanos(),
-                System.currentTimeMillis(), sink?.let { it::success },
+                System.currentTimeMillis(), emit,
             )
+        }
+
+        override fun onFlushCompleted(sensor: Sensor) {
+            if (counter === this && flushResult != null && sensor.type == Sensor.TYPE_STEP_COUNTER) stop()
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -166,6 +215,17 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
 
     companion object {
         private const val REQUEST = 6288
+    }
+}
+
+internal class StepFlushCapture(private val cutoff: Long) {
+    var latest: Map<String, Long>? = null
+        private set
+
+    fun accept(reading: Map<String, Long>): Boolean {
+        if (reading.getValue("time_ms") > cutoff) return false
+        latest = reading
+        return true
     }
 }
 
