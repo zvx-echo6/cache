@@ -1389,7 +1389,9 @@ typedef struct cs_sync_reservation cs_sync_reservation;
 
 /* Starts the sync engine. config_json: {"dir": "<private folder>", "name": "<device name>", optional "mdns", "dht", "lookup",
  * "relay" (bools, default true), "lookup_url", "relay_urls", "reserve_bytes", "interval_secs", "port"}.
- * NULL on failure (reason in cs_last_error(NULL)). Independent of any cs_handle; runs on its own threads. */
+ * NULL on failure (reason in cs_last_error(NULL)). Independent of any cs_handle; runs on its own threads.
+ * A configured lifetime counts from the start of the open. At expiry native code stops and drains
+ * the session even if the caller disappears. The opaque token then accepts close as a no-op. */
 cs_sync *cs_sync_open(const char *config_json);
 
 /* Reserves the sync folder before caller-side install and identity checks. NULL on failure.

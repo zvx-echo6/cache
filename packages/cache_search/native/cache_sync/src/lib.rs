@@ -5338,12 +5338,19 @@ impl SyncEngine {
     /// A caller preparing an install marker or restoring an identity can acquire
     /// the lease before touching the folder and transfer it here for the round.
     pub fn open_with_lease(cfg: Config, lease: Option<SyncFolderLease>) -> Result<SyncEngine> {
-        Self::open_using(cfg, lease, || {
+        Self::open_with_lease_until(cfg, lease, None)
+    }
+
+    /// Keep ownership through startup, including cancellation after an open
+    /// deadline. A late open shuts down before it can start automatic rounds.
+    pub fn open_with_lease_until(cfg: Config, lease: Option<SyncFolderLease>, deadline: Option<Instant>) -> Result<SyncEngine> {
+        Self::open_using(cfg, lease, deadline, || {
             Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?)
         })
     }
 
-    fn open_using(cfg: Config, lease: Option<SyncFolderLease>, runtime: impl FnOnce() -> Result<tokio::runtime::Runtime>) -> Result<SyncEngine> {
+    fn open_using(cfg: Config, lease: Option<SyncFolderLease>, deadline: Option<Instant>, runtime: impl FnOnce() -> Result<tokio::runtime::Runtime>) -> Result<SyncEngine> {
+        anyhow::ensure!(deadline.is_none_or(|end| Instant::now() < end), "sync session expired while opening");
         let diagnostic = diagnostics::EngineGuard::new();
         let steps = OpenSteps(Instant::now());
         steps.step("started");
@@ -5364,13 +5371,18 @@ impl SyncEngine {
         };
         std::fs::create_dir_all(&cfg.dir)?;
         let rt = runtime()?;
-        let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation())) {
+        anyhow::ensure!(deadline.is_none_or(|end| Instant::now() < end), "sync session expired while opening");
+        let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation(), deadline)) {
             Ok(v) => v,
             Err(e) => {
                 steps.step("failed");
                 return Err(e);
             }
         };
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            SyncEngine { rt, inner, _folder: folder, _diagnostic: diagnostic }.close();
+            bail!("sync session expired while opening");
+        }
         let inner2 = inner.clone();
         let every = Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5));
         rt.spawn(async move {
@@ -5495,7 +5507,7 @@ impl SyncEngine {
         Ok(SyncEngine { rt, inner, _folder: folder, _diagnostic: diagnostic })
     }
 
-    async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64) -> Result<Arc<Inner>> {
+    async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64, deadline: Option<Instant>) -> Result<Arc<Inner>> {
         std::fs::create_dir_all(&cfg.dir)?;
         // Read before anything is written: if the links cannot be read now, nothing here may be changed.
         let (mut saved, saved_note) = load_saved(&cfg.dir.join("sync.json"))?;
@@ -5754,6 +5766,11 @@ impl SyncEngine {
         inner.place_restore();
         inner.groups_members_changed();
         steps.step("state saved");
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            // Let open close the store and join its workers before releasing
+            // ownership. There is no need to start a carrier for this run.
+            return Ok(inner);
+        }
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
         // Seed the saved route caps before opening a carrier. Waiting for the
@@ -5776,9 +5793,22 @@ impl SyncEngine {
             if let Some(ms) = cfg.speed_probe_ms {
                 m.set_probe_every(Duration::from_millis(ms));
             }
-            if let Err(e) = m.start_rns(secret.clone(), inner.store.raw(), inner.clone(), ifaces, pair_local_tcp).await {
+            let start = m.start_rns(secret.clone(), inner.store.raw(), inner.clone(), ifaces, pair_local_tcp);
+            let result = if let Some(end) = deadline {
+                match tokio::time::timeout_at(end.into(), start).await {
+                    Ok(result) => result,
+                    // Dropping the start future joins any reactor it had spawned.
+                    Err(_) => return Ok(inner),
+                }
+            } else {
+                start.await
+            };
+            if let Err(e) = result {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
+        }
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Ok(inner);
         }
         // An older (iroh-blobs) store is moved into the new one first, in the background; rounds and serving wait for it.
         let old_dir = cfg.dir.join("blobs");
@@ -7053,17 +7083,24 @@ impl SyncEngine {
         status
     }
 
-    /// Stops the rounds, closes connections and flushes the store.
-    pub fn close(self) {
-        self.inner.positions_flush(true);
+    /// Stop new work and wake admitted calls so an owner can drain them.
+    pub fn request_stop(&self) {
         self.inner.stop.store(true, Ordering::Relaxed);
-        self.inner.round_reports.lock().unwrap().stopped();
-        if let Some(task)=self.inner.route_task.lock().unwrap().take(){task.abort();}
+        self.inner.round_reports.lock().unwrap_or_else(|e| e.into_inner()).stopped();
+        if let Some(task) = self.inner.route_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            task.abort();
+        }
         self.inner.connector_changed.notify_waiters();
         self.inner.connector_wake.notify_one();
         self.inner.wake.notify_one();
         self.inner.notice_wake.notify_one();
         self.inner.circles.group_wake.notify_one();
+    }
+
+    /// Stops the rounds, closes connections and flushes the store.
+    pub fn close(self) {
+        self.inner.positions_flush(true);
+        self.request_stop();
         let net = self.inner.net.clone();
         let store = self.inner.store.clone();
         self.rt.block_on(async move {

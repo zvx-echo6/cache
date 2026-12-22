@@ -8,6 +8,7 @@ use crate::conv::Conversation;
 use crate::error::{Error, Result};
 use crate::handle::Handle;
 use crate::job::Job;
+pub use crate::sync_owner::SyncHandle;
 use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1157,7 +1158,7 @@ pub unsafe extern "C" fn cs_layers_tile(h: *mut Handle, layer: *const c_char, z:
 /// # Safety
 /// `config_json` NULL or NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut cache_sync::SyncEngine {
+pub unsafe extern "C" fn cs_sync_open(config_json: *const c_char) -> *mut SyncHandle {
     cs_sync_open_reserved(config_json, ptr::null_mut())
 }
 
@@ -1206,7 +1207,8 @@ pub unsafe extern "C" fn cs_sync_release(reservation: *mut SyncReservation) {
 /// `config_json` is NULL or NUL-terminated. `reservation` is NULL or a live handle
 /// from `cs_sync_reserve` that has not been consumed, with no concurrent use.
 #[no_mangle]
-pub unsafe extern "C" fn cs_sync_open_reserved(config_json: *const c_char, reservation: *mut SyncReservation) -> *mut cache_sync::SyncEngine {
+pub unsafe extern "C" fn cs_sync_open_reserved(config_json: *const c_char, reservation: *mut SyncReservation) -> *mut SyncHandle {
+    let began = std::time::Instant::now();
     match guarded(|| {
         #[derive(serde::Deserialize)]
         struct SyncOpen {
@@ -1214,12 +1216,18 @@ pub unsafe extern "C" fn cs_sync_open_reserved(config_json: *const c_char, reser
             engine: cache_sync::Config,
             group_notebook_db: Option<std::path::PathBuf>,
         }
-        let cfg: SyncOpen = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
+        let mut cfg: SyncOpen = serde_json::from_str(arg_str(config_json, "config_json")?).map_err(|e| Error::bad_json(format!("sync config: {e}")))?;
         let lease = reservation.as_mut().map(|slot| slot.take().ok_or_else(|| Error::bad_json("sync reservation already used"))).transpose()?;
-        cache_sync::SyncEngine::open_with_lease(cfg.engine, lease).map(|engine| engine.with_group_notebook_db(cfg.group_notebook_db))
-            .map_err(|e| sync_open_error(cache_sync::error_kind(&e), format!("{e:#}")))
+        let deadline = cfg.engine.lifetime_secs.take().map(|secs| {
+            began.checked_add(std::time::Duration::from_secs(secs))
+                .ok_or_else(|| Error::bad_json("sync lifetime is out of range"))
+        }).transpose()?;
+        let engine = cache_sync::SyncEngine::open_with_lease_until(cfg.engine, lease, deadline)
+            .map_err(|e| sync_open_error(cache_sync::error_kind(&e), format!("{e:#}")))?
+            .with_group_notebook_db(cfg.group_notebook_db);
+        SyncHandle::install(engine, deadline).map_err(|e| Error::internal(format!("sync lifetime: {e}")))
     }) {
-        Ok(e) => Box::into_raw(Box::new(e)),
+        Ok(e) => e,
         Err(e) => {
             set_thread_error(e);
             ptr::null_mut()
@@ -1242,7 +1250,7 @@ pub extern "C" fn cs_sync_take_log() -> *mut c_char {
 /// # Safety
 /// `s` NULL or from `cs_sync_open` and not closed; `method` and `args_json` NULL or NUL-terminated.
 #[no_mangle]
-pub unsafe extern "C" fn cs_sync_call(s: *mut cache_sync::SyncEngine, method: *const c_char, args_json: *const c_char) -> *mut c_char {
+pub unsafe extern "C" fn cs_sync_call(s: *mut SyncHandle, method: *const c_char, args_json: *const c_char) -> *mut c_char {
     let out = guarded(|| {
         if s.is_null() {
             return Err(Error::bad_json("null sync handle"));
@@ -1253,9 +1261,10 @@ pub unsafe extern "C" fn cs_sync_call(s: *mut cache_sync::SyncEngine, method: *c
         } else {
             serde_json::from_str(arg_str(args_json, "args_json")?).map_err(|e| Error::bad_json(format!("args: {e}")))?
         };
-        // SAFETY: caller promises a live engine; its methods take &self and lock internally.
-        let e = unsafe { &*s };
-        Ok(match e.call(m, &args) {
+        let Some(result) = SyncHandle::session(s).and_then(|session| session.with_engine(|engine| engine.call(m, &args))) else {
+            return Ok(serde_json::json!({"error": "Sharing is stopped", "kind": "cancelled"}));
+        };
+        Ok(match result {
             Ok(v) => v,
             // `kind` is the stable name of a failure the app tells apart (a link code from a newer Cache); the text is for people.
             Err(err) => {
@@ -1278,11 +1287,11 @@ pub unsafe extern "C" fn cs_sync_call(s: *mut cache_sync::SyncEngine, method: *c
 /// # Safety
 /// `s` NULL or from `cs_sync_open`, not used again after this call.
 #[no_mangle]
-pub unsafe extern "C" fn cs_sync_close(s: *mut cache_sync::SyncEngine) {
+pub unsafe extern "C" fn cs_sync_close(s: *mut SyncHandle) {
     if s.is_null() {
         return;
     }
-    let _ = catch_unwind(AssertUnwindSafe(|| Box::from_raw(s).close()));
+    let _ = catch_unwind(AssertUnwindSafe(|| SyncHandle::close(s)));
 }
 
 /// Road tiles by region (cache_regions): `config_json` is its `Config` (`{"dir": ..., "base_url": ...}`). NULL on failure, with

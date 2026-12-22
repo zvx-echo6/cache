@@ -659,6 +659,33 @@ void main() {
     await (await SyncCore.open(config, libraryPath: library)).close();
   }, skip: Platform.environment['CACHE_CORE_LIB'] == null);
 
+  test('a background engine expires without a Dart close', () async {
+    final library = Platform.environment['CACHE_CORE_LIB'];
+    final config = <String, Object?>{'dir': '${support.path}/sync', 'reticulum': false, 'network': false};
+    final abandoned = await SyncCore.open({...config, 'lifetime_secs': 1}, libraryPath: library);
+    try {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      for (var attempt = 0; ; attempt++) {
+        try {
+          final foreground = await SyncCore.open(config, libraryPath: library);
+          try {
+            await expectLater(abandoned.call('groups'), throwsA(isA<CacheSearchException>()
+                .having((e) => e.code, 'code', 'cancelled')));
+            expect((await foreground.call('groups'))['groups'], isA<List>());
+          } finally {
+            await foreground.close();
+          }
+          break;
+        } on CacheSearchException catch (e) {
+          if (e.code != 'busy' || attempt == 8) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      }
+    } finally {
+      await abandoned.close();
+    }
+  }, skip: Platform.environment['CACHE_CORE_LIB'] == null);
+
   group('the words on the Sharing page', () {
     test('Android and iPhone get their own sentence, any other platform none', () {
       expect(syncBackgroundNote(android: true, ios: false), contains('syncs about once an hour'));

@@ -61,7 +61,7 @@ enum Net {
 struct StartArgs {
     device: SecretKey,
     blobs: Store,
-    serve: Arc<dyn Serve>,
+    serve: Option<Arc<dyn Serve>>,
     interfaces: Vec<Iface>,
     pair_local_tcp: bool,
 }
@@ -244,14 +244,15 @@ impl MultiTransport {
         // The entry points among the interfaces are kept apart: a start again (a used-up Nearby pool) uses the list as it is then.
         let (entries, interfaces): (Vec<Iface>, Vec<Iface>) = interfaces.into_iter().partition(|i| matches!(i, Iface::Entry(_)));
         *self.entries.lock().unwrap() = entries.into_iter().filter_map(|i| if let Iface::Entry(e) = i { Some(e) } else { None }).collect();
-        *self.start_args.lock().unwrap() = Some(StartArgs { device, blobs: store.clone(), serve, interfaces, pair_local_tcp });
+        *self.start_args.lock().unwrap() = Some(StartArgs { device, blobs: store.clone(), serve: Some(serve), interfaces, pair_local_tcp });
         self.launch().await
     }
 
     async fn launch(&self) -> Result<()> {
         let a = self.start_args.lock().unwrap().clone().ok_or_else(|| anyhow!("Reticulum was not set up"))?;
+        let serve = a.serve.ok_or_else(|| anyhow!("Reticulum is stopped"))?;
         let ip_at_launch = self.ip_allowed.load(Ordering::Relaxed);
-        let linked_sync = a.serve.linked_sync();
+        let linked_sync = serve.linked_sync();
         let mut cfg = RnsConfig {
             device: a.device.clone(),
             interfaces: a.interfaces.iter().filter(|i| ip_at_launch || !i.uses_ip()).cloned()
@@ -264,11 +265,11 @@ impl MultiTransport {
             blobs: linked_sync.then(|| a.blobs.clone()),
             pair_local_tcp: a.pair_local_tcp, members: self.member_rows(), transport: self.relay.load(Ordering::Relaxed), entry_mode_roaming: self.entry_roaming.load(Ordering::Relaxed), ingress_control: self.ingress_control.load(Ordering::Relaxed), route_dir: None, route_bluetooth: false,
         };
-        if a.serve.group_exchange() {
+        if serve.group_exchange() {
             cfg.paths.extend(crate::group_serving::PATHS.iter().map(|path| (*path).to_owned()));
             cfg.paths.extend(crate::groups::preferences::PATHS.iter().map(|path| (*path).to_owned()));
         }
-        let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve: a.serve.clone() }), self.schedule.clone()).await?);
+        let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve }), self.schedule.clone()).await?);
         let dest = node.destination();
         node.set_former(&self.former_keys());
         node.set_entry_caps(&self.entry_caps.lock().unwrap());
@@ -284,8 +285,8 @@ impl MultiTransport {
         Ok(())
     }
 
-    /// Builds the Reticulum node again, with a fresh pairing pool (the old one is used up). Sync links drop and come back;
-    /// The old node's listeners may take a moment to let go, so the start is retried.
+    /// Builds the Reticulum node again with a fresh pairing pool. Sync links drop
+    /// and come back once the old reactor has released its listeners.
     async fn restart(&self) -> Result<()> {
         let _one = self.restart_gate.lock().await;
         if self.rns.read().unwrap().is_none() {
@@ -299,8 +300,9 @@ impl MultiTransport {
         // Revoke old callbacks without changing the person's requested state. Stop during the await below must win.
         #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
         self.bluetooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner).session.take();
-        if let Some(old) = self.rns.write().unwrap().take() {
-            old.node.stop();
+        let old = self.rns.write().unwrap().take();
+        if let Some(old) = old {
+            tokio::task::spawn_blocking(move || old.node.stop_and_join()).await?;
         }
         let mut last = anyhow!("not started");
         for _ in 0..30 {
@@ -1103,8 +1105,14 @@ impl Transport for MultiTransport {
         Box::pin(async move {
             let _one = self.restart_gate.lock().await;
             self.bluetooth_stop();
-            if let Some(rns) = self.rns.write().unwrap().take() {
-                rns.node.stop();
+            let rns = self.rns.write().unwrap().take();
+            if let Some(rns) = rns {
+                let _ = tokio::task::spawn_blocking(move || rns.node.stop_and_join()).await;
+            }
+            if let Some(args) = self.start_args.lock().unwrap().as_mut() {
+                // Keep the carrier settings for queued policy changes, but
+                // give up the callback that holds the sync engine alive.
+                args.serve.take();
             }
         })
     }

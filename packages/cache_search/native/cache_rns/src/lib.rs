@@ -1218,6 +1218,38 @@ impl Linker {
     }
 }
 
+// Owns the reactor from the moment it is spawned, including during startup.
+// Dropping an unfinished start must stop the worker before returning to its caller.
+struct Reactor {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    scope: u64,
+}
+
+impl Reactor {
+    fn stop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+
+    fn join(&mut self) {
+        self.stop();
+        if let Some(thread) = self.thread.take() {
+            if thread.join().is_err() {
+                eprintln!("cache_rns: the Reticulum reactor panicked");
+            }
+            prns_core::routing::links::establish::via::clear_node(self.scope);
+        }
+    }
+}
+
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
 pub struct RnsNode {
     #[cfg(feature="diagnostics")]
     diagnostic_generation: u64,
@@ -1262,7 +1294,7 @@ pub struct RnsNode {
     /// Keeps the routes ([`Config::route_dir`]); `None` when they are not kept.
     routes: Option<Arc<route_store::RouteFlusher>>,
     route_restore: route_store::RestoreReport,
-    stop: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    reactor: Mutex<Reactor>,
 }
 
 impl RnsNode {
@@ -1429,7 +1461,7 @@ impl RnsNode {
             }
             Some((origin, route_store::CacheRouteStore::new(dir.clone(), filter)))
         });
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("cache-rns".into())
             // Prns's futures are large: the default 2 MiB stack overflows in debug builds (found 2026-11-22), so give it margin.
             .stack_size(32 * 1024 * 1024)
@@ -1449,6 +1481,7 @@ impl RnsNode {
                 };
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
+                    let mut stop_rx = stop_rx;
                     let node = PrnsNode::new(PrnsNodeRecipe {
                         transport_identity: cfg_transport.then(|| Zeroizing::new(transport_identity_for(&cfg_device))),
                         remote_control: RemoteControlService::Unavailable.into(),
@@ -1616,7 +1649,11 @@ impl RnsNode {
                     let mut guards = Vec::new();
                     let mut tcp_listeners = Vec::new();
                     for a in &listens {
-                        match TcpServer::bind(a.as_str()).await {
+                        let bound = tokio::select! {
+                            _ = &mut stop_rx => return,
+                            result = TcpServer::bind(a.as_str()) => result,
+                        };
+                        match bound {
                             Ok(s) => {
                                 match s.local_addr() {
                                     Ok(addr) => tcp_listeners.push(addr),
@@ -1638,17 +1675,20 @@ impl RnsNode {
                     #[cfg(feature = "rnode")]
                     if let Some(plan) = &rnode_plan {
                         let ids = rnode_ids_thread.clone();
-                        rnode_attachments = Some(
-                            personal_rns::from_plan::attach_plan(&handle, plan, &mut |outcome| match outcome {
-                                personal_rns::from_plan::PlanOutcome::Up { id, .. } => ids.lock().unwrap().push(id),
-                                personal_rns::from_plan::PlanOutcome::Failed { error, .. } => {
-                                    eprintln!("cache_rns: an RNode interface did not start: {error}")
-                                }
-                            })
-                            .await,
-                        );
+                        let mut on_outcome = |outcome| match outcome {
+                            personal_rns::from_plan::PlanOutcome::Up { id, .. } => ids.lock().unwrap().push(id),
+                            personal_rns::from_plan::PlanOutcome::Failed { error, .. } => {
+                                eprintln!("cache_rns: an RNode interface did not start: {error}")
+                            }
+                        };
+                        rnode_attachments = Some(tokio::select! {
+                            _ = &mut stop_rx => return,
+                            attached = personal_rns::from_plan::attach_plan(&handle, plan, &mut on_outcome) => attached,
+                        });
                     }
-                    let _ = ready_tx.send(Ok((handle, tcp_listeners, flusher.clone(), restore)));
+                    if ready_tx.send(Ok((handle, tcp_listeners, flusher.clone(), restore))).is_err() {
+                        return;
+                    }
                     // On stop the routes are written while the engine is still live (run_until), within a short time.
                     let ran = node
                         .run_until(async move {
@@ -1667,21 +1707,10 @@ impl RnsNode {
                 });
             })
             .context("cannot start the Reticulum thread")?;
+        let reactor = Reactor { stop: Some(stop_tx), thread: Some(thread), scope };
         let (handle, tcp_listeners, routes, route_restore) = ready_rx
             .await
             .map_err(|_| anyhow!("the Reticulum thread ended at start"))??;
-        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
-        // The routes are written every ROUTE_FLUSH_EVERY while the node runs (and by flush_routes, and at stop).
-        if let Some(f) = routes.clone() {
-            tasks.push(tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(route_store::ROUTE_FLUSH_EVERY).await;
-                    if let Err(e) = f.flush().await {
-                        eprintln!("cache_rns: {e}");
-                    }
-                }
-            }));
-        }
 
         let open: HashSet<String> = cfg.open_paths.iter().cloned().collect();
         let mut paths: Vec<(RequestPathHash, String)> = Vec::new();
@@ -1702,6 +1731,18 @@ impl RnsNode {
                 .await
                 .map_err(|e| anyhow!("cannot register {p}: {e:?}"))?;
             paths.push((RequestPathHash::of(p), p.clone()));
+        }
+        let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+        // Start these only after the last fallible await in startup.
+        if let Some(f) = routes.clone() {
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(route_store::ROUTE_FLUSH_EVERY).await;
+                    if let Err(e) = f.flush().await {
+                        eprintln!("cache_rns: {e}");
+                    }
+                }
+            }));
         }
         let my_identity = identity_hash_for(&cfg.device);
 
@@ -2351,7 +2392,7 @@ impl RnsNode {
             connector_active:Arc::new(std::sync::atomic::AtomicBool::new(true)),
             routes,
             route_restore,
-            stop: Mutex::new(Some(stop_tx)),
+            reactor: Mutex::new(reactor),
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
@@ -3536,9 +3577,13 @@ impl RnsNode {
         for t in &self.tasks {
             t.abort();
         }
-        if let Some(s) = self.stop.lock().unwrap().take() {
-            let _ = s.send(());
-        }
+        self.reactor.lock().unwrap().stop();
+    }
+
+    /// Wait until the separate reactor has stopped serving and released its interfaces.
+    pub fn stop_and_join(&self) {
+        self.stop();
+        self.reactor.lock().unwrap().join();
     }
 }
 
