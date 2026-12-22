@@ -235,6 +235,43 @@ fn street_search_understands_a_multiword_town_without_a_comma() {
 }
 
 #[test]
+#[ignore = "Sherman performance fixture"]
+fn common_street_word_timing_on_a_large_region() {
+    let t = Tmp::new("common-street-word");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<120000)
+         INSERT INTO addr_streets(id, uid, street, locality, state, lat, lon, min_lat, max_lat, min_lon, max_lon, n, numbers)
+         SELECT n+1000, 'synthetic-'||n, (CASE WHEN n%2=0 THEN 'North ' ELSE 'Main ' END)||n||' Street', 'Burley', 'ID',
+                42.5+(n%500)*0.001, -114+(n%300)*0.001, 42.5+(n%500)*0.001, 42.501+(n%500)*0.001,
+                -114+(n%300)*0.001, -113.999+(n%300)*0.001, 0, X''
+         FROM seq;
+         INSERT INTO addr_rt SELECT id, min_lat, max_lat, min_lon, max_lon FROM addr_streets WHERE uid LIKE 'synthetic-%';
+         INSERT INTO addr_fts(rowid, street) SELECT id, street FROM addr_streets WHERE uid LIKE 'synthetic-%';",
+    ).unwrap();
+    drop(conn);
+    let c = core(&db);
+    for word in ["north", "main"] {
+        for meaning in [false, true] {
+            let mut samples = Vec::new();
+            let mut street_count = 0;
+            for run in 0..32 {
+                let start = std::time::Instant::now();
+                let v = search(&c, word, SearchOpts { map_items: true, meaning, ..near(BURLEY) });
+                if run >= 2 {
+                    samples.push(start.elapsed());
+                }
+                street_count = v["results"].as_array().unwrap().iter().filter(|r| r["type"] == "street").count();
+            }
+            samples.sort_unstable();
+            eprintln!("120,000 street rows, {word}, meaning={meaning}, street rows returned={street_count}, p95 {:.3} ms",
+                samples[28].as_secs_f64() * 1000.0);
+        }
+    }
+}
+
+#[test]
 fn the_merged_fixture_opens_as_a_pack() {
     let t = Tmp::new("open");
     let db = merged(&t.0, None);
