@@ -115,8 +115,8 @@ fn nearby_and_the_map_search_list_a_place_both_devices_hold_once() {
     use cache_places::{PlacesCfg, PlacesCore};
     use cache_tool::{NoSavedPlaces, ToolCtx, ToolOutput};
     let (t, _set) = two_devices("dedupe");
-    let union = PlacesCfg { packs: vec![], merged_dir: Some(t.places().to_string_lossy().into_owned()) };
-    let alone = PlacesCfg { packs: vec![t.peers().join("deviceb.sqlite").to_string_lossy().into_owned()], merged_dir: None };
+    let union = PlacesCfg { packs: vec![], merged_dir: Some(t.places().to_string_lossy().into_owned()), elevation_pmtiles: None };
+    let alone = PlacesCfg { packs: vec![t.peers().join("deviceb.sqlite").to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None };
     let nearby = |cfg: &PlacesCfg, args: serde_json::Value| {
         let ts = cache_places::tools(cfg);
         let tool = ts.iter().find(|x| x.name() == "nearby").unwrap();

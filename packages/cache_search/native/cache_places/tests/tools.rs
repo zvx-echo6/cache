@@ -27,7 +27,7 @@ fn setup(name: &str) -> (Dir, Vec<Box<dyn Tool>>, String) {
     let pack = d.0.join("places.sqlite");
     write_fixture_pack(&pack);
     let path = pack.to_string_lossy().into_owned();
-    (d, tools(&PlacesCfg { packs: vec![path.clone()], merged_dir: None }), path)
+    (d, tools(&PlacesCfg { packs: vec![path.clone()], merged_dir: None, elevation_pmtiles: None }), path)
 }
 
 fn tool<'a>(ts: &'a [Box<dyn Tool>], n: &str) -> &'a dyn Tool {
@@ -158,7 +158,7 @@ fn schema_is_filled_from_the_pack_and_absent_without_one() {
     assert!(d.contains("emergency_room = hospital emergency rooms; for a hospital in an emergency use emergency_room"), "{d}");
     assert!(!d.contains("urgent_care"));
 
-    let none = tools(&PlacesCfg { packs: vec!["/definitely/not/here/places.sqlite".into()], merged_dir: None });
+    let none = tools(&PlacesCfg { packs: vec!["/definitely/not/here/places.sqlite".into()], merged_dir: None, elevation_pmtiles: None });
     assert!(tool(&none, "nearby").schema().is_none());
     assert!(tool(&none, "locate").schema().is_some());
     let e = run(tool(&none, "nearby"), Some(&loc(42.5, -113.8)), json!({"category": "fuel"}));
@@ -169,7 +169,7 @@ fn schema_is_filled_from_the_pack_and_absent_without_one() {
 fn a_pack_that_appears_later_is_picked_up() {
     let d = Dir::new("n5");
     let pack = d.0.join("places.sqlite");
-    let ts = tools(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None });
+    let ts = tools(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     assert!(tool(&ts, "nearby").schema().is_none());
     write_fixture_pack(&pack);
     assert!(tool(&ts, "nearby").schema().is_some());
@@ -198,7 +198,7 @@ fn locate_places_and_current_location() {
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
-        ["address", "place_name", "lat", "lon", "lat_lon_dms", "nearest_town", "distance_to_town_mi", "accuracy_m", "fixed_at", "usng", "plus_code"]
+        ["address", "place_name", "lat", "lon", "lat_lon_dms", "elevation_unavailable", "nearest_town", "distance_to_town_mi", "accuracy_m", "fixed_at", "usng", "plus_code"]
     );
 
     assert_eq!(run(l, None, json!({}))["error"]["type"], "no_location");
@@ -206,8 +206,76 @@ fn locate_places_and_current_location() {
 }
 
 #[test]
+fn locate_reports_elevation_sources_and_reads_old_packs() {
+    use cache_tool::places::{PointElevation, PointElevationSlot};
+
+    struct Terrain(Option<f64>);
+    impl PointElevation for Terrain {
+        fn elevation_m(&self, _lat: f64, _lon: f64) -> Option<f64> {
+            self.0
+        }
+    }
+
+    let (_d, _tools, path) = setup("elevation");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE places SET kind_id = 'peak', ele_m = 3859
+        WHERE name = 'Cassia Regional Hospital';").unwrap();
+    let make_tool = |terrain| {
+        let packs = Arc::new(PackSet::new(vec![PathBuf::from(&path)], None));
+        let geo = Arc::new(PackGeocoder::new(packs.clone()));
+        let slot: PointElevationSlot = Arc::new(std::sync::RwLock::new(Some(Arc::new(Terrain(terrain)))));
+        cache_places::LocateTool::new(packs, geo).with_elevation(slot)
+    };
+    let named = json!({"place": "Cassia Regional Hospital"});
+    let v = run(&make_tool(Some(824.2)), None, named.clone());
+    assert_eq!(v["elevation_m"], 3859);
+    assert_eq!(v["elevation_ft"], 12661);
+    assert_eq!(v["elevation_source"], "map data (surveyed summit elevation)");
+
+    db.execute_batch("ALTER TABLE places DROP COLUMN ele_m;").unwrap();
+    let l = make_tool(Some(824.2));
+    let v = run(&l, None, named.clone());
+    assert_eq!(v["elevation_m"], 824);
+    assert_eq!(v["elevation_ft"], 2704);
+    assert_eq!(v["elevation_source"], "terrain data (about 15 m grid); a summit can read low");
+    let v = run(&l, Some(&loc(43.615, -116.202)), json!({}));
+    assert_eq!(v["elevation_source"], "terrain data (about 15 m grid)");
+
+    let v = run(&make_tool(None), None, named);
+    assert!(v.get("elevation_m").is_none());
+    assert_eq!(v["elevation_unavailable"], "terrain data for this area is not on this phone");
+}
+
+#[test]
+fn locate_distance_and_direction_use_the_requested_origin() {
+    let (_d, ts, _) = setup("locate-origin");
+    let tool = tool(&ts, "locate");
+    let schema = tool.schema().unwrap();
+    let properties = &schema["function"]["parameters"]["properties"];
+    assert!(properties.get("near").is_none());
+    assert_eq!(properties["from"]["type"], "string");
+
+    let fix = loc(43.615, -116.202);
+    let args = json!({"place": "Burley, Idaho"});
+    let v = run(tool, Some(&fix), args.clone());
+    assert_eq!(v["direction"], "SE");
+    assert_eq!(v["distance_note"], "straight-line from the phone's location");
+    assert!(v["population"].as_i64().unwrap() > 0);
+    assert_eq!(v, run(tool, Some(&fix), json!({"place": "Burley, Idaho", "near": "ignored"})));
+    assert!(run(tool, None, args).get("distance_mi").is_none());
+    assert!(run(tool, Some(&fix), json!({})).get("direction").is_none());
+
+    let v = run(tool, None, json!({"place": "Boise, Idaho", "from": "Burley, Idaho"}));
+    assert_eq!(v["direction"], "NW");
+    assert_eq!(v["distance_note"], "straight-line from Burley, ID");
+    assert!(v["distance_mi"].as_f64().unwrap() > 100.0);
+    assert_eq!(run(tool, Some(&fix), json!({"place": "Boise", "from": "Nowhereville"}))["error"]["type"], "geocode_empty");
+    assert_eq!(run(tool, Some(&fix), json!({"from": "Boise"}))["error"]["type"], "bad_arguments");
+}
+
+#[test]
 fn locate_works_without_a_pack_for_a_gps_fix() {
-    let none = tools(&PlacesCfg { packs: vec![], merged_dir: None });
+    let none = tools(&PlacesCfg { packs: vec![], merged_dir: None, elevation_pmtiles: None });
     let v = run(tool(&none, "locate"), Some(&loc(43.615, -116.202)), json!({}));
     assert_eq!(v["lat"], 43.615);
     assert!(v.get("nearest_town").is_none());
@@ -272,7 +340,7 @@ fn place_source_for_navigate() {
     use cache_tool::places::{GeocodeQuery, NearestQuery};
     let d = Dir::new("ps1");
     let pack = d.0.join("places.sqlite");
-    let none = cache_places::tools_and_source(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None }).1;
+    let none = cache_places::tools_and_source(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None }).1;
     assert!(none.categories().is_none());
     assert_eq!(none.geocode(&GeocodeQuery { text: "Burley", near: None, bias: None, limit: 3 }).unwrap_err().code, "not_set_up");
     assert_eq!(none.nearest(&NearestQuery { category: "fuel", from: (42.5, -113.8), limit: 3 }).unwrap_err().code, "not_set_up");
@@ -306,7 +374,7 @@ fn place_source_for_navigate() {
 
 fn source(name: &str) -> (Dir, Arc<dyn cache_tool::places::PlaceSource>) {
     let (d, _, path) = setup(name);
-    let (_, source) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None });
+    let (_, source) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None });
     (d, source)
 }
 
@@ -374,7 +442,7 @@ fn a_misspelt_town_in_two_states_goes_to_the_one_asked_for_or_the_nearer_one() {
 fn a_misspelt_town_resolves_the_same_in_navigate_locate_and_live_data() {
     use cache_tool::places::GeocodeQuery;
     let (_d, ts, path) = setup("slip1");
-    let (_, src) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None });
+    let (_, src) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None });
     for text in ["Islnd Park", "Islnd Park, Idaho", "islnd park id", "Ilsand Park"] {
         // navigate: `PlaceSource::geocode`
         let a = src.geocode(&GeocodeQuery { text, near: None, bias: None, limit: 3 }).unwrap();
@@ -555,6 +623,18 @@ fn nearby_a_name_that_starts_a_places_name_is_still_accepted() {
     let v = run(tool(&ts, "nearby"), Some(&l), json!({"category": "pharmacy", "near": "Cassia Reg"}));
     assert!(v["center"].as_str().unwrap().starts_with("Cassia Regional Hospital"), "{v}");
     assert_eq!(v["places"][0]["name"], "Walgreens");
+}
+
+#[test]
+fn locate_rejects_a_place_that_only_shares_one_word() {
+    let (_d, ts, path) = setup("weak-place-name");
+    let geo = PackGeocoder::new(Arc::new(PackSet::new(vec![PathBuf::from(path)], None)));
+    let hits = geo.forward("Cassia Summit", None, 1);
+    assert_eq!(hits[0].name, "Cassia Regional Hospital");
+    let locate = tool(&ts, "locate");
+    for args in [json!({"place": "Cassia Summit"}), json!({"place": "Boise", "from": "Cassia Summit"})] {
+        assert_eq!(run(locate, None, args)["error"]["type"], "geocode_empty");
+    }
 }
 
 #[test]

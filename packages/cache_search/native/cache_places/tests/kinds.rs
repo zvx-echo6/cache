@@ -21,7 +21,7 @@ impl Dir {
         self.0.join("places.sqlite")
     }
     fn cfg(&self) -> PlacesCfg {
-        PlacesCfg { packs: vec![self.pack().to_string_lossy().into_owned()], merged_dir: None }
+        PlacesCfg { packs: vec![self.pack().to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None }
     }
 }
 impl Drop for Dir {

@@ -105,7 +105,7 @@ impl H {
     }
     fn schemas(&self) -> Vec<Value> {
         let all: Value = serde_json::from_str(&take(unsafe { cs_tool_schemas(self.h) }).unwrap()).unwrap();
-        all.as_array().unwrap().iter().filter(|s| ["navigate", "nearby", "locate"].contains(&s["function"]["name"].as_str().unwrap())).cloned().collect()
+        all.as_array().unwrap().iter().filter(|s| ["nearby", "locate"].contains(&s["function"]["name"].as_str().unwrap())).cloned().collect()
     }
     fn nearby(&self) -> Value {
         self.schemas().into_iter().find(|s| s["function"]["name"] == "nearby").unwrap()
@@ -172,10 +172,9 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     assert_eq!(tail(&ours), [json!("layer_ham_club"), json!("layer_magic_valley_meetup")]);
     let layer_words = |e: &Value| e["description"].as_str().unwrap().split_once("; layer_").map(|(_, t)| t.to_string()).unwrap();
     assert_eq!(layer_words(&ours), layer_words(&recorded));
-    // locate's declaration as recorded (navigate needs routing, which this handle has not)
-    let r = g["declarations_with_layers"].as_array().unwrap().iter().find(|s| s["function"]["name"] == "locate").unwrap();
     let o = b.schemas().into_iter().find(|s| s["function"]["name"] == "locate").unwrap();
-    assert_eq!(o["function"], r["function"]);
+    let properties = o["function"]["parameters"]["properties"].as_object().unwrap();
+    assert_eq!(properties.keys().map(String::as_str).collect::<Vec<_>>(), ["place", "from"]);
 
     // every tool answer, byte for byte (numbering included)
     for (tool, args) in [
@@ -202,7 +201,11 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     }
     let loc = b.content("locate", json!({"place": "Rally Point"}));
     let rec_loc: Value = serde_json::from_str(g["locate_layer_point"]["tool_message"].as_str().unwrap()).unwrap();
-    assert!(subsequence(&keys(&loc), &keys(&rec_loc)), "{:?}", keys(&loc));
+    assert!(subsequence(&keys(&rec_loc), &keys(&loc)), "{:?}", keys(&loc));
+    assert_eq!(loc["elevation_unavailable"], "terrain data for this area is not on this phone");
+    assert_eq!(loc["distance_note"], "straight-line from the phone's location");
+    assert_eq!(loc, b.content("locate", json!({"place": "Rally Point", "near": "ignored"})));
+    assert_eq!(b.content("locate", json!({"place": "Rally Point", "other": 0}))["error"]["type"], "bad_arguments");
     assert_eq!((loc["kind"].clone(), loc["kind_label"].clone()), (json!("layer_point"), json!("Ham Club")));
 
     // navigate's matching by exact name: the most recently used layer's point first, the other as a candidate (as recorded)

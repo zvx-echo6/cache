@@ -72,6 +72,8 @@ pub struct Ext {
     pub map_data: Option<std::sync::Arc<cache_user::mapdata::MapStore>>,
     /// The same store as the tools see it: `nearby` (repeater and layer categories), `navigate` and `locate` (layer points).
     pub user_points: cache_tool::user::UserPointsSlot,
+    point_elevation: cache_tool::places::PointElevationSlot,
+    places_elevation_pmtiles: Option<String>,
     pub live: Option<Live>,
     /// Where a places pack plugs into the place resolver (see `Handle::set_place_source`).
     pub places: cache_navigate::PlaceSlot,
@@ -204,7 +206,10 @@ impl crate::handle::Handle {
             self.register_tool(Box::new(cache_live::LiveDataTool::new(l)));
         }
         if let Some(p) = places {
-            let (core, tools, source) = cache_places::core_tools_and_source_with(&p, self.ext.user_points.clone());
+            self.ext.places_elevation_pmtiles.clone_from(&p.elevation_pmtiles);
+            let (core, tools, source) = cache_places::core_tools_and_source_with_elevation(
+                &p, self.ext.user_points.clone(), self.ext.point_elevation.clone(),
+            );
             for t in tools {
                 self.register_tool(t);
             }
@@ -244,13 +249,15 @@ const ELEVATION_NET_PAUSE: std::time::Duration = std::time::Duration::from_secs(
 /// more are tried for `ELEVATION_NET_PAUSE`, so a dead connection costs one wait, not one per tile.
 struct LayerElevationTiles {
     inner: std::sync::Arc<cache_layers::core::Inner>,
+    /// Ask reads only the downloaded and cached tiles.
+    local_only: bool,
     /// No network fetch before this moment (set by a failed or timed-out fetch).
     paused_until: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl LayerElevationTiles {
     fn new(inner: std::sync::Arc<cache_layers::core::Inner>) -> Self {
-        Self { inner, paused_until: std::sync::Mutex::new(None) }
+        Self { inner, local_only: false, paused_until: std::sync::Mutex::new(None) }
     }
 
     fn net_paused(&self) -> bool {
@@ -278,7 +285,7 @@ impl cache_navigate::ElevationTiles for LayerElevationTiles {
             // not stored: stream it below, when online
             Ok(None) => {}
         }
-        if !self.inner.is_online() || self.net_paused() {
+        if self.local_only || !self.inner.is_online() || self.net_paused() {
             return Err(ElevError::Unavailable);
         }
         match self.inner.tile_upstream(ELEVATION_LAYER, 12, x, y) {
@@ -299,13 +306,41 @@ impl cache_navigate::ElevationTiles for LayerElevationTiles {
     }
 }
 
+struct PointElevation(Arc<dyn cache_navigate::ElevationSource>);
+
+impl cache_tool::places::PointElevation for PointElevation {
+    fn elevation_m(&self, lat: f64, lon: f64) -> Option<f64> {
+        let (row, col) = cache_navigate::global_pixel(lat, lon)?;
+        let cells = self.0.read_elevation(row, col, 1, 1).ok()?;
+        cells.first().copied().filter(|v| v.is_finite()).map(f64::from)
+    }
+}
+
 impl Ext {
-    /// The navigate tool's region packs read elevation from the map's elevation layer, when both are configured.
+    /// Maps routing can stream elevation. Ask samples a local file or an already stored map tile.
     pub fn plug_elevation(&self) {
         if let (Some(nav), Some(l)) = (&self.nav, &self.layers) {
             let source = cache_navigate::TileElevation::new(LayerElevationTiles::new(l.inner.clone()));
             nav.set_elevation(Some(std::sync::Arc::new(source)));
         }
+        if self.map_places.is_none() {
+            return;
+        }
+        let local: Option<Arc<dyn cache_navigate::ElevationSource>> = self.places_elevation_pmtiles.as_deref()
+            .and_then(|path| match cache_navigate::PmtilesElevation::open(std::path::Path::new(path)) {
+                Ok(source) => Some(Arc::new(source) as Arc<dyn cache_navigate::ElevationSource>),
+                Err(error) => {
+                    eprintln!("cache_search: could not open places elevation PMTiles: {error:?}");
+                    None
+                }
+            })
+            .or_else(|| self.layers.as_ref().map(|layers| {
+                let mut tiles = LayerElevationTiles::new(layers.inner.clone());
+                tiles.local_only = true;
+                Arc::new(cache_navigate::TileElevation::new(tiles)) as Arc<dyn cache_navigate::ElevationSource>
+            }));
+        *self.point_elevation.write().unwrap_or_else(|e| e.into_inner()) =
+            local.map(|source| Arc::new(PointElevation(source)) as Arc<dyn cache_tool::places::PointElevation>);
     }
 
     /// Apply the `regions` section; absent keeps what was set before. The engine is the process's one for that folder
@@ -1106,6 +1141,27 @@ mod elevation_tests {
         assert!(v.iter().all(|x| x.is_nan()));
         assert_eq!(source.unavailable_rects(row0, col0, 4, 4), vec![(5 * 512, 7 * 512, 6 * 512, 8 * 512)]);
         assert!(source.unavailable_rects(row0 + 100 * 512, col0, 4, 4).is_empty(), "a window elsewhere sees no gap");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn point_elevation_reads_one_cell_and_reports_offline() {
+        use cache_tool::places::PointElevation as _;
+        struct Fixture;
+        impl cache_navigate::ElevationSource for Fixture {
+            fn read_elevation(&self, row: i64, col: i64, rows: usize, cols: usize) -> std::result::Result<Vec<f32>, cache_navigate::ElevError> {
+                assert_eq!((row, col), (1_048_576, 1_048_576));
+                assert_eq!((rows, cols), (1, 1));
+                Ok(vec![824.25])
+            }
+        }
+        let point = PointElevation(Arc::new(Fixture));
+        assert_eq!(point.elevation_m(0.0, 0.0), Some(824.25));
+        let (port, hits) = host(200);
+        let (inner, dir) = engine(port, false);
+        let offline = PointElevation(Arc::new(cache_navigate::TileElevation::new(tiles(inner))));
+        assert_eq!(offline.elevation_m(43.615, -116.202), None);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

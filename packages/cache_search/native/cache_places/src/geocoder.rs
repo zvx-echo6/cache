@@ -28,6 +28,8 @@ pub enum HitKind {
 /// One forward-search result.
 #[derive(Debug, Clone)]
 pub struct GeoHit {
+    pub ele_m: Option<f64>,
+    pub population: Option<i64>,
     pub kind: HitKind,
     /// Stable id for numbering: `place:<source id>`, `town:<source id>` or `addr:<street uid>/<house number>`.
     pub address: String,
@@ -483,6 +485,8 @@ impl PackGeocoder {
             }
             hits.push(GeoHit {
                 kind: HitKind::Address,
+                ele_m: None,
+                population: None,
                 address: format!("addr:{}/{}", f.uid, f.number),
                 name,
                 label,
@@ -598,6 +602,8 @@ impl PackGeocoder {
                     }
                     hits.push(GeoHit {
                         kind: HitKind::Locality,
+                        ele_m: None,
+                        population: l.population,
                         address: format!("town:{}", l.source_id),
                         name: l.name.clone(),
                         label: town_label(&l),
@@ -644,6 +650,8 @@ impl PackGeocoder {
                     }
                     hits.push(GeoHit {
                         kind: HitKind::Place,
+                        ele_m: r.ele_m,
+                        population: None,
                         address: format!("place:{}", r.source_id),
                         label: place_label(&r),
                         name,
@@ -738,6 +746,8 @@ impl PackGeocoder {
         let (e, l) = best?;
         Some(GeoHit {
             kind: HitKind::Locality,
+            ele_m: None,
+            population: l.population,
             address: format!("town:{}", l.source_id),
             name: l.name.clone(),
             label: town_label(&l),

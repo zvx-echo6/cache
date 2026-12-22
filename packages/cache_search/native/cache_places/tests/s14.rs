@@ -26,7 +26,7 @@ fn pack(name: &str, wiki: bool) -> (Dir, PlacesCfg) {
     if wiki {
         add_fixture_summaries(&f);
     }
-    let cfg = PlacesCfg { packs: vec![f.to_string_lossy().into_owned()], merged_dir: None };
+    let cfg = PlacesCfg { packs: vec![f.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None };
     (Dir(p), cfg)
 }
 

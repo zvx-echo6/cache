@@ -161,3 +161,11 @@ pub trait PlaceSource: Send + Sync {
     fn geocode(&self, q: &GeocodeQuery) -> Result<GeocodeAnswer, ToolError>;
     fn nearest(&self, q: &NearestQuery) -> Result<GeocodeAnswer, ToolError>;
 }
+
+/// Offline terrain elevation at a single point, in metres.
+pub trait PointElevation: Send + Sync {
+    fn elevation_m(&self, lat: f64, lon: f64) -> Option<f64>;
+}
+
+/// The elevation reader can be attached after the places tools are configured.
+pub type PointElevationSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn PointElevation>>>>;

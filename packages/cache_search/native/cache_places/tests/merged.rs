@@ -60,11 +60,11 @@ fn merge(t: &Tmp, c: &mut Connection, tile: u32) {
 }
 
 fn pack_cfg(t: &Tmp) -> PlacesCfg {
-    PlacesCfg { packs: vec![t.pack().to_string_lossy().into_owned()], merged_dir: None }
+    PlacesCfg { packs: vec![t.pack().to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None }
 }
 
 fn merged_cfg(t: &Tmp) -> PlacesCfg {
-    PlacesCfg { packs: vec![], merged_dir: Some(t.merged_dir().to_string_lossy().into_owned()) }
+    PlacesCfg { packs: vec![], merged_dir: Some(t.merged_dir().to_string_lossy().into_owned()), elevation_pmtiles: None }
 }
 
 /// The two ways of having the same data: the single fixture pack, and the fixture's tiles merged.

@@ -115,7 +115,7 @@ fn geo(db: &Path) -> PackGeocoder {
 }
 
 fn core(db: &Path) -> PlacesCore {
-    PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None })
+    PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None })
 }
 
 fn search(c: &PlacesCore, q: &str, opts: SearchOpts) -> Value {
@@ -130,7 +130,7 @@ fn near(p: (f64, f64)) -> SearchOpts {
 fn street_only_map_rows_join_tiles_and_keep_house_number_search() {
     let t = Tmp::new("street-only");
     let db = merged(&t.0, None);
-    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     let with_streets = || SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
     let mut elapsed = Vec::new();
     for q in ["Baseline Rd", "Baseline Road", "Baseline R", "Baseline Rd, Burley", "Baseline Rd Burley"].into_iter().cycle().take(100) {
@@ -167,7 +167,7 @@ fn street_names_compete_on_a_full_page() {
         conn.execute("INSERT INTO places_fts(rowid,name) VALUES (?1,?2)", params![id, name]).unwrap();
     }
     drop(conn);
-    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     let plain = search(&c, "Overland Ave", SearchOpts { meaning: false, ..near(BURLEY) });
     assert!(plain["results"].as_array().unwrap().len() >= 10, "{plain}");
     let opts = SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
@@ -446,7 +446,7 @@ fn address_ids_route_and_locate() {
     assert!(c.lookup("addr:0000000000000000/1").is_none());
     assert!(c.lookup(&format!("{}9", g.forward("1414 Overland Ave, Burley", None, 1)[0].address)).is_none(), "14149 is beyond the street");
 
-    let ts = tools(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let ts = tools(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     let locate = ts.iter().find(|t| t.name() == "locate").unwrap();
     let ctx = ToolCtx { location: None, places: &NoSavedPlaces, now: FIXTURE_NOW, geocoder: None, live_fetcher: None };
     let Ok(ToolOutput::Json(v)) = locate.run(&ctx, &json!({"place": "1414 Overland Avenue, Burley"})) else { panic!("locate") };
@@ -514,7 +514,7 @@ fn warning_codes() {
     let t = Tmp::new("warn");
     let code = |v: &Value| v.get("warning_code").and_then(Value::as_str).map(str::to_string);
     // Nothing installed at all.
-    let none = PlacesCore::new(&PlacesCfg { packs: vec![t.0.join("missing.sqlite").to_string_lossy().into_owned()], merged_dir: None });
+    let none = PlacesCore::new(&PlacesCfg { packs: vec![t.0.join("missing.sqlite").to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     let v = search(&none, "pharmacy", near(BURLEY));
     assert_eq!((code(&v).as_deref(), v["warning"].as_str()), (Some("no_places"), Some("no places data is installed")));
     assert_eq!(v["places"], json!({"installed": false, "covers": false, "pending": 0}));

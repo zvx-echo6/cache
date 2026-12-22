@@ -51,6 +51,7 @@ void main() {
         (s('navigate', {'to_type': 'emergency_room'}), 'Planning a route to emergency room…', 'Planned a route to emergency room'),
         (s('nearby', {'category': 'emergency_room'}), 'Searching nearby for: emergency room…', 'Searched nearby for: emergency room'),
         (s('locate'), 'Finding where you are…', 'Found where you are'),
+        (s('locate', {'place': 'Borah Peak'}), 'Looking up Borah Peak…', 'Looked up Borah Peak'),
         (s('act', {'action': 'notes.add'}, 'Add a note'), 'Running Add a note…', 'Ran Add a note'),
         (s('act', {'action': 'notes.add'}), 'Running notes.add…', 'Ran notes.add'),
       ];

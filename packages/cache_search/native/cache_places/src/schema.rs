@@ -76,7 +76,9 @@ CREATE TABLE places (
   confidence REAL,
   arrival_lat REAL,
   arrival_lon REAL,
-  about TEXT
+  about TEXT,
+  -- OSM ele in metres. Older packs omit this column.
+  ele_m REAL
 );
 CREATE INDEX places_category ON places(category);
 -- A map result's id ("place:<source_id>") is looked up by this.
@@ -255,7 +257,9 @@ CREATE TABLE places (
   confidence REAL,
   arrival_lat REAL,
   arrival_lon REAL,
-  about TEXT
+  about TEXT,
+  -- OSM ele in metres. Older packs omit this column.
+  ele_m REAL
 );
 
 CREATE TABLE localities (
@@ -389,7 +393,9 @@ CREATE TABLE places (
   confidence REAL,
   arrival_lat REAL,
   arrival_lon REAL,
-  about TEXT
+  about TEXT,
+  -- OSM ele in metres. Older packs omit this column.
+  ele_m REAL
 );
 CREATE INDEX places_category ON places(category);
 CREATE INDEX places_source_id ON places(source_id);

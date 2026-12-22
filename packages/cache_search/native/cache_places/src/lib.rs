@@ -35,6 +35,7 @@ pub use nearby::NearbyTool;
 pub use pack::{Pack, PackSet};
 pub use source::PackPlaceSource;
 
+use cache_tool::places::PointElevationSlot;
 use cache_tool::user::UserPointsSlot;
 use cache_tool::{Tool, ToolCtx, ToolError};
 use chrono::DateTime;
@@ -49,6 +50,9 @@ pub struct PlacesCfg {
     /// The folder of the phone's merged database (`regions/places`, which holds `CURRENT`); None for none.
     #[serde(default)]
     pub merged_dir: Option<String>,
+    /// Local z12 Terrarium PMTiles for desktop profiles.
+    #[serde(default)]
+    pub elevation_pmtiles: Option<String>,
 }
 
 /// `nearby` and `locate`, sharing one set of packs and one geocoder.
@@ -56,7 +60,7 @@ pub fn tools(cfg: &PlacesCfg) -> Vec<Box<dyn Tool>> {
     tools_and_source(cfg).0
 }
 
-/// The same tools plus the `PlaceSource` the navigate tool resolves names and `to_type` through, over the same packs.
+/// The same tools plus the `PlaceSource` used by the place resolver, over the same packs.
 pub fn tools_and_source(cfg: &PlacesCfg) -> (Vec<Box<dyn Tool>>, Arc<dyn cache_tool::places::PlaceSource>) {
     let (_, tools, source) = core_tools_and_source(cfg);
     (tools, source)
@@ -72,11 +76,16 @@ pub fn core_tools_and_source(cfg: &PlacesCfg) -> CoreToolsAndSource {
 
 /// `core_tools_and_source` with the user's own points (imported repeaters, map layers) plugged into `nearby` and `locate`.
 pub fn core_tools_and_source_with(cfg: &PlacesCfg, user: UserPointsSlot) -> CoreToolsAndSource {
+    core_tools_and_source_with_elevation(cfg, user, PointElevationSlot::default())
+}
+
+/// Supply the elevation slot configured by the host.
+pub fn core_tools_and_source_with_elevation(cfg: &PlacesCfg, user: UserPointsSlot, elevation: PointElevationSlot) -> CoreToolsAndSource {
     let core = Arc::new(PlacesCore::new(cfg));
     let (packs, geo, feed) = (core.packs.clone(), core.geo.clone(), core.feed.clone());
     let tools: Vec<Box<dyn Tool>> = vec![
         Box::new(NearbyTool::new(packs.clone(), geo.clone()).with_feed(feed.clone()).with_user(user.clone())),
-        Box::new(LocateTool::new(packs.clone(), geo.clone()).with_user(user)),
+        Box::new(LocateTool::new(packs.clone(), geo.clone()).with_user(user).with_elevation(elevation)),
     ];
     (core, tools, Arc::new(PackPlaceSource::new(packs, geo).with_feed(feed)))
 }
