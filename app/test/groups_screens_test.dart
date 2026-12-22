@@ -24,6 +24,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/file_recovery_fake.dart';
+import 'support/event_loop.dart' show pumpWidgetsUntil;
 import 'support/groups_rig.dart';
 import 'support/settings_rig.dart';
 
@@ -339,18 +340,21 @@ void main() {
     expect(find.text('Join this group?'), findsOneWidget);
     expect(find.text('Joining turns on Groups. Your location stays off for this group.'), findsOneWidget);
     await tester.runAsync(() => tester.tap(find.byKey(const ValueKey('join-go'))));
-    await g.settle(tester, ms: 120);
-    expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget, reason: 'the members are asked first');
+    final waiting = find.byKey(const ValueKey('join-waiting'));
+    await pumpWidgetsUntil(tester, () => waiting.evaluate().isNotEmpty, what: 'the join request sent after Groups activates');
+    expect(waiting, findsOneWidget, reason: 'the members are asked first');
     expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing, reason: 'not in yet');
     // Deliver approval in the real I/O zone before the card's fake-clock poll.
     g.fake.joinState = 'joined';
     await tester.runAsync(() => g.groups.joinStatus('req1'));
     await letIn(tester, g);
+    final group = find.byKey(const ValueKey('invite-people'));
+    await pumpWidgetsUntil(tester, () => group.evaluate().isNotEmpty, what: 'the admitted member’s group page');
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
     expect(layout.optionalOn(OptionalModule.groups), isTrue);
     expect(g.fake.calls, isNot(contains('group_set_location')));
-    expect(find.byKey(const ValueKey('invite-people')), findsOneWidget);
+    expect(group, findsOneWidget);
     await tapKey(tester, g, 'share-switch');
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('precision', 'approx'));
     expect(g.fake.argsOf['group_set_location']!.last['on'], true);
