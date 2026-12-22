@@ -16,15 +16,17 @@ class PositionOwner with WidgetsBindingObserver {
     this.updateInPlace,
     this.phoneVisible,
     this.retryDelay = const Duration(seconds: 1),
-  }) : _source = source ?? _geolocator;
+  }) : _source = source ?? _geolocator, _nextRetryDelay = retryDelay;
 
   static Stream<Position> _geolocator(LocationSettings s) =>
       Geolocator.getPositionStream(locationSettings: s);
+  static const _maxRetryDelay = Duration(minutes: 1);
 
   final Stream<Position> Function(LocationSettings) _source;
   final Future<bool> Function(LocationSettings)? updateInPlace;
   final ValueNotifier<bool>? phoneVisible;
   final Duration retryDelay;
+  Duration _nextRetryDelay;
   Timer? _retry;
   final Set<_Demand> _demands = {};
   Future<void> _tail = Future.value();
@@ -159,6 +161,7 @@ class PositionOwner with WidgetsBindingObserver {
       if (next == null) {
         _retry?.cancel();
         _retry = null;
+        _nextRetryDelay = retryDelay;
       }
       if (next != null && _upstream != null) {
         if (_same(next, _applied)) return;
@@ -182,18 +185,28 @@ class PositionOwner with WidgetsBindingObserver {
       if (next == null || _closed) return;
       final generation = _generation;
       _applied = next;
+      var reportedError = false;
       _upstream = _source(next).listen(
         (p) {
           if (generation != _generation) return;
+          reportedError = false;
+          _nextRetryDelay = retryDelay;
           for (final demand in _demands.toList()) {
             if (demand.accept(p)) demand.out.add(p);
           }
         },
         onError: (Object e, StackTrace st) {
-          if (generation == _generation) _notifyError(e, st);
+          if (generation != _generation) return;
+          reportedError = true;
+          _notifyError(e, st);
         },
         onDone: () {
-          if (generation == _generation) _ended(StateError('Location stream ended'), StackTrace.current);
+          if (generation != _generation) return;
+          if (reportedError) {
+            _ended();
+          } else {
+            _ended(StateError('Location stream ended'), StackTrace.current);
+          }
         },
       );
     } catch (e, st) {
@@ -209,15 +222,20 @@ class PositionOwner with WidgetsBindingObserver {
     await stream?.cancel();
   }
 
-  void _ended(Object e, StackTrace st) {
+  void _ended([Object? error, StackTrace? stack]) {
     if (_closed || _demands.isEmpty) return;
-    _notifyError(e, st);
-    // Keep the remaining requests through a real stream end. A retry delay
-    // prevents a synchronously ending source from spinning the event loop.
-    _retry ??= Timer(retryDelay, () {
+    if (error != null) _notifyError(error, stack ?? StackTrace.current);
+    if (_retry != null) return;
+    _retry = Timer(_nextRetryDelay, () {
       _retry = null;
       _queue();
     });
+    // A persistent Android setup failure delivers an error and ends without
+    // a fix. Keep the demands alive and give the failing provider a breather.
+    if (_applied is AndroidSettings) {
+      final doubled = _nextRetryDelay * 2;
+      _nextRetryDelay = doubled < _maxRetryDelay ? doubled : _maxRetryDelay;
+    }
     _tail = _tail.then((_) => _cancel());
   }
 

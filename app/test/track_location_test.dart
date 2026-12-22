@@ -35,6 +35,27 @@ Iterable<List<PositionUse>> permutations(List<PositionUse> values) sync* {
   }
 }
 
+class _RetryTimer implements Timer {
+  _RetryTimer(this.delay, this._callback);
+
+  final Duration delay;
+  final void Function() _callback;
+  @override
+  bool isActive = true;
+  @override
+  int tick = 0;
+
+  @override
+  void cancel() => isActive = false;
+
+  void fire() {
+    if (!isActive) return;
+    cancel();
+    tick++;
+    _callback();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const uses = [PositionUse.groups, PositionUse.recording, PositionUse.guidance];
@@ -294,6 +315,7 @@ void main() {
     await messenger.handlePlatformMessage(channel.name, null, (_) {});
     await reattached.future.timeout(const Duration(seconds: 2));
     expect(listens, 2);
+    expect(errors, hasLength(4));
     expect(errors.whereType<PermissionDeniedException>(), hasLength(2));
     await messenger.handlePlatformMessage(channel.name, codec.encodeSuccessEnvelope({
       'latitude': 0.0, 'longitude': .005, 'timestamp': start.millisecondsSinceEpoch, 'accuracy': 5.0,
@@ -303,6 +325,57 @@ void main() {
     await guidance.cancel();
     await groups.cancel();
     await owner.close();
+  });
+
+  test('Android setup retries back off to one minute and reset on a fix', () async {
+    final streams = <StreamController<Position>>[];
+    final owner = PositionOwner(source: (_) {
+      final stream = StreamController<Position>();
+      streams.add(stream);
+      return stream.stream;
+    });
+    final errors = <Object>[];
+    final received = <Position>[];
+    final timers = <_RetryTimer>[];
+    await runZoned(() async {
+      final guidance = owner.positions(PositionUse.guidance, demand(PositionUse.guidance))
+          .listen(received.add, onError: errors.add);
+      await Future<void>.delayed(Duration.zero);
+      expect(streams, hasLength(1));
+
+      for (final seconds in [1, 2, 4, 8, 16, 32, 60, 60]) {
+        final attempts = streams.length;
+        streams.last.addError(PermissionDeniedException('Location permission missing'));
+        await streams.last.close();
+        expect(errors, hasLength(attempts));
+        expect(timers, hasLength(attempts));
+        expect(timers.last.delay, Duration(seconds: seconds));
+        expect(streams, hasLength(attempts));
+        timers.last.fire();
+        await Future<void>.delayed(Duration.zero);
+        expect(streams, hasLength(attempts + 1));
+      }
+
+      streams.last.add(fix(.005, 0));
+      await Future<void>.delayed(Duration.zero);
+      expect(received.single.longitude, .005);
+      await streams.last.close();
+      expect(timers.last.delay, const Duration(seconds: 1));
+      timers.last.fire();
+      await Future<void>.delayed(Duration.zero);
+      expect(streams, hasLength(10));
+
+      await streams.last.close();
+      expect(timers.last.isActive, isTrue);
+      await guidance.cancel();
+      expect(timers.last.isActive, isFalse);
+      await owner.close();
+    }, zoneSpecification: ZoneSpecification(createTimer: (_, parent, zone, delay, callback) {
+      if (delay == Duration.zero) return parent.createTimer(zone, delay, callback);
+      final timer = _RetryTimer(delay, () => zone.run(callback));
+      timers.add(timer);
+      return timer;
+    }));
   });
 
   test('filter rejects cached fixes, stationary drift and isolated jumps, then breaks a dropout', () {
