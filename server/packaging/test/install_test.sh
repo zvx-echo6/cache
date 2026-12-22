@@ -315,6 +315,16 @@ at() { n=$(grep -n -- "$1" "$R/calls.log" | head -n 1 | cut -d: -f1); echo "${n:
 before() { a=$(at "$1"); b=$(at "$2"); [ "$a" -gt 0 ] && [ "$b" -gt 0 ] && [ "$a" -lt "$b" ]; }
 dropin() { cat "$CACHE_INSTALL_UNIT.d/person.conf" 2>/dev/null || true; }
 dropin_names() { d=$(dropin); printf '%s\n' "$d" | grep -qx "User=$1" && printf '%s\n' "$d" | grep -qx "Group=$2"; }
+unit_has_selinux_context() {
+    awk '
+        /^[[:space:]]*\[/ { in_service = ($0 ~ /^[[:space:]]*\[Service\][[:space:]]*$/) }
+        /^[[:space:]]*SELinuxContext[[:space:]]*=/ {
+            count++
+            if (in_service && $0 == "SELinuxContext=-system_u:system_r:unconfined_t:s0") found = 1
+        }
+        END { exit !(count == 1 && found) }
+    ' "$CACHE_INSTALL_UNIT"
+}
 record() { cat "$CACHE_INSTALL_ETC/person" 2>/dev/null || true; }
 rc_ok() { [ "$RC" -eq 0 ]; }
 rc_fail() { [ "$RC" -ne 0 ]; }
@@ -378,6 +388,7 @@ check "the data folder is made for alice" logged "^install -d -o alice -g alice 
 check "the password is set as alice" logged "^runuser -u alice -- $CACHE_INSTALL_OPT/current/cache set-password --data $CACHE_INSTALL_DATA"
 check "the password was written" [ -f "$CACHE_INSTALL_DATA/auth.json" ]
 check "the unit is installed from the release" cmp -s "$NEW_UNIT" "$CACHE_INSTALL_UNIT"
+check "the installed unit has exactly one SELinuxContext in [Service]" unit_has_selinux_context
 check "the service is enabled and started with the drop-in in place" logged '^systemctl \(start\|restart\) cache \[dropin User=alice\]'
 check "it says whose account Cache runs as" has 'Cache runs as alice'
 end_case "$f0"
@@ -553,6 +564,7 @@ rm -f "$CACHE_INSTALL_UNIT.d/person.conf"
 : >"$R/calls.log"
 with_sudo alice run --repair
 check "it succeeds (exit $RC)" rc_ok
+check "the repaired unit has exactly one SELinuxContext in [Service]" unit_has_selinux_context
 check "the drop-in names alice again, from the record" dropin_names alice alice
 check "the record still names alice" [ "$(record)" = alice ]
 check "the service is stopped before the drop-in is written" logged '^systemctl stop cache \[dropin absent\]'

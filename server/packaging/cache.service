@@ -8,6 +8,8 @@ Wants=network-online.target
 # The cache user below is only the fallback when the drop-in is missing, so Cache never runs as root.
 User=cache
 Group=cache
+# bluetoothd can use Cache's Unix sockets in unconfined_t. Without this context, it drops Cache's Bluetooth data links and restarts.
+SELinuxContext=-system_u:system_r:unconfined_t:s0
 # Read by install.sh --rollback (systemd ignores keys that start with X-): this release runs as the person.
 X-Cache-RunsAs=person
 ExecStart=/opt/cache-app/current/cache serve --data /var/lib/cache-app --web /opt/cache-app/current/web --helper /opt/cache-app/current/helper/cache-core-helper --core-lib /opt/cache-app/current/lib/libcache_search.so
