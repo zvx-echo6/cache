@@ -633,10 +633,13 @@ impl PlacesCore {
         let anchor = self.anchor(&packs, q, &vocab);
         let rest = anchor.as_ref().map(|(_, r)| r.clone());
         let centre = anchor.as_ref().map(|(l, _)| (l.lat, l.lon)).or(opts.near);
+        let query_name = norm(q);
+        let starts_name = |hit: &PersonalHit| hit.name_rank > 0 && !query_name.is_empty() && norm(&hit.name).starts_with(&query_name);
         let mine = personal(q, centre);
         let mut mine: Vec<_> = mine.into_iter().map(|hit| (hit.score(centre), hit)).collect();
         let compare = |(a_score, a): &(f64, PersonalHit), (b_score, b): &(f64, PersonalHit)| {
-            b.name_rank.cmp(&a.name_rank).then_with(|| b_score.total_cmp(a_score)).then_with(|| a.key.cmp(&b.key))
+            starts_name(b).cmp(&starts_name(a)).then_with(|| b.name_rank.cmp(&a.name_rank))
+                .then_with(|| b_score.total_cmp(a_score)).then_with(|| a.key.cmp(&b.key))
         };
         let cap = limit.min(8);
         if mine.len() > cap {
@@ -752,8 +755,10 @@ impl PlacesCore {
         let mut name_hits: Vec<GeoHit> = self.geo.forward(q, centre, 12);
         // A town whose name is the query ("Filer") is what was searched for: it leads the places, ahead of the streets, shops
         // and addresses named after it, however near they are.
-        let exact_towns: HashSet<String> =
-            name_hits.iter().filter(|h| h.kind == HitKind::Locality && h.name_match >= EXACT_NAME_MATCH).map(|h| h.address.clone()).collect();
+        let exact_names: HashSet<String> = name_hits.iter().filter(|h| {
+            (h.kind == HitKind::Locality && h.name_match >= EXACT_NAME_MATCH)
+                || (opts.map_items && h.kind == HitKind::Place && norm(&h.name) == query_name)
+        }).map(|h| h.address.clone()).collect();
         if let Some(r) = rest.as_deref().filter(|r| !r.trim().is_empty()) {
             name_hits.extend(self.geo.forward(r, centre, 8));
         }
@@ -845,7 +850,8 @@ impl PlacesCore {
         let mut scored: Vec<(bool, f64, Value)> = Vec::new();
         let mut keep: Vec<(f64, Cand)> = Vec::new();
         for c in uniq {
-            if mine.iter().all(|(_, item)| !item.matches_place(&c)) {
+            if mine.iter().all(|(_, item)| !(item.matches_place(&c)
+                && (item.key.starts_with("entry:") || !exact_names.contains(&c.id)))) {
                 keep.push((map_score(c.rel, centre, c.lat, c.lon), c));
             }
         }
@@ -859,18 +865,34 @@ impl PlacesCore {
             kept.push((s, c));
         }
         for (s, c) in kept {
-            scored.push((exact_towns.contains(&c.id), s, cand_json(&c, opts.near, s)));
+            scored.push((exact_names.contains(&c.id), s, cand_json(&c, opts.near, s)));
         }
-        // category rows lead (they are what "pharmacy" means), then places by score
-        let mut results: Vec<Value> = mine.iter().filter(|(_, hit)| hit.name_rank > 0)
-            .map(|(score, hit)| hit.to_json(opts.near, *score)).collect();
-        let remaining = limit - results.len();
+        // Categories and exact published names keep their position above layer matches.
+        let mut results = Vec::new();
         let mut cat_sorted = rows_json;
         cat_sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let cat_n = cat_sorted.len().min(2);
         results.extend(cat_sorted.into_iter().take(cat_n).map(|(_, v)| v));
-        for (score, hit) in mine.iter().filter(|(_, hit)| hit.name_rank == 0) {
-            scored.push((false, *score, hit.to_json(opts.near, *score)));
+        let mut remaining = limit;
+        if opts.map_items {
+            let mut exact = Vec::new();
+            scored.retain(|(matched, score, row)| {
+                if *matched { exact.push((*score, row.clone())); }
+                !*matched
+            });
+            exact.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let exact_count = exact.len().min(remaining);
+            results.extend(exact.into_iter().take(exact_count).map(|(_, row)| row));
+            remaining -= exact_count;
+        }
+        let lead = mine.iter().take_while(|(_, hit)| starts_name(hit)).count().min(3).min(remaining);
+        for (score, hit) in mine.iter().take(lead) {
+            results.push(hit.to_json(opts.near, *score));
+        }
+        remaining -= lead;
+        for (_, hit) in mine.iter().skip(lead) {
+            let score = map_score(0.6, centre, hit.lat, hit.lon);
+            scored.push((false, score, hit.to_json(opts.near, score)));
         }
         if opts.map_items && scored.len() < remaining {
             let street_hits = crate::geocoder::street_names(&packs, q, centre);

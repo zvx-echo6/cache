@@ -2,7 +2,7 @@
 //! with a stand-in embedder (plumbing only: real quality is measured with bge-m3 on the Idaho pack).
 
 use cache_places::fixture::{fake_embed, write_fixture_pack, write_fixture_pack_with_vectors, FAKE_MODEL};
-use cache_places::map::{parse_request, SearchOpts};
+use cache_places::map::{parse_request, PersonalHit, SearchOpts};
 use cache_places::{PlacesCfg, PlacesCore};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -36,6 +36,34 @@ fn search(c: &PlacesCore, q: &str, near: Option<(f64, f64)>) -> Value {
 
 const BURLEY: (f64, f64) = (42.5357, -113.7928);
 const STANLEY: (f64, f64) = (44.2210, -114.9360);
+
+#[test]
+fn map_ranking_protects_exact_towns_and_categories_and_promotes_at_most_three_name_starts() {
+    let t = Tmp::new("personal-ranking");
+    write_fixture_pack(&t.pack());
+    let db = Connection::open(t.pack()).unwrap();
+    db.execute("UPDATE categories SET title='Campground', description='Campground campsites' WHERE id='shelter'", []).unwrap();
+    drop(db);
+    let c = core(&t);
+    let opts = SearchOpts { map_items: true, meaning: false, near: Some((43.615, -116.2023)), ..Default::default() };
+    let search = |query: &str| c.search_with_personal(query, &opts, None, |q, _| {
+        (0..8).map(|i| PersonalHit {
+            key: format!("{}:{i}", if i < 4 { "entry" } else { "item" }),
+            kind: if i < 4 { "entry" } else { "layer_pin" },
+            name: if i == 0 { format!("Old {q} pin") } else { format!("{q} pin {i}") },
+            detail: String::new(), lat: 43.615, lon: -116.2023, hidden: false, bbox: None, pin_color: None,
+            name_rank: if i < 4 { 2 } else { 1 },
+        }).collect()
+    }).unwrap();
+    for (q, expected) in [("Boise", "town"), ("campground", "category")] {
+        let answer = search(q);
+        let rows = answer["results"].as_array().unwrap();
+        assert_eq!(rows[0]["type"], expected, "{answer}");
+        let promoted: Vec<_> = rows.iter().filter(|r| r["source"] == "mine" && r["score"].as_f64().unwrap() > 0.8).collect();
+        assert_eq!(promoted.len(), 3, "{answer}");
+        assert!(promoted.iter().all(|r| r["name"].as_str().unwrap().starts_with(q)), "{answer}");
+    }
+}
 
 #[test]
 fn coordinates_in_every_format_give_one_result_with_all_formats() {

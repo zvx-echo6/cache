@@ -35,40 +35,42 @@ List<MapPlace> memberSearchResults(String query, Iterable<MapMember> members, Ge
   return [for (final m in matches.take(3)) m.$2];
 }
 
-/// Core results already carry personal-name priority. Place an exact member after those names,
-/// let partial member matches compete with other results, and prefer an entry card for a saved pin.
+/// Keep categories and exact public names visible, then promote up to three personal name starts,
+/// including saved-place matches added by the app. Everything else keeps its relevance score.
 List<MapPlace> mapSearchResults(String query, List<MapPlace> saved, List<MapPlace> found, List<MapPlace> members) {
   if (found.length == 1 && found.first.isCoordinates) return found;
-  bool same(MapPlace a, MapPlace b) => searchWords(a.name).join() == searchWords(b.name).join()
+  String key(String name) => searchWords(name).join();
+  final wanted = key(query);
+  bool same(MapPlace a, MapPlace b) => key(a.name) == key(b.name)
       && distanceM(a.lat, a.lon, b.lat, b.lon) <= 10;
-  final savedRows = [
-    ...found.where((p) => p.isMine && p.matched == 'saved'),
+  final coreSaved = found.where((p) => p.isMine && p.matched == 'saved');
+  final fallback = [
     for (final p in savedFirst(query, saved, const []))
-      if (!found.any((f) => f.isMine && f.matched == 'saved' && same(p, f))) p,
+      if (!coreSaved.any((f) => same(p, f))) p,
   ];
-  final ownNames = <MapPlace>[];
-  final other = <MapPlace>[];
-  for (final p in found) {
-    if (savedRows.any((s) => same(s, p))) continue;
-    if (p.isMine && p.matched == 'name') {
-      ownNames.add(p);
-    } else {
-      other.add(p);
-    }
-  }
-  final partial = members.where((m) => m.matched != 'name').toList()
-    ..sort((a, b) => b.score.compareTo(a.score));
-  var i = 0;
+  final priority = <MapPlace>[];
+  final own = <MapPlace>[];
   final ordinary = <MapPlace>[];
-  for (final p in other) {
-    if (!p.isCategory) {
-      while (i < partial.length && partial[i].score > p.score) {
-        ordinary.add(partial[i++]);
-      }
+  for (final p in [...fallback, ...found]) {
+    if (p.isCategory) {
+      priority.add(p);
+    } else if (p.matched != 'saved' && !p.isMine && [...coreSaved, ...fallback].any((s) => same(s, p))) {
+      continue;
+    } else if (!p.isMine && p.matched != 'saved' && (p.type == 'town' || p.type == 'place') && key(p.name) == wanted) {
+      priority.add(p);
+    } else if ((p.matched == 'saved' || p.isMine && p.matched == 'name') && wanted.isNotEmpty && key(p.name).startsWith(wanted)) {
+      own.add(p);
+    } else {
+      ordinary.add(p);
     }
-    ordinary.add(p);
   }
+  final lower = [...own.skip(3), ...ordinary, ...members.where((m) => m.matched != 'name')].indexed.toList()
+    ..sort((a, b) {
+      double score(MapPlace p) => p.matched == 'saved' && !p.isMine ? 0.57 : p.score;
+      final byScore = score(b.$2).compareTo(score(a.$2));
+      return byScore != 0 ? byScore : a.$1.compareTo(b.$1);
+    });
   return [
-    ...savedRows, ...ownNames, ...members.where((m) => m.matched == 'name'), ...ordinary, ...partial.skip(i),
+    ...priority, ...own.take(3), ...members.where((m) => m.matched == 'name'), for (final (_, p) in lower) p,
   ];
 }

@@ -82,9 +82,22 @@ void main() {
         hit('nearby', 'places', 'name', 0.8, lon: -113.65),
         hit('weak', 'mine', 'text', 0.5, lon: -113.67),
       ], [hit('member:exact', 'member', 'name', 0.6), hit('member:prefix', 'member', 'text', 0.55)]);
-      expect(rows.map((p) => p.id), ['entry:a', 'entry:b', 'item:y2/1', 'member:exact', 'nearby', 'member:prefix', 'weak']);
+      expect(rows.map((p) => p.id), ['nearby', 'entry:a', 'entry:b', 'item:y2/1', 'member:exact', 'member:prefix', 'weak']);
       final pin = MapPlace.pin(42.5, -113.5);
       expect(mapSearchResults('42.5,-113.5', [saved], [pin], rows), [pin]);
+    });
+
+    test('Maps protects an exact town and a category, and only promotes three name starts', () {
+      MapPlace own(String id, String name, double score) =>
+          MapPlace(id: id, type: 'entry', name: name, kind: '', lat: 43, lon: -116, source: 'mine', matched: 'name', score: score);
+      const town = MapPlace(id: 'town:b', type: 'town', name: 'Boise', kind: 'City', lat: 43, lon: -116);
+      const category = MapPlace(id: 'category:camp', type: 'category', name: 'Campground', kind: 'Category', lat: 0, lon: 0);
+      const place = MapPlace(id: 'place:c', type: 'place', name: 'Boise Park', kind: 'Park', lat: 43, lon: -116, score: 0.8);
+      final rows = mapSearchResults('Boise', const [], [
+        own('later', 'Camp Boise', 0.5), town, category, place,
+        for (var i = 1; i <= 4; i++) own('pin$i', 'Boise pin $i', 0.6),
+      ], const []);
+      expect(rows.map((p) => p.id), ['town:b', 'category:camp', 'pin1', 'pin2', 'pin3', 'place:c', 'pin4', 'later']);
     });
 
     test('whole name, then a start of the name or of a word, then held anywhere; case, apostrophes and spaces do not matter', () {
