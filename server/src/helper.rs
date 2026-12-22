@@ -536,10 +536,7 @@ impl Helper {
                 return;
             };
             st.restarting = false;
-            // Stopping disables the cached port path. Clear the cache if we can do so without another wait.
-            if let Ok(mut port) = self.tile_port.try_lock() {
-                *port = None;
-            }
+            *self.tile_port.lock().unwrap() = None;
             st.run.take()
         };
         let Some(Running { mut child, stdin, .. }) = run else {

@@ -5,7 +5,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 pub struct Watchdog {
-    cancel: mpsc::Sender<()>,
+    _cancel: mpsc::Sender<()>,
 }
 
 impl Watchdog {
@@ -13,20 +13,26 @@ impl Watchdog {
         let (cancel, wait) = mpsc::channel();
         std::thread::Builder::new().name("cache-shutdown-watchdog".into()).spawn(move || {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if wait.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
-                on_expiry();
+            match wait.recv_timeout(remaining) {
+                Ok(()) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // The server can unwind or return before process teardown finishes.
+                    std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                }
             }
+            on_expiry();
         })?;
-        Ok(Self { cancel })
+        Ok(Self { _cancel: cancel })
     }
 
-    pub fn disarm(self) {
-        drop(self.cancel);
+    #[cfg(test)]
+    fn disarm(self) {
+        let _ = self._cancel.send(());
     }
 }
 
-pub fn exit_process() {
-    let message = b"cache: shutdown watchdog expired (20s deadline)\n";
+pub fn exit_process(message: &str) {
     // SAFETY: message is a valid byte slice. Use the OS directly so shutdown cannot hold a Rust stderr or exit lock.
     unsafe {
         libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
@@ -46,7 +52,18 @@ mod tests {
         let watchdog = Watchdog::arm(deadline, move || fired.send(Instant::now()).unwrap()).unwrap();
         let fired_at = observed.recv_timeout(Duration::from_secs(2)).expect("watchdog did not fire");
         assert!(fired_at >= deadline);
-        watchdog.disarm();
+        drop(watchdog);
+    }
+
+    #[test]
+    fn dropping_the_watchdog_keeps_it_armed() {
+        let (fired, observed) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let watchdog = Watchdog::arm(deadline, move || fired.send(Instant::now()).unwrap()).unwrap();
+        drop(watchdog);
+        assert!(Instant::now() < deadline, "fixture must drop the handle before the deadline");
+        let fired_at = observed.recv_timeout(Duration::from_secs(2)).expect("watchdog did not fire after its handle was dropped");
+        assert!(fired_at >= deadline);
     }
 
     #[test]

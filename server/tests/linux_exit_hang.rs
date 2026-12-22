@@ -19,6 +19,7 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 const FORCED_EXIT_TIMEOUT: Duration = Duration::from_secs(9);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const HELPER_STOPPED: &str = "cache: helper stopped (confirmed exit ";
+const WATCHDOG_OVERRIDE: &str = "CACHE_TEST_SHUTDOWN_WATCHDOG_MS";
 
 struct Dir(PathBuf);
 
@@ -38,7 +39,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(tag: &str, tile_port: Option<u16>) -> Self {
+    fn start(tag: &str, tile_port: Option<u16>, watchdog_ms: Option<u64>) -> Self {
         let path = std::env::temp_dir().join(format!("cache-exit-{tag}-{}", std::process::id()));
         fs::create_dir(&path).unwrap();
         let data = Dir(path);
@@ -70,6 +71,11 @@ impl Server {
         } else {
             command.env_remove("FAKE_TILE_PORT");
         }
+        if let Some(ms) = watchdog_ms {
+            command.env(WATCHDOG_OVERRIDE, ms.to_string());
+        } else {
+            command.env_remove(WATCHDOG_OVERRIDE);
+        }
         drop(reservation);
         let mut child = command.spawn().unwrap();
         let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
@@ -88,6 +94,15 @@ impl Server {
 
     fn log(&self) -> String {
         self.stderr.lock().unwrap().clone()
+    }
+
+    fn send_sigterm(&self) -> (u32, Instant) {
+        let pid = self.child.id().unwrap();
+        let start = Instant::now();
+        // SAFETY: pid is the positive PID of the unreaped server child owned by this test.
+        let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(sent, 0, "sending SIGTERM: {}", io::Error::last_os_error());
+        (pid, start)
     }
 
     async fn login(&mut self) -> (TcpStream, String) {
@@ -150,11 +165,7 @@ impl Server {
         exit_timeout: Duration,
         eof_marker: &str,
     ) {
-        let pid = self.child.id().unwrap();
-        let start = Instant::now();
-        // SAFETY: pid is the positive PID of the unreaped server child owned by this test.
-        let sent = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-        assert_eq!(sent, 0, "sending SIGTERM: {}", io::Error::last_os_error());
+        let (pid, start) = self.send_sigterm();
         let exit = timeout_at(start + exit_timeout, self.child.wait()).await;
         let elapsed = start.elapsed();
         if exit.is_err() {
@@ -220,13 +231,12 @@ async fn read_headers(stream: &mut TcpStream) -> String {
     panic!("fixture HTTP headers exceeded 8 KiB");
 }
 
-#[tokio::test]
-async fn sigterm_exits_with_stalled_tile_read() {
+async fn stalled_tile_read(tag: &str, watchdog_ms: Option<u64>) -> (Server, u32, TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut server = Server::start("tile", Some(listener.local_addr().unwrap().port()));
+    let mut server = Server::start(tag, Some(listener.local_addr().unwrap().port()), watchdog_ms);
     let (_login, cookie) = server.login().await;
     let helper = server.ready_helper().await;
-    let (_client, upstream) = timeout(SETUP_TIMEOUT, async {
+    let (client, upstream) = timeout(SETUP_TIMEOUT, async {
         let mut client = TcpStream::connect(server.addr).await.unwrap();
         let request = format!(
             "GET /api/tiles/layers/base/1/2/3.pbf HTTP/1.1\r\nHost: {}\r\nCookie: {cookie}\r\n\r\n",
@@ -242,13 +252,42 @@ async fn sigterm_exits_with_stalled_tile_read() {
     })
     .await
     .expect("authenticated tile request did not reach the upstream fixture");
-    drop(listener);
+    (server, helper, client, upstream)
+}
+
+#[tokio::test]
+async fn sigterm_exits_with_stalled_tile_read() {
+    let (mut server, helper, _client, upstream) = stalled_tile_read("tile", None).await;
     server.assert_clean_sigterm(helper, Some(upstream), EXIT_TIMEOUT, "stopped").await;
 }
 
 #[tokio::test]
+async fn watchdog_exits_the_process_during_stalled_shutdown() {
+    let (mut server, helper, _client, upstream) = stalled_tile_read("watchdog", Some(1000)).await;
+    let (pid, start) = server.send_sigterm();
+    let exit = timeout_at(start + EXIT_TIMEOUT, server.child.wait()).await;
+    let elapsed = start.elapsed();
+    // Keep the tile worker blocked until the process exits or the test's wait expires.
+    drop(upstream);
+    if exit.is_err() {
+        server.child.start_kill().unwrap();
+        timeout(CLEANUP_TIMEOUT, server.child.wait()).await.expect("reaping server").unwrap();
+    }
+    timeout(CLEANUP_TIMEOUT, &mut server.drain).await.expect("draining stderr").unwrap().unwrap();
+    let log = server.log();
+    let status = exit.unwrap_or_else(|_| panic!("watchdog did not stop server PID {pid} after {elapsed:?}\n{log}")).unwrap();
+    eprintln!("Server PID {pid} exited with {status} after {elapsed:?}\n{log}");
+    assert_eq!(marker_pids(&server.control, "stopped"), [helper], "helper did not finish before runtime teardown\n{log}");
+    assert!(cache_temp::process_gone(helper), "fake helper {helper} survived shutdown\n{log}");
+    assert!(log.contains("cache: waiting for runtime shutdown"), "server did not reach the blocked runtime shutdown\n{log}");
+    assert_eq!(status.code(), Some(1), "expected watchdog exit status 1\n{log}");
+    assert!(log.lines().any(|line| line == "cache: shutdown watchdog expired (1s deadline)"), "missing watchdog diagnostic\n{log}");
+    assert!(!log.contains("cache: runtime shutdown wait ended"), "runtime shutdown completed before the watchdog fired\n{log}");
+}
+
+#[tokio::test]
 async fn sigterm_exits_with_idle_keep_alive() {
-    let mut server = Server::start("idle", None);
+    let mut server = Server::start("idle", None, None);
     // The HTTP/1.1 login ended with a complete 204 response. Keep its socket open and idle.
     let (idle, _) = server.login().await;
     let helper = server.ready_helper().await;
@@ -263,7 +302,7 @@ async fn sigterm_exits_with_idle_keep_alive() {
 
 #[tokio::test]
 async fn sigterm_reaps_helper_that_ignores_stdin_eof() {
-    let mut server = Server::start("ignore-eof", None);
+    let mut server = Server::start("ignore-eof", None, None);
     let (_idle, _) = server.login().await;
     let helper = server.ready_helper().await;
     fs::write(server.control.join("ignore-eof"), b"").unwrap();

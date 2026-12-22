@@ -222,8 +222,9 @@ fn serve(argv: &[String]) -> Result<(), String> {
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     let mut stop_timing = None;
+    // Leave the watchdog armed through process teardown, even if this handle drops during an unwind.
     #[cfg(target_os = "linux")]
-    let mut watchdog = None;
+    let mut _watchdog = None;
     let result = rt.block_on(async {
         let publication_recovery = cache_server::libbuild::BuildService::recover_shards(&data)?;
         let helper = Helper::start_excluding(helper_cfg, publication_recovery.unavailable.clone()).await;
@@ -284,8 +285,15 @@ fn serve(argv: &[String]) -> Result<(), String> {
         stop_timing = Some((stopped_at, deadline));
         #[cfg(target_os = "linux")]
         {
-            match watchdog::Watchdog::arm(stopped_at + WATCHDOG_WAIT, watchdog::exit_process) {
-                Ok(armed) => watchdog = Some(armed),
+            let watchdog_wait = std::env::var("CACHE_TEST_SHUTDOWN_WATCHDOG_MS")
+                .ok()
+                .and_then(|ms| ms.parse().ok())
+                .map(Duration::from_millis)
+                .filter(|wait| *wait < WATCHDOG_WAIT)
+                .unwrap_or(WATCHDOG_WAIT);
+            let message = format!("cache: shutdown watchdog expired ({watchdog_wait:?} deadline)\n");
+            match watchdog::Watchdog::arm(stopped_at + watchdog_wait, move || watchdog::exit_process(&message)) {
+                Ok(armed) => _watchdog = Some(armed),
                 Err(e) => eprintln!("cache: could not arm shutdown watchdog: {e}"),
             }
         }
@@ -304,10 +312,6 @@ fn serve(argv: &[String]) -> Result<(), String> {
     });
     rt.shutdown_timeout(runtime_wait);
     eprintln!("cache: runtime shutdown wait ended (elapsed {:?})", elapsed_from.elapsed());
-    #[cfg(target_os = "linux")]
-    if let Some(watchdog) = watchdog {
-        watchdog.disarm();
-    }
     result
 }
 
