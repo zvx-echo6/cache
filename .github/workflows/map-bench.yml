@@ -63,7 +63,7 @@ jobs:
       - name: Install runner tools
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends osmium-tool
+          sudo apt-get install -y -q --no-install-recommends osmium-tool sqlite3
           python3 -m venv "$RUNNER_TEMP/places-venv"
           "$RUNNER_TEMP/places-venv/bin/pip" install --no-cache-dir "duckdb==$DUCKDB_VERSION"
           rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -88,21 +88,56 @@ jobs:
             --release "$OVERTURE_RELEASE" --bbox="$REGION_BBOX" --out "$INPUT_DIR" \
             --places-only --threads "$(nproc)" --memory 4GB
 
-      - name: Build admin polygons from the verified PBF
+      - name: Build admin polygons from the verified snapshot
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" --entrypoint /bin/sh \
-            --volume "$INPUT_DIR:/inputs" --workdir /inputs "$VALHALLA_IMAGE" -ceu '
-              valhalla_build_config --mjolnir-admin /inputs/admins.sqlite > valhalla.json
-              valhalla_build_admins --config valhalla.json extract.osm.pbf
-            '
-          test -s "$INPUT_DIR/admins.sqlite"
+          cd "$INPUT_DIR"
+          build_admins() {
+            docker run --rm --user "$(id -u):$(id -g)" --entrypoint /bin/sh \
+              --volume "$INPUT_DIR:/inputs" --workdir /inputs "$VALHALLA_IMAGE" -ceu '
+                valhalla_build_config --mjolnir-admin /inputs/admins.sqlite > valhalla.json
+                valhalla_build_admins --config valhalla.json "$1"
+              ' sh "$1"
+          }
+          has_idaho_boundary() {
+            [[ $(sqlite3 admins.sqlite "SELECT count(*) FROM admins WHERE admin_level = 4 AND name = 'Idaho' AND geom IS NOT NULL") -gt 0 ]]
+          }
+          active_pbf=extract.osm.pbf
+          build_admins "$active_pbf"
+          if ! has_idaho_boundary; then
+            # Regional Geofabrik files can omit ways of the state's boundary relation.
+            # Complete only that relation using the original snapshot's replication timestamp.
+            osm_at=$(jq -er '.header.option.osmosis_replication_timestamp' osm-fileinfo.json)
+            [[ "$osm_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
+            boundary_url=https://overpass-api.de/api/interpreter
+            query="[out:xml][timeout:120][date:\"$osm_at\"];relation(162116);(._;>>;);out meta;"
+            curl --fail --silent --show-error --retry 2 --max-time 180 --proto '=https' --get \
+              --data-urlencode "data=$query" --output idaho-boundary.osm "$boundary_url"
+            osmium sort idaho-boundary.osm --output idaho-boundary.osm.pbf
+            osmium check-refs --check-relations idaho-boundary.osm.pbf
+            # Keep all objects already in the verified extract. getid returns 1
+            # for missing IDs, which are precisely what needs to be added.
+            osmium getid --id-osm-file idaho-boundary.osm.pbf --output existing-boundary.osm.pbf extract.osm.pbf \
+              || [[ $? == 1 && -s existing-boundary.osm.pbf ]]
+            osmium removeid --id-osm-file existing-boundary.osm.pbf --output missing-boundary.osm.pbf idaho-boundary.osm.pbf
+            osmium merge extract.osm.pbf missing-boundary.osm.pbf --output extract-with-boundary.osm.pbf
+            [[ $(osmium fileinfo --extended --get data.multiple_versions extract-with-boundary.osm.pbf) == no ]]
+            active_pbf=extract-with-boundary.osm.pbf
+            rm admins.sqlite
+            build_admins "$active_pbf"
+            jq -n --arg url "$boundary_url" --arg query "$query" --arg timestamp "$osm_at" \
+              --arg sha256 "$(sha256sum idaho-boundary.osm | cut -d ' ' -f1)" \
+              '{relation: 162116, url: $url, query: $query, snapshot: $timestamp, sha256: $sha256}' \
+              > "$OUTPUT_DIR/boundary-provenance.json"
+          fi
+          has_idaho_boundary
+          printf 'ACTIVE_PBF=%s\n' "$active_pbf" >> "$GITHUB_ENV"
 
       - name: Build and inspect the region pack
         run: |
           cargo "+$RUST_VERSION" build --release --locked --manifest-path "$NATIVE/Cargo.toml" -p places_pack
           builder="$NATIVE/target/release/places_pack"
           "$builder" build --id "$REGION_ID" --name "$ADMIN_STATE" --admin-state "$ADMIN_STATE" \
-            --overture-csv "$INPUT_DIR/overture_places.csv" --osm-pbf "$INPUT_DIR/extract.osm.pbf" \
+            --overture-csv "$INPUT_DIR/overture_places.csv" --osm-pbf "$INPUT_DIR/$ACTIVE_PBF" \
             --admins "$INPUT_DIR/admins.sqlite" --out "$OUTPUT_DIR/places.sqlite"
           "$builder" inspect "$OUTPUT_DIR/places.sqlite" | tee "$OUTPUT_DIR/inspect.txt"
 
@@ -110,21 +145,23 @@ jobs:
         run: |
           cd "$INPUT_DIR"
           sha256sum extract.osm.pbf overture_places.csv admins.sqlite > "$OUTPUT_DIR/inputs.sha256"
+          if [[ "$ACTIVE_PBF" != extract.osm.pbf ]]; then
+            sha256sum "$ACTIVE_PBF" idaho-boundary.osm missing-boundary.osm.pbf >> "$OUTPUT_DIR/inputs.sha256"
+          fi
           cp extract.osm.pbf.md5 osm-fileinfo.json "$OUTPUT_DIR/"
           jq -n --arg region "$REGION_ID" --arg state "$ADMIN_STATE" \
             --arg commit "$GITHUB_SHA" --arg workflow "$GITHUB_WORKFLOW_REF" \
-            --arg url "$GEOFABRIK_URL" --arg md5 "$OSM_MD5" \
+            --arg url "$GEOFABRIK_URL" --arg md5 "$OSM_MD5" --arg pbf "$ACTIVE_PBF" \
             --argjson bbox "[$REGION_BBOX]" --argjson bytes "$(stat -c %s extract.osm.pbf)" \
             --arg release "$OVERTURE_RELEASE" --arg duckdb "$DUCKDB_VERSION" \
             --arg valhalla "$VALHALLA_IMAGE" --arg rust "$RUST_VERSION" \
             '{region: $region, state: $state, builder_commit: $commit, workflow: $workflow,
-              osm: {url: $url, md5_url: ($url + ".md5"), md5: $md5, bytes: $bytes, bbox: $bbox},
+              osm: {url: $url, md5_url: ($url + ".md5"), md5: $md5, bytes: $bytes, bbox: $bbox, builder_input: $pbf},
               overture: {release: $release, url: ("s3://overturemaps-us-west-2/release/" + $release +
                 "/theme=places/type=place/"), duckdb: $duckdb}, valhalla_image: $valhalla, rust: $rust}' \
             > "$OUTPUT_DIR/provenance.json"
           cd "$OUTPUT_DIR"
-          sha256sum places.sqlite inspect.txt inputs.sha256 extract.osm.pbf.md5 osm-fileinfo.json provenance.json \
-            > SHA256SUMS
+          sha256sum -- *.sqlite *.txt *.sha256 *.md5 *.json > SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
