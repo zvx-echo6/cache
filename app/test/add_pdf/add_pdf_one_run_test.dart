@@ -46,14 +46,18 @@ void main() {
   test('three starts at once while a run is mid-step give one run and one core start', () async {
     var inStep = 0, mostInStep = 0, n = 0;
     final gate = Completer<void>();
+    final firstStep = Completer<void>();
+    final resumed = Completer<void>();
     final calls = FakeIngestCalls({
       'step': (_) async {
         n++;
         inStep++;
         mostInStep = max(mostInStep, inStep);
         if (n == 1) {
+          firstStep.complete();
           await gate.future;
         } else {
+          if (n == 3) resumed.complete();
           await Future<void>.delayed(const Duration(milliseconds: 5));
         }
         inStep--;
@@ -64,14 +68,14 @@ void main() {
     final job = await addOne(s);
     final task = (await s.pending()).single;
     final first = await task.start();
-    await pumpUntil(() => n == 1, what: 'the first step');
+    await firstStep.future;
     final starts = [task.start(), task.start(), task.start()];
     await turns(50);
     gate.complete();
     final runs = await Future.wait(starts);
     expect(await first.finished, isFalse, reason: 'the earlier run stopped');
     expect(identical(runs[0], runs[1]) && identical(runs[1], runs[2]), isTrue, reason: 'one run for all three');
-    await pumpUntil(() => n >= 3, what: 'the new run stepping');
+    await resumed.future;
     expect(mostInStep, 1, reason: 'one run steps the job, never two at once');
     expect(calls.argsOf('start'), hasLength(1));
     await s.pause(job);
@@ -95,12 +99,14 @@ void main() {
 
   test('to the back and to the front again with a long step: one embed, and the wait is said once', () async {
     final gate = Completer<void>();
+    final firstStep = Completer<void>();
     var n = 0, done = 0;
     final calls = FakeIngestCalls({
       'step': (_) async {
         n++;
         if (n == 1) {
           // the 10 s step the earlier run is in when Cache comes back
+          firstStep.complete();
           await gate.future;
           return progress('embedding', pagesDone: 3, pieces: 10, piecesDone: 4);
         }
@@ -112,7 +118,7 @@ void main() {
     await addOne(s);
     final task = (await s.pending()).single;
     final first = await task.start();
-    await pumpUntil(() => n == 1, what: 'the first step');
+    await firstStep.future;
     unawaited(first.pause(IndexWait.closed)); // to the back: it stops after its step
     // to the front: the scheduler asks again, tick after tick, while the step is still going
     final again = <Future<IndexRun>>[];

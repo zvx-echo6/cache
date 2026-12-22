@@ -312,7 +312,7 @@ void main() {
     await tester.enterText(find.byKey(_name), 'New Name');
     await _tapWritingActivation(tester, _join);
     await _expectActivationScreen(tester, find.text('Your device name could not be saved.'));
-    // The warning is shown before the asynchronous refresh and navigation to the group.
+    // The warning can appear before activation is saved and the group page opens.
     final groupName = find.descendant(of: find.byType(GroupPage), matching: find.text('Old group'));
     await _waitForActivation(tester, () => groupName.evaluate().isNotEmpty);
     expect(groupName, findsWidgets);

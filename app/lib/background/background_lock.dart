@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:io' as io show pid;
 
@@ -6,9 +7,9 @@ import 'dart:io' as io show pid;
 /// doing it itself.
 const String kAddPdfWork = 'pdf-add';
 
-/// The sync work: a background round with the linked devices (background/sync_background.dart). The app's own sync engine and a
-/// background round never run together (the sync engine's store and identity belong to one engine at a time): the app writes
-/// `engine-sync` while its engine runs, and a background round holds `run-sync`.
+/// The sync work: the app writes `engine-sync` while opening or running its
+/// engine, and a background round holds `run-sync`. The native folder lease
+/// enforces exclusive access even when these coordination marks expire.
 const String kSyncWork = 'sync';
 
 /// The one lock between the app and the background runs (WorkManager's engine, which may run in the app's own process while
@@ -105,19 +106,62 @@ class BackgroundLock {
   bool runs(String work) => _isFresh('run-$work', alive: true);
 
   /// The app is about to do [work]: a background run of it is asked to stop. True when none runs, now or within [wait].
-  Future<bool> takeOver(String work, {Duration wait = const Duration(seconds: 30), Duration look = const Duration(milliseconds: 250)}) async {
+  Future<bool> takeOver(String work, {
+    Duration wait = const Duration(seconds: 30),
+    Duration look = const Duration(milliseconds: 250),
+    bool Function()? cancelled,
+  }) async {
     if (!runs(work)) {
       _delete('stop-$work');
       return true;
     }
     _touch('stop-$work');
-    final end = _clock().add(wait);
-    while (runs(work) && _clock().isBefore(end)) {
-      await Future<void>.delayed(look);
+    if (work == kSyncWork) {
+      await _waitFor(() => !runs(work) || cancelled?.call() == true, wait, look);
+    } else {
+      final end = _clock().add(wait);
+      while (runs(work) && _clock().isBefore(end)) {
+        await Future<void>.delayed(look);
+      }
     }
     final free = !runs(work);
     if (free) _delete('stop-$work');
     return free;
+  }
+
+  /// Sleep between background status checks, waking immediately for a handoff.
+  Future<void> waitForSyncStop(Duration wait) => _waitFor(() => stopAsked(kSyncWork), wait, wait);
+
+  /// After a busy native open, a live run can wake the caller as it releases.
+  /// With no mark, the holder may still be closing its native engine.
+  Future<void> waitForSyncRelease(Duration wait) => runs(kSyncWork)
+      ? _waitFor(() => !runs(kSyncWork), wait, wait)
+      : Future<void>.delayed(wait);
+
+  Future<void> _waitFor(bool Function() ready, Duration wait, Duration look) async {
+    if (ready() || wait <= Duration.zero) return;
+    final finished = Completer<void>();
+    void check() {
+      if (!finished.isCompleted && ready()) finished.complete();
+    }
+    StreamSubscription<FileSystemEvent>? changes;
+    try {
+      changes = dir.watch().listen((_) => check(), onError: (Object _) {});
+    } catch (_) {
+      // Polling also covers filesystems without change notifications.
+    }
+    final poll = Timer.periodic(look, (_) => check());
+    final deadline = Timer(wait, () {
+      if (!finished.isCompleted) finished.complete();
+    });
+    try {
+      check(); // Recheck after subscribing so the handoff cannot be missed.
+      await finished.future;
+    } finally {
+      poll.cancel();
+      deadline.cancel();
+      await changes?.cancel();
+    }
   }
 
   /// The count of background runs so far (see [hold]).
@@ -154,6 +198,10 @@ class BackgroundLock {
     if (appOpen || runs(work) || engineRuns(work)) return false;
     _delete('stop-$work');
     _touch('run-$work', withProcess: true);
+    if (work == kSyncWork && (appOpen || engineRuns(work))) {
+      release(work);
+      return false;
+    }
     if (!bump) return true;
     try {
       dir.createSync(recursive: true);
@@ -166,7 +214,7 @@ class BackgroundLock {
   void refresh(String work) => _touch('run-$work', withProcess: true);
 
   /// The app asked the run to stop, or came to the front.
-  bool stopAsked(String work) => appOpen || _file('stop-$work').existsSync();
+  bool stopAsked(String work) => appOpen || _file('stop-$work').existsSync() || (work == kSyncWork && engineRuns(work));
 
   void release(String work) {
     _delete('run-$work');

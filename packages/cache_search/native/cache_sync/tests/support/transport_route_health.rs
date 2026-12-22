@@ -237,7 +237,11 @@ async fn queued_denial_cannot_resurrect_a_node_removed_by_shutdown() {
         tokio::join!(shutdown, deny)
     }).await.unwrap();
     denied.unwrap();
-    assert!(client.start_args.lock().unwrap().is_some(), "retained configuration exists in this regression");
+    {
+        let settings = client.start_args.lock().unwrap();
+        let args = settings.as_ref().expect("retained configuration exists in this regression");
+        assert!(args.serve.is_none(), "the stopped transport no longer owns a serving callback");
+    }
     assert!(client.rns.read().unwrap().is_none(), "shutdown must not be undone by a queued policy operation");
     assert!(client.restart().await.is_err(), "a queued pairing-pool restart must also respect the stopped node");
 }

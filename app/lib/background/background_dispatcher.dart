@@ -15,7 +15,10 @@ import 'background_tasks.dart';
 import 'sync_background.dart';
 
 /// The jobs of the shared background layer, by task name.
-Map<String, BackgroundJob> backgroundJobs({DiagnosticRecorderGetter? diagnostics}) => {
+Map<String, BackgroundJob> backgroundJobs({
+  DiagnosticRecorderGetter? diagnostics,
+  Future<String> Function(Duration, DiagnosticRecorderGetter) runSync = _runSync,
+}) => {
   kWeatherTask: (input) => weatherBackgroundJob(input, diagnostics: diagnostics),
   kWatchDetectTask: (_) async {
     final recorder = diagnosticRecorder(diagnostics);
@@ -27,31 +30,51 @@ Map<String, BackgroundJob> backgroundJobs({DiagnosticRecorderGetter? diagnostics
   },
   kSyncTask: (_) async {
     final recorder = diagnosticRecorder(diagnostics);
-    return syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetAndroid, diagnostics: () => recorder);
+    return runSync(kSyncBudgetAndroid, () => recorder);
   },
-  kSyncRefreshTask: (_) {
+  kSyncRefreshTask: (_) async {
     final recorder = diagnosticRecorder(diagnostics);
-    return syncRefreshRun(diagnostics: () => recorder,
-        sync: () async => syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetRefresh, diagnostics: () => recorder));
+    try {
+      return await syncRefreshRun(diagnostics: () => recorder,
+          sync: () => runSync(kSyncBudgetRefresh, () => recorder));
+    } on BackgroundRetry {
+      try {
+        await backgroundScheduler.periodic(kSyncRefreshTask, every: kSyncEvery, constraints: BackgroundPresets.network());
+      } catch (error) {
+        logInfo('Background sync: could not submit the refresh retry (${error.runtimeType})');
+      }
+      rethrow;
+    }
   },
   kSyncProcessingTask: (_) async {
     final recorder = diagnosticRecorder(diagnostics);
+    var retry = false;
     try {
-      return await syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetProcessing, diagnostics: () => recorder);
+      return await runSync(kSyncBudgetProcessing, () => recorder);
+    } on BackgroundRetry {
+      retry = true;
+      rethrow;
     } finally {
       // a processing task runs once: the next is asked for as this one ends
       final schedule = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
           suboperation: DiagnosticSuboperation.syncBackgroundSchedule);
       try {
-        await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(), delay: kSyncEvery);
+        await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(),
+            delay: retry ? const Duration(minutes: 1) : kSyncEvery);
         schedule?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
-      } catch (_) {
+      } catch (error) {
         schedule?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);
-        rethrow;
+        // The scheduler-facing result must still report contention if the
+        // submission failed while propagating BackgroundRetry.
+        if (!retry) rethrow;
+        logInfo('Background sync: could not submit the processing retry (${error.runtimeType})');
       }
     }
   },
 };
+
+Future<String> _runSync(Duration budget, DiagnosticRecorderGetter diagnostics) async =>
+    syncBackgroundJob(support: await appSupportPath(), budget: budget, diagnostics: diagnostics);
 
 /// The one entry point the system starts for every background run (WorkManager on Android, BGTaskScheduler on iPhone, which
 /// runs the weather and the sync tasks). It opens the app's log, so each run's one line lands where the app's lines do.

@@ -1392,11 +1392,20 @@ void cs_job_free(cs_job *j);
 /* --- sharing and sync (cache_sync) --- */
 
 typedef struct cs_sync cs_sync;
+typedef struct cs_sync_reservation cs_sync_reservation;
 
 /* Starts the sync engine. config_json: {"dir": "<private folder>", "name": "<device name>", optional "mdns", "dht", "lookup",
  * "relay" (bools, default true), "lookup_url", "relay_urls", "reserve_bytes", "interval_secs", "port"}.
- * NULL on failure (reason in cs_last_error(NULL)). Independent of any cs_handle; runs on its own threads. */
+ * NULL on failure (reason in cs_last_error(NULL)). Independent of any cs_handle; runs on its own threads.
+ * A configured lifetime counts from the start of the open. At expiry native code stops and drains
+ * the session even if the caller disappears. The opaque token then accepts close as a no-op. */
 cs_sync *cs_sync_open(const char *config_json);
+
+/* Reserves the sync folder before caller-side install and identity checks. NULL on failure.
+ * Open consumes the lease. Release frees the reservation handle even after open consumed it. */
+cs_sync_reservation *cs_sync_reserve(const char *dir);
+cs_sync *cs_sync_open_reserved(const char *config_json, cs_sync_reservation *reservation);
+void cs_sync_release(cs_sync_reservation *reservation);
 
 /* The lines cs_sync_open has said since the last call, as a JSON array of strings, oldest first (one short line per step, with the
  * time since the open began); they are cleared. "[]" when there are none. Free with cs_free_string. Thread-safe, also while an open is

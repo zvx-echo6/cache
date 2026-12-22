@@ -122,9 +122,14 @@ BackgroundScheduler backgroundScheduler = const WorkmanagerScheduler();
 /// "skipped: Cache is open").
 typedef BackgroundJob = Future<String> Function(Map<String, dynamic>? input);
 
+/// The job could not acquire its native owner within its admission window.
+class BackgroundRetry implements Exception {
+  const BackgroundRetry();
+}
+
 /// Runs a task the system started: routes it to its job by name and writes one log line for the run (the task, start, end, how
-/// it ended, the battery, charging and heat at the start). A job that throws is logged as failed; the run always reports done,
-/// so a failed run waits for its next turn rather than being retried at once (as the weather run always did).
+/// it ended, the battery, charging and heat at the start). An ordinary failure
+/// is acknowledged. [BackgroundRetry] asks the scheduler for another attempt.
 class BackgroundTasks {
   BackgroundTasks({required this.jobs, this.battery = readBattery, DateTime Function()? clock, this.diagnostics}) : _clock = clock ?? DateTime.now;
 
@@ -151,6 +156,7 @@ class BackgroundTasks {
     }
     final job = jobs[task];
     String outcome;
+    var retry = false;
     final invocation = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
         suboperation: _backgroundSuboperation(task), parent: span?.context);
     if (job == null) {
@@ -161,6 +167,11 @@ class BackgroundTasks {
       try {
         outcome = await runWithDiagnosticContext(invocation, () => job(input));
         invocation?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
+      } on BackgroundRetry {
+        retry = true;
+        outcome = 'retry: sync folder still in use';
+        invocation?.end(DiagnosticOutcome.held, reason: DiagnosticReason.coreBusy);
+        span?.end(DiagnosticOutcome.held, reason: DiagnosticReason.coreBusy);
       } catch (e, st) {
         final failureOutcome = e is CacheSearchException && diagnosticCoreFailureIsCancellation(e.code)
             ? DiagnosticOutcome.cancelled : DiagnosticOutcome.failed;
@@ -178,7 +189,7 @@ class BackgroundTasks {
     lastLine = line;
     logInfo(line);
     if (span != null && span.isOpen) span.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
-    return true;
+    return !retry;
   }
 }
 

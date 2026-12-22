@@ -28,6 +28,22 @@ class FakeBackgroundScheduler implements BackgroundScheduler {
   Future<void> cancel(String task) async => calls.add(('cancel', task, Duration.zero, Constraints(), false));
 }
 
+class _RejectingRetryScheduler extends FakeBackgroundScheduler implements ProcessingScheduler {
+  final attempts = <String>[];
+
+  @override
+  Future<void> periodic(String task, {required Duration every, required Constraints constraints}) async {
+    attempts.add(task);
+    throw StateError('scheduler unavailable');
+  }
+
+  @override
+  Future<void> processing(String task, {required Constraints constraints, Duration delay = Duration.zero}) async {
+    attempts.add(task);
+    throw StateError('scheduler unavailable');
+  }
+}
+
 void main() {
   late FakeBackgroundScheduler sched;
 
@@ -87,6 +103,20 @@ void main() {
       expect(kWeatherTask, 'com.happylittle.cache.live-update', reason: 'the name existing phones have it scheduled under, and the iPhone identifier');
       expect(kBackgroundTask, kWeatherTask);
     });
+
+    for (final task in [kSyncRefreshTask, kSyncProcessingTask]) {
+      test('a rejected iPhone retry submission for $task keeps the job unacknowledged', () async {
+        final scheduler = _RejectingRetryScheduler();
+        backgroundScheduler = scheduler;
+        final tasks = BackgroundTasks(
+          jobs: backgroundJobs(runSync: (_, _) async => throw const BackgroundRetry()),
+          battery: () async => null,
+        );
+        expect(await tasks.run(task, null), isFalse);
+        expect(scheduler.attempts, [task]);
+        expect(tasks.lastLine, contains('retry: sync folder still in use'));
+      });
+    }
   });
 
   group('weather is scheduled as it always was', () {
