@@ -1080,6 +1080,84 @@ void main() {
     }
   });
 
+  testWidgets('the Map Update action fills legacy terrain without refreshing the basemap', (tester) async {
+    final r = await _Rig.boot(tester);
+    try {
+      await tester.runAsync(() async {
+        await r.regions.download(r.county, routing: false, map: true);
+        r.s.engine.finishAll();
+        r.s.probe.change(ConnectionKind.mobile);
+        await r.regions.resumeInstalledChecks();
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.updateMap(_county, anyway: true);
+        expect(r.regions.regionOf(_county)!.areas.where((a) => a.tileRing), hasLength(1));
+        expect(r.s.engine.updatedAreas, isEmpty);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('the combined Map and Off-road start freezes the outline used to check space', (tester) async {
+    const record = RegionRecord(id: 'us-id-outline-retry', name: 'Outline retry', kind: 'county',
+        bbox: [-114.42, 42.52, -114.4, 42.54]);
+    var fetched = 0;
+    final r = await _Rig.boot(tester, wrapFetch: (url, inner) async {
+      if (!url.path.endsWith('/${record.id}.geojson')) return inner(url);
+      if (++fetched == 1) throw StateError('outline temporarily unavailable');
+      return utf8.encode('{"type":"Polygon","coordinates":[[[-114.42,42.52],[-114.4,42.52],[-114.41,42.54],[-114.42,42.52]]]}');
+    });
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.download(record, routing: false, map: true, offroad: true);
+        final estimates = r.s.engine.outlineAsked['elevation']!;
+        expect(estimates, isNotEmpty);
+        expect(estimates, everyElement(r.s.engine.outlineOf[record.name]!['elevation']));
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('a reachable terrain source cannot install a Map when the basemap is unavailable', (tester) async {
+    final r = await _Rig.boot(tester);
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        final base = r.s.engine.layer('basemap')!;
+        await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+        final plan = await r.regions.plan(r.county);
+        expect(plan.mapAllowed, isEmpty);
+        await expectLater(r.regions.download(r.county, routing: false, map: true), throwsStateError);
+        expect(r.regions.regionOf(_county), isNull);
+        expect(r.s.engine.allAreas, isEmpty);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('selecting a region and an overlapping area counts the same terrain once', (tester) async {
+    final r = await _Rig.boot(tester);
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        const box = GeoBounds(south: 42.52, west: -114.42, north: 42.54, east: -114.4);
+        final larger = RegionRecord.drawn(const GeoBounds(south: 42.51, west: -114.43, north: 42.55, east: -114.39),
+            at: DateTime(2026, 12, 20));
+        final smaller = RegionRecord.drawn(box, at: DateTime(2026, 12, 21));
+        const offer = RegionOffer(RegionOfferKind.download, map: true);
+        final both = (await planSizeOf(r.regions, [(larger, offer), (smaller, offer)]))!;
+        final plans = [await r.regions.plan(larger), await r.regions.plan(smaller)];
+        final smallTerrain = plans.last.map.singleWhere((m) => m.tileRing).estimate.bytes;
+        expect(both.download, plans.first.mapBytes + plans.last.mapBytes - smallTerrain);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
   testWidgets('a region\'s map downloads for its outline in every layer; an area drawn on the map for its box', (tester) async {
     final r = await _Rig.boot(tester);
     final g = (await tester.runAsync(() => r.catalogue.geometry(r.county)))!;
@@ -1350,7 +1428,16 @@ void main() {
       for (final overlay in ['contours', 'hillshade']) {
         final row = find.byKey(ValueKey('layer-row-$overlay'));
         await tester.ensureVisible(row);
-        expect(find.descendant(of: row, matching: find.text('Downloaded for offline')), findsOneWidget);
+        expect(find.descendant(of: row, matching: find.text('Some terrain downloaded')), findsOneWidget);
+      }
+      final height = r.regions.regionOf(_county)!.directionsTerrain.single;
+      height.bytes = 0;
+      height.doneTiles = 0;
+      await r.s.show(tester, Scaffold(body: LayerSheet(maps: r.s.maps, location: r.s.location, regions: r.regions)));
+      for (final overlay in ['contours', 'hillshade']) {
+        final row = find.byKey(ValueKey('layer-row-$overlay'));
+        await tester.ensureVisible(row);
+        expect(find.descendant(of: row, matching: find.text('Streams when online')), findsOneWidget);
       }
     } finally {
       await r.dispose(tester);

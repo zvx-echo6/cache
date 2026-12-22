@@ -3,6 +3,17 @@ import 'package:flutter/foundation.dart';
 import '../geo.dart';
 import 'layer_def.dart';
 
+/// An elevation selection in the shared tile store.
+class TerrainSelection {
+  const TerrainSelection(this.layer, this.bounds, {this.zoom, this.tileRing = false, this.outline});
+
+  final String layer;
+  final GeoBounds bounds;
+  final int? zoom;
+  final bool tileRing;
+  final List<List<List<double>>>? outline;
+}
+
 /// The seam between the Maps tab and the layer engine in the Rust core (cs_layers_*, see [CoreLayerEngine]): a catalogue
 /// of layer definitions, a local tile server on 127.0.0.1, area downloads and on-phone contours.
 ///
@@ -99,12 +110,16 @@ abstract class LayerEngine extends ChangeNotifier {
   /// [within] measures the subset shared with another download's box.
   Future<AreaEstimate> estimate(String layerId, GeoBounds area, {int? zoom, bool tileRing = false, List<List<List<double>>>? outline, GeoBounds? within});
 
+  /// Sizes a nonempty set of terrain selections from one store, counting each coordinate once.
+  Future<AreaEstimate> estimateTerrain(List<TerrainSelection> selections);
+
   /// Starts the download; progress shows in [areasOf]. [zoom] as for [estimate]. [near]: the tiles come from there outwards
   /// (each zoom from the coarsest), so what is near is on the phone first. [outline]: the area's outline inside [area], as rings
   /// of [lon, lat] (a region in parts, holes), read even-odd, so parts make their union; only the tiles it touches are downloaded.
   /// The zoom is still chosen by the estimate of [area], the box.
   /// Throws a MobileDataBlocked (lib/settings/data_policy.dart) when the phone is on mobile data and downloads on mobile data are off, unless [anyway].
-  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline});
+  /// [allowTransfer] is called with the registered job's area ID before the native job may transfer tiles.
+  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline, bool Function(String areaId)? allowTransfer});
 
   /// Downloaded and downloading areas of a layer.
   List<DownloadedArea> areasOf(String layerId);
@@ -133,7 +148,7 @@ abstract class LayerEngine extends ChangeNotifier {
   Future<void> delete(String areaId);
 
   /// Fetches the area again and swaps it in when complete (the old copy stays in use until then).
-  Future<void> update(String areaId, {bool anyway = false});
+  Future<void> update(String areaId, {bool anyway = false, bool Function(String areaId)? allowTransfer});
 
   /// Staging space needed to refresh this exact installed area, or null when it cannot be planned.
   Future<int?> updateSpace(DownloadedArea area) async => area.bytes;

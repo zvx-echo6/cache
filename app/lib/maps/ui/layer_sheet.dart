@@ -253,8 +253,7 @@ class LayerSheet extends StatelessWidget {
   Widget _row(BuildContext context, LayerDef l) {
     final k = context.t;
     final on = maps.isOn(l.id);
-    final held = maps.areasOfCard(l).any((a) => a.phase == AreaPhase.done);
-    final status = l.onlineOnly ? 'Needs a connection' : (held ? 'Downloaded for offline' : 'Streams when online');
+    final status = _downloadStatus(l);
     final row = Column(
       key: ValueKey('layer-row-${l.id}'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -294,6 +293,20 @@ class LayerSheet extends StatelessWidget {
       ],
     );
     return l.id == focusLayer ? _BringIntoView(child: row) : row;
+  }
+
+  String _downloadStatus(LayerDef layer) {
+    if (layer.onlineOnly) return 'Needs a connection';
+    final complete = maps.areasOfCard(layer).where((a) => a.phase == AreaPhase.done);
+    if (layer.kind != LayerKind.hillshade && layer.kind != LayerKind.contours) {
+      return complete.isNotEmpty ? 'Downloaded for offline' : 'Streams when online';
+    }
+    final terrain = maps.engine.layer(maps.engine.downloadLayerOf(layer.id)) ?? layer;
+    final usable = complete.where((a) => a.doneTiles > 0 && a.bytes > 0);
+    if (usable.any((a) => a.tileRing && a.minZoom <= terrain.minZoom && a.maxZoom >= terrain.maxZoom)) {
+      return 'Downloaded for offline';
+    }
+    return usable.isNotEmpty ? 'Some terrain downloaded' : 'Streams when online';
   }
 }
 

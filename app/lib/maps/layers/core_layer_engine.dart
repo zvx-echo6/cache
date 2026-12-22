@@ -790,13 +790,39 @@ class CoreLayerEngine extends LayerEngine {
   /// Terrain packages keep their requested detail. The core still checks its source limits and available space.
   Future<AreaEstimate> _estimateFixed(SearchCore core, String layerId, List<double> bbox, int minZoom, int maxZoom,
       List<List<List<double>>>? outline, {required bool tileRing, GeoBounds? within}) async {
+    return _estimateRequest(core, {
+      'layer': layerId, 'bbox': bbox, 'minzoom': minZoom, 'maxzoom': maxZoom, 'polygon': ?outline,
+      if (tileRing) 'tile_ring': true,
+      if (within != null) 'within': [within.west, within.south, within.east, within.north],
+    }, maxZoom);
+  }
+
+  @override
+  Future<AreaEstimate> estimateTerrain(List<TerrainSelection> selections) async {
+    final first = selections.first;
+    if (selections.length == 1) {
+      return estimate(first.layer, first.bounds, zoom: first.zoom, tileRing: first.tileRing, outline: first.outline);
+    }
+    final def = layer(first.layer) ?? (throw StateError('Unknown terrain layer'));
+    Map<String, Object> area(TerrainSelection s) {
+      final b = s.bounds;
+      return {
+        'layer': first.layer,
+        'bbox': [b.west, b.south, b.east, b.north],
+        'minzoom': s.zoom ?? def.minZoom, 'maxzoom': s.zoom ?? def.maxZoom,
+        'polygon': ?s.outline,
+        if (s.tileRing) 'tile_ring': true,
+      };
+    }
+    return _onPlanner((core) => _estimateRequest(core, {
+      ...area(first), 'union': [for (final s in selections.skip(1)) area(s)],
+    }, def.maxZoom));
+  }
+
+  Future<AreaEstimate> _estimateRequest(SearchCore core, Map<String, Object> request, int maxZoom) async {
     final Map<String, dynamic> plan;
     try {
-      plan = await core.layers('plan', jsonEncode({
-        'layer': layerId, 'bbox': bbox, 'minzoom': minZoom, 'maxzoom': maxZoom, 'polygon': ?outline,
-        if (tileRing) 'tile_ring': true,
-        if (within != null) 'within': [within.west, within.south, within.east, within.north],
-      }));
+      plan = await core.layers('plan', jsonEncode(request));
     } on CacheSearchException catch (e) {
       final problem = e.code == 'offline' ? 'The size is worked out from the source, which needs a connection.' : e.message;
       return AreaEstimate(tiles: 0, bytes: 0, maxZoom: maxZoom, allowed: false, problem: problem);
@@ -832,7 +858,7 @@ class CoreLayerEngine extends LayerEngine {
   }
 
   @override
-  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline}) async {
+  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline, bool Function(String areaId)? allowTransfer}) async {
     await policy?.checkDownload(anyway: anyway);
     await loadInventory();
     final def = layer(layerId) ?? (throw StateError('Unknown layer'));
@@ -863,15 +889,17 @@ class CoreLayerEngine extends LayerEngine {
       'maxzoom': est.maxZoom,
       if (tileRing) 'tile_ring': true,
       if (near != null) 'near': [near.lat, near.lon],
-    }, update: false, totalFromJob: outline != null || tileRing);
+    }, update: false, totalFromJob: outline != null || tileRing, anyway: anyway, allowTransfer: allowTransfer);
     return a;
   }
 
   /// [totalFromJob]: the tiles to fetch are the job's count, not the estimate's (which is of the box, and an outline has fewer).
-  Future<void> _start(DownloadedArea a, Map<String, dynamic> request, {required bool update, bool totalFromJob = false}) async {
+  Future<void> _start(DownloadedArea a, Map<String, dynamic> request, {required bool update, bool totalFromJob = false,
+      bool anyway = false, bool Function(String areaId)? allowTransfer, bool keepOnBlocked = false}) async {
     final core = _core!;
     _estimates.clear();
-    final job = await core.startJob('layer_download', {'layers': layersConfig(), ...request});
+    final gated = allowTransfer != null || (a.tileRing && policy != null);
+    final job = await core.startJob('layer_download', {'layers': layersConfig(), ...request, if (gated) 'start_paused': true});
     a
       ..phase = AreaPhase.running
       ..error = null
@@ -884,10 +912,27 @@ class CoreLayerEngine extends LayerEngine {
       kept.job = job.id;
       await _storeSaved();
     }
-    _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob);
+    final run = _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob);
     _areas[_key(a.layerId, a.id)] = a;
     _poll ??= Timer.periodic(pollEvery, (_) => _tick());
     notifyListeners();
+    if (gated) {
+      try {
+        await policy?.checkDownload(anyway: anyway);
+        if (!identical(_running[a.id], run) || _pausing.contains(a.id) || allowTransfer?.call(a.id) == false) {
+          throw const CacheSearchException('cancelled', 'Download paused before it started.');
+        }
+        final pace = await job.set({'paused': false});
+        if (pace?['paused'] != false) throw StateError('Could not start the terrain transfer.');
+      } catch (_) {
+        if (identical(_running[a.id], run)) {
+          if (keepOnBlocked && !update) _pausing.add(a.id);
+          await job.cancel();
+          await run.done.future;
+        }
+        rethrow;
+      }
+    }
   }
 
   /// One look at every running download. The timer fires every [pollEvery] whether or not the last look has finished, and a look
@@ -1168,10 +1213,10 @@ class CoreLayerEngine extends LayerEngine {
   final _startingUpdates = <String, Future<void>>{};
 
   @override
-  Future<void> update(String areaId, {bool anyway = false}) =>
-      _startingUpdates[areaId] ??= _update(areaId, anyway: anyway).whenComplete(() { _startingUpdates.remove(areaId); });
+  Future<void> update(String areaId, {bool anyway = false, bool Function(String areaId)? allowTransfer}) =>
+      _startingUpdates[areaId] ??= _update(areaId, anyway: anyway, allowTransfer: allowTransfer).whenComplete(() { _startingUpdates.remove(areaId); });
 
-  Future<void> _update(String areaId, {required bool anyway}) async {
+  Future<void> _update(String areaId, {required bool anyway, bool Function(String areaId)? allowTransfer}) async {
     await loadInventory();
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.values.where((x) => x.id == areaId).firstOrNull;
@@ -1198,6 +1243,9 @@ class CoreLayerEngine extends LayerEngine {
             }
           : {'layer': a.layerId, 'area': areaId, 'update': true},
       update: !partial,
+      anyway: anyway,
+      allowTransfer: allowTransfer,
+      keepOnBlocked: true,
     );
   }
 }

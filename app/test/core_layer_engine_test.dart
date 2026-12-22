@@ -6,10 +6,13 @@ import 'package:cache/maps/geo.dart';
 import 'package:cache/maps/layers/core_layer_engine.dart';
 import 'package:cache/maps/layers/layer_def.dart';
 import 'package:cache/platform/app_log.dart';
+import 'package:cache/settings/app_settings.dart';
+import 'package:cache/settings/data_policy.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/layers_native_fake.dart';
+import 'browse/fakes.dart' show FakeProbe;
 
 const GeoBounds home = layersHome;
 
@@ -127,6 +130,27 @@ void main() {
     expect((plan['minzoom'], plan['maxzoom'], plan['tile_ring']), (0, 12, true));
     expect(area.totalTiles, estimate.tiles);
     expect(area.tileRing, isTrue);
+  });
+
+  test('a Wi-Fi handoff before the terrain job ID returns leaves the payload paused', () async {
+    final marker = File('${layersDir.path}/job-started');
+    final mobile = FakeProbe(ConnectionKind.wifi);
+    final guardedCore = await SearchCore.open(const [], extra: {'test_start_marker': marker.path}, native: makeLayersNative);
+    final guarded = CoreLayerEngine(openCore: () async => guardedCore, layersConfig: () => {'dir': layersDir.path},
+        policy: DataPolicy(settings: AppSettings(), probe: mobile), connected: () async => true,
+        pollEvery: const Duration(milliseconds: 20));
+    addTearDown(guardedCore.close);
+    addTearDown(guarded.dispose);
+    await guarded.start();
+    final result = expectLater(guarded.download('elevation', home, label: 'Map terrain', tileRing: true),
+        throwsA(isA<MobileDataBlocked>()));
+    await until(marker.existsSync);
+    mobile.change(ConnectionKind.mobile);
+    await result;
+    final calls = ((await guardedCore.layers('test_calls'))['calls'] as List).cast<String>();
+    expect(calls.singleWhere((c) => c.startsWith('job:layer_download:')), contains('"start_paused":true'));
+    expect(calls.any((c) => c.startsWith('jobCancel:')), isTrue);
+    expect(calls.any((c) => c.startsWith('jobSet:')), isFalse);
   });
 
   test('estimates run on a core of their own, so the main core is never held up by them; the same one is asked once', () async {

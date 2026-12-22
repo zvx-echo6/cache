@@ -152,6 +152,34 @@ class TestLayerEngine extends LayerEngine {
   }
 
   @override
+  Future<AreaEstimate> estimateTerrain(List<TerrainSelection> selections) async {
+    final first = selections.first;
+    if (selections.length == 1) {
+      return estimate(first.layer, first.bounds, zoom: first.zoom, tileRing: first.tileRing, outline: first.outline);
+    }
+    final def = layer(first.layer)!;
+    final cover = <(int, int, int)>{};
+    var highest = 0;
+    for (final selection in selections) {
+      final top = selection.zoom ?? def.maxZoom;
+      if (top > highest) highest = top;
+      final cells = <(int, int, int)>{};
+      final pad = selection.tileRing ? 1 : 0;
+      for (final (z, x, y) in TileMath.tiles(selection.bounds, selection.zoom ?? def.minZoom, top)) {
+        final side = 1 << z;
+        for (var col = x - pad; col <= x + pad; col++) {
+          for (var row = (y - pad).clamp(0, side - 1); row <= (y + pad).clamp(0, side - 1); row++) {
+            cells.add((z, col % side, row));
+          }
+        }
+      }
+      cover.addAll(selection.outline == null ? cells : cells.take((cells.length * outlineShare).round()));
+    }
+    final bytesPerTile = (def.raw['approx_tile_bytes'] as num?)?.toInt() ?? 30000;
+    return AreaEstimate(tiles: cover.length, bytes: cover.length * bytesPerTile, maxZoom: highest, allowed: true);
+  }
+
+  @override
   List<DownloadedArea> areasOf(String layerId) {
     final store = downloadLayerOf(layerId);
     return [for (final a in _areas) if (downloadLayerOf(a.layerId) == store) a];
@@ -170,7 +198,7 @@ class TestLayerEngine extends LayerEngine {
   final Map<String, Map<String, List<List<List<double>>>?>> outlineOf = {};
 
   @override
-  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline}) async {
+  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline, bool Function(String areaId)? allowTransfer}) async {
     await policy?.checkDownload(anyway: anyway);
     nearOf[label] = near;
     (outlineOf[label] ??= {})[layerId] = outline;
@@ -187,6 +215,7 @@ class TestLayerEngine extends LayerEngine {
       tileRing: tileRing,
       totalTiles: est.tiles,
     );
+    if (allowTransfer?.call(a.id) == false) throw StateError('Download paused before it started.');
     _areas.add(a);
     _finish(a);
     notifyListeners();
@@ -276,11 +305,12 @@ class TestLayerEngine extends LayerEngine {
   String? latestVersion(String id) => publishedVersions[id] ?? super.latestVersion(id);
 
   @override
-  Future<void> update(String areaId, {bool anyway = false}) async {
+  Future<void> update(String areaId, {bool anyway = false, bool Function(String areaId)? allowTransfer}) async {
     updatedAreas.add(areaId);
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.where((x) => x.id == areaId).firstOrNull;
     if (a == null || a.phase == AreaPhase.running) return;
+    if (allowTransfer?.call(areaId) == false) throw StateError('Download paused before it started.');
     a
       ..phase = AreaPhase.running
       ..doneTiles = 0;

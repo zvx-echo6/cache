@@ -4,6 +4,7 @@ import 'package:cache_search/cache_search.dart' show GeoPoint;
 import 'package:flutter/material.dart';
 
 import '../../maps/layers/layer_def.dart';
+import '../../maps/layers/layer_engine.dart' show TerrainSelection;
 import '../../maps/ui/format.dart';
 import '../../screens/download_confirm.dart';
 import '../../settings/data_policy.dart';
@@ -85,6 +86,8 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
   var onDevice = 0, download = 0;
   var includedSharedDirections = false;
   final notes = <String>[];
+  final terrain = <TerrainSelection>[];
+  final packs = <String>{};
   for (final (rec, o) in list) {
     try {
       final p = await (list.length == 1 && singlePlan != null ? singlePlan : regions.plan(rec));
@@ -93,6 +96,11 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
         if (r == null || p.routingProblem != null || (o.places && p.placesProblem != null)) return null;
         onDevice += r.bytes;
         download += r.downloadBytes;
+        if (p.directionsTerrain case final heights?) {
+          terrain.add(heights.selection);
+          download -= heights.estimate.bytes;
+          onDevice -= heights.estimate.bytes + heights.estimate.bytesAlready;
+        }
         if (includedSharedDirections) {
           onDevice -= r.sharedDirectionsDiskBytes;
           download -= r.sharedDirectionsBytes;
@@ -111,17 +119,33 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
         for (final n in regionMapNotes(p)) {
           if (!notes.contains(n)) notes.add(n);
         }
-        onDevice += p.mapBytes + p.mapBytesAlready - (o.routing ? p.sharedMapTerrainDiskBytes : 0);
-        download += p.mapBytes - (o.routing ? p.sharedMapTerrainBytes : 0);
+        onDevice += p.mapBytes + p.mapBytesAlready;
+        download += p.mapBytes;
+        if (p.mapTerrain case final heights?) {
+          terrain.add(heights.selection);
+          download -= heights.estimate.bytes;
+          onDevice -= heights.estimate.bytes + heights.estimate.bytesAlready;
+        }
       }
       if (o.offroad && p.offroadAllowed) {
-        final overlap = p.offroadTerrainOverlap(map: o.map, routing: o.routing);
-        onDevice += p.offroad!.downloadBytes + p.offroad!.bytesAlready - overlap.disk;
-        download += p.offroad!.downloadBytes - overlap.download;
+        for (final pack in p.offroad!.packs) {
+          terrain.add(pack.selection);
+          if (packs.add(pack.pack.relativePath())) {
+            onDevice += pack.pack.bytes;
+            if (!pack.onPhone) download += pack.pack.bytes;
+          }
+        }
       }
     } catch (_) {
       return null;
     }
+  }
+  try {
+    final heights = await regions.terrainSize(terrain);
+    download += heights.download;
+    onDevice += heights.disk;
+  } catch (_) {
+    return null;
   }
   // Nothing planned (a country whose roads are not published and whose map is too big): never "0 B"; the catalogue's figure stays.
   if (onDevice <= 0) return null;
@@ -184,10 +208,13 @@ Future<int?> drawnSizeOf(BuildContext context, RegionsState regions, RegionRecor
   final m = ScaffoldMessenger.of(context);
   tell(m, 'Working out the size of the area');
   try {
-    final p = await regions.plan(rec);
+    final planning = regions.plan(rec);
+    final p = await planning;
+    final size = await planSizeOf(regions, [(rec, RegionOffer(RegionOfferKind.download,
+        routing: p.routing != null && p.routingProblem == null, map: p.mapAllowed.isNotEmpty, offroad: p.offroadAllowed))],
+        singlePlan: planning);
     m.hideCurrentSnackBar();
-    return (p.routing?.downloadBytes ?? 0) + p.mapBytes - p.sharedMapTerrainBytes +
-        (p.offroadAllowed ? p.offroad!.downloadBytes - p.offroadTerrainOverlap(map: true, routing: p.routing != null).download : 0);
+    return size?.download;
   } catch (_) {
     m.hideCurrentSnackBar();
     return null;

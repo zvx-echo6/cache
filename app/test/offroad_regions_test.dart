@@ -347,6 +347,32 @@ void main() {
     await s.dispose(tester);
   });
 
+  testWidgets('two partly overlapping Off-road packs charge once for shared z12 terrain', (tester) async {
+    final s = await SettingsRig.create(tester);
+    final web = FakeWeb()..files['${kOffroadBaseUrl}current.json'] = utf8.encode(_catalogue([
+      _pack('west', 'West', [-115.0, 42.0, -114.3, 43.0], 1000),
+      _pack('east', 'East', [-114.6, 42.0, -114.0, 43.0], 2000),
+    ]));
+    final catalogue = RegionCatalogue(dir: () async => s.dir, fetch: regionWeb().fetch);
+    final regions = RegionsState(policy: s.policy, supportDir: () async => s.dir, catalogue: catalogue, maps: s.maps,
+      opener: (_) async => FakeRegions(tileDir: s.dir.path),
+      offroadCatalogue: OffroadCatalogue(dir: () async => s.dir, fetch: web.fetch));
+    try {
+      await tester.runAsync(() async {
+        await s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await regions.init();
+        final record = RegionRecord.drawn(const GeoBounds(west: -114.8, south: 42.4, east: -114.1, north: 42.7));
+        final plan = await regions.plan(record);
+        expect(plan.offroad!.packs, hasLength(2));
+        final terrain = await s.engine.estimate('elevation', record.bounds!, zoom: 12);
+        expect(plan.offroad!.downloadBytes, 3000 + terrain.bytes);
+      });
+    } finally {
+      regions.dispose();
+      await s.dispose(tester);
+    }
+  });
+
   testWidgets('a region download includes its off-road pack (checked) and terrain heights; the row is there only when a pack covers it', (tester) async {
     final s = await SettingsRig.create(tester);
     final core = FakeRegions(tileDir: '${s.dir.path}/regions/tiles/2026-10');

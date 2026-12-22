@@ -13,6 +13,7 @@ import '../chat/ask_focus.dart';
 import '../files.dart';
 import '../maps/geo.dart';
 import '../maps/layers/layer_def.dart';
+import '../maps/layers/layer_engine.dart' show TerrainSelection;
 import '../maps/maps_state.dart';
 import '../nav/voice/voice_manager.dart';
 import '../platform.dart' as plat;
@@ -67,34 +68,41 @@ class MapLayerPlan {
   final LayerDef def;
   final AreaEstimate estimate;
   final bool tileRing;
+
+  bool get requiredForMap => tileRing || def.isBase;
+  bool get canDownload => estimate.allowed && (!def.isBase || estimate.bytes > 0 || estimate.bytesAlready > 0);
 }
+
+typedef TerrainPlan = ({TerrainSelection selection, AreaEstimate estimate});
 
 /// One off-road pack a region needs, whether it is on the phone (or on its way for another region), and the z12 elevation over the
 /// part of the region it covers (the layer engine's estimate: only the tiles not on the phone yet).
 class OffroadPackPlan {
-  const OffroadPackPlan(this.pack, {required this.onPhone, required this.elevation});
+  const OffroadPackPlan(this.pack, {required this.onPhone, required this.elevation, required this.selection});
 
   final OffroadPack pack;
   final bool onPhone;
   final AreaEstimate elevation;
+  final TerrainSelection selection;
 }
 
 /// What a region's off-road part costs: its packs (usually one: the state or province it is in) and their terrain heights.
 class OffroadPlan {
-  const OffroadPlan(this.packs);
+  const OffroadPlan(this.packs, this.terrain);
 
   final List<OffroadPackPlan> packs;
+  final AreaEstimate terrain;
 
   /// Every pack's elevation can be downloaded (the size could be worked out).
-  bool get allowed => packs.every((p) => p.elevation.allowed);
-  String? get problem => packs.map((p) => p.elevation.problem).whereType<String>().firstOrNull;
+  bool get allowed => terrain.allowed && packs.every((p) => p.elevation.allowed);
+  String? get problem => terrain.problem ?? packs.map((p) => p.elevation.problem).whereType<String>().firstOrNull;
 
   /// Every pack is on the phone already (another region brought it): the packs add nothing.
   bool get packsOnPhone => packs.every((p) => p.onPhone);
 
   /// Only what is not on the phone yet.
-  int get downloadBytes => packs.fold(0, (s, p) => s + (p.onPhone ? 0 : p.pack.bytes) + p.elevation.bytes);
-  int get bytesAlready => packs.fold(0, (s, p) => s + (p.onPhone ? p.pack.bytes : 0) + p.elevation.bytesAlready);
+  int get downloadBytes => packs.fold(terrain.bytes, (s, p) => s + (p.onPhone ? 0 : p.pack.bytes));
+  int get bytesAlready => packs.fold(terrain.bytesAlready, (s, p) => s + (p.onPhone ? p.pack.bytes : 0));
 }
 
 /// The box the off-road terrain heights of a region are downloaded for: the region's box where the pack covers it.
@@ -117,12 +125,8 @@ class RegionPlan {
     this.mapProblem,
     this.offroad,
     this.offroadProblem,
-    this.sharedOffroadTerrainBytes = 0,
-    this.sharedOffroadTerrainDiskBytes = 0,
-    this.sharedMapTerrainBytes = 0,
-    this.sharedMapTerrainDiskBytes = 0,
-    this.sharedMapOffroadTerrainBytes = 0,
-    this.sharedMapOffroadTerrainDiskBytes = 0,
+    this.directionsTerrain,
+    this.mapTerrain,
     this.sharing = const [],
   });
 
@@ -138,29 +142,17 @@ class RegionPlan {
   final String? mapProblem;
   final OffroadPlan? offroad;
   final String? offroadProblem;
-  final int sharedOffroadTerrainBytes;
-  final int sharedOffroadTerrainDiskBytes;
-  final int sharedMapTerrainBytes;
-  final int sharedMapTerrainDiskBytes;
-  final int sharedMapOffroadTerrainBytes;
-  final int sharedMapOffroadTerrainDiskBytes;
-
-  ({int download, int disk}) offroadTerrainOverlap({required bool map, required bool routing}) {
-    if (map && mapAllowed.any((layer) => layer.tileRing)) {
-      // Map also covers the z12 tiles that Directions shares with Off-road.
-      return (download: sharedMapOffroadTerrainBytes, disk: sharedMapOffroadTerrainDiskBytes);
-    }
-    if (routing) return (download: sharedOffroadTerrainBytes, disk: sharedOffroadTerrainDiskBytes);
-    return (download: 0, disk: 0);
-  }
+  final TerrainPlan? directionsTerrain;
+  final TerrainPlan? mapTerrain;
 
   /// The off-road part can be downloaded.
   bool get offroadAllowed => offroad != null && offroad!.allowed;
 
   /// The map layers that can be downloaded for this box.
-  List<MapLayerPlan> get mapAllowed => map.any((m) => m.tileRing && !m.estimate.allowed)
+  List<MapLayerPlan> get mapAllowed => map.any((m) => m.requiredForMap && !m.canDownload) ||
+      (map.any((m) => m.tileRing) && !map.any((m) => m.def.isBase))
       ? const []
-      : [for (final m in map) if (m.estimate.allowed) m];
+      : [for (final m in map) if (m.canDownload) m];
 
   int get mapBytes => mapAllowed.fold(0, (s, m) => s + m.estimate.bytes);
   int get mapBytesAlready => mapAllowed.fold(0, (s, m) => s + m.estimate.bytesAlready);
@@ -889,8 +881,11 @@ class RegionsState extends ChangeNotifier {
       for (final path in _stagingPacks) {
         _packRuns[path]?.cancel.cancel();
       }
-      if (_refreshingMap != null) _nextMapAttempt.remove(_refreshingMap);
-      final terrain = _areasOfIds([?_refreshingMap, ..._kept.values.expand((k) => k.directionsTerrain)]);
+      final mapTransfers = [?_refreshingMap, ..._policyMapTerrain];
+      for (final id in mapTransfers) {
+        _nextMapAttempt.remove(id);
+      }
+      final terrain = _areasOfIds([...mapTransfers, ..._kept.values.expand((k) => k.directionsTerrain)]);
       for (final a in terrain.where((a) => a.phase == AreaPhase.running)) {
         if (generation != _policyGeneration || _disposed) return;
         await maps.engine.pause(a.id);
@@ -1010,6 +1005,8 @@ class RegionsState extends ChangeNotifier {
   Object? _checkFailure;
   int _packageChanges = 0;
   String? _refreshingMap;
+  final _policyMapTerrain = <String>{};
+  final _fillingMapTerrain = <String, Future<bool>>{};
   final _nextMapAttempt = <String, DateTime>{};
   final _removing = <String>{};
   final _addingPlaces = <String, Future<void>>{};
@@ -1049,6 +1046,7 @@ class RegionsState extends ChangeNotifier {
     final coreRegions = {for (final r in _routingRegions) r['id'] as String: r};
     final ids = {..._kept.keys, ...coreRegions.keys}.toList()..sort();
     final allAreas = maps.engine.allAreas;
+    _policyMapTerrain.retainWhere((id) => allAreas.any((a) => a.id == id && a.phase == AreaPhase.running));
     final areaIds = {for (final a in allAreas) a.id};
     final dem = maps.engine.profileElevation;
     final heights = dem == null ? null : jsonEncode([_elevation.version,
@@ -1253,7 +1251,10 @@ class RegionsState extends ChangeNotifier {
     final now = _clock();
     for (final k in _kept.values.toList()) {
       if (_removing.contains(k.id) || !identical(_kept[k.id], k)) continue;
-      if (await _fillMapTerrain(k, now)) return;
+      if (_needsMapTerrain(k)) {
+        if (await _fillMapTerrain(k, now, automatic: true)) return;
+        continue;
+      }
       for (final area in _areasOfIds([...k.areas, ...k.terrain])) {
         if (area.phase != AreaPhase.done || area.sharedFrom != null || area.paused) continue;
         final next = _nextMapAttempt[area.id];
@@ -1285,47 +1286,72 @@ class RegionsState extends ChangeNotifier {
     }
   }
 
-  /// Fill the terrain for Map areas installed before the Map package included it.
-  Future<bool> _fillMapTerrain(_Kept k, DateTime now) async {
-    final layer = _mapElevation;
-    if (layer == null || !_eligible) return false;
-    final areas = _areasOf(k).where((a) => a.sharedFrom == null);
-    final terrain = areas.where((a) => a.tileRing && maps.engine.downloadLayerOf(a.layerId) == layer.id).firstOrNull;
+  DownloadedArea? _mapTerrainOf(_Kept k) => _areasOf(k).where((a) =>
+      a.sharedFrom == null && a.tileRing && maps.engine.downloadLayerOf(a.layerId) == _mapElevation?.id).firstOrNull;
+
+  bool _needsMapTerrain(_Kept k) {
+    if (_mapElevation == null) return false;
+    final terrain = _mapTerrainOf(k);
     if (terrain != null && terrain.phase != AreaPhase.failed) return false;
-    final installedMap = areas.where((a) => a.id != terrain?.id);
-    if (installedMap.isEmpty || installedMap.any((a) => a.phase != AreaPhase.done)) return false;
+    final installedMap = _areasOf(k).where((a) => a.sharedFrom == null && a.id != terrain?.id);
+    return installedMap.isNotEmpty && installedMap.every((a) => a.phase == AreaPhase.done);
+  }
+
+  Future<bool> _fillMapTerrain(_Kept k, DateTime now, {required bool automatic, bool anyway = false}) =>
+      _fillingMapTerrain[k.id] ??= _startMapTerrain(k, now, automatic: automatic, anyway: anyway)
+          .whenComplete(() {
+            _fillingMapTerrain.remove(k.id);
+          });
+
+  /// Both the automatic updater and the Map Update action fill missing terrain before refreshing an installed map.
+  Future<bool> _startMapTerrain(_Kept k, DateTime now, {required bool automatic, required bool anyway}) async {
+    bool permitted() => !_disposed && !held && !askHolds && (!automatic || _eligible) &&
+        !_removing.contains(k.id) && identical(_kept[k.id], k);
+    final layer = _mapElevation;
+    if (layer == null || !permitted() || !_needsMapTerrain(k)) return false;
+    final terrain = _mapTerrainOf(k);
     final next = terrain == null ? null : _nextMapAttempt[terrain.id];
-    if (next != null && now.isBefore(next)) return false;
+    if (automatic && next != null && now.isBefore(next)) return false;
     final rec = await recordOf(k.id);
     final bounds = rec?.bounds;
     if (rec == null || bounds == null) return false;
     final outline = await _mapOutline(rec);
     final engine = maps.engine;
-    final estimate = await engine.estimate(layer.id, bounds, tileRing: true, outline: outline);
-    if (!estimate.allowed) return false;
+    final estimate = terrain == null ? await engine.estimate(layer.id, bounds, tileRing: true, outline: outline) : null;
+    final needed = terrain == null ? (estimate!.allowed ? estimate.bytes : null) : await engine.updateSpace(terrain);
+    if (needed == null) {
+      if (!automatic) throw StateError(estimate?.problem ?? 'Could not work out the size of the terrain.');
+      return false;
+    }
     final space = (spaceOf ?? downloadSpace)((await supportDir()).path);
-    if (space.usable == null || space.shortBy(estimate.bytes) > 0) return false;
-    await policy.checkDownload();
-    bool ownsRegion() => !_removing.contains(k.id) && identical(_kept[k.id], k);
-    if (!_eligible || !ownsRegion()) return false;
+    if ((automatic && space.usable == null) || space.shortBy(needed) > 0) {
+      if (!automatic) throw const CacheSearchException('no_space', 'There is not enough free space on this device.');
+      return false;
+    }
+    await policy.checkDownload(anyway: anyway);
+    if (!permitted()) return false;
+    bool allowTransfer(String id) {
+      if (!permitted()) return false;
+      if (!anyway) _policyMapTerrain.add(id);
+      return true;
+    }
     final String id;
     if (terrain != null) {
       id = terrain.id;
-      _refreshingMap = id;
-      await engine.update(id);
+      await engine.update(id, anyway: anyway, allowTransfer: allowTransfer);
     } else {
-      final area = await engine.download(layer.id, bounds, label: k.name, near: nearFor(rec), tileRing: true, outline: outline);
+      final area = await engine.download(layer.id, bounds, label: k.name, near: nearFor(rec), tileRing: true,
+          outline: outline, anyway: anyway, allowTransfer: allowTransfer);
       id = area.id;
-      if (!ownsRegion()) {
+      if (_removing.contains(k.id) || !identical(_kept[k.id], k)) {
         await engine.cancel(id);
         return true;
       }
       k.areas.add(id);
-      _refreshingMap = id;
       await _save();
     }
     _packageChanges++;
-    if (!_eligible) {
+    if (!permitted()) {
       await engine.pause(id);
     } else {
       _nextMapAttempt[id] = now.add(installedCheckInterval);
@@ -1519,7 +1545,7 @@ class RegionsState extends ChangeNotifier {
     return [
       ?elevation,
       for (final l in maps.catalogueLayers)
-        if (maps.isOn(l.id) && !l.onlineOnly && maps.engine.downloadLayerOf(l.id) != elevation?.id) l,
+        if (maps.isOn(l.id) && (l.isBase || !l.onlineOnly) && maps.engine.downloadLayerOf(l.id) != elevation?.id) l,
     ];
   }
 
@@ -1681,9 +1707,10 @@ class RegionsState extends ChangeNotifier {
   }
 
   /// What [r] would cost, part by part. Only what is not on the phone yet is counted.
-  Future<RegionPlan> plan(RegionRecord r) => _plan(r);
+  Future<RegionPlan> plan(RegionRecord r) async => _plan(r, outline: await _mapOutline(r));
 
-  Future<RegionPlan> _plan(RegionRecord r, {bool routingAndPlaces = true, bool offroadData = true}) async {
+  Future<RegionPlan> _plan(RegionRecord r, {required List<List<List<double>>>? outline,
+      bool routingAndPlaces = true, bool offroadData = true, bool mapData = true}) async {
     PartPlan? routing, places;
     String? routingProblem, placesProblem;
     final core = _core;
@@ -1709,12 +1736,18 @@ class RegionsState extends ChangeNotifier {
       }
     }
     AreaEstimate? terrain;
+    TerrainPlan? directionsTerrain;
+    final bounds = r.bounds;
     if (routing != null && routing.bytes > 0) {
       try {
-        terrain = await _elevation.plan(r, outline: await _mapOutline(r));
+        terrain = await _elevation.plan(r, outline: outline);
         if (terrain != null) {
           _elevationEstimates[r.id] = terrain;
           if (!terrain.allowed) routingProblem = terrain.problem ?? 'Could not size directions terrain.';
+          final source = maps.engine.profileElevation;
+          if (source != null && bounds != null) {
+            directionsTerrain = (selection: TerrainSelection(source.id, bounds, zoom: source.profileZoom, outline: outline), estimate: terrain);
+          }
         }
       } catch (_) {
         routingProblem = 'Could not size directions terrain.';
@@ -1727,31 +1760,9 @@ class RegionsState extends ChangeNotifier {
           downloadBytes: roads.downloadBytes + (places?.downloadBytes ?? 0) + shared + (terrain?.bytes ?? 0));
     }
     final (offroad, offroadProblem) = offroadData ? await _offroadPlan(r) : (null, null);
-    final bounds = r.bounds;
-    final outline = bounds == null ? null : await _mapOutline(r);
-    var commonTerrain = 0, commonDisk = 0;
-    if (terrain != null && maps.engine.profileElevation?.id == kOffroadElevationLayer &&
-        terrain.maxZoom == kOffroadElevationZoom && offroad != null && bounds != null) {
-      for (final p in offroad.packs) {
-        final box = terrainBox(bounds, p.pack.bounds);
-        final overlap = box == bounds ? terrain : await maps.engine.estimate(kOffroadElevationLayer, bounds,
-            zoom: kOffroadElevationZoom, outline: outline, within: box);
-        commonTerrain += overlap.bytes;
-        commonDisk += overlap.bytes + overlap.bytesAlready;
-      }
-      commonTerrain = commonTerrain.clamp(0, terrain.bytes);
-      commonDisk = commonDisk.clamp(0, terrain.bytes + terrain.bytesAlready);
-    }
     final sharing = <({LayerDef def, String ownerId})>[];
-    var mapOffroadBytes = 0, mapOffroadDisk = 0;
     RegionPlan done({List<MapLayerPlan> map = const [], String? mapProblem}) {
-      final dem = terrain;
-      var mapTerrain = 0, mapTerrainDisk = 0;
-      if (dem != null && map.any((p) => p.estimate.allowed && p.estimate.maxZoom >= dem.maxZoom &&
-          maps.engine.downloadLayerOf(p.def.id) == maps.engine.profileElevation?.id)) {
-        mapTerrain = dem.bytes;
-        mapTerrainDisk = dem.bytes + dem.bytesAlready;
-      }
+      final elevation = map.where((m) => m.tileRing && m.estimate.allowed).firstOrNull;
       return RegionPlan(
         sharing: sharing,
         routing: routing,
@@ -1762,32 +1773,43 @@ class RegionsState extends ChangeNotifier {
         mapProblem: mapProblem,
         offroad: offroad,
         offroadProblem: offroadProblem,
-        sharedOffroadTerrainBytes: commonTerrain,
-        sharedOffroadTerrainDiskBytes: commonDisk,
-        sharedMapTerrainBytes: mapTerrain,
-        sharedMapTerrainDiskBytes: mapTerrainDisk,
-        sharedMapOffroadTerrainBytes: mapOffroadBytes,
-        sharedMapOffroadTerrainDiskBytes: mapOffroadDisk,
+        directionsTerrain: directionsTerrain,
+        mapTerrain: bounds == null || elevation == null ? null :
+            (selection: TerrainSelection(elevation.def.id, bounds, tileRing: true, outline: outline), estimate: elevation.estimate),
       );
     }
+    if (!mapData) return done();
     if (bounds == null) return done(mapProblem: 'This region has no outline yet.');
     final layers = mapLayers;
     if (layers.isEmpty) return done(mapProblem: 'No map layer that can be kept offline is switched on.');
     final (layers: map, problem: problem) = await _planMap(bounds, outline, sharing: sharing);
-    final terrainProblem = map.where((m) => m.tileRing && !m.estimate.allowed).firstOrNull?.estimate.problem;
-    var mapProblem = terrainProblem ?? problem;
+    final required = map.where((m) => m.requiredForMap && !m.canDownload).firstOrNull;
+    var mapProblem = required == null ? problem : required.estimate.problem ?? 'Could not prepare ${required.def.title}.';
+    if (_mapElevation != null && !map.any((m) => m.def.isBase)) {
+      mapProblem = 'A base map is required to download this map.';
+    }
     if (mapProblem == null && map.isNotEmpty && map.every((m) => !m.estimate.allowed)) {
       mapProblem = map.first.estimate.problem ?? 'This region is too big to download the map in one go.';
     }
-    if (offroad?.allowed == true && map.any((m) => m.tileRing && m.estimate.allowed && m.estimate.maxZoom >= kOffroadElevationZoom)) {
-      for (final pack in offroad!.packs) {
-        final overlap = await maps.engine.estimate(kOffroadElevationLayer, bounds, zoom: kOffroadElevationZoom,
-            tileRing: true, outline: outline, within: terrainBox(bounds, pack.pack.bounds));
-        mapOffroadBytes += overlap.bytes;
-        mapOffroadDisk += overlap.bytes + overlap.bytesAlready;
-      }
-    }
     return done(map: map, mapProblem: mapProblem);
+  }
+
+  /// Prices unique terrain cells across any selection of regions and packages, grouped by their tile store.
+  Future<({int download, int disk})> terrainSize(Iterable<TerrainSelection> selections) async {
+    final byLayer = <String, List<TerrainSelection>>{};
+    for (final area in selections) {
+      (byLayer[area.layer] ??= []).add(area);
+    }
+    var download = 0, disk = 0;
+    for (final areas in byLayer.values) {
+      final estimate = await maps.engine.estimateTerrain(areas);
+      if (!estimate.allowed && estimate.bytes == 0) {
+        throw StateError(estimate.problem ?? 'Could not work out the size of the terrain.');
+      }
+      download += estimate.bytes;
+      disk += estimate.bytes + estimate.bytesAlready;
+    }
+    return (download: download, disk: disk);
   }
 
   /// The off-road part of [r]: the packs that cover it (one pack is downloaded once, whichever region brings it) and the terrain
@@ -1808,16 +1830,20 @@ class RegionsState extends ChangeNotifier {
     if (maps.engine.layer(kOffroadElevationLayer) == null) return (null, 'Off-road needs the Elevation map layer, which is not installed.');
     final out = <OffroadPackPlan>[];
     for (final p in packs) {
+      final selection = TerrainSelection(kOffroadElevationLayer, terrainBox(bounds, p.bounds), zoom: kOffroadElevationZoom);
       AreaEstimate e;
       try {
-        e = await maps.engine.estimate(kOffroadElevationLayer, terrainBox(bounds, p.bounds), zoom: kOffroadElevationZoom);
+        e = await maps.engine.estimateTerrain([selection]);
       } catch (err) {
         logError('Off-road terrain size for ${r.id}', error: err);
         e = const AreaEstimate(tiles: 0, bytes: 0, maxZoom: kOffroadElevationZoom, allowed: false, problem: 'Could not work out the size of the terrain heights.');
       }
-      out.add(OffroadPackPlan(p, onPhone: _packOnPhone(p.relativePath()) || _packKept(p.relativePath()), elevation: e));
+      out.add(OffroadPackPlan(p, onPhone: _packOnPhone(p.relativePath()) || _packKept(p.relativePath()), elevation: e, selection: selection));
     }
-    return (OffroadPlan(out), null);
+    final failed = out.where((p) => !p.elevation.allowed).firstOrNull;
+    final terrain = failed?.elevation ?? (out.length == 1 ? out.single.elevation :
+        await maps.engine.estimateTerrain([for (final p in out) p.selection]));
+    return (OffroadPlan(out, terrain), null);
   }
 
   final Map<String, bool> _offroadCover = {};
@@ -1954,46 +1980,59 @@ class RegionsState extends ChangeNotifier {
     await policy.checkDownload(anyway: anyway);
     places = (places || routing) && placesAvailable;
     final bounds = r.bounds;
-    final outline = map && bounds != null ? await _mapOutline(r) : null;
+    final outline = (map || routing) && bounds != null ? await _mapOutline(r) : null;
     final engine = maps.engine;
     final mapDownload = <MapLayerPlan>[];
-    RegionPlan? combined;
+    final combined = offroad || (map && _mapElevation != null && (routing || places))
+        ? await _plan(r, outline: outline, routingAndPlaces: routing || places, offroadData: offroad, mapData: map)
+        : null;
     if (map && bounds != null) {
-      if (_mapElevation != null && (routing || places || offroad)) {
-        combined = await _plan(r, routingAndPlaces: routing || places, offroadData: offroad);
-      }
       final kept = _kept[r.id];
       final owned = kept == null ? const <DownloadedArea>[] : _areasOf(kept);
       final selected = combined?.map ?? (await _planMap(bounds, outline)).layers;
+      if (_mapElevation != null && !selected.any((m) => m.def.isBase)) {
+        throw StateError(combined?.mapProblem ?? 'A base map is required to download this map.');
+      }
       for (final layer in selected) {
         if (owned.any((a) => engine.downloadLayerOf(a.layerId) == engine.downloadLayerOf(layer.def.id) &&
             (!layer.tileRing || a.tileRing))) {
           continue;
         }
-        if (layer.estimate.allowed) {
+        if (layer.canDownload) {
           mapDownload.add(layer);
-        } else if (layer.tileRing) {
-          throw StateError(layer.estimate.problem ?? 'Could not prepare the terrain for this map.');
+        } else if (layer.requiredForMap) {
+          throw StateError(layer.estimate.problem ?? 'Could not prepare ${layer.def.title}.');
         }
       }
     }
-    if (checkSpace || mapDownload.any((layer) => layer.tileRing)) {
+    if (checkSpace || offroad || mapDownload.any((layer) => layer.tileRing)) {
       var bytes = mapDownload.fold<int>(0, (total, layer) => total + layer.estimate.bytes);
       if (combined == null) {
         bytes += knownDownloadBytes(r, routing: routing, map: false, places: places, offroad: offroad);
       } else {
         final cost = costOf(r);
-        final addingTerrain = mapDownload.any((layer) => layer.tileRing);
+        final terrain = <TerrainSelection>[];
+        final mapTerrain = combined.mapTerrain;
+        if (mapTerrain != null && mapDownload.any((layer) => layer.tileRing)) {
+          terrain.add(mapTerrain.selection);
+          bytes -= mapTerrain.estimate.bytes;
+        }
         if (routing) {
           bytes += combined.routing?.downloadBytes ?? cost.routing ?? 0;
-          if (addingTerrain && combined.routing != null) bytes -= combined.sharedMapTerrainBytes;
+          final directionsTerrain = combined.directionsTerrain;
+          if (directionsTerrain != null && directionsTerrain.estimate.allowed) {
+            terrain.add(directionsTerrain.selection);
+            bytes -= directionsTerrain.estimate.bytes;
+          }
         } else if (places) {
           bytes += combined.places?.downloadBytes ?? cost.places ?? 0;
         }
         if (offroad && combined.offroadAllowed) {
-          final overlap = combined.offroadTerrainOverlap(map: addingTerrain, routing: routing);
-          bytes += combined.offroad!.downloadBytes - overlap.download;
+          final packPlan = combined.offroad!;
+          terrain.addAll(packPlan.packs.map((p) => p.selection));
+          bytes += packPlan.downloadBytes - packPlan.terrain.bytes;
         }
+        bytes += (await terrainSize(terrain)).download;
       }
       await _checkSpace(bytes);
     }
@@ -2033,7 +2072,7 @@ class RegionsState extends ChangeNotifier {
     }
     // The off-road part never fails silently: what stopped it is kept and said after the other parts are saved (they have started).
     String? offroadProblem;
-    if (offroad) offroadProblem = await _addOffroad(k, r, anyway: anyway, only: !routing && !map && !places);
+    if (offroad) offroadProblem = await _addOffroad(k, r, anyway: anyway, only: !routing && !map && !places, combined: combined);
     if (!k.routing && !k.places && k.areas.isEmpty && k.offroad.isEmpty) _kept.remove(r.id);
     await _save();
     await refresh();
@@ -2062,10 +2101,10 @@ class RegionsState extends ChangeNotifier {
   ///
   /// Returns why nothing was started (plain words, for the person), or null when it started. [only]: off-road is all that was asked
   /// for (Add off-road), so a region with no pack over it is said, not passed over.
-  Future<String?> _addOffroad(_Kept k, RegionRecord r, {required bool anyway, bool only = false}) async {
+  Future<String?> _addOffroad(_Kept k, RegionRecord r, {required bool anyway, bool only = false, RegionPlan? combined}) async {
     // WORDING (cache-pm): these four sentences.
     if (held) return _heldOffroad;
-    final (plan, problem) = await _offroadPlan(r);
+    final (plan, problem) = combined == null ? await _offroadPlan(r) : (combined.offroad, combined.offroadProblem);
     if (plan == null) {
       if (problem != null) {
         logError('Off-road data: no plan for ${r.id}', detail: problem);
@@ -2088,7 +2127,7 @@ class RegionsState extends ChangeNotifier {
       }
       // The terrain heights of the region itself (where the pack covers it), not the whole pack: tiles that two regions share are
       // kept once by the layer engine.
-      final box = terrainBox(r.bounds!, p.bounds);
+      final box = pp.selection.bounds;
       final label = 'Off-road terrain for ${r.name}';
       final have = [
         for (final a in maps.engine.areasOf(kOffroadElevationLayer))
@@ -2833,7 +2872,13 @@ class RegionsState extends ChangeNotifier {
 
   Future<void> updateMap(String id, {bool anyway = false}) async {
     await policy.checkDownload(anyway: anyway);
-    for (final area in _kept[id]?.areas ?? const <String>[]) {
+    final k = _kept[id];
+    if (k == null || _fillingMapTerrain.containsKey(id) || _mapTerrainOf(k)?.phase == AreaPhase.running) return;
+    if (_needsMapTerrain(k)) {
+      await _fillMapTerrain(k, _clock(), automatic: false, anyway: anyway);
+      return;
+    }
+    for (final area in k.areas) {
       await maps.engine.update(area, anyway: anyway);
     }
   }

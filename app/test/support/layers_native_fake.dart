@@ -1,4 +1,4 @@
-import 'dart:io' show sleep;
+import 'dart:io' show File, sleep;
 import 'dart:convert';
 
 import 'package:cache/maps/geo.dart';
@@ -8,7 +8,7 @@ const GeoBounds layersHome = GeoBounds(south: 42.50, west: -113.80, north: 42.60
 
 /// The core's layer engine as far as the app can tell: a stateful stand-in for the cs_layers_* calls and layer_download
 /// jobs, living in the core's worker isolate (so it holds its state there). It answers like cache_search.h says.
-class LayersNative implements CsNative {
+class LayersNative implements CsNative, CsJobNative {
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 
@@ -16,6 +16,7 @@ class LayersNative implements CsNative {
   int scale = 1;
   int plans = 0;
   int planMs = 0;
+  String? startMarker;
 
   /// After a job has reported done, every list call takes this long (a call that queues behind a long one at the server).
   int listBlockMs = 0;
@@ -86,6 +87,7 @@ class LayersNative implements CsNative {
     port = ((jsonDecode(configJson) as Map)['test_port'] as num?)?.toInt() ?? 4321;
     scale = ((jsonDecode(configJson) as Map)['test_scale'] as num?)?.toInt() ?? 1;
     planMs = ((jsonDecode(configJson) as Map)['test_plan_ms'] as num?)?.toInt() ?? 0;
+    startMarker = (jsonDecode(configJson) as Map)['test_start_marker'] as String?;
     listBlockMs = ((jsonDecode(configJson) as Map)['test_list_block_ms'] as num?)?.toInt() ?? 0;
     initialListMs = ((jsonDecode(configJson) as Map)['test_initial_list_ms'] as num?)?.toInt() ?? 0;
     supportsDefinitions = (jsonDecode(configJson) as Map)['test_definitions'] == true;
@@ -189,15 +191,21 @@ class LayersNative implements CsNative {
         'partial': true,
       });
     }
-    jobs[id] = {'area': p['area'], 'update': p['update'] == true, 'polls': 0, 'cancelled': false, 'fail': p['name'] == 'fails'};
+    jobs[id] = {'area': p['area'], 'update': p['update'] == true, 'polls': 0, 'cancelled': false, 'fail': p['name'] == 'fails',
+      'paused': p['start_paused'] == true};
+    if (startMarker case final marker?) {
+      File(marker).writeAsStringSync('started');
+      sleep(const Duration(milliseconds: 250));
+    }
     return id;
   }
 
   @override
   String? jobProgress(int job) {
     final j = jobs[job]!;
-    j['polls'] = (j['polls'] as int) + 1;
     if (j['cancelled'] == true) return jsonEncode({'state': 'cancelled', 'done': 3, 'total': 20, 'error': null});
+    if (j['paused'] == true) return jsonEncode({'state': 'running', 'done': 0, 'total': 0, 'error': null});
+    j['polls'] = (j['polls'] as int) + 1;
     if (j['fail'] == true && (j['polls'] as int) > 1) {
       return jsonEncode({'state': 'failed', 'done': 3, 'total': 20, 'error': {'code': 'offline', 'message': 'x'}});
     }
@@ -216,12 +224,20 @@ class LayersNative implements CsNative {
 
   @override
   int jobCancel(int job) {
+    calls.add('jobCancel:$job');
     jobs[job]!['cancelled'] = true;
     return 0;
   }
 
   @override
   void jobFree(int job) => frees++;
+
+  @override
+  String? jobSet(int job, String json) {
+    calls.add('jobSet:$job:$json');
+    jobs[job]!['paused'] = (jsonDecode(json) as Map)['paused'];
+    return json;
+  }
 }
 
 CsNative makeLayersNative() => LayersNative();
