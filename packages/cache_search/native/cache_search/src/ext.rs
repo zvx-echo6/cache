@@ -650,12 +650,17 @@ impl crate::handle::Handle {
     /// query with the handle's query embedder, unless the request carries `query_vector`. With a places feed plugged in
     /// (the regions engine), the tiles around the centre are fetched first, waiting up to 3 seconds.
     pub fn map_search(&self, request_json: &str) -> Result<String> {
+        let request = parse_json(request_json, "request")?;
+        if request.as_object().is_some_and(|request| request.len() == 1 && request.get("release_map_items").and_then(|v| v.as_bool()) == Some(true)) {
+            let released = self.ext.map_data.as_ref().is_some_and(|store| store.release_map_search());
+            return Ok(serde_json::json!({"released": released}).to_string());
+        }
         let core = self
             .ext
             .map_places
             .as_ref()
             .ok_or_else(|| Error::new(ErrorCode::NotConfigured, "map search needs \"places\": {\"packs\": [...]} in the cs_open config"))?;
-        let (query, mut opts) = cache_places::map::parse_request(&parse_json(request_json, "request")?).map_err(map_err)?;
+        let (query, mut opts) = cache_places::map::parse_request(&request).map_err(map_err)?;
         if opts.near.is_none() {
             opts.near = self.location.as_ref().map(|l| (l.lat, l.lon));
         }
@@ -665,7 +670,9 @@ impl crate::handle::Handle {
             opts.prepared = core.feed.prepare(lat, lon, cache_places::feed::SEARCH_PREPARE_WAIT);
         }
         let embed: Option<&QueryEmbedder> = self.embedder.as_deref().map(|f| f as _);
-        let v = core.search(&query, &opts, embed).map_err(map_err)?;
+        let v = core.search_with_personal(&query, &opts, embed, |q, centre| {
+            if opts.map_items { self.ext.search_map_items(q, centre) } else { Vec::new() }
+        }).map_err(map_err)?;
         Ok(v.to_string())
     }
 

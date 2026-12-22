@@ -6,6 +6,7 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:cache/groups/groups_map_state.dart';
 import 'package:cache/location/location_service.dart';
 import 'package:cache/maps/map_tap.dart';
 import 'package:cache/regions/area_lookup.dart';
@@ -14,6 +15,8 @@ import 'package:cache/maps/maps_state.dart';
 import 'package:cache/maps/style/style_generator.dart';
 import 'package:cache/maps/user_layers.dart';
 import 'package:cache/nav/nav_state.dart';
+import 'package:cache/notebook/notebook_model.dart';
+import 'package:cache/notebook/notebook_state.dart';
 import 'package:cache/screens/maps_screen.dart';
 import 'package:cache/theme.dart';
 import 'package:cache_search/cache_search.dart';
@@ -25,6 +28,8 @@ import 'package:maplibre_gl/maplibre_gl.dart';
 import 'location_service_test.dart' show FakeSource;
 import 'navigation_camera_test.dart' show CameraController, NoSurface;
 import 'support/drive_rig.dart';
+import 'support/groups_rig.dart';
+import 'support/notebook_fake.dart';
 import 'support/test_layer_engine.dart';
 
 // ---- the pure choice ------------------------------------------------------------------------------------------------------
@@ -294,9 +299,14 @@ class _Maps {
   late MapsState maps;
   late DriveRig rig;
   late UserLayersState userLayers;
+  final layerFeatures = <Map<String, dynamic>>[];
+  final layerWrites = <String>[];
   final _TapCamera camera = _TapCamera();
   final List<String> openedBooks = [];
+  void Function(NbEntry)? onOpenEntry;
   AreaSource? areas;
+  GroupsMapState? groups;
+  NotebookState? notebooks;
   late MapLibreMap map;
   late MapLibrePlatform Function() _platform;
 
@@ -314,14 +324,23 @@ class _Maps {
     final engine = TestLayerEngine(published: const [_trailDef]);
     maps = MapsState(engine: engine, settingsDirOverride: dir);
     rig = DriveRig();
-    userLayers = UserLayersState((call, [arg]) async => switch (call) {
+    userLayers = UserLayersState((call, [arg]) async {
+      if (call != 'list' && call != 'get') layerWrites.add(call);
+      return switch (call) {
           'list' => {
               'layers': [
                 {'id': 'L1', 'kind': 'layer', 'name': 'Test book', 'visible': true, 'notebook_id': 'nb-1'},
+                {'id': 'y2', 'kind': 'layer', 'name': 'Camp route', 'visible': false},
               ],
+              'repeater_lists': [{'id': 'l3', 'kind': 'repeaters', 'name': 'Camp radio', 'visible': false}],
             },
+          'get' when arg == 'y2' => {'features': layerFeatures},
+          'get' when arg == 'l3' => {'repeaters': [
+            {'item': 1, 'name': 'KM7ABC', 'lat': 42.5, 'lon': -113.5, 'frequency': '146.940 MHz'},
+          ]},
           _ => <String, dynamic>{'features': <Object>[]},
-        });
+        };
+    });
     await tester.runAsync(() async {
       await rig.setUp();
       await location.init();
@@ -342,7 +361,10 @@ class _Maps {
         glyphsLoader: () async => 'file:///test/fonts/{fontstack}/{range}.pbf',
         elevation: rig.elevation,
         userLayers: userLayers,
+        groupsMap: groups,
+        notebooks: notebooks,
         onOpenNotebook: openedBooks.add,
+        onOpenEntry: onOpenEntry,
         areas: areas,
       ),
     ));
@@ -871,6 +893,174 @@ void _screenTests() {
       await m.finish(tester);
     });
 
+    testWidgets('search opens the imported feature and repeater cards and keeps both layers hidden', (tester) async {
+      final m = _Maps();
+      const bbox = [42.4, -113.6, 42.6, -113.4];
+      final kinds = [
+        ('layer_pin', 'Point', [-113.5, 42.5], null),
+        ('line', 'LineString', [[-113.6, 42.4], [-113.4, 42.6]], bbox),
+        ('area', 'Polygon', [[[-113.6, 42.4], [-113.4, 42.4], [-113.4, 42.6], [-113.6, 42.4]]], bbox),
+      ];
+      for (final (i, spec) in kinds.indexed) {
+        m.layerFeatures.add({..._raw(spec.$2, spec.$3, {'layer': 'y2', 'name': 'Camp ${spec.$1}'}), 'id': i + 1});
+      }
+      await m.pump(tester);
+      Future<void> pick(MapPlace row) async {
+        m.rig.backend.onSearch = (q, {near, meaning}) async =>
+            MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [row]);
+        m.nav.onQueryChanged(row.name);
+        await m.nav.submitSearch();
+        await tester.pump();
+        await tester.tap(find.byKey(ValueKey('map-result-${row.id}')));
+        for (var i = 0; i < 4; i++) {
+          await tester.pump(const Duration(milliseconds: 40));
+        }
+      }
+      for (final (i, spec) in kinds.indexed) {
+        final id = 'item:y2/${i + 1}';
+        final name = 'Camp ${spec.$1}';
+        await pick(MapPlace(id: id, ref: id, type: spec.$1, name: name, kind: '',
+          lat: 42.5, lon: -113.5, source: 'mine', detail: 'Camp route', hidden: true, bbox: spec.$4));
+        expect(m.nav.selected?.name, name);
+        expect(m.nav.selected?.kind, 'Camp route');
+        expect(m.nav.selected?.bbox, spec.$4);
+      }
+      expect(m.camera.cameras.whereType<List>().any((u) => u.first == 'newLatLngBounds'), isTrue);
+      m.camera.cameras.clear();
+      m.layerFeatures.add({..._raw('LineString', [[-113.5, 42.5], [-113.5, 42.5]], {'name': 'Single spot'}), 'id': 4});
+      await pick(const MapPlace(id: 'item:y2/4', ref: 'item:y2/4', type: 'line', name: 'Single spot', kind: '',
+        lat: 42.5, lon: -113.5, source: 'mine', bbox: [42.5, -113.5, 42.5, -113.5]));
+      expect(m.camera.cameras.whereType<List>().map((u) => u.first), contains('newCameraPosition'));
+      expect(m.camera.cameras.whereType<List>().map((u) => u.first), isNot(contains('newLatLngBounds')));
+      await pick(const MapPlace(id: 'item:y2/5', ref: 'item:y2/5', type: 'line', name: 'Removed route', kind: '',
+        lat: 42.5, lon: -113.5, source: 'mine'));
+      expect(find.text('No longer available'), findsOneWidget);
+      expect(m.nav.searchOpen, isTrue);
+      await pick(const MapPlace(id: 'item:l3/1', ref: 'item:l3/1', type: 'repeater', name: 'KM7ABC',
+        kind: '', source: 'mine', lat: 42.5, lon: -113.5, detail: 'Camp radio', hidden: true));
+      expect(m.userLayers.selectedRepeater.value?.name, 'KM7ABC');
+      expect(m.layerWrites, isEmpty);
+      expect(m.userLayers.layerById('y2')?.visible, isFalse);
+      expect(m.userLayers.layerById('l3')?.visible, isFalse);
+      await m.finish(tester);
+    });
+
+    testWidgets('search opens a notebook repeater with its radio settings and entry action', (tester) async {
+      final notebooks = fakeNotebook(FakeNotebookBackend());
+      final book = await notebooks.saveNotebook(template: 'repeaters', map: false,
+        def: const NotebookDef(name: 'Camp radio', fields: [LogField(label: 'Frequency', type: FieldType.text)]));
+      final pin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
+        title: 'KM7DEF', place: const NbPlace(lat: 42.5, lon: -113.5),
+        values: {book.def.visible.single.fid!: '440.125 MHz'});
+      final opened = <String>[];
+      final m = _Maps()
+        ..notebooks = notebooks
+        ..onOpenEntry = (entry) => opened.add(entry.id);
+      await m.pump(tester);
+      final id = 'entry:${pin.id}';
+      m.rig.backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [
+        MapPlace(id: id, ref: id, source: 'mine', type: 'repeater', name: 'KM7DEF', kind: '', lat: 42.5, lon: -113.5, hidden: true),
+      ]);
+      m.nav.onQueryChanged('KM7DEF');
+      await m.nav.submitSearch();
+      await tester.pump();
+      await tester.tap(find.byKey(ValueKey('map-result-$id')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('repeater-card')), findsOneWidget);
+      expect(find.text('440.125 MHz'), findsOneWidget);
+      expect(find.byType(NotebookPinSheet), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('repeater-open-list')));
+      expect(opened, [pin.id]);
+      expect(notebooks.notebook(book.id)?.map, isFalse);
+      await m.finish(tester);
+      notebooks.dispose();
+    });
+
+    testWidgets('a saved search row removed before the tap reports that it is gone', (tester) async {
+      final m = _Maps();
+      await m.pump(tester);
+      m.rig.backend.saved.add(('Camp', 42.5, -113.5));
+      m.rig.backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: const []);
+      m.nav.onQueryChanged('Camp');
+      await m.nav.submitSearch();
+      await tester.pump();
+      m.rig.backend.saved.clear();
+      await tester.tap(find.byKey(const ValueKey('map-result-saved:k0')));
+      await tester.pump();
+      expect(find.text('No longer available'), findsOneWidget);
+      expect(m.nav.selected, isNull);
+      await m.finish(tester);
+    });
+
+    testWidgets('search opens the notebook pin and approximate member sheets', (tester) async {
+      final g = await GroupsRig.create(tester);
+      g.fake
+        ..add('g1', 'Family', who: [member('sam', 'Sam')])
+        ..positions['g1'] = [position('sam', 'Sam', precision: 'approx', at: g.clock.subtract(const Duration(minutes: 3)))];
+      await g.start(tester);
+      final notebookBackend = FakeNotebookBackend();
+      final notebooks = fakeNotebook(notebookBackend);
+      final book = await notebooks.ensureSavedPlaces();
+      final pin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
+        title: 'Quiet spring', place: const NbPlace(lat: 42.5, lon: -113.5, key: 'k0'));
+      final oldPin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
+        title: 'Quiet camp', place: const NbPlace(lat: 42.5, lon: -113.5));
+      (notebookBackend.entries.singleWhere((e) => e['id'] == oldPin.id)['place'] as Map).remove('key');
+      final m = _Maps()
+        ..groups = g.map
+        ..notebooks = notebooks;
+      await m.pump(tester);
+      await g.settle(tester);
+      Future<void> pick(MapPlace row) async {
+        m.rig.backend.onSearch = (q, {near, meaning}) async =>
+            MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [row]);
+        m.nav.onQueryChanged(row.name);
+        await m.nav.submitSearch();
+        await tester.pump();
+        await tester.tap(find.byKey(ValueKey('map-result-${row.id}')));
+        await g.settle(tester);
+      }
+      final id = 'entry:${pin.id}';
+      await pick(MapPlace(id: id, ref: id, source: 'mine', type: 'entry',
+        name: 'Quiet spring', kind: '', lat: 42.5, lon: -113.5, detail: book.name));
+      expect(find.byType(NotebookPinSheet), findsOneWidget);
+      expect(find.byKey(const ValueKey('pin-directions')), findsOneWidget);
+      Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
+      await g.settle(tester);
+      m.rig.backend.saved.addAll([('Quiet spring', 42.5, -113.5), ('Quiet camp', 42.5, -113.5)]);
+      m.rig.backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: const []);
+      m.nav.onQueryChanged('uiet');
+      await m.nav.submitSearch();
+      await tester.pump();
+      expect(find.byKey(const ValueKey('map-result-saved:k0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('map-result-saved:k1')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('map-result-saved:k0')));
+      await g.settle(tester);
+      expect(tester.widget<NotebookPinSheet>(find.byType(NotebookPinSheet)).entry.id, pin.id);
+      Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
+      await g.settle(tester);
+      m.nav.onQueryChanged('uiet');
+      await m.nav.submitSearch();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('map-result-saved:k1')));
+      await g.settle(tester);
+      expect(tester.widget<NotebookPinSheet>(find.byType(NotebookPinSheet)).entry.id, oldPin.id);
+      Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
+      await g.settle(tester);
+      g.map.setMemberShown('sam', false);
+      await pick(const MapPlace(id: 'member:sam', ref: 'sam', source: 'member', type: 'member',
+        name: 'Sam', kind: 'Group', lat: 43.6, lon: -116.2, hidden: true, approximate: true, detail: 'Family · 3 min ago · Approximate area'));
+      expect(find.byKey(const ValueKey('member-sheet-name')), findsOneWidget);
+      expect(find.byKey(const ValueKey('member-show-area')), findsOneWidget);
+      expect(find.byKey(const ValueKey('member-directions')), findsNothing);
+      expect(g.map.memberShown('sam'), isFalse);
+      await m.finish(tester);
+      notebooks.dispose();
+      await g.dispose(tester);
+    });
+
     testWidgets('a tap on nothing drops a pin where it was, in place of the card that was open (no search of a name)', (tester) async {
       final m = _Maps();
       await m.pump(tester);
@@ -900,6 +1090,18 @@ void _screenTests() {
 }
 
 void main() {
+  test('a layer point is readable for search without drawing it in the user layer', () async {
+    final point = {..._raw('Point', [-113.5, 42.5], {'name': 'Camp'}), 'id': 1};
+    final line = {..._raw('LineString', [[-113.5, 42.5], [-113.6, 42.6]], {'name': 'Approach'}), 'id': 2};
+    final layers = UserLayersState((op, [id]) async => op == 'list'
+        ? {'layers': [{'id': 'layer', 'kind': 'layer', 'name': 'Camp', 'visible': true}]}
+        : {'features': [point, line]});
+    addTearDown(layers.dispose);
+    await layers.reload();
+    expect((await layers.layerFeature('layer', 1))?.$2, point);
+    final features = (await layers.mapGeoJson())['features'] as List;
+    expect(features.single['geometry'], line['geometry']);
+  });
   areaFitSettle = Duration.zero;
   TestWidgetsFlutterBinding.ensureInitialized();
   _pureTests();

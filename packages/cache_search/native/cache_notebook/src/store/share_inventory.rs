@@ -98,6 +98,9 @@ pub fn share_inventory(path: &Path) -> Result<Vec<ShareNotebook>> {
     let photo_dir = path.with_file_name("photos");
     let mut result = Vec::new();
     for book in all_notebooks(&tx)? {
+        if tracks::is_book(&tx, &book.id)? {
+            continue;
+        }
         let (id, display, stored, origin, linked_origin): (
             Option<String>,
             Option<String>,

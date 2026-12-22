@@ -125,7 +125,10 @@ class _NotebooksScreenState extends State<NotebooksScreen> {
     if (!mounted) return;
     if (choice == 'new') _new();
     if (choice == 'file') {
-      await addMapFile(context, notebooks: nb, userLayers: widget.deps.userLayers, onShowList: (id) {
+      await addMapFile(context, notebooks: nb, userLayers: widget.deps.userLayers, onOpenTrack: (entry) {
+        final book = nb.notebook(entry.notebookId);
+        if (mounted && book != null) openNotebookEntry(context, widget.deps, book, entry);
+      }, onShowList: (id) {
         final made = nb.notebook(id);
         if (made != null) {
           _open(made);

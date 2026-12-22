@@ -899,8 +899,8 @@ char *cs_live_preview(const char *request_json);
  * (not_configured otherwise). Distances are metres, durations seconds, bearings degrees clockwise from north. A request with a
  * key the call does not know is bad_json.
  *
- * cs_map_search: {"query": "...", "near"?: {"lat","lon"}, "limit"?: 10 (1-30), "meaning"?: true, "query_vector"?: {"model","vector":[...]}}
- *   One search box. The query is read as: coordinates (decimal, degrees-minutes-seconds, USNG/MGRS, Plus Codes; a short Plus
+ * cs_map_search: {"query": "...", "near"?: {"lat","lon"}, "limit"?: 10 (1-30), "meaning"?: true, "query_vector"?: {"model","vector":[...]}, "map_items"?: false}
+ *   One search box. The query is read as: coordinates (decimal, degrees and decimal minutes, degrees-minutes-seconds, UTM, USNG/MGRS, Plus Codes; a short Plus
  *   Code is completed from "near"), else a place name, a category ("pharmacy", "gas"), or a meaning ("somewhere to get water").
  *   A town named in the query anchors it ("pharmacy near Burley" ranks from Burley). "near" is the map centre or the GPS fix
  *   (default: the fix from cs_set_location); every result reports its distance and direction from it. "meaning" runs the
@@ -921,7 +921,7 @@ char *cs_live_preview(const char *request_json);
  *      its midnight; end > 1440 runs past midnight), and with it "timezone" (IANA) and "utc_offset_min" (now) when the zone of the
  *      position is known}; "kind" is the text for the card ("Drinking water tap"), "kind_id"
  *      and "kind_label" (after "kind", when the pack has kinds) are the stable id (drinking_water, picnic_shelter, town) and the
- *      label, and "unnamed":true marks a place that has no name (its "name" is then its kind label); a coordinates result also has "formats" (decimal, dms, usng,
+ *      label, and "unnamed":true marks a place that has no name (its "name" is then its kind label); a coordinates result also has "formats" (decimal, dms, ddm, utm, usng,
  *      plus_code), "format" and "precision_m"; a category result has no position (its nearest places follow it). "id" is what
  *      cs_map_route takes as an end: "place:<id>", "town:<id>", "addr:<uid>/<number>", "loc:<lat>,<lon>", "kind:<id>".
  *      An address result (a query that starts with a house number) has "type":"address","kind":"Address","kind_id":"address",
@@ -929,6 +929,10 @@ char *cs_live_preview(const char *request_json);
  *      was placed between its neighbours rather than found. A kind of place matched by meaning is a category row with
  *      "id":"kind:<kind id>","matched":"meaning" and "category" (its category or null), followed by its nearest places; as a
  *      route end "kind:<id>" is the nearest place of that kind to the GPS fix.
+ *   Interactive Maps sets "map_items": true. Personal rows can appear without an installed region. They carry "source":"mine",
+ *   "ref" ("entry:<id>" or "item:<list id>/<ord>"), "detail" (notebook or layer), "hidden", optional "pin_color" and
+ *   "bbox" ([south, west, north, east] for shapes), and type "entry", "repeater", "layer_pin", "line" or "area".
+ *   A street without a house number has type "street" with its centre and "bbox". Route to these rows by "lat","lon","name".
  *
  * cs_map_route: {"from"?, "to", "via"?: [...], "mode"?: "drive"|"walk"|"bike"|"offroad_foot"|"offroad_vehicle", "land_access"?: "strict"|"pragmatic"|"emergency",
  *   "alternatives"?: 0-3 (default 2), "drive_choice"?: bool (default false), "base_route_id"?: string}

@@ -65,6 +65,10 @@ const String kStackSource = 'cache-stack';
 const String kStackMarkers = 'stack-markers';
 
 /// A distance being measured (the ring's Measure): its line and its points.
+const String kLiveTrackSource = 'cache-track-live';
+const String kSavedTrackSource = 'cache-tracks';
+const String kLiveTrackLine = 'track-live-line';
+const String kSavedTrackLine = 'track-saved-line';
 const String kMeasureSource = 'cache-measure';
 const String kMeasureLine = 'measure-line';
 const String kMeasurePoints = 'measure-points';
@@ -251,6 +255,9 @@ Map<String, dynamic> buildMapStyle({
     'type': 'geojson',
     'data': {'type': 'FeatureCollection', 'features': <Object>[]},
   };
+  for (final source in [kSavedTrackSource, kLiveTrackSource]) {
+    sources[source] = {'type': 'geojson', 'data': {'type': 'FeatureCollection', 'features': <Object>[]} };
+  }
   sources[kMeasureSource] = {
     'type': 'geojson',
     'data': {'type': 'FeatureCollection', 'features': <Object>[]},
@@ -537,6 +544,25 @@ Map<String, dynamic> _stackLayer() => {
 const Set<String> _placeNameLayers = {'places_subplace', 'label_other'};
 
 List<Map<String, dynamic>> _routeLayers(MapPalette p, PinStyle? pinStyle) => [
+      for (final (source, id, live) in [
+        (kSavedTrackSource, kSavedTrackLine, false),
+        (kLiveTrackSource, kLiveTrackLine, true),
+      ]) ...[
+        {
+          'id': '$id-casing',
+          'type': 'line',
+          'source': source,
+          'layout': {'line-cap': 'round', 'line-join': 'round'},
+          'paint': {'line-color': p.css('routeCasing'), 'line-width': live ? 7 : 5.5},
+        },
+        {
+          'id': id,
+          'type': 'line',
+          'source': source,
+          'layout': {'line-cap': 'round', 'line-join': 'round'},
+          'paint': {'line-color': live ? '#e45749' : '#7964ce', 'line-width': live ? 4.5 : 3.5},
+        },
+      ],
       {
         'id': kRouteAlt,
         'type': 'line',
@@ -779,6 +805,10 @@ List<String> expectedLayerIds(Map<String, dynamic> omtTemplate, List<StyleLayerU
     kRoadEventDetour,
     kRoadEventSelected,
     kRoadEventChips,
+    '$kSavedTrackLine-casing',
+    kSavedTrackLine,
+    '$kLiveTrackLine-casing',
+    kLiveTrackLine,
     kRouteAlt,
     kRouteCasing,
     kRouteRoad,

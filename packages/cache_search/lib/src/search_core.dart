@@ -158,7 +158,7 @@ class SearchCore {
   /// The map's search box. [query] is a place name, a category, coordinates in any format, or a meaning; [near] is the
   /// map centre or the GPS fix (distances and ranking are from it). [meaning] false skips the vector step (fast, for
   /// results as you type); [queryVector] is the query as the app's embedder made it.
-  Future<MapSearchResponse> mapSearch(String query, {GeoPoint? near, int limit = 10, bool meaning = true, MapQueryVector? queryVector}) async =>
+  Future<MapSearchResponse> mapSearch(String query, {GeoPoint? near, int limit = 10, bool meaning = true, MapQueryVector? queryVector, bool mapItems = false}) async =>
       MapSearchResponse.fromJson(((await _call('mapSearch', {
         'request': {
           'query': query,
@@ -166,9 +166,14 @@ class SearchCore {
           'limit': limit,
           'meaning': meaning,
           'query_vector': ?queryVector?.toJson(),
+          if (mapItems) 'map_items': true,
         },
       })) as Map)
           .cast<String, dynamic>());
+
+  Future<void> releaseMapSearch() async {
+    await _call('mapSearch', {'request': {'release_map_items': true}});
+  }
 
   /// The place the places build linked a base-map chip to (`poi_links`), by the chip's tile [kind] ("attraction"), [name] and point.
   /// `place` is null when the build has no link for it; `linksPresent` false when the places data has none at all (an old build,

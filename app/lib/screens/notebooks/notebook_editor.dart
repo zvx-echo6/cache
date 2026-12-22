@@ -54,7 +54,7 @@ class _NotebookEditorState extends State<NotebookEditor> {
   List<Group>? _recipients;
   bool _checkingRecipients = true;
 
-  bool get _checkRecipients => widget.existing != null && widget.sharing?.notebookPrivacyMayAffectGroups == true;
+  bool get _checkRecipients => widget.existing != null && widget.existing?.tracksBook != true && widget.sharing?.notebookPrivacyMayAffectGroups == true;
 
   @override
   void initState() {
@@ -389,12 +389,12 @@ class _NotebookEditorState extends State<NotebookEditor> {
             title: const Text('Private'),
             subtitle: Text(_privacySubtitle, style: TextStyle(fontSize: 14, color: k.secondary)),
             value: _private,
-            onChanged: _saving || (_private && _checkRecipients && (_recipients?.isNotEmpty ?? false) &&
+            onChanged: widget.existing?.tracksBook == true || _saving || (_private && _checkRecipients && (_recipients?.isNotEmpty ?? false) &&
                     widget.sharing!.groupWideningBlockedReason != null)
                 ? null
                 : (v) => setState(() => _private = v),
           ),
-          if (_private && widget.notebook.privateSharing != null)
+          if (_private && widget.existing?.tracksBook != true && widget.notebook.privateSharing != null)
             SwitchListTile(
               key: const ValueKey('notebook-include'),
               contentPadding: EdgeInsets.zero,
@@ -403,7 +403,7 @@ class _NotebookEditorState extends State<NotebookEditor> {
               value: _shared,
               onChanged: (v) => setState(() => _shared = v),
             ),
-          if ((widget.existing?.placeCount ?? 0) > 0)
+          if ((widget.existing?.placeCount ?? 0) > 0 || widget.existing?.tracksBook == true)
             SwitchListTile(
               key: const ValueKey('notebook-map'),
               contentPadding: EdgeInsets.zero,

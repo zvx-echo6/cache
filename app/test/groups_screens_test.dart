@@ -108,7 +108,7 @@ void main() {
     g.fake
       ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: family())
       ..positions['g1'] = [
-        position('iph', 'iPhone', at: g.clock.subtract(const Duration(minutes: 2))),
+        position('iph', 'iPhone', at: g.clock.subtract(const Duration(minutes: 2, seconds: 10))),
         position('kid', 'Kids\' tablet', state: 'last_known', at: DateTime(2026, 12, 9, 13, 5)),
       ];
     await g.start(tester);

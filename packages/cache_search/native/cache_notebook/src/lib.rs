@@ -17,7 +17,7 @@ pub use store::share_inventory::{group_places_uuid, share_inventory, ShareEntry,
 mod time;
 
 pub use def::{validate_due_every, NotebookDef};
-pub use store::{PlacePoint, PlacesBook};
+pub use store::{MapEntry, PlacePoint, PlacesBook};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -105,6 +105,16 @@ impl Notebook {
     /// what the core keeps in step with the saved places (the saved-places notebook) and the map layers (the others).
     pub fn places_books(&self) -> Result<Vec<PlacesBook>> {
         self.with_conn(|c| store::places_books(c))
+    }
+
+    /// The FTS matches that can be picked on Maps, with a lightweight position projection.
+    pub fn map_search(&self, query: &str) -> Result<Vec<MapEntry>> {
+        self.with_conn(|c| store::map_search(c, query))
+    }
+
+    /// Saves all validated GPX tracks in one transaction, independently of waypoints and map layers.
+    pub fn import_tracks(&self, tracks: Vec<cache_user::mapdata::gpx::GpxTrack>, when: &str) -> Result<Value> {
+        self.with_conn(|c| store::tracks::exchange::import(c, tracks, when))
     }
 
     /// The saved-places notebook's id, made the first time (see the `saved_places` op).
@@ -199,7 +209,9 @@ impl Notebook {
             "recovery_ack_effect" => store::recovery::ack_effect(c, &args)?,
             "recovery_capture_effect" => store::recovery::capture_effect(c, &args)?,
             "search" => store::search(c, &args)?,
+            "map_search" => store::map_search_op(c, &args)?,
             "pins" => store::pins(c, &args)?,
+            op if op.starts_with("track_") => store::tracks::call(c, op, &args)?,
             "saved_places" => store::saved_places(c, &args)?,
             "group_sync_identities" => store::group_sync::identities(c)?,
             "group_sync_save_notebook" => store::group_sync::save_notebook(c, &args)?,

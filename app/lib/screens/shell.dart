@@ -48,6 +48,8 @@ import '../layout/layout_state.dart';
 import '../layout/modules.dart';
 import '../layout/modules_screen.dart';
 import '../location/location_service.dart';
+import '../tracks/track_recorder.dart';
+import '../tracks/pace_counter.dart';
 import '../maps/maps_state.dart';
 import '../maps/user_layers.dart' show Repeater;
 import '../models/search_model.dart' show SearchModel;
@@ -134,6 +136,8 @@ class _JumpBack {
 class Shell extends StatefulWidget {
   const Shell({
     this.recording,
+    this.tracks,
+    this.paces,
     super.key,
     required this.app,
     required this.chat,
@@ -157,6 +161,8 @@ class Shell extends StatefulWidget {
   });
 
   final AppRecording? recording;
+  final TrackRecorder? tracks;
+  final PaceCounter? paces;
 
   /// Ask became the screen shown (true) or stopped being it (false): the app lets the chat model go a while after Ask is left
   /// (AskIdleRelease).
@@ -1136,6 +1142,7 @@ class _ShellState extends State<Shell> {
   );
 
   SettingsDeps get _settingsDeps => SettingsDeps(
+    paces: widget.paces,
     recording: widget.recording,    app: widget.app,
     chat: widget.chat,
     sources: widget.sources,
@@ -1507,33 +1514,7 @@ class _ShellState extends State<Shell> {
 
   /// "Show on map" on a repeater notebook's page: Maps, on the repeater, with its card (the same card a list's repeater had).
   void _showRepeaterEntry(NbEntry e, Notebook book) {
-    final p = e.place;
-    if (p == null) return;
-    String? value(String label) {
-      for (final f in book.def.visible) {
-        if (f.label == label && f.fid != null && e.values[f.fid] is String && (e.values[f.fid] as String).trim().isNotEmpty) return e.values[f.fid] as String;
-      }
-      return null;
-    }
-
-    final onAir = book.def.visible.where((f) => f.label == 'On air').firstOrNull;
-    final air = onAir?.fid == null ? null : e.values[onAir!.fid];
-    _showRepeater(Repeater(
-      listId: book.id,
-      listName: book.name,
-      item: 0,
-      address: 'repeater:${e.id}',
-      name: e.title ?? value('Frequency') ?? 'Repeater',
-      town: value('Town'),
-      lat: p.lat,
-      lon: p.lon,
-      frequency: value('Frequency'),
-      offset: value('Offset'),
-      tone: value('Tone'),
-      mode: value('Mode'),
-      onAir: air is bool ? (air ? 'yes' : 'no') : null,
-      detailsLink: value('Details link'),
-    ));
+    if (e.place != null) _showRepeater(Repeater.fromNotebook(e, book));
   }
 
   /// Directions to a repeater (its row's menu): the way there on the map, as from its card.
@@ -1620,7 +1601,7 @@ class _ShellState extends State<Shell> {
             ask: ({required bool readOnly, VoidCallback? onBack}) => AskScreen(app: widget.app, chat: widget.chat, location: widget.location, chatLocation: widget.chatLocation, onOpenSource: _openSource, onOpenPassage: _openSource, onOpenVideo: _openVideo, onOpenNavigation: _openNavigation, onOpenTarget: _openTarget, layout: widget.layout, readOnly: readOnly, onBack: onBack, held: _heldText, returned: _returnedText, onEditQuestion: _firstQuestionEdited, onHold: _holdTyped, onOpenSettings: _openAskSettings),
           ),
         ModuleId.library => _coreFeature('Library', () => BrowseScreen.inHub(browse: widget.browse, active: _module == ModuleId.library, layout: widget.layout, app: widget.app, hub: widget.hub), libraries: widget.browse.libraries),
-        ModuleId.maps => MapsScreen(offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
+        ModuleId.maps => MapsScreen(tracks: widget.tracks, paces: widget.paces, offerFirstArea: _offerFirstArea, location: widget.location, maps: widget.maps, nav: widget.nav, elevation: widget.elevation, drive: widget.phoneDrive, active: !_onModules && _module == ModuleId.maps, themeId: widget.app.theme, regions: widget.hub.regions, notebooks: widget.notebooks?.notebook, onOpenEntry: _openEntry, onNewEntryAt: _newEntryAt, userLayers: widget.notebooks?.userLayers, onOpenRepeaterList: _openRepeaterList, onOpenNotebook: _openNotebookOverMap, onOpenList: _openListOverMap, about: _about, onBackToJump: _jumpBack == null ? null : _backFromMaps, roadEvents: _roadEvents, groupsMap: widget.hub.groupsMap, onOpenSettings: _openMapsSettings),
         ModuleId.videos => VideosScreen(video: widget.video, zims: _zimVideos, sharing: widget.hub.sharing),
         ModuleId.groups => GroupsScreen(
           env: widget.hub.groups,
