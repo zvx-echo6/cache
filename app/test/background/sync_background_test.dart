@@ -611,6 +611,33 @@ void main() {
       expect(s.running, isTrue);
     });
 
+    test('Sharing recovers when the native lease outlives the foreground wait', () async {
+      File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
+      var held = true;
+      final recovered = Completer<void>();
+      final sharing = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        log: (line) {
+          if (line.startsWith('Sharing: started in') && !recovered.isCompleted) recovered.complete();
+        },
+        opener: (_) async {
+          if (held) throw const CacheSearchException('busy', 'background still owns the lease');
+          return core;
+        },
+      );
+      addTearDown(sharing.dispose);
+      await sharing.init();
+      expect(sharing.error, isNotNull);
+      expect(sharing.running, isFalse);
+      held = false;
+      await recovered.future.timeout(const Duration(seconds: 5));
+      expect(sharing.running, isTrue);
+      expect(lock.engineRuns(kSyncWork), isTrue);
+      expect(sharing.error, isNull);
+    }, timeout: const Timeout(Duration(seconds: 45)));
+
     test('a fresh background mark cannot delay a free native folder', () async {
       File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
       expect(lock.hold(kSyncWork, bump: false), isTrue);

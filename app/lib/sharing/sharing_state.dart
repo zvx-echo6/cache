@@ -1417,6 +1417,7 @@ class _PhoneDriver implements SharingDriver {
   bool _starting = false;
   Timer? _poll;
   Timer? _slowStart;
+  Timer? _busyRetry;
   Timer? _drain;
   StreamSubscription<ConnectionKind>? _net;
 
@@ -1610,13 +1611,17 @@ class _PhoneDriver implements SharingDriver {
     unawaited(s.refreshGroupSync());
   }
 
-  Future<void> _start() async {
-    if (_core != null || _starting) return;
+  Future<void> _start({bool retrying = false}) async {
+    if (_core != null || _starting || _disposed) return;
+    _busyRetry?.cancel();
+    _busyRetry = null;
     _starting = true;
-    s.error = null;
-    s._changed();
+    if (!retrying) {
+      s.error = null;
+      s._changed();
+      s._log('Sharing: starting');
+    }
     final took = Stopwatch()..start();
-    s._log('Sharing: starting');
     // Only says so: a start that hangs leaves this line as the trace of where it stopped. Cancelled when the start ends.
     _slowStart = s._timer(SharingState.kSlowStart, () => s._log('Sharing: still starting after ${SharingState.kSlowStart.inSeconds} s'));
     // the engine's own lines about its start, taken (it never calls into Dart) while the start runs
@@ -1625,9 +1630,9 @@ class _PhoneDriver implements SharingDriver {
       final support = (await s.supportDir()).path;
       if (_disposed) return;
       final dir = Directory('$support/sync');
-      final lock = _lock = BackgroundLock(Directory(syncBackgroundDir(support)));
+      final lock = _lock ??= BackgroundLock(Directory(syncBackgroundDir(support)));
       lock.engineStarted(kSyncWork);
-      _ownershipTimer = Timer.periodic(BackgroundLock.refreshEvery, (_) => lock.engineStarted(kSyncWork));
+      _ownershipTimer ??= Timer.periodic(BackgroundLock.refreshEvery, (_) => lock.engineStarted(kSyncWork));
       if (lock.runs(kSyncWork)) {
         logInfo('Sync: a background round is running; asking it to stop');
         // The mark signals a possible holder. The native lease determines
@@ -1714,7 +1719,7 @@ class _PhoneDriver implements SharingDriver {
               ? await openSyncCore(config, prepare: marker == null ? null : prepare)
               : await opener(marker == null ? config : await prepare());
         } on CacheSearchException catch (e) {
-          if (e.code != 'busy' || busyWait.elapsed >= busyLimit) rethrow;
+          if (e.code != 'busy' || retrying || busyWait.elapsed >= busyLimit) rethrow;
           // An expired mark or timed-out background open can still own the
           // native lease. The reservation fails before identity preparation.
           await lock.waitForSyncRelease(const Duration(milliseconds: 250));
@@ -1727,6 +1732,7 @@ class _PhoneDriver implements SharingDriver {
       final core = opened;
       _lastConfig = config;
       _core = core;
+      s.error = null;
       _groupsHeld = config['groups_hold'] == true;
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
       _groupInventoryReleased = config['defer_group_inventory'] != true;
@@ -1764,13 +1770,20 @@ class _PhoneDriver implements SharingDriver {
       await _refreshStatus();
       s._log('Sharing: started in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');
     } catch (e) {
-      s.error = 'Sharing could not start: ${e is CacheSearchException ? e.message : e}';
-      if (_core == null) _releaseMulticast();
-      // The kind of failure only: the text can carry paths, and this log is shared.
-      s._log('Sharing: start failed after ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s (${e is CacheSearchException ? e.code : e.runtimeType})');
+      final busy = _core == null && e is CacheSearchException && e.code == 'busy';
+      if (!retrying || !busy) {
+        s.error = 'Sharing could not start: ${e is CacheSearchException ? e.message : e}';
+        // The kind of failure only: the text can carry paths, and this log is shared.
+        s._log('Sharing: start failed after ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s (${e is CacheSearchException ? e.code : e.runtimeType})');
+      }
+      if (busy && _enabled && !_disposed) {
+        // Keep foreground intent while the old owner drains. Each later
+        // attempt checks the lease once and yields back to the app.
+        _busyRetry = s._timer(const Duration(seconds: 1), () => unawaited(_start(retrying: true)));
+      }
     } finally {
       if (_core == null) {
-        _releaseEngineMark();
+        if (_busyRetry == null) _releaseEngineMark();
         _releaseMulticast();
       }
       _slowStart?.cancel();
@@ -2264,6 +2277,8 @@ class _PhoneDriver implements SharingDriver {
   void dispose() {
     _disposed = true;
     _diagnostics.dispose();
+    _busyRetry?.cancel();
+    _busyRetry = null;
     _slowStart?.cancel();
     _drain?.cancel();
     _poll?.cancel();
