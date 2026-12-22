@@ -1202,6 +1202,104 @@ void main() {
     }
   });
 
+  testWidgets('Carry on starts Directions and Places even while basemap sizing is unavailable', (tester) async {
+    final r = await _Rig.boot(tester, places: true, connection: ConnectionKind.mobile);
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.download(r.county, routing: true, map: true, anyway: true);
+        r.s.engine.finishAll();
+        final base = r.s.engine.layer('basemap')!;
+        final baseArea = r.s.engine.areasOf(base.id).single;
+        await r.s.engine.delete(baseArea.id);
+        await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+        final parts = r.core.regions[_county]!['parts'] as Map;
+        for (final part in ['routing', 'places']) {
+          (parts[part] as Map)['state'] = 'failed';
+        }
+        await r.regions.refresh();
+
+        await expectLater(r.regions.carryOn(_county, anyway: true), throwsStateError);
+        expect(r.core.added, hasLength(2));
+        expect(r.core.added.last['parts'], ['places', 'routing']);
+        expect(r.regions.regionOf(_county)!.areas.single.tileRing, isTrue);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('an existing Map area that cannot resume does not block other retries', (tester) async {
+    final r = await _Rig.boot(tester, places: true, connection: ConnectionKind.mobile);
+    try {
+      await tester.runAsync(() async {
+        r.s.engine.autoFinish = false;
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.download(r.county, routing: true, map: true, anyway: true);
+        final base = r.s.engine.layer('basemap')!;
+        await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+        final byLayer = {for (final a in r.regions.regionOf(_county)!.areas) a.layerId: a};
+        final ring = byLayer['elevation']!;
+        byLayer['basemap']!.phase = ring.phase = AreaPhase.failed;
+        final parts = r.core.regions[_county]!['parts'] as Map;
+        (parts['routing'] as Map)['state'] = 'failed';
+        await r.regions.refresh();
+        await expectLater(r.regions.carryOn(_county, anyway: true), throwsStateError);
+        expect(ring.phase, AreaPhase.running);
+        expect(r.core.added.last['parts'], ['routing']);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  for (final loseBase in [true, false]) {
+    testWidgets('a requested Map stays stopped when ${loseBase ? 'both rows disappear' : 'its terrain row disappears'}', (tester) async {
+      final r = await _Rig.boot(tester, connection: ConnectionKind.mobile);
+      try {
+        await tester.runAsync(() async {
+          await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+          await r.regions.download(r.county, routing: false, map: true, anyway: true);
+          r.s.engine.finishAll();
+          final areas = r.regions.regionOf(_county)!.areas;
+          for (final a in areas.where((a) => a.tileRing || loseBase)) {
+            await r.s.engine.delete(a.id);
+          }
+          expect(r.regions.regionOf(_county)!.parts.map((p) => (p.kind, p.state)),
+              [(RegionPartKind.map, PartState.stopped)]);
+          await r.regions.carryOn(_county, anyway: true);
+          r.s.engine.finishAll();
+          final recovered = r.regions.regionOf(_county)!;
+          expect(recovered.parts.single.ready, isTrue);
+          expect(recovered.areas.where((a) => a.tileRing), hasLength(1));
+        });
+      } finally {
+        await r.dispose(tester);
+      }
+    });
+  }
+
+  testWidgets('the installed basemap can get its terrain fill while an optional layer is stopped', (tester) async {
+    final r = await _Rig.boot(tester, connection: ConnectionKind.mobile);
+    try {
+      await tester.runAsync(() async {
+        r.s.engine.autoFinish = false;
+        final cover = r.s.engine.layer('landcover')!;
+        await r.s.engine.saveDefinition(jsonEncode({...cover.raw, 'fake_unavailable': false, 'approx_tile_bytes': 1000}));
+        r.s.maps.setOn(cover.id, true);
+        await r.regions.download(r.county, routing: false, map: true, anyway: true);
+        r.s.engine.finishAll();
+        final current = r.regions.regionOf(_county)!;
+        current.areas.singleWhere((a) => a.layerId == cover.id).phase = AreaPhase.failed;
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.updateMap(_county, anyway: true);
+        expect(r.regions.regionOf(_county)!.areas.where((a) => a.tileRing), hasLength(1));
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
   testWidgets('the normal region offer still starts Directions and Places when Map is unavailable', (tester) async {
     final r = await _Rig.boot(tester, places: true);
     try {

@@ -313,6 +313,7 @@ class TestLayerEngine extends LayerEngine {
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.where((x) => x.id == areaId).firstOrNull;
     if (a == null || a.phase == AreaPhase.running) return;
+    if (layer(a.layerId)?.raw['fake_unavailable'] == true) throw StateError('This layer cannot be downloaded.');
     if (allowTransfer?.call(areaId) == false) throw StateError('Download paused before it started.');
     a
       ..phase = AreaPhase.running
