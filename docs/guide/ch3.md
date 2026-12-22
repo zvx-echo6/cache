@@ -490,6 +490,8 @@ On Linux, the Cache installer turns off battery reading in the desktop Bluetooth
 
 Reinstalling Cache or running `install.sh --repair` writes the file again.
 
+On systems with SELinux, such as Fedora, Cache runs in the `unconfined_t` security domain so the Bluetooth service accepts its connections, and removing the `SELinuxContext=` line from `/etc/systemd/system/cache.service` undoes this setting and breaks Bluetooth phone links.
+
 Each row shows its address, "Private" if it has a passphrase, the port, and how it is doing:
 - "Connected";
 - "Connected, nothing heard yet": connected, but nothing has come through it yet. A quiet private network can stay like this;
