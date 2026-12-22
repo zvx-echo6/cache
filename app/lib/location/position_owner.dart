@@ -155,6 +155,12 @@ class PositionOwner with WidgetsBindingObserver {
       if (next != null && _upstream != null) {
         if (_same(next, _applied)) return;
         final previous = _applied;
+        // A While Using iPhone can keep an already running background
+        // request. Wait for the phone window before replacing it.
+        if (!foreground && previous is AppleSettings && previous.allowBackgroundLocationUpdates &&
+            next is AppleSettings && next.allowBackgroundLocationUpdates) {
+          return;
+        }
         final update = updateInPlace;
         if (update != null && previous is AndroidSettings && previous.foregroundNotificationConfig != null &&
             next is AndroidSettings && next.foregroundNotificationConfig != null && await update(next)) {

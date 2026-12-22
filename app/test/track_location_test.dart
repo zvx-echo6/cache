@@ -4,6 +4,7 @@ import 'package:cache/location/position_owner.dart';
 import 'package:cache/tracks/track_elevation.dart';
 import 'package:cache/tracks/track_filter.dart';
 import 'package:cache/tracks/track_model.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -33,6 +34,7 @@ Iterable<List<PositionUse>> permutations(List<PositionUse> values) sync* {
 }
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
   const uses = [PositionUse.groups, PositionUse.recording, PositionUse.guidance];
   final orders = permutations(uses).toList();
 
@@ -146,26 +148,47 @@ void main() {
     await owner.close();
   });
 
-  test('iPhone background requests are replaced when guidance ends', () async {
+  test('iPhone keeps delivering recording fixes until the phone window returns', () async {
     final settings = <AppleSettings>[];
-    final owner = PositionOwner(source: (s) {
+    final streams = <StreamController<Position>>[];
+    final replacement = Completer<void>();
+    final visible = ValueNotifier(true);
+    final owner = PositionOwner(phoneVisible: visible, source: (s) {
       settings.add(s as AppleSettings);
-      return StreamController<Position>().stream;
+      final stream = StreamController<Position>();
+      streams.add(stream);
+      if (streams.length == 2) replacement.complete();
+      return stream.stream;
     });
+    owner.attach();
+    owner.setForeground(true);
+    final fixes = <Position>[];
     final recording = owner.positions(PositionUse.recording, AppleSettings(
       accuracy: LocationAccuracy.high, distanceFilter: 15, allowBackgroundLocationUpdates: true,
-    )).listen((_) {});
+    )).listen(fixes.add);
     final nav = owner.positions(PositionUse.guidance, AppleSettings(
       accuracy: LocationAccuracy.bestForNavigation, allowBackgroundLocationUpdates: true,
     )).listen((_) {});
     await Future<void>.delayed(Duration.zero);
+    visible.value = false;
     owner.setForeground(false);
     await nav.cancel();
-    expect(settings.first.accuracy, LocationAccuracy.bestForNavigation);
+    expect(settings.single.accuracy, LocationAccuracy.bestForNavigation);
+    streams.single.add(fix(.001, 3));
+    await Future<void>.delayed(Duration.zero);
+    expect(fixes.single.longitude, .001);
+    owner.setForeground(true);
+    await Future<void>.delayed(Duration.zero);
+    expect(settings, hasLength(1), reason: 'the phone window is still hidden');
+    visible.value = true;
+    await replacement.future.timeout(const Duration(seconds: 2));
+    expect(settings, hasLength(2));
+    expect(streams.first.hasListener, isFalse);
     expect(settings.last.distanceFilter, 15);
     expect(settings.last.accuracy, LocationAccuracy.high);
     await recording.cancel();
     await owner.close();
+    visible.dispose();
   });
 
   test('upstream errors leave position demands live and a real end resubscribes', () async {
