@@ -4,7 +4,7 @@
 
 On a fresh install, Cache opens "Maps". You can get your local offline map here. A device you have already set up opens "Home".
 
-1. If Cache needs your position, tap "Use my location" and allow location in your device's prompt. To choose an area by name instead, type in "Search places, regions or coordinates" and tap a result marked "Offline region".
+1. If Cache needs your position, tap "Use my location" and allow location in your device's prompt. To choose an area by name instead, type in "Search places and pins" and tap a result marked "Offline region".
 2. Check the region name, download size and available space. Tap "Download". On mobile data, the local offer lets you choose "Wait for Wi-Fi" or "Use mobile data". If it needs more room, free the amount shown and tap "Check again".
 3. For your local offer, the percentage appears on the map. When it finishes, the same spot says "[region] is ready offline". A stopped download offers "Carry on". If it failed, tap "Try again".
 
@@ -110,7 +110,7 @@ Weather and alerts always update, on any connection.
 
 A region lets you use its map, directions and published places offline. Its directions package includes road routing, places for landmark prompts where available, road notes and terrain heights where published. On Android and iPhone it also gets Joe, the offline guidance voice. Cache keeps shared files such as Joe once for the regions that need them.
 
-To get another area, open "Maps", type its name in "Search places, regions or coordinates" and tap the result marked "Offline region". Check its name and cost and tap "Download". In "Discover", a suggested region already shows its source, size and free space beside "Download".
+To get another area, open "Maps", type its name in "Search places and pins" and tap the result marked "Offline region". Check its name and cost and tap "Download". In "Discover", a suggested region already shows its source, size and free space beside "Download".
 
 To browse the list of regions:
 

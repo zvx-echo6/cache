@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gpx xmlns="http://www.topografix.com/GPX/1/1"
+     xmlns:cache="https://cached.info/ns/gpx/1" xmlns:foreign="https://example.invalid/track"
+     version="1.1" creator="Cache fixture">
+  <metadata><name>Ridge files</name></metadata>
+  <wpt lat="42.61" lon="-114.49"><name>Trailhead</name></wpt>
+  <rte><name>Approach</name><rtept lat="42.61" lon="-114.49"/><rtept lat="42.62" lon="-114.47"/></rte>
+  <trk>
+    <name>Crête &amp; canyon &lt;walk&gt;</name>
+    <extensions><foreign:session v="1" activeMs="999999999"/></extensions>
+    <trkseg>
+      <trkpt lat="42.61123456" lon="-114.49123456"><ele>0</ele><time>2026-12-21T10:00:00.125-07:00</time></trkpt>
+      <trkpt lat="42.61234567" lon="-114.48234567"><ele>-4.25</ele><time>2026-12-21T17:00:42.125Z</time></trkpt>
+      <extensions><cache:break v="1" reason="start"/></extensions>
+    </trkseg>
+    <trkseg>
+      <trkpt lat="42.61345678" lon="-114.47345678"><time>2026-12-21T17:10:00Z</time></trkpt>
+      <trkpt lat="42.61456789" lon="-114.46456789"><ele>12</ele><time>2026-12-21T17:10:59Z</time></trkpt>
+      <extensions><cache:break v="1" reason="resume"/></extensions>
+    </trkseg>
+    <trkseg><trkpt lat="42.6" lon="-114.46"><time>2026-12-21T17:15:02Z</time></trkpt></trkseg>
+  </trk>
+  <trk>
+    <name>Crête &amp; canyon &lt;walk&gt;</name>
+    <trkseg>
+      <trkpt lat="42.65" lon="-114.51"><ele>NaN</ele><time>not-a-date</time></trkpt>
+      <trkpt lat="42.652" lon="-114.515"/>
+    </trkseg>
+  </trk>
+  <trk><name>Empty track</name><trkseg/></trk>
+</gpx>

@@ -120,6 +120,13 @@ class MapPlace {
     this.formats = const {},
     this.format,
     this.precisionM,
+    this.source = 'places',
+    this.ref,
+    this.bbox,
+    this.detail,
+    this.hidden = false,
+    this.approximate = false,
+    this.pinColor,
   });
 
   factory MapPlace.fromJson(Map<String, dynamic> j) => MapPlace(
@@ -151,7 +158,21 @@ class MapPlace {
         formats: {for (final e in _m(j['formats']).entries) e.key: e.value.toString()},
         format: _s(j['format']),
         precisionM: _d(j['precision_m']),
+        source: _s(j['source']) ?? 'places',
+        ref: _s(j['ref']),
+        bbox: _bounds(j['bbox']),
+        detail: _s(j['detail']),
+        hidden: j['hidden'] == true,
+        approximate: j['approximate'] == true,
+        pinColor: _s(j['pin_color']),
       );
+
+  static List<double>? _bounds(Object? value) {
+    if (value is! List || value.length != 4 || value.any((v) => v is! num || !v.isFinite)) return null;
+    final [south, west, north, east] = value.cast<num>();
+    if (south < -90 || north > 90 || west < -180 || east > 180 || south > north || west > east) return null;
+    return List.unmodifiable(value.cast<num>().map((n) => n.toDouble()));
+  }
 
   /// A point the user dropped on the map (long-press): shown as [name] ("Dropped pin" unless given) with its coordinates.
   factory MapPlace.pin(double lat, double lon, {Map<String, String> formats = const {}, String name = 'Dropped pin'}) => MapPlace(
@@ -213,10 +234,21 @@ class MapPlace {
   final String? wikipediaTitle;
   final String? wikidataId;
 
-  /// For coordinates: decimal, dms, usng, plus_code.
+  /// For coordinates: decimal, dms, ddm, utm, usng, plus_code.
   final Map<String, String> formats;
   final String? format;
   final double? precisionM;
+  final String source;
+  final String? ref;
+  /// South, west, north, east.
+  final List<double>? bbox;
+  final String? detail;
+  final bool hidden;
+  final bool approximate;
+  final String? pinColor;
+
+  bool get isMine => source == 'mine';
+  bool get isMember => source == 'member';
 
   bool get isCategory => type == 'category';
   bool get isCoordinates => type == 'coordinates';
@@ -227,7 +259,10 @@ class MapPlace {
   GeoPoint get point => GeoPoint(lat, lon);
 
   /// The end object cs_map_route takes.
-  Map<String, dynamic> toEnd() => {if (!isCategory) 'id': id, 'lat': lat, 'lon': lon, 'name': name};
+  Map<String, dynamic> toEnd() => {
+    if (!isCategory && !isMine && !isMember && type != 'street') 'id': id,
+    'lat': lat, 'lon': lon, 'name': name,
+  };
 }
 
 /// What places data the phone has for a map search (cs_map_search's `places`).

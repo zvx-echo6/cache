@@ -18,7 +18,12 @@ import '../../notebook/notebook_text.dart';
 import '../../notebook/pin_image.dart' show PinStyle;
 import '../../notebook/place_style.dart';
 import '../../notebook/places.dart';
+import '../../nav/units.dart';
 import '../../theme.dart';
+import '../../tracks/track_export.dart';
+import '../../tracks/track_map.dart';
+import '../../tracks/track_model.dart';
+import '../../tracks/track_strip.dart';
 import '../../weather/place_alerts.dart';
 import '../delete_feedback.dart';
 import 'field_inputs.dart';
@@ -53,6 +58,7 @@ class PlaceNotebookDeps {
     this.regions,
     this.hereOnMap,
     this.setHereOnMap,
+    this.readTrack,
   });
 
   final bool Function(String placeId) watched;
@@ -90,6 +96,7 @@ class PlaceNotebookDeps {
   /// "Where I am" on the map (the position dot), and its marker's toggle (for the same screen).
   final bool Function()? hereOnMap;
   final void Function(bool on)? setHereOnMap;
+  final Future<TrackGeometry> Function(String id)? readTrack;
 }
 
 /// Directions to a notebook place (the place screen's Directions): the route preview for the place, with Start, and the Maps
@@ -120,7 +127,7 @@ Future<bool> _deletePlace(
   final book = notebook.notebook(entry.notebookId);
   return deleteWithUndo(
     messenger,
-    kind: 'Saved place',
+    kind: entry.track == null ? 'Saved place' : 'Track',
     linked: book != null && (notebook.sharedDelete?.call(book, entry) ?? false),
     delete: () => notebook.deleteEntryToBatch(entry.id),
     restore: (batch) async {
@@ -170,9 +177,11 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
     pd?.alerts.addListener(_onChange);
     pd?.alerts.load();
     _read();
-    widget.deps.places.here().then((h) {
-      if (mounted && h != null) setState(() => _here = h);
-    }).catchError((_) {});
+    if (nb.notebook(widget.notebookId)?.tracksBook != true) {
+      widget.deps.places.here().then((h) {
+        if (mounted && h != null) setState(() => _here = h);
+      }).catchError((_) {});
+    }
   }
 
   @override
@@ -224,7 +233,12 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
   Future<void> _menu(Notebook book, String choice) async {
     switch (choice) {
       case 'import':
-        await importPlacesInto(context, nb, notebookId: book.id, now: widget.deps.now);
+        await importPlacesInto(context, nb, notebookId: book.tracksBook ? null : book.id, now: widget.deps.now,
+          onOpenTrack: (entry) {
+            final destination = nb.notebook(entry.notebookId);
+            if (mounted && destination != null) _open(destination, entry);
+          },
+        );
       case 'edit':
         await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookEditor(notebook: nb, existing: book, icons: widget.deps.icons, sharing: widget.deps.sharing)));
       case 'map':
@@ -246,10 +260,13 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
     final h = _here;
     final all = _entries ?? const <NbEntry>[];
     double d(NbEntry e) => h == null || e.place == null ? double.infinity : distanceM(h.lat, h.lon, e.place!.lat, e.place!.lon);
-    final list = [for (final entry in all) if (!_deleting.contains(entry.id)) entry]..sort((a, b) {
+    final list = [for (final entry in all) if (!_deleting.contains(entry.id)) entry];
+    if (!book.tracksBook) {
+      list.sort((a, b) {
         final c = d(a).compareTo(d(b));
         return c != 0 ? c : entryTitle(a).toLowerCase().compareTo(entryTitle(b).toLowerCase());
       });
+    }
     return Scaffold(
       appBar: AppBar(leading: paneShowButton(context), 
         title: Text(book.name, maxLines: 1, overflow: TextOverflow.ellipsis),
@@ -258,9 +275,9 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
             key: const ValueKey('places-menu'),
             onSelected: (c) => _menu(book, c),
             itemBuilder: (_) => [
-              const PopupMenuItem(value: 'import', child: Text('Add places from a file')),
+              PopupMenuItem(value: 'import', child: Text(book.tracksBook ? 'Add from a file' : 'Add places from a file')),
               if (!book.savedPlaces) const PopupMenuItem(value: 'edit', child: Text('Rename notebook')),
-              if (book.placeCount > 0) PopupMenuItem(value: 'map', child: Text(book.map ? 'Hide all on map' : 'Show all on map')),
+              if (book.placeCount > 0 || book.tracksBook) PopupMenuItem(value: 'map', child: Text(book.map ? 'Hide all on map' : 'Show all on map')),
               if (widget.deps.layout != null) const PopupMenuItem(value: 'home', child: Text('Add to Home')),
               if (!book.savedPlaces) const PopupMenuItem(value: 'delete', child: Text('Delete notebook')),
             ],
@@ -277,13 +294,14 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 8),
                     child: Text(
-                      'No places yet. Save the places that matter: home, a rally point, a water source.',
+                      book.tracksBook ? 'No tracks yet. Tap Record on Maps to start.' :
+                        'No places yet. Save the places that matter: home, a rally point, a water source.',
                       key: const ValueKey('places-empty'),
                       textAlign: TextAlign.center,
                       style: TextStyle(fontSize: 16, color: k.secondary),
                     ),
                   )
-                else
+                else if (!book.tracksBook)
                   Container(
                     margin: const EdgeInsets.only(top: 8),
                     padding: const EdgeInsets.all(12),
@@ -291,11 +309,13 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
                     child: Text('Tap the marker to show or hide a place on the map. Tap a place to open it; press and hold to edit.',
                         style: TextStyle(fontSize: 14, color: k.secondary)),
                   ),
-                const SizedBox(height: 16),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton.icon(key: const ValueKey('add-place'), onPressed: () => _edit(book, null), icon: const Icon(Icons.add), label: const Text('Add place')),
-                ),
+                if (!book.tracksBook) ...[
+                  const SizedBox(height: 16),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: FilledButton.icon(key: const ValueKey('add-place'), onPressed: () => _edit(book, null), icon: const Icon(Icons.add), label: const Text('Add place')),
+                  ),
+                ],
               ],
             ),
     );
@@ -305,7 +325,11 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
     final color = markerColor(e.color ?? book.def.color);
     final h = _here;
     final id = watchId(e);
+    final track = e.track;
+    final fmt = Fmt(unitsForLocale(Localizations.localeOf(context)));
     final detail = [
+      if (track != null) trackDistance(fmt, track),
+      if (track != null) trackTime(track.active),
       if (e.place?.label != null && e.place!.label!.trim().isNotEmpty && e.place!.label != e.title) e.place!.label!,
       if (h != null && e.place != null) distanceText(distanceM(h.lat, h.lon, e.place!.lat, e.place!.lon)),
       if (book.savedPlaces && pd != null && id != null) 'weather ${pd!.watched(id) ? 'on' : 'off'}',
@@ -341,7 +365,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
         leading: Semantics(
           button: true,
           toggled: e.onMap,
-          label: '${color.spoken} marker, ${e.onMap ? 'shown on the map' : 'hidden on the map'}',
+          label: track != null ? (e.onMap ? 'Track shown on the map' : 'Track hidden on the map') : '${color.spoken} marker, ${e.onMap ? 'shown on the map' : 'hidden on the map'}',
           onTapHint: e.onMap ? 'Hide on the map' : 'Show on the map',
           onTap: () => _toggleMap(book, e),
           excludeSemantics: true,
@@ -353,7 +377,7 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
               width: 44,
               height: 44,
               child: Center(
-                child: PlaceMarker(
+                child: track != null ? Icon(e.onMap ? Icons.timeline : Icons.visibility_off_outlined) : PlaceMarker(
                   color: color,
                   hidden: !e.onMap,
                   icon: widget.deps.icons == null ? null : iconForPlace(e, book).icon,
@@ -543,6 +567,7 @@ class PlaceView extends StatelessWidget {
           }
           final k = context.t;
           final name = entryTitle(e);
+          if (e.track != null) return _TrackPlaceView(deps: deps, book: book, entry: e);
           final p = e.place;
           final pd = deps.placesDeps;
           final id = watchId(e);
@@ -676,6 +701,118 @@ class PlaceView extends StatelessWidget {
   }
 }
 
+class _TrackPlaceView extends StatelessWidget {
+  const _TrackPlaceView({required this.deps, required this.book, required this.entry});
+
+  final NotebookDeps deps;
+  final Notebook book;
+  final NbEntry entry;
+
+  @override
+  Widget build(BuildContext context) {
+    final track = entry.track!;
+    final read = deps.placesDeps?.readTrack;
+    final fmt = Fmt(unitsForLocale(Localizations.localeOf(context)));
+    final k = context.t;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(entryTitle(entry), maxLines: 1, overflow: TextOverflow.ellipsis),
+        actions: [
+          IconButton(
+            key: const ValueKey('track-edit'),
+            tooltip: 'Edit track',
+            icon: const Icon(Icons.edit_outlined),
+            onPressed: () async {
+              final result = await Navigator.of(context).push(MaterialPageRoute<String>(
+                builder: (_) => PlaceForm(deps: deps, book: book, entry: entry),
+              ));
+              if (result == 'deleted' && context.mounted) Navigator.of(context).pop();
+            },
+          ),
+        ],
+      ),
+      body: LayoutBuilder(builder: (context, c) => ListView(
+        padding: ContentWidth.padFor(c.maxWidth, min: 16).copyWith(top: 8, bottom: 24),
+        children: [
+          if (track.hasLine)
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Tooltip(
+                message: track.timedCount == track.count
+                    ? 'Includes the route and point times'
+                    : 'Includes the route and any recorded times',
+                child: OutlinedButton.icon(
+                  icon: const Icon(Icons.ios_share),
+                  label: const Text('Export GPX'),
+                  onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    try {
+                      await exportTrackFile(context, deps.notebook.backend, entry.id);
+                    } catch (_) {
+                      messenger.showSnackBar(const SnackBar(content: Text('The GPX file could not be exported.')));
+                    }
+                  },
+                ),
+              ),
+            ),
+          if (read != null)
+            FutureBuilder<TrackGeometry>(
+              future: read(entry.id),
+              builder: (context, snap) {
+                if (snap.hasError) return const Text('Track preview could not be loaded.');
+                final geometry = snap.data;
+                if (geometry == null) return const SizedBox(height: 176, child: Center(child: CircularProgressIndicator()));
+                final gaps = geometry.segments.skip(1).where((s) => s.reason == 'gap').length;
+                final pauses = geometry.segments.length - 1 - gaps;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    TrackPreview(geometry: geometry),
+                    if (!track.hasLine) const Text('No path recorded'),
+                    if (gaps > 0 || pauses > 0)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 8),
+                        child: Text([
+                          if (gaps > 0) gaps == 1 ? '1 GPS gap' : '$gaps GPS gaps',
+                          if (pauses > 0) pauses == 1 ? '1 segment break' : '$pauses segment breaks',
+                        ].join(' · '), style: TextStyle(color: k.secondary)),
+                      ),
+                  ],
+                );
+              },
+            ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 20, runSpacing: 10,
+            children: [
+              _stat('Distance', trackDistance(fmt, track)),
+              _stat('Active time', track.timing == 'unknown' ? '—' :
+                track.timeEstimated ? '≈ ${trackTime(track.active)}' : trackTime(track.active)),
+              _stat('Elapsed time', track.timing == 'unknown' ? '—' : trackTime(track.elapsed)),
+              _stat('Average pace', trackPace(fmt, track)),
+              _stat('Climb', track.ascent == null ? '—' : fmt.height(track.ascent!)),
+              _stat('Descent', track.descent == null ? '—' : fmt.height(track.descent!)),
+            ],
+          ),
+          if (track.heightPartial) const Text('Elevation coverage is partial.'),
+          if (track.timedCount != track.count)
+            const Text('Some points have no time. Strava activity uploads require a time on every point.'),
+          if (!entry.onMap || !book.map) const Text('Hidden on Maps'),
+          if ((entry.body ?? '').trim().isNotEmpty) ...[
+            const SizedBox(height: 16),
+            MarkdownBody(key: const ValueKey('place-notes'), data: entry.body!, styleSheet: answerStyle(k)),
+          ],
+        ],
+      )),
+    );
+  }
+
+  Widget _stat(String name, String value) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [Text(name), Text(value, style: const TextStyle(fontWeight: FontWeight.w600))],
+  );
+}
+
 /// Add place and Edit place, one full screen: the map with a search (an address, a place or coordinates; tap the map to move
 /// the pin), the name, the marker colour, Show on the map, one "Weather and alerts" row (saved places), notes (Markdown),
 /// photos, Save, and Delete place when editing.
@@ -726,12 +863,13 @@ class _PlaceFormState extends State<PlaceForm> {
 
   String? get _id => widget.entry == null ? null : watchId(widget.entry!);
   bool get _isNew => widget.entry == null;
+  bool get _isTrack => widget.entry?.track != null;
   bool get _weatherApplies => widget.book.savedPlaces && pd != null;
 
   @override
   void initState() {
     super.initState();
-    if (_pin == null) {
+    if (_pin == null && !_isTrack) {
       widget.deps.places.herePlace().then((p) {
         if (!mounted) return;
         if (p == null) {
@@ -831,7 +969,7 @@ class _PlaceFormState extends State<PlaceForm> {
   Future<void> _save() async {
     final pin = _pin;
     final name = _name.text.trim();
-    if (pin == null || name.isEmpty || _saving) return;
+    if (pin == null && !_isTrack || name.isEmpty || _saving) return;
     setState(() {
       _saving = true;
       _error = null;
@@ -845,7 +983,7 @@ class _PlaceFormState extends State<PlaceForm> {
         title: name,
         body: _notes.text.trim().isEmpty ? null : _notes.text.trim(),
         values: e?.values ?? const {},
-        place: NbPlace(lat: pin.lat, lon: pin.lon, label: pin.label, key: e?.place?.key),
+        place: pin == null ? null : NbPlace(lat: pin.lat, lon: pin.lon, label: pin.label, key: e?.place?.key),
         photos: _photos,
         files: e?.files ?? const [],
         private: e?.private ?? false,
@@ -897,7 +1035,7 @@ class _PlaceFormState extends State<PlaceForm> {
   Widget build(BuildContext context) {
     final k = context.t;
     final pin = _pin;
-    final canSave = pin != null && _name.text.trim().isNotEmpty && !_saving;
+    final canSave = (pin != null || _isTrack) && _name.text.trim().isNotEmpty && !_saving;
     return PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -906,11 +1044,12 @@ class _PlaceFormState extends State<PlaceForm> {
       child: Scaffold(
         appBar: AppBar(
           leading: IconButton(key: const ValueKey('place-close'), tooltip: 'Close', icon: const Icon(Icons.close), onPressed: _cancel),
-          title: Text(_isNew ? 'Add place' : 'Edit place'),
+          title: Text(_isTrack ? 'Edit track' : _isNew ? 'Add place' : 'Edit place'),
         ),
         body: LayoutBuilder(builder: (context, cts) => ListView(
           padding: ContentWidth.padFor(cts.maxWidth, min: 16).copyWith(top: 8, bottom: 32),
           children: [
+            if (!_isTrack) ...[
             TextField(
               key: const ValueKey('place-search'),
               controller: _search,
@@ -958,6 +1097,7 @@ class _PlaceFormState extends State<PlaceForm> {
                 style: TextStyle(fontSize: 13, color: k.secondary),
               ),
             ),
+            ],
             TextField(
               key: const ValueKey('place-name'),
               controller: _name,
@@ -966,7 +1106,7 @@ class _PlaceFormState extends State<PlaceForm> {
               decoration: const InputDecoration(labelText: 'Name', counterText: ''),
               onChanged: (_) => setState(() {}),
             ),
-            if (_icons != null) ...[
+            if (!_isTrack && _icons != null) ...[
               const SizedBox(height: 12),
               Row(
                 children: [
@@ -1035,7 +1175,7 @@ class _PlaceFormState extends State<PlaceForm> {
             SwitchListTile(
               key: const ValueKey('place-on-map'),
               contentPadding: EdgeInsets.zero,
-              secondary: PlaceMarker(
+              secondary: _isTrack ? const Icon(Icons.timeline) : PlaceMarker(
                 color: _color,
                 hidden: !_onMap,
                 icon: _icons == null ? null : mapIconOrTemplate(_icon ?? widget.book.def.icon ?? defaultNotebookIcon(widget.book)).icon,
@@ -1067,8 +1207,9 @@ class _PlaceFormState extends State<PlaceForm> {
               minLines: 3,
               maxLines: null,
               textCapitalization: TextCapitalization.sentences,
-              decoration: const InputDecoration(hintText: 'Gate codes, what is there, how to find it'),
+              decoration: InputDecoration(hintText: _isTrack ? 'Notes about this track' : 'Gate codes, what is there, how to find it'),
             ),
+            if (!_isTrack) ...[
             const SizedBox(height: 12),
             Text('Photos', style: TextStyle(fontSize: 14, color: k.secondary)),
             const SizedBox(height: 6),
@@ -1084,6 +1225,7 @@ class _PlaceFormState extends State<PlaceForm> {
                 setState(() => _photos = [for (final id in ids) ?known[id]]);
               },
             ),
+            ],
             if (_error != null) Padding(padding: const EdgeInsets.only(top: 12), child: Text(_error!, style: TextStyle(color: k.emergency))),
             const SizedBox(height: 20),
             FilledButton(key: const ValueKey('place-save'), onPressed: canSave ? _save : null, child: const Text('Save')),
@@ -1092,7 +1234,7 @@ class _PlaceFormState extends State<PlaceForm> {
               TextButton(
                 key: const ValueKey('place-delete'),
                 onPressed: _delete,
-                child: Text('Delete place', style: TextStyle(color: k.emergency)),
+                child: Text(_isTrack ? 'Delete track' : 'Delete place', style: TextStyle(color: k.emergency)),
               ),
             ],
           ],
@@ -1126,19 +1268,47 @@ String placesImportMessage({required int places, required int shapes, String? no
 
 /// "Add places from a file": a KML, KMZ, GPX or GeoJSON file read into the notebook [notebookId] (or a new Places notebook);
 /// says how many places came in.
-Future<void> importPlacesInto(BuildContext context, NotebookState nb, {String? notebookId, required DateTime Function() now, void Function(String notebookId)? onOpen, Future<Map<String, dynamic>?> Function(Future<Map<String, dynamic>> Function(String path, String name) use)? pick}) async {
+Future<void> importPlacesInto(BuildContext context, NotebookState nb, {
+  String? notebookId, required DateTime Function() now, void Function(String notebookId)? onOpen,
+  ValueChanged<NbEntry>? onOpenTrack,
+  Future<Map<String, dynamic>?> Function(Future<Map<String, dynamic>> Function(String path, String name) use)? pick,
+}) async {
   final messenger = ScaffoldMessenger.of(context);
   try {
     final r = await (pick ?? withPickedFile<Map<String, dynamic>>)((path, _) => nb.importPlaces(path, notebookId: notebookId, now: isoLocal(now())));
     if (r == null) return;
     final n = (r['places'] as num?)?.toInt() ?? 0;
     final shapes = ((r['lines'] as num?)?.toInt() ?? 0) + ((r['areas'] as num?)?.toInt() ?? 0);
+    final updated = (r['updated'] as num?)?.toInt() ?? 0;
+    final tracks = (r['tracks'] as num?)?.toInt() ?? 0;
+    final empty = (r['empty_tracks'] as num?)?.toInt() ?? 0;
+    final trackIds = (r['track_ids'] as List?)?.whereType<String>().toList() ?? const [];
     // No notebook when the file had only lines and areas: they became a layer under Maps > Layers > My layers.
     final notebookName = (r['notebook'] as Map?)?['def']?['name'] as String?;
     final nbId = ((r['notebook'] as Map?)?['id'] ?? notebookId) as String?;
+    final tracksId = r['tracks_notebook_id'] as String?;
+    final trackOnly = tracks > 0 && n + updated + shapes == 0;
+    final tracksName = tracksId == null ? 'Tracks' : nb.notebook(tracksId)?.name ?? 'Tracks';
+    final message = [
+      if (n + shapes > 0 || tracks + empty + updated == 0)
+        placesImportMessage(places: n, shapes: shapes, notebook: notebookName, layer: r['layer'] as String?),
+      if (updated > 0) updated == 1 ? 'Updated 1 place.' : 'Updated $updated places.',
+      if (tracks > 0) tracks == 1 ? 'Added 1 track to $tracksName.' : 'Added $tracks tracks to $tracksName.',
+      if (empty > 0) empty == 1 ? 'Skipped 1 track with no points.' : 'Skipped $empty tracks with no points.',
+    ].join(' ');
+    void Function()? open;
+    if (trackOnly && onOpenTrack != null && trackIds.isNotEmpty) {
+      open = () async {
+        final entry = await nb.entry(trackIds.first);
+        if (entry != null) onOpenTrack(entry);
+      };
+    } else {
+      final target = trackOnly ? tracksId : n + updated + shapes > 0 ? nbId : null;
+      if (target != null && onOpen != null) open = () => onOpen(target);
+    }
     messenger.showSnackBar(SnackBar(
-      content: Text(placesImportMessage(places: n, shapes: shapes, notebook: notebookName, layer: r['layer'] as String?)),
-      action: nbId == null || onOpen == null ? null : SnackBarAction(label: 'Open', onPressed: () => onOpen(nbId)),
+      content: Text(message),
+      action: open == null ? null : SnackBarAction(label: 'Open', onPressed: open),
     ));
   } catch (e) {
     messenger.showSnackBar(SnackBar(content: Text('Could not read the file: ${e is CacheSearchException ? e.message : e}')));

@@ -963,6 +963,7 @@ void main() {
       'group_activity': {'group': 'g1'},
       'group_place_settings': {'group': 'g1', 'arrival_notices': true},
       'groups_set_enabled': {'on': false},
+      'groups_enable_for_join': <String, Object?>{},
     };
     for (final e in calls.entries) {
       final r = await h.invoke('sharing.call', {'method': e.key, 'args': e.value, if (SharingHost.freshMethods.contains(e.key)) 'fresh_ok': true});

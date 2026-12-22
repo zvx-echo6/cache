@@ -6,6 +6,7 @@ import 'package:cache_search/diagnostics.dart';
 import 'package:flutter/foundation.dart';
 
 import '../car/car_overlay.dart' show pointAtFraction;
+import '../groups/groups_map_state.dart';
 import '../location/coords.dart';
 import '../chat/navigation_action.dart';
 import '../location/location_service.dart';
@@ -19,6 +20,7 @@ import '../roads/road_route_match.dart';
 import 'elevation/elevation_profile.dart';
 import 'eta_blend.dart';
 import 'guidance.dart';
+import 'map_search_results.dart';
 import 'nav_backend.dart';
 import 'nav_position.dart';
 import 'route_choices.dart';
@@ -141,10 +143,12 @@ class NavState extends ChangeNotifier {
     this.coreMessage,
     this.coreChanges,
     this.onChoiceElevation,
+    this.groupsMap,
   }) : _clock = clock ?? DateTime.now {
     _choices = RouteChoices(clock: _clock, policy: routeChoicePolicy);
     routeChoiceDataChanges?.addListener(_onRouteChoiceData);
     coreChanges?.addListener(_onCoreChanged);
+    groupsMap?.addListener(_onSearchMembersChanged);
     location.addListener(_onLocation);
     restored = _restore();
   }
@@ -152,6 +156,7 @@ class NavState extends ChangeNotifier {
   /// Where the way of travel and its options are remembered across restarts; null remembers nothing (tests).
   final TravelPrefs? prefs;
   final DiagnosticRecorderGetter? diagnostics;
+  final GroupsMapState? groupsMap;
 
   /// The Voice guidance step in force for a way of travel (the engine's id: drive, walk...); null: Landmarks.
   final VoiceLevel Function(String mode)? voiceLevel;
@@ -648,6 +653,36 @@ class NavState extends ChangeNotifier {
 
   // ---- search ------------------------------------------------------------------------------------------------
 
+  String? _resultQuery;
+  Timer? _memberAgeTimer;
+
+  void _stopMemberAgeTimer() {
+    _memberAgeTimer?.cancel();
+    _memberAgeTimer = null;
+  }
+  List<MapPlace> _resultSaved = const [];
+  List<MapPlace> _resultPlaces = const [];
+
+  void _mergeSearchResults(String text, List<MapPlace> saved, List<MapPlace> places) {
+    _resultQuery = text;
+    _resultSaved = saved;
+    _resultPlaces = places;
+    final groups = groupsMap;
+    final members = groups == null ? const <MapPlace>[] : memberSearchResults(text, groups.searchMembers, mapCentre ?? here, groups.now);
+    results = mapSearchResults(text, saved, places, members);
+    if (!searchOpen || members.isEmpty || !results.any((p) => p.isMember)) {
+      _stopMemberAgeTimer();
+    } else {
+      _memberAgeTimer ??= Timer.periodic(const Duration(seconds: 15), (_) => _onSearchMembersChanged());
+    }
+  }
+
+  void _onSearchMembersChanged() {
+    if (!searchOpen || _resultQuery != query) return;
+    _mergeSearchResults(query, _resultSaved, _resultPlaces);
+    notifyListeners();
+  }
+
   void setMapCentre(double lat, double lon) => mapCentre = GeoPoint(lat, lon);
 
   void openSearch() {
@@ -656,12 +691,20 @@ class NavState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void closeSearch({bool clear = true}) {
+  void _finishSearch() {
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
     _searchSeq++;
+    _resultQuery = null;
+    _stopMemberAgeTimer();
+    final b = backend;
+    if (searchOpen && b is CoreMapBackend) unawaited(b.releaseMapSearch());
     searchOpen = false;
     searching = false;
+  }
+
+  void closeSearch({bool clear = true}) {
+    _finishSearch();
     if (clear) {
       query = '';
       results = const [];
@@ -675,12 +718,14 @@ class NavState extends ChangeNotifier {
   /// The field changed: show the fast answer (names, categories, coordinates) soon, and the answer by meaning when typing
   /// pauses.
   void onQueryChanged(String text) {
+    _stopMemberAgeTimer();
+    _searchSeq++;
+    _resultQuery = null;
     query = text;
     searchOpen = true;
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
     if (text.trim().isEmpty) {
-      _searchSeq++;
       results = const [];
       searching = false;
       searchNote = null;
@@ -716,19 +761,27 @@ class NavState extends ChangeNotifier {
     final savedSpan = _navSpan(recorder, DiagnosticSuboperation.navSavedPlaces,
         search: true, parent: span?.context);
     try {
-      saved = [for (final s in await backend.savedPlaces()) savedAsPlace(s)];
+      saved = [for (final s in await backend.savedPlaces()) savedAsPlace(s, forMapSearch: true)];
       _navEnd(savedSpan, DiagnosticOutcome.succeeded);
     } catch (e) {
       _navFailure(savedSpan, e);
       // An old core without saved places: the place search alone.
     }
     try {
-      final r = await backend.search(text, near: mapCentre ?? here, limit: 10, meaning: meaning);
       if (seq != _searchSeq) {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return;
       }
-      results = savedFirst(text, saved, r.results);
+      final b = backend;
+      final near = mapCentre ?? here;
+      final r = await (b is CoreMapBackend
+          ? b.searchMap(text, near: near, limit: 10, meaning: meaning)
+          : b.search(text, near: near, limit: 10, meaning: meaning));
+      if (seq != _searchSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
+      _mergeSearchResults(text, saved, _keepKeywordStreets(text, r.results, meaning: meaning));
       searchError = null;
       final words = meaning && r.kind == 'text';
       searchNote = words && (r.meaning == 'no_vectors' || r.meaning == 'model_mismatch')
@@ -751,17 +804,34 @@ class NavState extends ChangeNotifier {
       }
       _navFailure(span, e);
       searchError = e is CacheSearchException ? e.message : 'Search failed';
-      results = savedFirst(text, saved, const []);
+      _mergeSearchResults(text, saved, _keepKeywordStreets(text, const [], meaning: meaning));
       placesState = PlacesState.ok;
     } finally {
       if (seq == _searchSeq) searching = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
+  }
+
+  /// A meaning pass can add enough strong matches to bump a street below the core's limit.
+  /// Keep a street the user could already be reaching for until they change the query.
+  List<MapPlace> _keepKeywordStreets(String text, List<MapPlace> incoming, {required bool meaning}) {
+    if (!meaning || _resultQuery != text || incoming.any((p) => p.isCoordinates)) return incoming;
+    final ids = incoming.map((p) => p.id).toSet();
+    return [
+      ...incoming,
+      for (final p in _resultPlaces)
+        if (p.type == 'street' && ids.add(p.id)) p,
+    ];
   }
 
   /// The places on the phone changed (a region's tiles were merged or removed): the open search runs again.
   Future<void> placesChanged() async {
     if (!searchOpen || query.trim().isEmpty) return;
+    _resultQuery = null;
+    if (results.any((p) => p.type == 'street')) {
+      results = results.where((p) => p.type != 'street').toList();
+      notifyListeners();
+    }
     await _runSearch(query, meaning: true);
   }
 
@@ -776,7 +846,7 @@ class NavState extends ChangeNotifier {
     }
     if (!identical(selected, p)) _invalidateChoice();
     selected = p;
-    searchOpen = false;
+    _finishSearch();
     query = p.name;
     notifyListeners();
     refreshSaved();
@@ -788,7 +858,7 @@ class NavState extends ChangeNotifier {
     _invalidateChoice();
     final base = MapPlace.pin(lat, lon, name: pinName(lat, lon), formats: {'decimal': formatDecimal(lat, lon), 'dms': formatDms(lat, lon)});
     selected = base;
-    searchOpen = false;
+    _finishSearch();
     // The search bar shows the pin's name, as it does for any chosen place.
     query = base.name;
     notifyListeners();
@@ -1004,7 +1074,7 @@ class NavState extends ChangeNotifier {
     }
     selected = to;
     phase = NavPhase.previewing;
-    searchOpen = false;
+    _finishSearch();
     notifyListeners();
     await _fetchRoutes(diagnostics: () => recorder);
   }
@@ -2115,9 +2185,9 @@ class NavState extends ChangeNotifier {
     _invalidateChoice();
     routeChoiceDataChanges?.removeListener(_onRouteChoiceData);
     coreChanges?.removeListener(_onCoreChanged);
+    groupsMap?.removeListener(_onSearchMembersChanged);
+    _finishSearch();
     location.removeListener(_onLocation);
-    _searchTimer?.cancel();
-    _meaningTimer?.cancel();
     _guidanceLogTimer?.cancel();
     _guidanceLogTimer = null;
     _cancelArrivalEnd();

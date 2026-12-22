@@ -80,6 +80,7 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   // The fix counts as held while the stream has been subscribed without error since before the fix arrived.
   bool _streamOk = false;
   DateTime? _streamSince;
+  Timer? _streamRetry;
   DateTime? _fixAt;
   static const Duration _defaultMaxAge = Duration(minutes: 2);
 
@@ -308,6 +309,8 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
       _locationEnd(span, DiagnosticOutcome.skipped, DiagnosticReason.unavailable);
       return;
     }
+    _streamRetry?.cancel();
+    _streamRetry = null;
     final now = DateTime.now();
     final held = fix, at = _fixAt;
     // A fix read just before the stream started (request, resume) is held from its own arrival on.
@@ -332,6 +335,15 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
         if (wasOk) _locationHealth(this.diagnostics, recovered: false);
         problem = LocationProblem.noFix;
         notifyListeners();
+      }, onDone: () {
+        _sub = null;
+        _streamOk = false;
+        if (_disposed || !enabled || !_shown || _held) return;
+        _streamRetry?.cancel();
+        _streamRetry = Timer(const Duration(seconds: 1), () {
+          _streamRetry = null;
+          _listen();
+        });
       });
       span?.event(DiagnosticPhase.admitted);
       _locationEnd(span, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
@@ -350,20 +362,7 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
     _held = hold;
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     if (hold) {
-      // Not awaited: the plugin drops its shared stream the moment the last listener cancels, which happens inside this call, and
-      // a cancel that waits on the platform would hold guidance up (and a widget test with it).
-      final s = _sub;
-      _sub = null;
-      _streamOk = false;
-      final span = _locationSpan(recorder, DiagnosticSuboperation.locationStreamStop);
-      try {
-        unawaited(s?.cancel());
-        _locationEnd(span, s == null ? DiagnosticOutcome.skipped : DiagnosticOutcome.completedUnknown,
-            s == null ? DiagnosticReason.unavailable : DiagnosticReason.unknown);
-      } catch (_) {
-        _locationEnd(span, DiagnosticOutcome.failed, DiagnosticReason.exception);
-        rethrow;
-      }
+      _unlisten(diagnostics: () => recorder);
     } else if (enabled && permission == LocationPermissionState.granted) {
       _listen(diagnostics: () => recorder);
     }
@@ -397,6 +396,8 @@ class LocationService extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _unlisten({DiagnosticRecorderGetter? diagnostics}) {
+    _streamRetry?.cancel();
+    _streamRetry = null;
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
     final span = _locationSpan(recorder, DiagnosticSuboperation.locationStreamStop);
     final hadSubscription = _sub != null;

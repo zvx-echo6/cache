@@ -61,6 +61,14 @@ import 'layout/modules.dart' show OptionalModule;
 import 'layout/layout_state.dart';
 import 'layout/modal_watch.dart';
 import 'location/location_service.dart';
+import 'location/android_background_positions.dart';
+import 'location/position_owner.dart';
+import 'location/position_source.dart';
+import 'tracks/track_elevation.dart';
+import 'tracks/track_recorder.dart';
+import 'tracks/pace_counter.dart';
+import 'tracks/pace_model.dart';
+import 'package:geolocator/geolocator.dart' show Geolocator;
 import 'maps/layers/core_layer_engine.dart';
 import 'maps/layers/layer_def.dart' show AreaPhase;
 import 'maps/maps_state.dart';
@@ -134,6 +142,7 @@ import 'groups/groups_controller.dart';
 import 'groups/groups_background_location.dart';
 import 'groups/groups_env.dart';
 import 'groups/groups_pages.dart';
+import 'groups/invite_share.dart';
 import 'groups/groups_text.dart' show kDefaultAndroidName, kDefaultIPhoneName;
 import 'platform/fresh_auth.dart' show confirmServerPassword;
 import 'settings/location_access.dart';
@@ -297,7 +306,21 @@ class _CacheAppState extends State<CacheApp> {
       }
     },
   );
+  late final AndroidBackgroundPositions _androidPositions = AndroidBackgroundPositions(
+    onGroupHeartbeat: () async {
+      if (!positionOwner.foreground && groupsBackground.running) await groupsFeed.onBackgroundHeartbeat();
+    },
+  );
+  late final PositionOwner positionOwner = PositionOwner(
+    phoneVisible: plat.isIOS ? phoneWindow.visible : null,
+    source: plat.isAndroid ? _androidPositions.positions : null,
+    updateInPlace: plat.isAndroid ? _androidPositions.update : null,
+  );
+  late final GeolocatorSource positionSource = GeolocatorSource(
+    positions: (settings) => positionOwner.positions(PositionUse.screen, settings),
+  );
   late final LocationService location = LocationService(
+    source: positionSource,
     diagnostics: _diagnostics,
     onFix: (f) => chatLocation.update(f),
   );
@@ -678,12 +701,12 @@ class _CacheAppState extends State<CacheApp> {
 
   // Groups: the list and its actions, the screens' environment, where the members are for the map, and the feed that gives the sharing
   // engine this phone's position while location is shared with any group.
-  late final GroupsController groupsController = GroupsController(sharing);
+  late final GroupsController groupsController = GroupsController(sharing, inviteLayout: layout);
   // The background service runs only for groups whose person said "Yes, keep sharing" when Cache is closed.
   late final GroupsBackgroundLocation groupsBackground = GroupsBackgroundLocation(
     access: GeolocatorAccessProbe(),
     wanted: () => groupsController.anyBackground && _groupsMaySend(),
-    onHeartbeat: () => groupsFeed.onBackgroundHeartbeat(),
+    positions: (settings) => positionOwner.positions(PositionUse.groups, settings),
   );
   late final GroupsEnv groupsEnv = GroupsEnv(
     groups: groupsController,
@@ -1301,6 +1324,20 @@ class _CacheAppState extends State<CacheApp> {
     reloadRecoveryLayers: () => userLayers.reload(),
   );
 
+  late final TrackRecorder tracks = TrackRecorder(
+    backend: notebooks.backend,
+    position: positionSource,
+    stream: (settings) => positionOwner.positions(PositionUse.recording, settings),
+    serviceChanges: Geolocator.getServiceStatusStream,
+    foreground: () => positionOwner.foreground,
+    android: plat.isAndroid,
+    ios: plat.isIOS,
+    saved: notebooks.refreshFromSync,
+    elevation: (segments) => trackElevation(maps.engine, segments),
+  );
+
+  late final PaceCounter paces = PaceCounter(recorder: tracks, source: const PhoneSteps(), android: plat.isAndroid);
+
   late final Future<void> _notebookStartupRecovery = () async {
     await Future.wait([_layoutRead, _settingsRead, sources.whenCoreOpen()]);
     await notebooks.replayRecoveryEffects();
@@ -1340,7 +1377,7 @@ class _CacheAppState extends State<CacheApp> {
   bool _recoveryReady = false;
 
   bool _notebookDeleteIsShared(Notebook book, NbEntry? entry) {
-    if (entry?.draft == true || sharing.peers.isEmpty) return false;
+    if (book.tracksBook || entry?.track != null || entry?.draft == true || sharing.peers.isEmpty) return false;
     final included = notebooks.privateSharing?.included(book.id) ?? false;
     if (entry?.private == true && !included) return false;
     return sharing.itemOn(dataKinds.firstWhere((k) => k.id == 'notebooks'), ShareItem(
@@ -1446,6 +1483,7 @@ class _CacheAppState extends State<CacheApp> {
   void _onNotebooksForWeather() => unawaited(weather.savedPlacesChanged());
 
   late final PlaceNotebookDeps placeNotebookDeps = PlaceNotebookDeps(
+    readTrack: tracks.readGeometry,
     watched: (id) => settings.watchedPlaces.contains(id),
     setWatched: settings.setWatched,
     alerts: placeAlerts,
@@ -1477,6 +1515,7 @@ class _CacheAppState extends State<CacheApp> {
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
     diagnostics: _diagnostics,
+    groupsMap: groupsMap,
     placeRecovery: notebooks,
     onPlaceRestored: () async { await placeNotebookDeps.placesChanged?.call(); },
     savedPlacesShared: () => notebooks.notebooks.any((book) => book.savedPlaces && _notebookDeleteIsShared(book, null)),
@@ -1518,7 +1557,10 @@ class _CacheAppState extends State<CacheApp> {
   // Guidance's position: the phone's GPS, or the car's test drive along the route (Android Auto's onAutoDriveEnabled).
   // The elevation of the route shown: one for the phone's Maps screen and the car's climb card.
   late final RouteElevation routeElevation = RouteElevation(start: tileServerElevationJobs(maps.engine, along: (r) => nav.progress?.routeId == r.routeId ? nav.progress!.distanceAlongM : 0));
-  late final CarDriveSource carDrive = CarDriveSource(GeolocatorNavSource(), route: () => nav.route);
+  late final CarDriveSource carDrive = CarDriveSource(
+    GeolocatorNavSource(positions: (settings) => positionOwner.positions(PositionUse.guidance, settings)),
+    route: () => nav.route,
+  );
   // Android Auto's car screen (lib/car): it shows and drives the guidance above; there is no second guidance.
   CarBridge? _car;
   // Whether the phone's drive screen is showing to a person; the car is told (car/phone_drive.dart).
@@ -1542,6 +1584,11 @@ class _CacheAppState extends State<CacheApp> {
     // Before the app's own navigator starts listening: a page address from the platform is never pushed as a route.
     WidgetsBinding.instance.addObserver(_noRoutePushes);
     _backupSweeper.start();
+    positionOwner.attach();
+    if (plat.isAndroid || plat.isIOS) {
+      tracks.attach();
+      paces.attach();
+    }
     ModelDownloads.shared = modelDownloads;
     // The route's elevation profile feeds the voice's crests and dips (Co-pilot and Rally): one reader of the elevation tiles.
     nav.addListener(_voiceElevation);
@@ -1698,7 +1745,13 @@ class _CacheAppState extends State<CacheApp> {
     // switched on, and the place the background runs use is kept up to date.
     // path_provider has no browser side: there the folders stay unknown (null), which the code below already treats as "not here".
     final Future<void> supportRead = plat.isWeb ? Future.value() : appSupportPath().then((p) => _supportPath = p);
-    if (!plat.isWeb) appTempPath().then((p) => _tempPath = p).catchError((_) => '');
+    if (!plat.isWeb) {
+      appTempPath().then((p) {
+        _tempPath = p;
+        if (plat.isAndroid || plat.isIOS) unawaited(InviteShareFiles(p, android: plat.isAndroid).removeStale());
+        return p;
+      }).catchError((_) => '');
+    }
     if (!plat.isWeb) appDocumentsPath().then((p) => _documentsPath = p).catchError((_) => '');
     if (!plat.isWeb) appFilesPath().then((p) => _filesPath = p).catchError((_) => '');
     if (!plat.isWeb) {
@@ -2254,6 +2307,11 @@ class _CacheAppState extends State<CacheApp> {
     groupsController.removeListener(_askBrowserForGroups);
     groupsFeed.detach();
     groupsBackground.dispose();
+    if (plat.isAndroid || plat.isIOS) {
+      paces.dispose();
+      tracks.dispose();
+    }
+    unawaited(positionOwner.close());
     groupsMap.dispose();
     groupInviteNotices?.dispose();
     groupChangeNotices?.dispose();
@@ -2361,6 +2419,8 @@ class _CacheAppState extends State<CacheApp> {
           },
           home: locked ? PinLockScreen(pin: appPin) : _withGroupInvites(Shell(
             recording: _recording,
+            tracks: tracks,
+            paces: (plat.isAndroid || plat.isIOS) ? paces : null,
             app: app,
             chat: chat,
             sources: sources,

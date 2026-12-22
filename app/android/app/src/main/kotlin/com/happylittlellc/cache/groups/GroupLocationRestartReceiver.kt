@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.happylittlellc.cache.location.SharedLocationService
 import org.json.JSONObject
 import java.io.File
 
@@ -13,16 +14,16 @@ class GroupLocationRestartReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         val app = context.applicationContext
-        if (GroupLocationService.waitingForResume || !GroupLocationService.hasAlwaysPermission(app)) return
+        if (GroupLocationRestore.waitingForResume || !GroupLocationRestore.hasAlwaysPermission(app)) return
         val receipt = goAsync()
         Thread({
             try {
                 if (wanted(app)) {
-                    ContextCompat.startForegroundService(app, Intent(app, GroupLocationService::class.java).setAction(RESTORE))
+                    ContextCompat.startForegroundService(app, Intent(app, SharedLocationService::class.java).setAction(RESTORE))
                 }
             } catch (e: RuntimeException) {
                 Log.w(TAG, "Android declined to restore location sharing", e)
-                GroupLocationService.deferStart(app)
+                GroupLocationRestore.deferStart(app)
             } finally {
                 receipt.finish()
             }

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import com.happylittlellc.cache.location.SharedLocationService
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,9 +48,9 @@ class GroupLocationRestartTest {
 
     @Test
     fun permissionLostBeforeStartStillCompletesTheForegroundHandoff() {
-        val controller = Robolectric.buildService(GroupLocationService::class.java).create()
+        val controller = Robolectric.buildService(SharedLocationService::class.java).create()
         val service = controller.get()
-        assertFalse(GroupLocationService.hasAlwaysPermission(service))
+        assertFalse(GroupLocationRestore.hasAlwaysPermission(service))
         assertEquals(
             Service.START_NOT_STICKY,
             service.onStartCommand(Intent(GroupLocationRestartReceiver.RESTORE), 0, 1),
@@ -57,7 +58,7 @@ class GroupLocationRestartTest {
         val shadow = shadowOf(service)
         assertNotNull(shadow.lastForegroundNotification)
         assertTrue(shadow.isStoppedBySelf)
-        assertFalse(GroupLocationService.running)
+        assertFalse(SharedLocationService.groupSharingRunning)
         controller.destroy()
     }
 
@@ -66,21 +67,21 @@ class GroupLocationRestartTest {
         val app = RuntimeEnvironment.getApplication()
         shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val notifications = app.getSystemService(NotificationManager::class.java)
-        GroupLocationService.cacheResumed()
+        GroupLocationRestore.cacheResumed()
         try {
-            GroupLocationService.deferStart(app)
-            assertTrue(GroupLocationService.waitingForResume)
+            GroupLocationRestore.deferStart(app)
+            assertTrue(GroupLocationRestore.waitingForResume)
             assertEquals(1, notifications.activeNotifications.size)
             notifications.cancelAll()
-            GroupLocationService.deferStart(app)
+            GroupLocationRestore.deferStart(app)
             assertEquals(0, notifications.activeNotifications.size)
 
-            GroupLocationService.cacheResumed()
-            assertFalse(GroupLocationService.waitingForResume)
-            GroupLocationService.deferStart(app)
+            GroupLocationRestore.cacheResumed()
+            assertFalse(GroupLocationRestore.waitingForResume)
+            GroupLocationRestore.deferStart(app)
             assertEquals(1, notifications.activeNotifications.size)
         } finally {
-            GroupLocationService.cacheResumed()
+            GroupLocationRestore.cacheResumed()
             notifications.cancelAll()
         }
     }

@@ -52,12 +52,30 @@ class CoreMapBackend implements MapBackend {
   final SearchCore Function() _core;
   final QueryEmbedder? embedder;
   final bool Function() _isAvailable;
+  int _mapSearchGeneration = 0;
 
   @override
   bool get available => _isAvailable();
 
   @override
-  Future<MapSearchResponse> search(String query, {GeoPoint? near, int limit = 10, bool meaning = true}) async {
+  Future<MapSearchResponse> search(String query, {GeoPoint? near, int limit = 10, bool meaning = true}) =>
+      _search(query, near: near, limit: limit, meaning: meaning, mapItems: false);
+
+  /// The Maps field includes sources that the shared Home and map-label lookup do not request.
+  Future<MapSearchResponse> searchMap(String query, {GeoPoint? near, required int limit, required bool meaning}) =>
+      _search(query, near: near, limit: limit, meaning: meaning, mapItems: true);
+
+  Future<void> releaseMapSearch() async {
+    _mapSearchGeneration++;
+    try {
+      await _core().releaseMapSearch();
+    } catch (_) {
+      // Older cores do not provide a layer index to release.
+    }
+  }
+
+  Future<MapSearchResponse> _search(String query, {GeoPoint? near, required int limit, required bool meaning, required bool mapItems}) async {
+    final generation = _mapSearchGeneration;
     MapQueryVector? vector;
     if (meaning && embedder != null && query.trim().isNotEmpty) {
       try {
@@ -66,7 +84,17 @@ class CoreMapBackend implements MapBackend {
         vector = null;
       }
     }
-    return _core().mapSearch(query, near: near, limit: limit, meaning: meaning, queryVector: vector);
+    if (mapItems && generation != _mapSearchGeneration) {
+      return MapSearchResponse(query: query, kind: 'text', meaning: 'off', results: const []);
+    }
+    final core = _core();
+    try {
+      return await core.mapSearch(query, near: near, limit: limit, meaning: meaning, queryVector: vector, mapItems: mapItems);
+    } on CacheSearchException catch (e) {
+      if (!mapItems || e.code != 'bad_json' || !e.message.contains('map_items: not allowed')) rethrow;
+      // An older server still answers the same field with its original results.
+      return core.mapSearch(query, near: near, limit: limit, meaning: meaning, queryVector: vector);
+    }
   }
 
   @override

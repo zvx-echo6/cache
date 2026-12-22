@@ -4,14 +4,17 @@ import 'dart:io';
 import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
+import 'package:cache/nav/map_search_results.dart';
 import 'package:cache/nav/nav_state.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache_search/cache_search.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
+import 'support/groups_rig.dart';
 
-class _NoSource implements PositionSource {
+class _StationaryPhonePosition implements PositionSource {
   @override
   Future<LocationPermissionState> permission() async => LocationPermissionState.granted;
   @override
@@ -21,7 +24,8 @@ class _NoSource implements PositionSource {
   @override
   Future<Fix> current() async => fixAt(42.5, -113.8);
   @override
-  Stream<Fix> stream() => const Stream.empty();
+  // A held position remains subscribed while the phone stands still.
+  Stream<Fix> stream() => StreamController<Fix>().stream;
   @override
   Future<void> openAppSettings() async {}
   @override
@@ -49,7 +53,7 @@ void main() {
 
   setUp(() async {
     dir = Directory.systemTemp.createTempSync('nav');
-    location = LocationService(source: _NoSource(), settingsDirOverride: dir);
+    location = LocationService(source: _StationaryPhonePosition(), settingsDirOverride: dir);
     await location.init();
     backend = FakeBackend();
     speaker = FakeSpeaker();
@@ -121,6 +125,90 @@ void main() {
   });
 
   group('search', () {
+    test('a street from the keyword pass stays available when meaning fills the page', () async {
+      const street = MapPlace(id: 'street:1', type: 'street', name: 'Kimberly Rd', kind: 'Street', lat: 42.5, lon: -114.4, score: 0.8);
+      backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off',
+        results: meaning == true
+          ? [for (var i = 0; i < 10; i++) place('place:$i', 'Market $i')]
+          : [street]);
+      nav.onQueryChanged('Kimberly Rd');
+      await settle(16);
+      expect(nav.results, [street]);
+      await nav.submitSearch();
+      expect(nav.results.where((p) => p.isCoordinates), isEmpty);
+      expect(nav.results.where((p) => p.id == street.id), [street]);
+      expect(nav.results.where((p) => p.type == 'place'), hasLength(10));
+      const replacement = MapPlace(id: 'street:2', type: 'street', name: 'Kimberly Rd', kind: 'Street', lat: 42.5, lon: -114.4);
+      backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [replacement]);
+      await nav.placesChanged();
+      expect(nav.results.where((p) => p.type == 'street'), [replacement]);
+      backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: const []);
+      await nav.placesChanged();
+      expect(nav.results.where((p) => p.type == 'street'), isEmpty);
+      nav.onQueryChanged('other text');
+      await nav.submitSearch();
+      expect(nav.results.where((p) => p.id == street.id), isEmpty);
+    });
+
+    testWidgets('live member rows update without a core search and a stale answer cannot replace them', (tester) async {
+      final g = await GroupsRig.create(tester);
+      final at = g.clock.subtract(const Duration(minutes: 3));
+      g.fake
+        ..add('g1', 'Family', who: [member('sam', 'Sam')])
+        ..positions['g1'] = [position('sam', 'Sam', state: 'last_known', precision: 'approx', at: at)];
+      await g.start(tester);
+      g.map.setActive(true);
+      await g.settle(tester);
+      final maps = NavState(backend: backend, location: location, speaker: speaker, positionSource: gps,
+        fmt: const Fmt(UnitSystem.imperial), groupsMap: g.map);
+      final pending = Completer<MapSearchResponse>();
+      final started = Completer<void>();
+      backend.onSearch = (q, {near, meaning}) {
+        if (q == 'old') {
+          started.complete();
+          return pending.future;
+        }
+        return Future.value(MapSearchResponse(query: q, kind: 'text', meaning: 'off', warningCode: 'no_places', results: const []));
+      };
+      maps.onQueryChanged('old');
+      final earlier = maps.submitSearch();
+      await started.future;
+      maps.onQueryChanged('Sam');
+      await maps.submitSearch();
+      pending.complete(MapSearchResponse(query: 'old', kind: 'text', meaning: 'off', results: [place('old', 'Old')]));
+      await earlier;
+      expect(maps.results.single.ref, 'sam');
+      expect(maps.results.single.detail, 'Family · Last known 3 min ago · Approximate area');
+      expect(maps.placesState, PlacesState.none);
+      final calls = backend.calls.length;
+      g.map.setMemberShown('sam', false);
+      expect(maps.results.single.hidden, isTrue);
+      expect(g.map.members, isEmpty);
+      g.map.setMemberShown('sam', true);
+      expect(maps.results.single.name, 'Sam');
+      expect(maps.results.single.hidden, isFalse);
+      g.map.setGroupShown('g1', false);
+      expect(maps.results.single.hidden, isTrue);
+      g.map.setGroupShown('g1', true);
+      g.clock = g.clock.add(const Duration(minutes: 1));
+      await tester.pump(const Duration(seconds: 15));
+      expect(maps.results.single.detail, 'Family · Last known 4 min ago · Approximate area');
+      expect(backend.calls.length, calls);
+      final members = List.generate(20, (_) => g.map.members.single);
+      final samples = <int>[];
+      for (var i = 0; i < 100; i++) {
+        final watch = Stopwatch()..start();
+        memberSearchResults('Sam', members, const GeoPoint(43.6, -116.24), g.clock);
+        samples.add(watch.elapsedMicroseconds);
+      }
+      samples.sort();
+      debugPrint('Member filter, 20 positions, 100 calls, p95 ${samples[94] / 1000} ms');
+      maps.dispose();
+      await g.dispose(tester);
+    });
+
     test('typing shows the quick answer first and the answer by meaning when typing pauses', () async {
       backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(
             query: q,

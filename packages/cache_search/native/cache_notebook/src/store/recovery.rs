@@ -50,7 +50,7 @@ pub(super) fn migrate(c: &Connection) -> Result<()> {
     if !has_attribution {
         tx.execute_batch("ALTER TABLE recovery_batches ADD COLUMN attribution TEXT;")?;
     }
-    tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?1)", [SCHEMA_VERSION])?;
+    tx.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version',?1)", ["4"])?;
     tx.commit()?;
     Ok(())
 }
@@ -179,6 +179,7 @@ pub(crate) fn delete(
         tx.execute("UPDATE recovery_batches SET bytes=?2 WHERE id=?1", params![batch, bytes.min(i64::MAX as u64) as i64])?;
         tx.execute(&format!("DELETE FROM entries_fts WHERE rowid IN (SELECT rowid FROM entries WHERE {entry_filter}=?1)"), [object_id])?;
         tx.execute("DELETE FROM attachments WHERE entry_id IN (SELECT id FROM recovery_entries WHERE batch_id=?1)", [&batch])?;
+        tx.execute("UPDATE tracks SET batch_id=?1 WHERE id IN (SELECT id FROM recovery_entries WHERE batch_id=?1)", [&batch])?;
         tx.execute(&format!("DELETE FROM entries WHERE {entry_filter}=?1"), [object_id])?;
         if whole {
             tx.execute("DELETE FROM source_rows WHERE notebook_id=?1", [object_id])?;
@@ -194,6 +195,7 @@ pub(crate) fn delete(
           + COALESCE((SELECT SUM(length(CAST(COALESCE(title,'')||COALESCE(body,'')||COALESCE(values_json,'') AS BLOB))) FROM recovery_entries WHERE batch_id=?1),0)
           + COALESCE((SELECT SUM(length(CAST(def_json AS BLOB))) FROM recovery_notebooks WHERE batch_id=?1),0)
           + COALESCE((SELECT SUM(length(CAST(source||base AS BLOB))) FROM recovery_sources WHERE batch_id=?1),0)
+          + COALESCE((SELECT SUM(count*100) FROM tracks WHERE batch_id=?1),0)
          WHERE id=?1",
         params![batch, count],
     )?;
@@ -482,6 +484,7 @@ pub(crate) fn restore(
     }
     tx.execute(&format!("INSERT INTO entries({ENTRY}) SELECT {ENTRY} FROM recovery_entries WHERE batch_id=?1"), [id])?;
     tx.execute(&format!("INSERT INTO attachments({ATTACHMENT}) SELECT {ATTACHMENT} FROM recovery_attachments WHERE batch_id=?1"), [id])?;
+    tx.execute("UPDATE tracks SET batch_id=NULL WHERE batch_id=?1", [id])?;
     let mut copies = ConflictMedia::default();
     batch["with_later_edit"] = json!(apply_sync_edits(&tx, media, &mut copies, id, batch["kind"] == "place")?);
     if batch["kind"] == "notebook" {
@@ -639,6 +642,7 @@ fn keep_other_version(c: &Connection, media: &Path, copies: &mut ConflictMedia, 
            FROM entries WHERE id=?1"),
         params![entry, copy, now_ms(), title, saved_place],
     )?;
+    tracks::copy(c, entry, &copy)?;
     for (id, kind) in attached_of(c, "entry_id=?1", entry)? {
         let new_attachment: String = c.query_row(
             "SELECT copy_id FROM recovery_copy_media WHERE batch_id=?1 AND original_id=?2",

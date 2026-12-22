@@ -437,7 +437,11 @@ impl Inner {
         self.expire_requests();
         let head = {
             let s = self.groups.saved.lock().unwrap();
-            s.get(&gid).ok_or_else(|| anyhow!("no such group"))?.chain.head().clone()
+            let head = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?.chain.head();
+            if kind == ReqKind::Join && (s.sharing_off() || !head.is_admin(&me)) {
+                bail!("that code is not being shown any more");
+            }
+            head.clone()
         };
         if !head.is_admin(&me) {
             bail!("this device cannot change this group yet; try again in a minute");
@@ -537,8 +541,14 @@ impl Inner {
         r.rid = hex(&rid);
         r.vouch = hex(&vouch);
         {
+            // An Off switch or roster change after the proof must win before the request is queued.
+            let saved = (kind == ReqKind::Join).then(|| self.groups.saved.lock().unwrap());
+            if saved.as_ref().is_some_and(|s| s.sharing_off() || !s.get(&gid).is_some_and(|g| g.chain.head().is_admin(&me))) {
+                bail!("that code is not being shown any more");
+            }
             let mut reqs = self.groups.requests.lock().unwrap();
             reqs.push(r.clone());
+            drop(saved);
             self.save_requests(&reqs);
         }
         self.record_activity(gid, &format!("{}_requested", kind.prefix()), self.request_data(&r));
@@ -1095,7 +1105,7 @@ impl Inner {
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
                 let withdrawing = following() == Some(true);
-                let reply = match inner.join_request(&dest, key, None, false, Some(&id), withdrawing, anchor()).await {
+                let reply = match inner.join_request(&dest, key, None, false, Some(&id), withdrawing, anchor(), None).await {
                     Ok(reply) => reply,
                     Err(e) if !withdrawing && e.to_string() == STALE_INVITE => {
                         inner.note(format!("The group could not be taken in: {e:#}"));

@@ -11,7 +11,6 @@ import com.happylittlellc.cache.BuildConfig
 import com.happylittlellc.cache.GuidanceSpeech
 import com.happylittlellc.cache.InstallMarker
 import com.happylittlellc.cache.MemoryAnswers
-import com.happylittlellc.cache.groups.GroupLocationService
 import com.happylittlellc.cache.connection.ConnectionKeepChannel
 import com.happylittlellc.cache.connection.MulticastHold
 import com.happylittlellc.cache.reticulum.BlePlugin
@@ -57,9 +56,14 @@ object SharedEngine {
         val engine = FlutterEngine(context.applicationContext)
         if (!engine.plugins.has(BlePlugin::class.java)) engine.plugins.add(BlePlugin())
         GuidanceSpeech(engine.dartExecutor.binaryMessenger, context.applicationContext)
-        GroupLocationService.attach(context, engine.dartExecutor.binaryMessenger)
         ConnectionKeepChannel.attach(context, engine.dartExecutor.binaryMessenger)
         MulticastHold.attach(context, engine.dartExecutor.binaryMessenger)
+        engine.plugins.add(com.happylittlellc.cache.tracks.TrackMotionPlugin())
+        engine.plugins.add(com.happylittlellc.cache.location.SharedLocationPlugin())
+        MethodChannel(engine.dartExecutor.binaryMessenger, "co.cache/track_clock").setMethodCallHandler { call, result ->
+            if (call.method == "elapsed") result.success(android.os.SystemClock.elapsedRealtime())
+            else result.notImplemented()
+        }
         engine.dartExecutor.executeDartEntrypoint(DartExecutor.DartEntrypoint.createDefault())
         FlutterEngineCache.getInstance().put(ID, engine)
         CarLink.attach(engine)

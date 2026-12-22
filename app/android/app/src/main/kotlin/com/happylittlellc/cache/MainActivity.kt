@@ -22,7 +22,8 @@ import com.happylittlellc.cache.car.NavIntent
 import com.happylittlellc.cache.car.SharedEngine
 import com.happylittlellc.cache.connection.ConnectionKeepService
 import com.happylittlellc.cache.connection.MulticastHold
-import com.happylittlellc.cache.groups.GroupLocationService
+import com.happylittlellc.cache.groups.GroupLocationRestore
+import com.happylittlellc.cache.location.SharedLocationService
 import com.happylittlellc.cache.fgs.FgsAddArm
 import io.flutter.plugin.common.MethodChannel
 
@@ -48,7 +49,7 @@ class MainActivity : FlutterActivity() {
         if (i.hasExtra("cache_ubatch")) benchUbatch = i.getIntExtra("cache_ubatch", 0)
     }
 
-    // A cachelink: link (a camera scanning a device's link code). Held until Dart takes it (a cold start: the link arrives before
+    // A cachelink: link or a cached.info group invite. Held until Dart takes it (a cold start: the link arrives before
     // Dart listens) and also pushed to a running Dart on the co.cache/link channel. Flutter's own deep-link routing is off
     // (flutter_deeplinking_enabled in the manifest), so the link never becomes a route.
     private var linkChannel: MethodChannel? = null
@@ -59,8 +60,9 @@ class MainActivity : FlutterActivity() {
         // An activity brought back from the Recents list repeats the intent it was first started with; that is not a new link.
         if ((i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val uri = i.data ?: return
-        if (!"cachelink".equals(uri.scheme, ignoreCase = true)) return
         val link = i.dataString ?: return
+        // An explicit intent can bypass the manifest. Match the raw target, and leave full payload validation to Dart.
+        if (!"cachelink".equals(uri.scheme, ignoreCase = true) && !link.startsWith("https://cached.info/join#")) return
         // Cleared so a re-created activity does not deliver the same link again.
         i.data = null
         pendingLink = link
@@ -160,7 +162,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onResume() {
-        GroupLocationService.cacheResumed()
+        GroupLocationRestore.cacheResumed()
         super.onResume()
         window.decorView.removeCallbacks(leaveCheck)
         FgsAddArm.resumed()
@@ -367,7 +369,7 @@ class MainActivity : FlutterActivity() {
     // A backstop: the lock never outlives the screen that took it, unless the connection service keeps Reticulum running
     // without the screen (MulticastHold is the process's, so Dart's release still reaches it).
     override fun onDestroy() {
-        if (!ConnectionKeepService.running && !GroupLocationService.running) releaseMulticast()
+        if (!ConnectionKeepService.running && !SharedLocationService.groupSharingRunning) releaseMulticast()
         super.onDestroy()
     }
 

@@ -37,6 +37,7 @@ class GroupsFake extends FakeSync {
   /// While set, a join from an invite answers with this group (one the device holds already), with `already_member` when the flag is set.
   String? joinGivesGroup;
   bool? joinAlreadyFlag;
+  String? codeJoinGivesGroup;
 
   /// The `admission` a join answer carries (null: an engine that does not say), and the group's latest admission as the engine holds it
   /// (null: the same as the answer's). A `group_leave` with an `admission` other than the latest keeps the group and answers `kept`.
@@ -213,7 +214,13 @@ class GroupsFake extends FakeSync {
         return {'code': inviteCode, 'anchor': ?inviteAnchor, 'expires': clock().millisecondsSinceEpoch + 900000, 'valid_secs': 900};
       case 'group_join_code':
         await super.call(method, args);
-        return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': clock().millisecondsSinceEpoch + 3600000};
+        if (codeJoinGivesGroup != null) return {'ok': true, 'group': codeJoinGivesGroup, 'already_member': true};
+        final expires = clock().millisecondsSinceEpoch + 3600000;
+        if (!joining.any((r) => r['request'] == 'req1')) {
+          joining.add({'request': 'req1', 'group_name': 'Family', 'state': 'waiting', 'expires': expires});
+          bump();
+        }
+        return {'ok': true, 'pending': true, 'request': 'req1', 'group_name': 'Family', 'expires': expires};
       case 'group_join_status':
         calls.add(method);
         if (joinState == 'joined' && joinedGroup == null) {
@@ -311,6 +318,18 @@ class GroupsFake extends FakeSync {
         groupsOff = args['on'] != true;
         bump();
         return {'ok': true};
+      case 'groups_enable_for_join':
+        await super.call(method, args);
+        for (final g in groups) {
+          final location = g['location']! as Map<String, Object?>;
+          if (location['state'] != 'off') {
+            location['state'] = 'paused';
+            location.remove('paused_until');
+          }
+        }
+        groupsOff = false;
+        bump();
+        return {'ok': true, 'off': false};
       case 'group_make_admin':
         await super.call(method, args);
         madeAdmin.add(Map.of(args));
@@ -384,12 +403,12 @@ class GroupsRig {
   late final GroupsMapState map;
   DateTime clock = DateTime.now();
 
-  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, GroupsFake? fake, bool groupExchange = false}) async {
+  static Future<GroupsRig> create(WidgetTester tester, {GroupsEnv Function(GroupsController)? makeEnv, GroupsFake? fake, bool groupExchange = false, bool startSharing = true}) async {
     final r = await SettingsRig.create(tester);
     final g = GroupsRig._(r, fake ?? GroupsFake());
     g.fake.clock = () => g.clock;
     g.sharing = SharingState(policy: r.policy, supportDir: () async => r.dir, kinds: const [], opener: (_) async => g.fake, groupExchange: groupExchange);
-    await tester.runAsync(g.sharing.setUp);
+    if (startSharing) await tester.runAsync(g.sharing.setUp);
     return g;
   }
 

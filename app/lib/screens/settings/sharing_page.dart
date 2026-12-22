@@ -10,7 +10,6 @@ import '../../platform.dart' as plat;
 import '../../platform/app_log.dart' show logError;
 import '../../settings/data_kinds.dart';
 import '../../groups/groups_env.dart';
-import '../../groups/groups_pages.dart';
 import '../../sharing/link_inbox.dart';
 import '../../sharing/link_scan.dart';
 import '../../sharing/link_url.dart';
@@ -149,7 +148,7 @@ class _SharingPageState extends State<SharingPage> {
   void dispose() {
     _linkAttempt++;
     _inbox.pageOpen = false;
-    _inbox.take(); // a link still waiting (sharing never started) is dropped, not shown later out of the blue
+    _inbox.takeDevice(); // A group invite still belongs to the shell if Sharing closes.
     _inbox.removeListener(_incomingSoon);
     s.removeListener(_incomingSoon);
     if (_sawNewDevice) s.dismissNewDevice();
@@ -165,8 +164,9 @@ class _SharingPageState extends State<SharingPage> {
   /// "Enter a link code" box with the code filled in, and nothing is linked until the person taps Link. A link that cannot be
   /// read, or whose device is this one or already linked, is said and changes nothing.
   Future<void> _incoming() async {
-    if (!mounted || _incomingOpen || _busy || !s.running || _inbox.pending == null) return;
-    final link = _inbox.take()!;
+    if (!mounted || _incomingOpen || _busy || !s.running) return;
+    final link = _inbox.takeDevice();
+    if (link == null) return;
     _incomingOpen = true;
     try {
       final String code;
@@ -177,20 +177,10 @@ class _SharingPageState extends State<SharingPage> {
         return;
       }
       if (!mounted) return;
-      // A group invite's QR and link are made the same way as a device link code; its code goes to the group invite, not to linking.
-      if (isGroupInviteCode(code) && await _openGroupJoin(code, groupName: linkGroupNameFrom(link), anchor: linkAnchorFrom(link))) return;
       await _enterCode(initial: code);
     } finally {
       _incomingOpen = false;
     }
-  }
-
-  /// Opens "Join a group" with [code] filled in, when this app has groups. False when it has none (the code is then left to linking).
-  Future<bool> _openGroupJoin(String code, {String? groupName, String? anchor}) async {
-    final env = widget.groups;
-    if (env == null) return false;
-    await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => JoinGroupPage(env: env, initialCode: code, groupName: groupName, initialAnchor: anchor)));
-    return true;
   }
 
   /// [code] when it can be linked; throws [BadLinkCode] for this device's own code or one already linked, and, when [strict] (a
@@ -291,8 +281,6 @@ class _SharingPageState extends State<SharingPage> {
   Future<void> _enterCode({String? initial}) async {
     final ctl = TextEditingController(text: initial ?? '');
     final scanner = widget.scanner ?? defaultLinkScanner();
-    // A scanned group invite's name and anchor (the scanner hands back the code alone): kept for the join, as from a link.
-    String? scanned, scannedName, scannedAnchor;
     final code = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -306,6 +294,9 @@ class _SharingPageState extends State<SharingPage> {
               autofocus: true,
               minLines: 3,
               maxLines: 6,
+              onChanged: (value) {
+                if (_isFullGroupInvite(value)) Navigator.pop(ctx, value);
+              },
               decoration: const InputDecoration(hintText: 'CACHE-…', border: OutlineInputBorder()),
             ),
             if (scanner != null) ...[
@@ -316,9 +307,8 @@ class _SharingPageState extends State<SharingPage> {
                 label: const Text('Scan a code'),
                 // A code read is linked as if typed and Link tapped.
                 onPressed: () async {
-                  final read = await Navigator.of(ctx).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner, onGroupName: (n) => scannedName = n, onAnchor: (a) => scannedAnchor = a)));
+                  final read = await Navigator.of(ctx).push<String>(MaterialPageRoute(builder: (_) => LinkScanScreen(scanner: scanner)));
                   if (read != null && ctx.mounted) {
-                    scanned = read;
                     ctl.text = read;
                     Navigator.pop(ctx, read);
                   }
@@ -334,31 +324,41 @@ class _SharingPageState extends State<SharingPage> {
           TextButton(
             onPressed: () async {
               final clip = await Clipboard.getData('text/plain');
-              if (clip?.text != null) ctl.text = clip!.text!;
+              final text = clip?.text;
+              if (text == null || !ctx.mounted) return;
+              if (_isFullGroupInvite(text)) {
+                Navigator.pop(ctx, text);
+              } else {
+                ctl.text = text;
+              }
             },
             child: const Text('Paste'),
           ),
-          FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text.trim()), child: const Text('Link')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, ctl.text), child: const Text('Link')),
         ],
       ),
     );
-    if (code == null || code.isEmpty) return;
+    if (!mounted || code == null || code.trim().isEmpty) return;
     // A group invite code typed, pasted or scanned here goes to the group invite too.
     try {
-      final c = linkCodeFrom(code);
-      final fromScan = scanned != null && code == scanned;
-      if (isGroupInviteCode(c) &&
-          await _openGroupJoin(
-            c,
-            groupName: linkGroupNameFrom(code) ?? (fromScan ? scannedName : null),
-            anchor: linkAnchorFrom(code) ?? (fromScan ? scannedAnchor : null),
-          )) {
+      if (groupInviteFrom(code) != null) {
+        _inbox.offer(code);
         return;
       }
-    } on BadLinkCode {
-      // said below, with the same messages as before
+    } on BadLinkCode catch (error) {
+      say(context, error.message, action: error.newer ? updateCacheSnackAction(context) : null);
+      return;
     }
     await _link(code);
+  }
+
+  bool _isFullGroupInvite(String text) {
+    if (!isLinkUrl(text) && !text.trim().startsWith(groupInvitePrefix)) return false;
+    try {
+      return groupInviteFrom(text) != null;
+    } on BadLinkCode {
+      return false;
+    }
   }
 
   /// Links [code] with a visible wait: "Linking…" and Cancel while it goes, the reason on the page if it fails. The engine's link

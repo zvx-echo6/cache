@@ -241,11 +241,12 @@ In the layer definition editor (["Maps" > "Maps settings" > "Advanced"](cache://
 
 ## Map search messages
 
-Under "Search places or coordinates":
+Under "Search places and pins":
 - `Nothing found for "[words]"`: try other words, a nearby town or coordinates.
 - "No places on this device.": tap "Get a region".
 - "No places downloaded here.": tap "Get this area".
 - "Getting places for this area…": wait. Results appear by themselves.
+- "No longer available": the selected item is no longer in the search source.
 
 ## Directions messages
 

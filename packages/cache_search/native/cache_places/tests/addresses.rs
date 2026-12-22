@@ -3,7 +3,7 @@
 //! `MERGED_SCHEMA` says: merged ids, FTS, R-trees, vector refs and counts.
 
 use cache_places::fixture::{fake_embed, fixture_tiles, write_fixture_common, write_fixture_pack, write_fixture_shard, FAKE_MODEL, FIXTURE_BUILD, FIXTURE_NOW};
-use cache_places::map::SearchOpts;
+use cache_places::map::{PersonalHit, SearchOpts};
 use cache_places::schema::{merged_id, tile_id_l1, tile_path_l1, tile_rect_l1, MERGED_FORMAT_VERSION, MERGED_SCHEMA};
 use cache_places::{tools, Geocoder, HitKind, PackGeocoder, PackSet, PlacesCfg, PlacesCore, PrepareAnswer};
 use cache_tool::{NoSavedPlaces, ToolCtx, ToolOutput};
@@ -124,6 +124,152 @@ fn search(c: &PlacesCore, q: &str, opts: SearchOpts) -> Value {
 
 fn near(p: (f64, f64)) -> SearchOpts {
     SearchOpts { near: Some(p), ..Default::default() }
+}
+
+#[test]
+fn street_only_map_rows_join_tiles_and_keep_house_number_search() {
+    let t = Tmp::new("street-only");
+    let db = merged(&t.0, None);
+    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let with_streets = || SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
+    let mut elapsed = Vec::new();
+    for q in ["Baseline Rd", "Baseline Road", "Baseline R", "Baseline Rd, Burley", "Baseline Rd Burley"].into_iter().cycle().take(100) {
+        let start = std::time::Instant::now();
+        let v = search(&c, q, with_streets());
+        elapsed.push(start.elapsed());
+        let rows: Vec<_> = v["results"].as_array().unwrap().iter().filter(|r| r["type"] == "street").collect();
+        assert_eq!(rows.len(), 1, "{q}: {v}");
+        assert_eq!(rows[0]["name"], "Baseline Rd");
+        assert_eq!(rows[0]["address"], "Burley, ID, 83318");
+        let b = rows[0]["bbox"].as_array().unwrap();
+        assert!(b[1].as_f64().unwrap() < -113.0 && b[3].as_f64().unwrap() > -113.0, "{v}");
+        assert!((rows[0]["lon"].as_f64().unwrap() + 113.0).abs() < 0.001, "{v}");
+    }
+    elapsed.sort_unstable();
+    eprintln!("Street keyword answer, 100 calls, p95 {:.3} ms", elapsed[94].as_secs_f64() * 1000.0);
+    let old = search(&c, "Baseline Rd", near(BURLEY));
+    assert!(!old["results"].as_array().unwrap().iter().any(|r| r["type"] == "street"));
+    let address = search(&c, "2040 Baseline Rd", with_streets());
+    assert_eq!(address["results"][0]["type"], "address", "{address}");
+}
+
+#[test]
+fn street_names_compete_on_a_full_page() {
+    let t = Tmp::new("street-crowded");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    for id in 100..114 {
+        let name = format!("Overland Ave Market {id}");
+        conn.execute(
+            "INSERT INTO places(id,name,kind,lat,lon,locality,state,source,source_id) VALUES (?1,?2,'shop',42.54,-113.787,'Burley','ID','osm',?2)",
+            params![id, name],
+        ).unwrap();
+        conn.execute("INSERT INTO places_fts(rowid,name) VALUES (?1,?2)", params![id, name]).unwrap();
+    }
+    drop(conn);
+    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let plain = search(&c, "Overland Ave", SearchOpts { meaning: false, ..near(BURLEY) });
+    assert!(plain["results"].as_array().unwrap().len() >= 10, "{plain}");
+    let opts = SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
+    let v = search(&c, "Overland Ave", opts);
+    assert!(v["results"].as_array().unwrap().iter().any(|row| row["type"] == "street"), "{v}");
+}
+
+#[test]
+fn a_chain_name_leaves_room_for_the_personal_pin_and_the_street() {
+    let t = Tmp::new("chain-name");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    for index in 0..12 {
+        let id = 100 + index;
+        let lon = BURLEY.1 + 0.025 * (index + 1) as f64;
+        conn.execute(
+            "INSERT INTO places(id,name,kind,lat,lon,locality,state,source,source_id)
+             VALUES (?1,'Maverik','shop',?2,?3,'Burley','ID','osm',?1)",
+            params![id, BURLEY.0, lon],
+        ).unwrap();
+        conn.execute("INSERT INTO places_fts(rowid,name) VALUES (?1,'Maverik')", [id]).unwrap();
+    }
+    conn.execute_batch(
+        "INSERT INTO addr_streets(id, uid, street, locality, state, lat, lon, min_lat, max_lat, min_lon, max_lon, n, numbers)
+         SELECT 99, 'maverik-street', 'Maverik', 'Burley', 'ID', 42.5357, -113.7928, 42.5357, 42.5357, -113.794, -113.791, n, numbers
+         FROM addr_streets LIMIT 1;
+         INSERT INTO addr_fts(rowid, street) VALUES (99, 'Maverik');",
+    ).unwrap();
+    drop(conn);
+    let opts = SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
+    let core = core(&db);
+    assert_eq!(core.geo.forward("Maverik", Some(BURLEY), 12).len(), 12);
+    let answer = core.search_with_personal("Maverik", &opts, None, |_, _| vec![PersonalHit {
+        key: "entry:mine".into(), kind: "entry", name: "Maverik meetup".into(), detail: "My pins".into(),
+        lat: BURLEY.0, lon: BURLEY.1, hidden: false, bbox: None, pin_color: None, name_rank: 2,
+    }]).unwrap();
+    let rows = answer["results"].as_array().unwrap();
+    assert_eq!(rows[0]["id"], "entry:mine", "{answer}");
+    assert!(rows[1..4].iter().all(|row| row["type"] == "place" && row["name"] == "Maverik"), "{answer}");
+    for (offset, row) in rows[1..4].iter().enumerate() {
+        let expected = BURLEY.1 + 0.025 * (offset + 1) as f64;
+        assert!((row["lon"].as_f64().unwrap() - expected).abs() < 0.001, "{answer}");
+    }
+    assert_eq!(rows[4]["type"], "street", "{answer}");
+}
+
+#[test]
+fn street_search_understands_a_multiword_town_without_a_comma() {
+    let t = Tmp::new("street-town");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO addr_streets(id, uid, street, street_expanded, locality, postcode, state, lat, lon,
+                                  min_lat, max_lat, min_lon, max_lon, n, numbers)
+         SELECT 99, 'kimberly-fixture', 'Kimberly Rd', 'Kimberly Road', 'Twin Falls', '83301', 'ID',
+                42.55, -114.45, 42.55, 42.55, -114.49, -114.41, n, numbers FROM addr_streets LIMIT 1;
+         INSERT INTO addr_fts(rowid, street, street_expanded) VALUES (99, 'Kimberly Rd', 'Kimberly Road');",
+    ).unwrap();
+    drop(conn);
+    let c = core(&db);
+    let v = search(&c, "Kimberly Rd Twin Falls", SearchOpts { map_items: true, meaning: false, ..near(BURLEY) });
+    let row = v["results"].as_array().unwrap().iter().find(|row| row["type"] == "street").unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(row["name"], "Kimberly Rd");
+    assert_eq!(row["address"], "Twin Falls, ID, 83301");
+}
+
+#[test]
+#[ignore = "Sherman performance fixture"]
+fn common_street_word_timing_on_a_large_region() {
+    let t = Tmp::new("common-street-word");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<120000)
+         INSERT INTO addr_streets(id, uid, street, locality, state, lat, lon, min_lat, max_lat, min_lon, max_lon, n, numbers)
+         SELECT n+1000, 'synthetic-'||n, (CASE WHEN n%2=0 THEN 'North ' ELSE 'Main ' END)||n||' Street', 'Burley', 'ID',
+                42.5+(n%500)*0.001, -114+(n%300)*0.001, 42.5+(n%500)*0.001, 42.501+(n%500)*0.001,
+                -114+(n%300)*0.001, -113.999+(n%300)*0.001, 0, X''
+         FROM seq;
+         INSERT INTO addr_rt SELECT id, min_lat, max_lat, min_lon, max_lon FROM addr_streets WHERE uid LIKE 'synthetic-%';
+         INSERT INTO addr_fts(rowid, street) SELECT id, street FROM addr_streets WHERE uid LIKE 'synthetic-%';",
+    ).unwrap();
+    drop(conn);
+    let c = core(&db);
+    for word in ["north", "main"] {
+        for meaning in [false, true] {
+            let mut samples = Vec::new();
+            let mut street_count = 0;
+            for run in 0..32 {
+                let start = std::time::Instant::now();
+                let v = search(&c, word, SearchOpts { map_items: true, meaning, ..near(BURLEY) });
+                if run >= 2 {
+                    samples.push(start.elapsed());
+                }
+                street_count = v["results"].as_array().unwrap().iter().filter(|r| r["type"] == "street").count();
+            }
+            samples.sort_unstable();
+            assert_eq!(street_count > 0, meaning, "{word}, meaning={meaning}");
+            eprintln!("120,000 street rows, {word}, meaning={meaning}, street rows returned={street_count}, p95 {:.3} ms",
+                samples[28].as_secs_f64() * 1000.0);
+        }
+    }
 }
 
 #[test]

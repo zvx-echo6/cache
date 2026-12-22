@@ -11,7 +11,7 @@ import '../settings/location_access.dart';
 /// Keeps the phone's position coming while Cache is closed, but only while location is shared with a group and the phone has given
 /// "all the time".
 ///
-/// Android uses a location foreground service with its own stream. iPhone uses background location updates
+/// Android uses the shared location foreground service. iPhone uses background location updates
 /// (the "location" background mode is already in Info.plist). It asks for nothing of its own. To save battery it asks the phone
 /// for a fix only after 100 m of movement (the same distance as the sharing rule; the 30 s gap and the 15-minute heartbeat are kept by
 /// GroupsLocationFeed, which takes these fixes through [fix]). iPhone keeps its group location session active while stationary.
@@ -19,9 +19,8 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   GroupsBackgroundLocation({
     required this.access,
     required this.wanted,
-    this._positions,
+    required this._positions,
     Future<Fix> Function()? current,
-    this.onHeartbeat,
     this._retryTimer = Timer.new,
     bool? android,
     bool? ios,
@@ -41,26 +40,10 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   /// Whether location is shared with any group now.
   final bool Function() wanted;
 
-  final Stream<Position> Function(LocationSettings settings)? _positions;
+  final Stream<Position> Function(LocationSettings settings) _positions;
   final Future<Fix> Function() _current;
   final bool _android, _ios;
-  final Future<void> Function()? onHeartbeat;
   final Timer Function(Duration, void Function()) _retryTimer;
-
-  static const _androidControl = MethodChannel('co.cache/group_location');
-  static const _androidEvents = EventChannel('co.cache/group_location_events');
-  static const _iosEvents = EventChannel('co.cache/group_location_ios');
-
-  bool get _nativeAndroid => _android && _positions == null;
-
-  Stream<Position> _androidPositions() => _androidEvents.receiveBroadcastStream().where((event) {
-    if (event != 'heartbeat') return true;
-    final beat = onHeartbeat;
-    if (beat != null && wanted() && WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
-      unawaited(beat());
-    }
-    return false;
-  }).map((event) => Position.fromMap((event as Map).cast<String, dynamic>()));
 
   StreamSubscription<Position>? _sub;
   Fix? _fix;
@@ -68,7 +51,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
   Timer? _retry;
   int _retrySeconds = 1, _streamGeneration = 0, _resumeGeneration = 0;
   bool _waitingForResume = false;
-  bool _enabled = true, _androidRequested = false;
+  bool _enabled = true;
   bool _busy = false, _again = false, _observing = false;
 
   /// The latest fix the background service gave, or null.
@@ -148,6 +131,13 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
             accuracy: LocationAccuracy.high,
             distanceFilter: 100,
             intervalDuration: const Duration(seconds: 30),
+            foregroundNotificationConfig: const ForegroundNotificationConfig(
+              notificationTitle: 'Sharing your location',
+              notificationText: 'Cache shares where you are with your groups. Turn it off in the group.',
+              notificationChannelName: 'Location sharing',
+              notificationIcon: AndroidResource(name: 'ic_stat_cache', defType: 'drawable'),
+              setOngoing: true,
+            ),
           )
         : AppleSettings(
             accuracy: LocationAccuracy.high,
@@ -160,9 +150,7 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     final generation = ++_streamGeneration;
     final resumeGeneration = _resumeGeneration;
     try {
-      final positions = _positions?.call(settings) ?? (_android ? _androidPositions() :
-          _iosEvents.receiveBroadcastStream(settings.toJson()).map(Position.fromMap));
-      _androidRequested = _nativeAndroid;
+      final positions = _positions(settings);
       _sub = positions.listen(
         (p) {
           if (generation != _streamGeneration || !_enabled) return;
@@ -212,20 +200,9 @@ class GroupsBackgroundLocation extends ChangeNotifier with WidgetsBindingObserve
     _retry?.cancel();
     _retry = null;
     _retrySeconds = 1;
-    final stopAndroid = _androidRequested;
-    _androidRequested = false;
     await _cancelStream();
     await _cancelling;
     _cancelling = null;
-    if (stopAndroid) {
-      try {
-        await _androidControl.invokeMethod<void>('stop');
-      } on PlatformException {
-        // The system may already have ended the service.
-      } on MissingPluginException {
-        // No Android service is available.
-      }
-    }
   }
 
   @override

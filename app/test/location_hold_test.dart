@@ -63,4 +63,22 @@ void main() {
     location.holdStream(false);
     expect(source.streams, hasLength(2));
   });
+
+  testWidgets('the map resubscribes after a real end and cancels a queued retry when held', (tester) async {
+    final positions = _Source();
+    final map = LocationService(source: positions);
+    addTearDown(map.dispose);
+    expect(await map.request(explain: () async => true), isTrue);
+    unawaited(positions.streams.single.close());
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(positions.streams, hasLength(2));
+    expect(positions.streams.last.hasListener, isTrue);
+
+    unawaited(positions.streams.last.close());
+    await tester.pump();
+    map.holdStream(true);
+    expect(positions.streams, hasLength(2));
+    // Flutter checks for pending timers as soon as this test returns.
+  });
 }

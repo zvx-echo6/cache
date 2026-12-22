@@ -317,6 +317,52 @@ fn a_file_imported_into_a_notebook_is_its_places_and_layer() {
 }
 
 #[test]
+fn gpx_import_keeps_tracks_private_and_routes_existing_waypoints_and_lines() {
+    let h = H::open("gpx-track-import");
+    let path = h.t.0.join("mixed-tracks.gpx");
+    std::fs::write(&path, include_bytes!("../../cache_user/src/mapdata/gpx/fixtures/mixed-tracks.gpx")).unwrap();
+    let saved_places = h.nb_ok("saved_places", json!({}));
+    let args = json!({"path":path, "notebook_id":saved_places["id"], "now":NOW});
+    let first = h.nb_ok("import", args.clone());
+    assert_eq!(first["places"], 1);
+    assert_eq!(first["lines"], 1);
+    assert_eq!(first["tracks"], 2);
+    assert_eq!(first["empty_tracks"], 1);
+    let tracks = h.nb_ok("notebook", json!({"id":first["tracks_notebook_id"]}));
+    assert_eq!(tracks["def"]["name"], "Tracks");
+    assert_eq!(tracks["template"], "places");
+    assert_eq!(tracks["private"], true);
+    assert_eq!(tracks["tracks_book"], true);
+    let timed = h.nb_ok("entry", json!({"id":first["track_ids"][0]}));
+    assert_eq!(timed["place"], Value::Null);
+    assert_eq!(timed["track"]["count"], 5);
+    assert_eq!(timed["track"]["lines"], 2);
+    assert_eq!(timed["track"]["active_ms"], 101000, "pause and singleton contribute no active time");
+    assert_eq!(timed["track"]["timing"], "estimated");
+    let gpx = h.nb_ok("track_export", json!({"id":timed["id"]}));
+    assert_eq!(gpx["all_points_timed"], true);
+    let path2 = h.t.0.join("activity.gpx");
+    std::fs::write(&path2, gpx["gpx"].as_str().unwrap()).unwrap();
+    let replay = h.nb_ok("import", json!({"path": path2, "now":NOW}));
+    assert_eq!(replay["tracks"], 1);
+    assert_eq!(replay["lines"], 0);
+    assert_eq!(replay["notebook"], Value::Null);
+    let roundtrip = h.nb_ok("entry", json!({"id":replay["track_ids"][0]}));
+    assert_eq!(roundtrip["track"]["active_ms"], timed["track"]["active_ms"]);
+    let delta = roundtrip["track"]["metres"].as_f64().unwrap() - timed["track"]["metres"].as_f64().unwrap();
+    assert!(delta.abs() < 0.02);
+    let second = h.nb_ok("import", args);
+    assert_eq!(second["updated"], 1);
+    assert_ne!(first["track_ids"], second["track_ids"]);
+    assert_eq!(first["tracks_notebook_id"], second["tracks_notebook_id"]);
+    let layers = h.ok(unsafe { cs_userlayers_list(h.h) });
+    assert!(layers["layers"].as_array().unwrap().iter().all(|layer| layer["lines"] == 1));
+    let unclocked = h.nb_ok("track_export", json!({"id":first["track_ids"][1]}));
+    assert_eq!(unclocked["all_points_timed"], false);
+    assert!(!unclocked["gpx"].as_str().unwrap().contains("<time>"));
+}
+
+#[test]
 fn recovery_replays_a_pending_saved_place_delete_before_reconciliation() {
     let mut h = H::open("recovery-replay");
     let book = h.nb_ok("saved_places", json!({}))["id"].clone();

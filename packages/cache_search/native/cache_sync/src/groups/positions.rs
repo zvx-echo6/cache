@@ -900,17 +900,43 @@ pub(super) fn positions(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
 /// sharing", and fixes reported are not taken. What members send is still taken. Gives `{ok, off}`.
 pub(super) fn set_enabled(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     let on = args.get("on").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("on must be true or false"))?;
+    change_enabled(inner, on, false)
+}
+
+/// A Join tap permits group sync. Persist the location pauses in the same write that lifts Off.
+/// This has its own method so a caller cannot accidentally enable location through an older engine.
+pub(super) fn enable_for_join(inner: &Arc<Inner>) -> Result<Value> {
+    change_enabled(inner, true, true)
+}
+
+fn change_enabled(inner: &Arc<Inner>, on: bool, pause_for_join: bool) -> Result<Value> {
     {
         let mut s = inner.groups.saved.lock().unwrap();
-        if s.off == !on {
+        if pause_for_join && s.held {
+            bail!("Groups is waiting for the app to read its settings. Try again.");
+        }
+        if !on {
+            let _ = inner.groups.codes.clear();
+        } else if s.off {
+            // Never remove the durable Off gate while invalidated codes could still be loaded from disk.
+            inner.groups.codes.clear()?;
+        }
+        if !pause_for_join && s.off == !on {
             return Ok(json!({"ok": true, "off": s.off}));
         }
         // Saved first: the flag changes here only once it is on disk, so a save that fails leaves it as it was and a retry writes it.
         let mut next = s.clone();
+        if pause_for_join {
+            for group in &mut next.groups {
+                if group.location.on {
+                    group.location.paused_until = Some(u64::MAX);
+                }
+            }
+        }
         next.set_off(!on);
         inner.groups.save(&next)?;
         *s = next;
-        if !on {
+        if !on || pause_for_join {
             clear_outgoing(inner);
         }
     }

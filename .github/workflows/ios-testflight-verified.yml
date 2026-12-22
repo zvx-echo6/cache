@@ -184,6 +184,10 @@ jobs:
           mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
           echo "$PROFILE" | base64 -D > "$RUNNER_TEMP/cache.mobileprovision"
           security cms -D -i "$RUNNER_TEMP/cache.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+          if [[ -f packages/cache_search/ios/check-invite-entitlement.py ]]; then
+            python3 -I packages/cache_search/ios/check-invite-entitlement.py profile "$RUNNER_TEMP/profile.plist" \
+              || { rm -f "$RUNNER_TEMP/profile.plist"; exit 1; }
+          fi
           UUID=$(/usr/libexec/PlistBuddy -c 'Print UUID' "$RUNNER_TEMP/profile.plist")
           cp "$RUNNER_TEMP/cache.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$UUID.mobileprovision"
           echo "profile: $(/usr/libexec/PlistBuddy -c 'Print Name' "$RUNNER_TEMP/profile.plist") $UUID"

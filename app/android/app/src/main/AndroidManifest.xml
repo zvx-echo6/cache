@@ -19,9 +19,10 @@
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <!-- Turn-by-turn guidance keeps the position coming with the screen locked: a foreground service of type location, with
-         its notification (geolocator runs it). -->
+         its notification (SharedLocationService runs it). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION"/>
     <!-- Adding PDFs in the background after the person leaves Cache: a foreground service of type dataSync (local file processing),
          with its notification (FgsAddService; its type is the one constant FgsAddService.FGS_TYPE). If Play refuses dataSync the
          fallback is specialUse: this permission becomes FOREGROUND_SERVICE_SPECIAL_USE, the type below becomes specialUse, and a
@@ -81,7 +82,18 @@
                 <category android:name="android.intent.category.BROWSABLE"/>
                 <data android:scheme="cachelink"/>
             </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="https"/>
+                <data android:host="cached.info" android:path="/join"/>
+            </intent-filter>
         </activity>
+        <service
+            android:name=".location.SharedLocationService"
+            android:exported="false"
+            android:foregroundServiceType="location|shortService" />
         <service
             android:name=".fgs.FgsAddService"
             android:exported="false"
@@ -90,10 +102,6 @@
             android:name=".connection.ConnectionKeepService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
-        <service
-            android:name=".groups.GroupLocationService"
-            android:exported="false"
-            android:foregroundServiceType="location|shortService" />
         <receiver android:name=".groups.GroupLocationHeartbeatReceiver" android:exported="false" />
         <receiver android:name=".groups.GroupLocationRestartReceiver" android:exported="false">
             <intent-filter>

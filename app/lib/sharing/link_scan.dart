@@ -43,14 +43,16 @@ LinkScanner? defaultLinkScanner() => linkScannerFor(android: plat.isAndroid, ios
 
 final _code = RegExp(r'^CACHE\d*-[A-Z0-9-]+$', caseSensitive: false);
 
-/// The link code in what a QR code said: a `cachelink://link/<code>` link, or a bare code (`CACHE-…` or `CACHE1-…`). Null when
-/// it is neither. Whether the code can be linked is left to the same checks a typed code goes through.
-String? scannedLinkCode(String text) {
-  final String code;
+/// The scanned code and, for group invites, its bound metadata.
+({String code, GroupInviteLink? invite})? scannedCacheLink(String text) {
   try {
-    code = linkCodeFrom(text);
+    final invite = groupInviteFrom(text);
+    if (invite != null) return (code: invite.code, invite: invite);
+    final code = linkCodeFrom(text);
+    return _code.hasMatch(code) ? (code: code, invite: null) : null;
   } on BadLinkCode {
     return null;
   }
-  return _code.hasMatch(code) ? code : null;
 }
+
+String? scannedLinkCode(String text) => scannedCacheLink(text)?.code;

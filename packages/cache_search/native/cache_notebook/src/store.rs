@@ -9,12 +9,13 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 mod source;
+pub(crate) mod tracks;
 pub(crate) mod group_sync;
 pub(crate) mod recovery;
 pub(crate) mod share_inventory;
 pub(crate) use source::{source_add_back, source_merge, source_migrated, source_rekey_by_title, source_rows};
 
-const SCHEMA_VERSION: &str = "4";
+const SCHEMA_VERSION: &str = "7";
 const LINKED_NOTEBOOK_ORIGIN: &str = "linked_notebook_origin:";
 const DEFAULT_LIMIT: i64 = 1000;
 const MAX_TITLE: usize = 200;
@@ -35,11 +36,12 @@ pub fn open(path: &Path) -> Result<Connection> {
             std::fs::create_dir_all(dir).map_err(|e| Error { code: "io", message: format!("{}: {e}", dir.display()) })?;
         }
     }
-    let c = Connection::open(path)?;
+    let mut c = Connection::open(path)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     // secure_delete: a deleted entry's text is overwritten in the file, not only unlinked from it.
     c.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA foreign_keys = ON;
+         PRAGMA journal_mode = WAL;
          PRAGMA secure_delete = ON;
          CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS notebooks(
@@ -70,7 +72,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     let have: Option<String> = c.query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0)).optional()?;
     match have.as_deref() {
         None | Some("2" | "3") => recovery::migrate(&c)?,
-        Some(SCHEMA_VERSION) => {}
+        Some("4" | "5" | "6") | Some(SCHEMA_VERSION) => {}
         // 1 -> 2: an entry's app properties (a place's marker colour and its map switch).
         Some("1") => {
             let tx = c.unchecked_transaction()?;
@@ -82,6 +84,9 @@ pub fn open(path: &Path) -> Result<Connection> {
             recovery::migrate(&c)?;
         }
         Some(v) => return Err(Error { code: "unsupported", message: format!("notebook.sqlite has schema {v}; this Cache knows {SCHEMA_VERSION}") }),
+    }
+    if have.as_deref() != Some(SCHEMA_VERSION) {
+        tracks::migrate(&mut c)?;
     }
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS recovery_sync_edits(
@@ -410,6 +415,9 @@ fn notebook_json(c: &Connection, n: &NotebookRow) -> Result<Value> {
     if saved_places_id(c)?.as_deref() == Some(n.id.as_str()) {
         m.insert("saved_places".into(), json!(true));
     }
+    if tracks::is_book(c, &n.id)? {
+        m.insert("tracks_book".into(), json!(true));
+    }
     if let Some(origin) = group_sync::origin(c, &n.id)? {
         m.insert("group_origin".into(), json!(origin));
     }
@@ -491,6 +499,9 @@ pub fn places_books(c: &Connection) -> Result<Vec<PlacesBook>> {
     let mut books: Vec<NotebookRow> = all_notebooks(c)?.into_iter().filter(|n| n.template == "places").collect();
     books.sort_by_key(|n| n.created);
     for n in books {
+        if tracks::is_book(c, &n.id)? {
+            continue;
+        }
         let mut st = c.prepare(
             "SELECT id, title, body, lat, lon, place_label, place_key FROM entries
              WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND lon IS NOT NULL
@@ -578,6 +589,9 @@ fn save_notebook_definition(tx: &Connection, args: &Value, group: bool) -> Resul
         Some(_) => return Err(Error::bad("id must be letters, digits and -")),
     };
     let old = load_notebook(tx, &id)?;
+    if tracks::is_book(tx, &id)? && (group || linked_import || private == Some(false) || template.as_deref().is_some_and(|v| v != "places")) {
+        return Err(Error::bad("the Tracks notebook is local and private"));
+    }
     if old.is_none() && recovery::reserved(tx, "notebooks", &id)? {
         return Err(Error::conflict("this notebook ID is held for recovery"));
     }
@@ -740,6 +754,9 @@ fn entry_json_for_batch(c: &Connection, id: &str, batch: Option<&str>) -> Result
     let Some((mut m, tail, props)) = row else { return Ok(None) };
     m.insert("photos".into(), Value::Array(attached_list(c, id, "photo", batch)?.iter().map(Attached::to_json).collect()));
     m.insert("files".into(), Value::Array(attached_list(c, id, "file", batch)?.iter().map(Attached::to_json).collect()));
+    if let Some(track) = tracks::summary(c, id)?.filter(|v| v["state"] == "finished") {
+        m.insert("track".into(), track);
+    }
     if let Some(origin) = group_sync::entry_origin(c, id)? {
         m.insert("group_origin".into(), json!(origin));
     }
@@ -908,6 +925,16 @@ pub(crate) fn entry_save_in(tx: &Connection, args: &Value) -> Result<(Value, Vec
     let props = parse_props(args.get("props"))?;
 
     let nb = load_notebook(tx, nb_id)?.ok_or_else(|| Error::not_found(format!("no notebook with id {nb_id:?}")))?;
+    let track = tracks::summary(tx, &id)?;
+    let tracks_book = tracks::is_book(tx, nb_id)?;
+    if tracks_book || track.is_some() {
+        let original: Option<String> = tx.query_row("SELECT notebook_id FROM entries WHERE id=?1", [&id], |r| r.get(0)).optional()?;
+        if !tracks_book || !track.is_some_and(|v| v["state"] == "finished") || original.as_deref().is_some_and(|v| v != nb_id)
+            || !private || draft || place.is_some() || args.get("sync_extra").is_some()
+        {
+            return Err(Error::bad("a finished track belongs to its private Tracks notebook"));
+        }
+    }
     let values = check_values(&nb.def, args.get("values").unwrap_or(&Value::Null))?;
     let mut field_photos: Vec<(String, String)> = Vec::new();
     for f in nb.def.fields.iter().filter(|f| f.kind == "photo") {
@@ -1045,6 +1072,70 @@ pub fn search(c: &mut Connection, args: &Value) -> Result<Value> {
     Ok(json!({"hits": hits}))
 }
 
+const PIN_ENTRY: &str = "e.draft=0 AND e.lat IS NOT NULL AND COALESCE(json_extract(e.app_props, '$.on_map'), 1) != 0";
+
+/// A search projection for a notebook entry, independent of its stored geometry.
+#[derive(serde::Serialize)]
+pub struct MapEntry {
+    pub id: String,
+    pub title: Option<String>,
+    pub label: Option<String>,
+    pub preview: Option<String>,
+    pub pin_color: Option<String>,
+    pub notebook: String,
+    pub template: String,
+    pub saved: bool,
+    pub hidden: bool,
+    pub lat: f64,
+    pub lon: f64,
+    /// South, west, north, east. Recorded tracks can supply their bounds here without loading their points.
+    pub bbox: Option<[f64; 4]>,
+}
+
+pub fn map_search(c: &Connection, q: &str) -> Result<Vec<MapEntry>> {
+    let Some(m) = fts_query(q) else { return Ok(Vec::new()) };
+    let saved = saved_places_id(c)?;
+    let name = format!("{{title place_label}} : ({m})");
+    let text = format!("({m}) NOT ({name})");
+    // Places and repeater notebooks are themselves switchable layers. Other notebooks must be on the map.
+    // Private is a sharing switch. Local map reads include private entries, like pins.
+    let mut st = c.prepare_cached(&format!(
+        "SELECT e.id, e.title, e.place_label, json_extract(n.def_json, '$.name'), n.template, n.map, e.lat, e.lon,
+                COALESCE(e.notebook_id = ?2, 0),
+                CASE WHEN COALESCE(e.title, '') = '' THEN substr(e.body, 1, 200) END,
+                COALESCE(json_extract(e.app_props, '$.color'), json_extract(n.def_json, '$.color'))
+         FROM entries_fts JOIN entries e ON e.rowid=entries_fts.rowid JOIN notebooks n ON n.id=e.notebook_id
+         WHERE entries_fts MATCH ?1 AND (n.map=1 OR n.template IN ('places', 'repeaters')) AND {PIN_ENTRY}
+         ORDER BY entries_fts.rank LIMIT 50"
+    ))?;
+    let mut matches = Vec::new();
+    for expr in [name, text] {
+        let rows = st.query_map(params![expr, saved], |r| Ok(MapEntry {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            label: r.get(2)?,
+            notebook: r.get(3)?,
+            template: r.get(4)?,
+            hidden: !r.get::<_, bool>(5)?,
+            lat: r.get(6)?,
+            lon: r.get(7)?,
+            saved: r.get(8)?,
+            preview: r.get(9)?,
+            pin_color: r.get(10)?,
+            bbox: None,
+        }))?;
+        for row in rows {
+            matches.push(row?);
+        }
+    }
+    Ok(matches)
+}
+
+pub fn map_search_op(c: &Connection, args: &Value) -> Result<Value> {
+    check_keys(args, &["query"])?;
+    Ok(json!({"hits": map_search(c, str_arg(args, "query")?)?}))
+}
+
 /// `pins`: `{"notebook_id"?}`: the entries with a place (not drafts, not switched off the map by `props.on_map`) of the
 /// notebooks shown on the map (or of that one notebook), newest first: `{"entries":[...]}`.
 pub fn pins(c: &mut Connection, args: &Value) -> Result<Value> {
@@ -1052,14 +1143,13 @@ pub fn pins(c: &mut Connection, args: &Value) -> Result<Value> {
     let list = match args.get("notebook_id").and_then(Value::as_str) {
         Some(nb) => entry_list(
             c,
-            "SELECT id FROM entries WHERE notebook_id=?1 AND draft=0 AND lat IS NOT NULL AND COALESCE(json_extract(app_props, '$.on_map'), 1) != 0
-             ORDER BY occurred_ts DESC, created DESC",
+            &format!("SELECT e.id FROM entries e WHERE e.notebook_id=?1 AND {PIN_ENTRY} ORDER BY e.occurred_ts DESC, e.created DESC"),
             &[&nb],
         )?,
         None => entry_list(
             c,
-            "SELECT e.id FROM entries e JOIN notebooks n ON n.id = e.notebook_id WHERE n.map=1 AND e.draft=0 AND e.lat IS NOT NULL
-             AND COALESCE(json_extract(e.app_props, '$.on_map'), 1) != 0 ORDER BY e.occurred_ts DESC, e.created DESC",
+            &format!("SELECT e.id FROM entries e JOIN notebooks n ON n.id=e.notebook_id WHERE n.map=1 AND {PIN_ENTRY}
+                      ORDER BY e.occurred_ts DESC, e.created DESC"),
             &[],
         )?,
     };

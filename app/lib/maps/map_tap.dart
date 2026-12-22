@@ -84,6 +84,8 @@ TapFeature? tapFeatureFrom(Object? raw, {required TapSource source, required Str
     // A chip with no name (drinking water, restrooms) still opens its card, named by its kind.
     if (name == null && !poi) return null;
     tier = TapTier.label;
+  } else if (type == 'Point' && source == TapSource.imported) {
+    tier = TapTier.label;
   } else if (type.endsWith('LineString')) {
     tier = TapTier.line;
   } else if (type.endsWith('Polygon')) {
@@ -201,19 +203,20 @@ const String kPoiMatched = 'poi';
 /// What [f] opens: the matched place of the places data ([match]) for a label, with its details and Directions as a search
 /// result has; else a card naming the feature at its point, so Directions go there. An imported feature's card has Open to its
 /// notebook (and no Save: it is in that notebook already).
-TapChoice tapChoiceFor(TapFeature f, {MapPlace? match}) {
+TapChoice tapChoiceFor(TapFeature f, {MapPlace? match, List<double>? bbox, String? itemRef}) {
   if (f.source == TapSource.basemap && match != null) return TapChoice(match);
   final at = '${f.lat.toStringAsFixed(6)},${f.lon.toStringAsFixed(6)}';
   final imported = f.source == TapSource.imported;
   return TapChoice(
     MapPlace(
       // `notebook:` keeps Save off an imported feature's card; `loc:` is the spot as cs_map_route takes it.
-      id: imported ? 'notebook:layer:${f.notebookId ?? ''}@$at' : 'loc:$at',
+      id: imported ? 'notebook:layer:${itemRef ?? '${f.notebookId ?? ''}@$at'}' : 'loc:$at',
       type: 'place',
       name: f.named ? f.name! : f.kind,
       kind: f.named ? f.kind : '',
       lat: f.lat,
       lon: f.lon,
+      bbox: bbox,
       // A chip with no place of the places data: its card says so ([kPoiNoMatch]) instead of being bare.
       matched: f.poi ? kPoiMatched : '',
     ),

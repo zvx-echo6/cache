@@ -114,6 +114,33 @@ void main() {
     expect(backend.calls.length, before + 1);
   });
 
+  testWidgets('map results show their source and dispatch the stable card reference', (tester) async {
+    final selected = <String?>[];
+    final rows = [
+      for (final (type, key) in [('entry', 'entry:e1'), ('repeater', 'item:l1/1'),
+        ('layer_pin', 'item:y2/1'), ('line', 'item:y2/2'), ('area', 'item:y2/3'), ('street', 'street:s1'), ('member', 'sam')])
+        MapPlace(id: key, ref: key, name: type, type: type, kind: '', lat: 42.5, lon: -113.8,
+          hidden: type == 'line' || type == 'member', source: type == 'street' ? 'places' : type == 'member' ? 'member' : 'mine',
+          detail: type == 'member' ? 'Family · 3 min ago · Approximate area' : 'Sample layer', approximate: type == 'member'),
+    ];
+    for (final row in rows) {
+      backend.onSearch = (q, {near, meaning}) async =>
+        MapSearchResponse(query: q, kind: 'text', meaning: 'off', warningCode: 'no_places', results: [row]);
+      await tester.pumpWidget(host(CacheThemeId.dark, NavSearchBar(nav: nav, fmt: fmt, onResult: (p) => selected.add(p.ref))));
+      await tester.enterText(find.byKey(const ValueKey('map-search-field')), row.name);
+      await tester.pumpAndSettle();
+      if (row.hidden && !row.isMember) expect(find.text('Sample layer · hidden'), findsOneWidget);
+      if (row.isMember) {
+        expect(find.text('Group · hidden · Family · 3 min ago · Approximate area'), findsOneWidget);
+        expect(find.byTooltip('Directions to member'), findsNothing);
+      }
+      expect(find.text('No places on this device.'), findsOneWidget);
+      await tester.tap(find.byKey(ValueKey('map-result-${row.id}')));
+      await tester.pump();
+    }
+    expect(selected, [for (final row in rows) row.ref]);
+  });
+
   for (final theme in CacheThemeId.values) {
     group('in the ${theme.label} theme', () {
       testWidgets('route preview omits the internal acceptance closure row by default', (tester) async {
@@ -130,7 +157,7 @@ void main() {
               const MapPlace(id: 'town:1', type: 'town', name: 'Burley', kind: 'City', address: 'ID', lat: 42.5357, lon: -113.7928),
             ]);
         await tester.pumpWidget(host(theme, NavSearchBar(nav: nav, fmt: fmt)));
-        expect(find.text('Search places or coordinates'), findsOneWidget);
+        expect(find.text('Search places and pins'), findsOneWidget);
         await tester.enterText(find.byKey(const ValueKey('map-search-field')), 'hosp');
         await tester.pump(const Duration(milliseconds: 20));
         await tester.pump();
