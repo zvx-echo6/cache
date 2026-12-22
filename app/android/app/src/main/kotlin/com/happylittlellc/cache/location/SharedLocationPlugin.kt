@@ -82,16 +82,18 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
         sink = eventSink
         request = SharedLocationRequest.from(arguments)
         if (request == null) {
-            report(ErrorCodes.errorWhileAcquiringPosition)
+            setupFailed(ErrorCodes.errorWhileAcquiringPosition)
             return
         }
         try {
             bound = context.bindService(
                 Intent(context, SharedLocationService::class.java), this, Context.BIND_AUTO_CREATE,
             )
-            if (!bound) report(ErrorCodes.errorWhileAcquiringPosition)
+            if (!bound) setupFailed(ErrorCodes.errorWhileAcquiringPosition)
         } catch (_: SecurityException) {
-            report(ErrorCodes.permissionDenied)
+            setupFailed(ErrorCodes.permissionDenied)
+        } catch (_: IllegalStateException) {
+            setupFailed(ErrorCodes.errorWhileAcquiringPosition)
         }
     }
 
@@ -126,11 +128,21 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
     private fun configure() {
         val activeSink = sink ?: return
         val activeRequest = request ?: return
-        service?.configure(activeRequest, activeSink::success, ::report)
+        service?.configure(activeRequest, activeSink::success, ::report, ::setupFailed)
     }
 
     private fun report(error: ErrorCodes) {
         sink?.error(error.toString(), error.toDescription(), null)
+    }
+
+    private fun setupFailed(error: ErrorCodes) {
+        report(error)
+        // Location being off is handled by the mode receiver. A request that
+        // could not start has no provider callbacks and needs a fresh stream.
+        if (error == ErrorCodes.locationServicesDisabled) return
+        val failed = sink
+        onCancel(null)
+        failed?.endOfStream()
     }
 }
 
@@ -165,6 +177,7 @@ class SharedLocationService : Service() {
     private var current: SharedLocationRequest? = null
     private var deliver: ((Map<String, Any>) -> Unit)? = null
     private var error: ((ErrorCodes) -> Unit)? = null
+    private var setupError: ((ErrorCodes) -> Unit)? = null
     private var generation = 0
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
     private val providers = object : BroadcastReceiver() {
@@ -191,27 +204,33 @@ class SharedLocationService : Service() {
         request: SharedLocationRequest,
         onFix: (Map<String, Any>) -> Unit,
         onError: (ErrorCodes) -> Unit,
+        onSetupError: (ErrorCodes) -> Unit,
     ) {
         try {
             showNotification(request)
             keepAwake(request.keepAwake)
             deliver = onFix
             error = onError
+            setupError = onSetupError
             current = request
             replaceProvider()
         } catch (_: SecurityException) {
-            onError(ErrorCodes.permissionDenied)
+            onSetupError(ErrorCodes.permissionDenied)
         } catch (_: IllegalStateException) {
-            onError(ErrorCodes.errorWhileAcquiringPosition)
+            onSetupError(ErrorCodes.errorWhileAcquiringPosition)
         }
     }
 
     private fun showNotification(request: SharedLocationRequest) {
         val manager = getSystemService(NotificationManager::class.java)
-        if (!foreground) {
+        // The pinned plugin used one ID for guidance and Groups. Reuse that
+        // channel on upgrades so Android retains the person's preferences.
+        val existing = manager.getNotificationChannel(CHANNEL) ?: manager.getNotificationChannel(LEGACY_CHANNEL)
+        val channel = existing?.id ?: CHANNEL
+        if (existing == null) {
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Background location", NotificationManager.IMPORTANCE_LOW))
         }
-        val notification = NotificationCompat.Builder(this, CHANNEL)
+        val notification = NotificationCompat.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_stat_cache)
             .setContentTitle(request.title)
             .setContentText(request.text)
@@ -254,10 +273,11 @@ class SharedLocationService : Service() {
         }
         val onFix: (Location) -> Unit = { if (generation == requestGeneration) deliver?.invoke(position(it)) }
         val onError: (ErrorCodes) -> Unit = { if (generation == requestGeneration) error?.invoke(it) }
+        val onSetupError: (ErrorCodes) -> Unit = { if (generation == requestGeneration) setupError?.invoke(it) }
         try {
             if (!request.forceFramework &&
                 GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(this) == ConnectionResult.SUCCESS) {
-                startFused(request.options, onFix, onError)
+                startFused(request.options, onFix, onSetupError)
             } else {
                 val manager = GeolocationManager.getInstance()
                 val client = manager.createLocationClient(applicationContext, true, request.options)
@@ -265,9 +285,9 @@ class SharedLocationService : Service() {
                 manager.startPositionUpdates(client, null, { if (it != null) onFix(it) }, onError)
             }
         } catch (_: SecurityException) {
-            onError(ErrorCodes.permissionDenied)
+            onSetupError(ErrorCodes.permissionDenied)
         } catch (_: IllegalArgumentException) {
-            onError(ErrorCodes.errorWhileAcquiringPosition)
+            onSetupError(ErrorCodes.errorWhileAcquiringPosition)
         }
     }
 
@@ -308,6 +328,7 @@ class SharedLocationService : Service() {
         current = null
         deliver = null
         error = null
+        setupError = null
         stopProvider?.invoke()
         stopProvider = null
         keepAwake(false)
@@ -338,6 +359,7 @@ class SharedLocationService : Service() {
 
     companion object {
         private const val CHANNEL = "cache_background_location"
+        private const val LEGACY_CHANNEL = "geolocator_channel_01"
         private const val NOTIFICATION = 6290
     }
 }

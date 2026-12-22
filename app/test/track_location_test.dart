@@ -1,10 +1,12 @@
 import 'dart:async';
 
+import 'package:cache/location/android_background_positions.dart';
 import 'package:cache/location/position_owner.dart';
 import 'package:cache/tracks/track_elevation.dart';
 import 'package:cache/tracks/track_filter.dart';
 import 'package:cache/tracks/track_model.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 
@@ -218,6 +220,49 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(fixes, [0, .001]);
     await subscription.cancel();
+    await owner.close();
+  });
+
+  test('Android location-off waits and a failed setup re-requests for guidance and Groups', () async {
+    const channel = MethodChannel('co.cache/background_location_events');
+    const codec = StandardMethodCodec();
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final reattached = Completer<void>();
+    var listens = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'listen' && ++listens == 2) reattached.complete();
+      return null;
+    });
+    final owner = PositionOwner(
+      retryDelay: const Duration(milliseconds: 10),
+      source: const AndroidBackgroundPositions().positions,
+    );
+    final errors = <Object>[];
+    final fixes = <double>[];
+    final guidance = owner.positions(PositionUse.guidance, demand(PositionUse.guidance))
+        .listen((p) => fixes.add(p.longitude), onError: errors.add);
+    final groups = owner.positions(PositionUse.groups, demand(PositionUse.groups)).listen((_) {}, onError: errors.add);
+    await Future<void>.delayed(Duration.zero);
+    expect(listens, 1);
+
+    await messenger.handlePlatformMessage(channel.name, codec.encodeErrorEnvelope(code: 'LOCATION_SERVICES_DISABLED'), (_) {});
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(listens, 1);
+    expect(errors, hasLength(2));
+    expect(errors, everyElement(isA<LocationServiceDisabledException>()));
+
+    await messenger.handlePlatformMessage(channel.name, codec.encodeErrorEnvelope(code: 'PERMISSION_DENIED'), (_) {});
+    await messenger.handlePlatformMessage(channel.name, null, (_) {});
+    await reattached.future.timeout(const Duration(seconds: 2));
+    expect(listens, 2);
+    expect(errors.whereType<PermissionDeniedException>(), hasLength(2));
+    await messenger.handlePlatformMessage(channel.name, codec.encodeSuccessEnvelope({
+      'latitude': 0.0, 'longitude': .005, 'timestamp': start.millisecondsSinceEpoch, 'accuracy': 5.0,
+    }), (_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(fixes, [.005]);
+    await guidance.cancel();
+    await groups.cancel();
     await owner.close();
   });
 

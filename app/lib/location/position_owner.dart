@@ -201,6 +201,7 @@ class PositionOwner with WidgetsBindingObserver {
   }
 
   void _ended(Object e, StackTrace st) {
+    if (_closed || _demands.isEmpty) return;
     _notifyError(e, st);
     // Keep the remaining requests through a real stream end. A retry delay
     // prevents a synchronously ending source from spinning the event loop.
