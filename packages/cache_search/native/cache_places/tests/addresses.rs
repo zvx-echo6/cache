@@ -133,7 +133,7 @@ fn street_only_map_rows_join_tiles_and_keep_house_number_search() {
     let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
     let with_streets = || SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
     let mut elapsed = Vec::new();
-    for q in ["Baseline Rd", "Baseline Road", "Baseline R", "Baseline Rd, Burley"].into_iter().cycle().take(100) {
+    for q in ["Baseline Rd", "Baseline Road", "Baseline R", "Baseline Rd, Burley", "Baseline Rd Burley"].into_iter().cycle().take(100) {
         let start = std::time::Instant::now();
         let v = search(&c, q, with_streets());
         elapsed.push(start.elapsed());
@@ -151,6 +151,28 @@ fn street_only_map_rows_join_tiles_and_keep_house_number_search() {
     assert!(!old["results"].as_array().unwrap().iter().any(|r| r["type"] == "street"));
     let address = search(&c, "2040 Baseline Rd", with_streets());
     assert_eq!(address["results"][0]["type"], "address", "{address}");
+}
+
+#[test]
+fn street_names_compete_on_a_full_page() {
+    let t = Tmp::new("street-crowded");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    for id in 100..114 {
+        let name = format!("Overland Ave Market {id}");
+        conn.execute(
+            "INSERT INTO places(id,name,kind,lat,lon,locality,state,source,source_id) VALUES (?1,?2,'shop',42.54,-113.787,'Burley','ID','osm',?2)",
+            params![id, name],
+        ).unwrap();
+        conn.execute("INSERT INTO places_fts(rowid,name) VALUES (?1,?2)", params![id, name]).unwrap();
+    }
+    drop(conn);
+    let c = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let plain = search(&c, "Overland Ave", SearchOpts { meaning: false, ..near(BURLEY) });
+    assert!(plain["results"].as_array().unwrap().len() >= 10, "{plain}");
+    let opts = SearchOpts { map_items: true, meaning: false, ..near(BURLEY) };
+    let v = search(&c, "Overland Ave", opts);
+    assert!(v["results"].as_array().unwrap().iter().any(|row| row["type"] == "street"), "{v}");
 }
 
 #[test]

@@ -894,8 +894,9 @@ impl PlacesCore {
             let score = map_score(0.6, centre, hit.lat, hit.lon);
             scored.push((false, score, hit.to_json(opts.near, score)));
         }
-        if opts.map_items && scored.len() < remaining {
-            let street_hits = crate::geocoder::street_names(&packs, q, centre);
+        if opts.map_items {
+            let trailing_town = anchor.as_ref().map(|(town, rest)| (rest.as_str(), town.name.as_str()));
+            let street_hits = crate::geocoder::street_names(&packs, q, centre, trailing_town);
             for street in street_hits {
                 let [south, west, north, east] = street.bbox;
                 let (lat, lon) = ((south + north) / 2.0, (west + east) / 2.0);

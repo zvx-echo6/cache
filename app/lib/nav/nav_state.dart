@@ -701,6 +701,7 @@ class NavState extends ChangeNotifier {
   /// pauses.
   void onQueryChanged(String text) {
     _searchSeq++;
+    _resultQuery = null;
     query = text;
     searchOpen = true;
     _searchTimer?.cancel();
@@ -757,7 +758,7 @@ class NavState extends ChangeNotifier {
         _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
         return;
       }
-      _mergeSearchResults(text, saved, r.results);
+      _mergeSearchResults(text, saved, _keepKeywordStreets(text, r.results, meaning: meaning));
       searchError = null;
       final words = meaning && r.kind == 'text';
       searchNote = words && (r.meaning == 'no_vectors' || r.meaning == 'model_mismatch')
@@ -780,12 +781,24 @@ class NavState extends ChangeNotifier {
       }
       _navFailure(span, e);
       searchError = e is CacheSearchException ? e.message : 'Search failed';
-      _mergeSearchResults(text, saved, const []);
+      _mergeSearchResults(text, saved, _keepKeywordStreets(text, const [], meaning: meaning));
       placesState = PlacesState.ok;
     } finally {
       if (seq == _searchSeq) searching = false;
       notifyListeners();
     }
+  }
+
+  /// A meaning pass can add enough strong matches to bump a street below the core's limit.
+  /// Keep a street the user could already be reaching for until they change the query.
+  List<MapPlace> _keepKeywordStreets(String text, List<MapPlace> incoming, {required bool meaning}) {
+    if (!meaning || _resultQuery != text || incoming.any((p) => p.isCoordinates)) return incoming;
+    final ids = incoming.map((p) => p.id).toSet();
+    return [
+      ...incoming,
+      for (final p in _resultPlaces)
+        if (p.type == 'street' && ids.add(p.id)) p,
+    ];
   }
 
   /// The places on the phone changed (a region's tiles were merged or removed): the open search runs again.

@@ -336,15 +336,32 @@ pub(crate) struct StreetMatch {
 }
 
 /// Map-only street names. Uses the address index without reading any house-number blobs.
-pub(crate) fn street_names(packs: &[Arc<crate::pack::Pack>], query: &str, near: Option<(f64, f64)>) -> Vec<StreetMatch> {
+pub(crate) fn street_names(
+    packs: &[Arc<crate::pack::Pack>], query: &str, near: Option<(f64, f64)>, trailing_town: Option<(&str, &str)>,
+) -> Vec<StreetMatch> {
     if address::split_house_number(query).is_some() {
         return Vec::new();
     }
-    let Query { head, state, area } = if query.contains(',') {
+    let whole = if query.contains(',') {
         parse_query(query, &states_of(packs))
     } else {
         Query { head: query.to_string(), state: None, area: None }
     };
+    if let Some((head, town)) = trailing_town.filter(|_| whole.area.is_none() && !query.contains(',')) {
+        let has_town = norm(query).ends_with(&format!(" {}", norm(town)));
+        if has_town {
+            let scoped = Query { head: head.to_string(), state: None, area: Some(town.to_string()) };
+            let found = street_matches(packs, scoped, near);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    street_matches(packs, whole, near)
+}
+
+fn street_matches(packs: &[Arc<crate::pack::Pack>], query: Query, near: Option<(f64, f64)>) -> Vec<StreetMatch> {
+    let Query { head, state, area } = query;
     let ws = words(&head);
     if ws.iter().map(|w| w.chars().count()).sum::<usize>() < 3 {
         return Vec::new();

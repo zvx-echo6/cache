@@ -124,6 +124,24 @@ void main() {
   });
 
   group('search', () {
+    test('a street from the keyword pass stays available when meaning fills the page', () async {
+      const street = MapPlace(id: 'street:1', type: 'street', name: 'Kimberly Rd', kind: 'Street', lat: 42.5, lon: -114.4, score: 0.8);
+      backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off',
+        results: meaning == true
+          ? [for (var i = 0; i < 10; i++) place('place:$i', 'Market $i')]
+          : [street]);
+      nav.onQueryChanged('Kimberly Rd');
+      await settle(16);
+      expect(nav.results, [street]);
+      await nav.submitSearch();
+      expect(nav.results.where((p) => p.isCoordinates), isEmpty);
+      expect(nav.results.where((p) => p.id == street.id), [street]);
+      expect(nav.results.where((p) => p.type == 'place'), hasLength(10));
+      nav.onQueryChanged('other text');
+      await nav.submitSearch();
+      expect(nav.results.where((p) => p.id == street.id), isEmpty);
+    });
+
     testWidgets('live member rows update without a core search and a stale answer cannot replace them', (tester) async {
       final g = await GroupsRig.create(tester);
       final at = g.clock.subtract(const Duration(minutes: 3));
