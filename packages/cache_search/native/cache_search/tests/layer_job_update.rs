@@ -51,3 +51,32 @@ fn an_update_of_a_stored_area_starts() {
     assert!(Job::start("layer_download", &bad).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_layer_job_waits_for_policy_before_it_plans_or_transfers() {
+    let dir = scratch("policy");
+    let cfg = json!({"dir":dir.join("layers"),"catalogue_urls":[],"online":false});
+    let layers = cache_layers::Layers::new(serde_json::from_value(cfg.clone()).unwrap()).unwrap();
+    layers.inner.save_user_def(&json!({
+        "format":1,"id":"elevation","title":"Terrain","kind":"elevation","transform":"as_is",
+        "source":{"type":"xyz","url":"http://127.0.0.1:1/{z}/{x}/{y}","minzoom":0,"maxzoom":12,"tile_format":"png","encoding":"terrarium"},
+        "offline":{"allowed":true}
+    }).to_string()).unwrap();
+    let req = json!({"layers":cfg,"layer":"elevation","bbox":[-114.42,42.52,-114.4,42.54],
+        "minzoom":12,"maxzoom":12,"start_paused":true}).to_string();
+    let job = Job::start("layer_download", &req).unwrap();
+    let status = || serde_json::from_str::<serde_json::Value>(&job.progress_json()).unwrap();
+    assert_eq!(status()["paused"], true);
+    std::thread::sleep(std::time::Duration::from_millis(75));
+    assert_eq!(status()["state"], "running", "even offline planning must wait for permission");
+    job.set_duty(r#"{"paused":false}"#).unwrap();
+    for _ in 0..100 {
+        if status()["state"] != "running" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(status()["error"]["code"], "offline");
+    drop(job);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -46,6 +46,9 @@ pub struct AreaReq {
     /// Dry-run only. Count the tiles shared with this box after computing the cover and its ring.
     #[serde(default)]
     pub within: Option<[f64; 4]>,
+    /// Dry-run only. Other selections from this store whose tiles count once in the combined estimate.
+    #[serde(default)]
+    pub union: Vec<AreaReq>,
     /// Re-download an existing area (same shape and zooms) at the layer's newest version.
     #[serde(default)]
     pub update: bool,
@@ -322,7 +325,7 @@ impl Shape {
     }
 
     pub fn tiles(&self) -> Result<Vec<(u64, u8, u32, u32)>> {
-        AreaReq { layer: String::new(), name: None, area: None, bbox: Some(self.bbox), polygon: self.polygon.clone(), minzoom: None, maxzoom: None, tile_ring: self.tile_ring, within: None, update: false, near: None }.tiles(self.minzoom, self.maxzoom)
+        AreaReq { layer: String::new(), name: None, area: None, bbox: Some(self.bbox), polygon: self.polygon.clone(), minzoom: None, maxzoom: None, tile_ring: self.tile_ring, within: None, union: Vec::new(), update: false, near: None }.tiles(self.minzoom, self.maxzoom)
     }
 }
 
@@ -436,6 +439,10 @@ fn terrain_writer(path: PathBuf) -> Result<Arc<Mutex<()>>> {
 }
 
 impl Inner {
+    fn terrain_write_lock(&self, base: &LayerDef) -> Result<Option<Arc<Mutex<()>>>> {
+        (base.kind == crate::def::Kind::Elevation).then(|| terrain_writer(self.store_path(&base.id))).transpose()
+    }
+
     /// An update or resume request (`"area"` and no shape) with the stored area's shape, zooms and name filled in; any other
     /// request as it is. A job checks the shape of what it is asked before it starts, so it takes the request through here.
     pub fn resolve_request(&self, req: &AreaReq) -> Result<AreaReq> {
@@ -488,7 +495,7 @@ impl Inner {
         }
         let dl = Self::download_def(&base)?;
         let src = dl.source.clone().unwrap();
-        let (zmin, zmax) = self.zoom_span(&src, &req)?;
+        let (mut zmin, mut zmax) = self.zoom_span(&src, &req)?;
         let mut cover = req.tiles(zmin, zmax)?;
         if let Some(bounds) = req.within {
             let bounds = checked_bbox(bounds)?;
@@ -498,9 +505,32 @@ impl Inner {
                 (x0..=x1).contains(&u64::from(x)) && (y0..=y1).contains(&u64::from(y))
             });
         }
+        if !req.union.is_empty() {
+            if req.area.is_some() || req.update || req.within.is_some() {
+                return Err(Error::bad_json("a combined estimate requires independent areas in the same store"));
+            }
+            let mut covered: HashSet<_> = cover.iter().map(|t| t.0).collect();
+            for area in &req.union {
+                if area.layer != req.layer || area.area.is_some() || area.update || area.within.is_some() || !area.union.is_empty() {
+                    return Err(Error::bad_json("a combined estimate requires independent areas in the same store"));
+                }
+                let (lo, hi) = self.zoom_span(&src, area)?;
+                for tile in area.tiles(lo, hi)? {
+                    if covered.insert(tile.0) {
+                        if covered.len() as u64 > MAX_ENUMERATED {
+                            return Err(Error::limit("the combined areas have too many tiles to list"));
+                        }
+                        cover.push(tile);
+                    }
+                }
+                zmin = zmin.min(lo);
+                zmax = zmax.max(hi);
+            }
+            cover.sort_unstable();
+        }
         let area = req.area_id()?;
         let store = self.store_read(&base.id);
-        let existing = store.as_ref().and_then(|s| s.area(&area).ok().flatten());
+        let existing = if req.union.is_empty() { store.as_ref().and_then(|s| s.area(&area).ok().flatten()) } else { None };
         let shape = Shape { bbox: req.bounds()?, polygon: req.polygon.clone(), minzoom: zmin, maxzoom: zmax, tile_ring: req.tile_ring };
         let mut mode = "new";
         if let Some((state, meta)) = &existing {
@@ -531,6 +561,23 @@ impl Inner {
                 already.1 += n;
             }
         })?;
+        // Plan exactly what is left to transfer. Staged tiles at this revision already occupy disk
+        // space, and must be published even if the old live tiles were deleted while we were paused.
+        if !version.is_empty() && (base.kind == crate::def::Kind::Elevation || req.update) {
+            if let Some(store) = store.as_deref().filter(|s| s.staging_count() != 0) {
+                let mut left = Vec::with_capacity(need.len());
+                each_held(Some(store), Table::Staging, &need, &version, |tile, staged| {
+                    if let Some((bytes, true)) = staged {
+                        already.0 += 1;
+                        already.1 += bytes;
+                        replaces_elevation = true;
+                    } else {
+                        left.push(*tile);
+                    }
+                })?;
+                need = left;
+            }
+        }
         Ok(Prepared { req, base, version, replaces_elevation, dl, src, zmin, zmax, area, cover, need, already, located: None, mode, existing })
     }
 
@@ -559,6 +606,8 @@ impl Inner {
             let r = self.download_pmtiles_at(&p.dl, &p.src.url, &p.version)?;
             let located = locate(&r, &p.need)?;
             let (mut bytes, mut have) = (0u64, 0u64);
+            // Size the SQLite tile payloads. PMTiles can serve several coordinates from the same range,
+            // while the store writes a row and its payload for every coordinate.
             for (_, l) in located.iter().flatten() {
                 bytes += *l as u64;
                 have += 1;
@@ -702,17 +751,13 @@ impl Inner {
     /// Run a download, resume or update to the end (or cancellation). `progress(done, total, detail)` is called after
     /// each batch; `total` counts the tiles that had to be fetched, not the tiles already on the device.
     pub fn run_download(&self, req: &AreaReq, progress: &dyn Fn(u64, u64, Value), cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Done> {
-        if req.within.is_some() {
-            return Err(Error::bad_json("within is for download estimates only"));
+        if req.within.is_some() || !req.union.is_empty() {
+            return Err(Error::bad_json("within and union are for download estimates only"));
         }
         // Jobs open independent engines. Serialize terrain writes to the same store so
         // overlapping jobs discover the tiles the previous job actually saved.
         let base = self.base_of(&req.layer)?;
-        let lock = if base.kind == crate::def::Kind::Elevation {
-            Some(terrain_writer(self.store_path(&base.id))?)
-        } else {
-            None
-        };
+        let lock = self.terrain_write_lock(&base)?;
         let _terrain_write = if let Some(lock) = &lock {
             loop {
                 if cancelled() {
@@ -765,25 +810,13 @@ impl Inner {
                 store.staging_keep_only(&ver)?;
             }
         }
-        // staged tiles of this version from an interrupted update are kept
-        let mut todo: Vec<(u64, u8, u32, u32)> = if updating {
-            let mut left = Vec::with_capacity(p.need.len());
-            each_held(Some(&*store), Table::Staging, &p.need, &ver, |t, staged| {
-                if !matches!(staged, Some((_, true))) {
-                    left.push(*t);
-                }
-            })?;
-            left
-        } else {
-            p.need.clone()
-        };
+        let mut todo = p.need.clone();
         if reader.is_some() {
             order_blocks_from(&mut todo, req.near);
         } else if let Some(near) = req.near {
             order_from(&mut todo, near);
         }
-        let skipped = total - todo.len() as u64;
-        let (mut done, mut run_bytes) = (skipped, 0u64);
+        let (mut done, mut run_bytes) = (0, 0u64);
         let mut inserted: Vec<(u8, u32, u32)> = Vec::new();
         progress(done, total, json!({"bytes": 0}));
         let mut commit = |chunk: &[Tile], fetched: Vec<Option<Vec<u8>>>| -> Result<()> {
@@ -1019,6 +1052,8 @@ impl Inner {
     /// an area only a linked device's copy holds is deleted that way alone (no error: there is nothing of it here).
     pub fn delete_areas(&self, layer: &str, area: Option<&str>) -> Result<Value> {
         let base = self.base_of(layer)?;
+        let lock = self.terrain_write_lock(&base)?;
+        let _write = lock.as_ref().map(|lock| lock.lock().map_err(|_| Error::internal("terrain writer lock poisoned"))).transpose()?;
         let mut ids: Vec<String> = Vec::new();
         match area {
             Some(a) => ids.push(a.to_string()),
@@ -1029,7 +1064,7 @@ impl Inner {
             None => true,
         };
         let r = if held_here {
-            self.delete_areas_inner(layer, area)?
+            self.delete_areas_locked(&base, area)?
         } else if self.areas(&base.id).iter().any(|x| Some(x.id.as_str()) == area) {
             json!({"layer": base.id, "removed": [area], "tiles_removed": 0, "tiles_kept": 0, "freed_bytes": 0, "shared_only": true})
         } else {
@@ -1044,6 +1079,13 @@ impl Inner {
     /// [`Inner::delete_areas`] for this device's own store only, with no record in the shared folder.
     pub fn delete_areas_inner(&self, layer: &str, area: Option<&str>) -> Result<Value> {
         let base = self.base_of(layer)?;
+        let lock = self.terrain_write_lock(&base)?;
+        let _write = lock.as_ref().map(|lock| lock.lock().map_err(|_| Error::internal("terrain writer lock poisoned"))).transpose()?;
+        self.delete_areas_locked(&base, area)
+    }
+
+    fn delete_areas_locked(&self, base: &LayerDef, area: Option<&str>) -> Result<Value> {
+        let layer = &base.id;
         let store = self.store_read(&base.id);
         let Some(store) = store else {
             return match area {
