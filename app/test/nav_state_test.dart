@@ -137,6 +137,15 @@ void main() {
       expect(nav.results.where((p) => p.isCoordinates), isEmpty);
       expect(nav.results.where((p) => p.id == street.id), [street]);
       expect(nav.results.where((p) => p.type == 'place'), hasLength(10));
+      const replacement = MapPlace(id: 'street:2', type: 'street', name: 'Kimberly Rd', kind: 'Street', lat: 42.5, lon: -114.4);
+      backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [replacement]);
+      await nav.placesChanged();
+      expect(nav.results.where((p) => p.type == 'street'), [replacement]);
+      backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: const []);
+      await nav.placesChanged();
+      expect(nav.results.where((p) => p.type == 'street'), isEmpty);
       nav.onQueryChanged('other text');
       await nav.submitSearch();
       expect(nav.results.where((p) => p.id == street.id), isEmpty);

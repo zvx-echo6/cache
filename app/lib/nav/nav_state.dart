@@ -817,6 +817,11 @@ class NavState extends ChangeNotifier {
   /// The places on the phone changed (a region's tiles were merged or removed): the open search runs again.
   Future<void> placesChanged() async {
     if (!searchOpen || query.trim().isEmpty) return;
+    _resultQuery = null;
+    if (results.any((p) => p.type == 'street')) {
+      results = results.where((p) => p.type != 'street').toList();
+      notifyListeners();
+    }
     await _runSearch(query, meaning: true);
   }
 
