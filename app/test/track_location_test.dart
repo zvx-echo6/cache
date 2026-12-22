@@ -410,6 +410,35 @@ void main() {
       expect(next.single.point.elapsed, const Duration(seconds: 181));
       expect(filter.weak, isFalse);
     });
+
+    test('${preset.name}: intermittent steps during a rest are not GPS loss', () {
+      final filter = TrackFixFilter(preset, start, appleHeights: true);
+      filter.add(fix(0, 0, speed: 0), start, Duration.zero);
+      var previous = start;
+      for (var seconds = 10; seconds <= 120; seconds += 10) {
+        final at = start.add(Duration(seconds: seconds));
+        expect(filter.noteSteps(2, from: previous, at: at), isFalse);
+        filter.checkSilence(Duration(seconds: seconds), at);
+        expect(filter.weak, isFalse);
+        previous = at;
+      }
+      final end = previous.add(const Duration(minutes: 3));
+      expect(filter.noteSteps(40, from: previous, at: end), isFalse);
+      filter.checkSilence(end.difference(start), end);
+      expect(filter.weak, isFalse);
+      expect(filter.movingLossAt(end.difference(start)), isFalse);
+    });
+
+    test('${preset.name}: walking cadence can identify a loss through GPS silence', () {
+      final filter = TrackFixFilter(preset, start, appleHeights: true);
+      filter.add(fix(0, 0, speed: 0), start, Duration.zero);
+      final elapsed = filter.gapAfter;
+      final at = start.add(elapsed);
+      expect(filter.noteSteps(45, from: start, at: at), isTrue);
+      filter.checkSilence(elapsed, at);
+      expect(filter.weak, isTrue);
+      expect(filter.movingLossAt(elapsed), isTrue);
+    });
   }
 
   test('Saver rejoins a vehicle that travels one sampling interval after a long stop', () {

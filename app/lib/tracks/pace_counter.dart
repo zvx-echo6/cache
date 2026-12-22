@@ -192,11 +192,14 @@ class PaceCounter extends ChangeNotifier {
       return;
     }
     final previous = interval.steps;
+    final previousAt = interval.latest;
     if (!interval.add(sample)) return;
     final track = _intervalTrack;
     if (track != null) {
       gap.add((steps: _previousSteps + interval.steps, at: sample.at));
-      if (interval.steps > previous) recorder.noteWalkingSteps(interval.steps - previous, sample.at);
+      if (previousAt != null && interval.steps > previous) {
+        recorder.noteWalkingSteps(interval.steps - previous, from: previousAt, at: sample.at);
+      }
       _checkpointFromSample(track, interval);
     }
     final start = _calibrationStarted, end = _calibrationEnd;

@@ -34,9 +34,9 @@ class TrackFixFilter {
 
   Position? _retained, _candidate;
   DateTime? _latest, _lastGood;
-  DateTime? _lastStep, _reportedMotion;
+  DateTime? _reportedMotion;
   Duration? _lastGoodAt, _lastDeliveryAt;
-  int _stepsSinceGood = 0;
+  final _stepBatches = <({DateTime from, DateTime to, int steps})>[];
   bool _weak = false, _moving = false, _silentLoss = false;
   DateTime? get lastReliableFix => _lastGood;
   bool get acquiring => _retained == null;
@@ -47,22 +47,38 @@ class TrackFixFilter {
   bool movingLossAt(Duration elapsed) => _silentLoss || (_moving && _weak &&
       elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter);
 
-  bool noteSteps(int steps, DateTime at) {
-    if (!at.isAfter(_lastGood ?? started)) return false;
-    _stepsSinceGood += steps;
-    _lastStep = at;
-    return !_silentLoss && _enoughSteps && at.difference(_latest ?? started) >= gapAfter;
+  bool noteSteps(int steps, {required DateTime from, required DateTime at}) {
+    if (!at.isAfter(_lastGood ?? started) || !at.isAfter(from)) return false;
+    _stepBatches.add((from: from, to: at, steps: steps));
+    _stepBatches.removeWhere((batch) => !batch.to.isAfter(at.subtract(gapAfter)));
+    return !_silentLoss && at.difference(_latest ?? started) >= gapAfter && _walkingAway(at);
   }
 
-  bool get _enoughSteps => _stepsSinceGood >= math.max(4, (sampling.distanceFilter / .65).ceil());
+  bool _walkingAway(DateTime now) {
+    final latest = _stepBatches.lastOrNull?.to;
+    if (latest == null || now.difference(latest) > const Duration(seconds: 12)) return false;
+    final windowStart = now.subtract(gapAfter);
+    final lastGood = _lastGood ?? started;
+    final cutoff = windowStart.isAfter(lastGood) ? windowStart : lastGood;
+    var recentSteps = 0.0;
+    for (final batch in _stepBatches) {
+      if (!batch.to.isAfter(cutoff)) continue;
+      // Cumulative readings can span a long rest. Credit only the fraction
+      // of each batch inside the window since the last reliable fix.
+      final from = batch.from.isAfter(cutoff) ? batch.from : cutoff;
+      recentSteps += batch.steps * batch.to.difference(from).inMicroseconds /
+          batch.to.difference(batch.from).inMicroseconds;
+    }
+    // Require about one step per second over the window and enough steps
+    // to clear the distance filter by a margin at a typical stride.
+    return recentSteps >= math.max(gapAfter.inSeconds, (1.5 * sampling.distanceFilter / .65).ceil());
+  }
 
   void checkSilence(Duration elapsed, DateTime now) {
     if (_silentLoss || elapsed - (_lastDeliveryAt ?? elapsedAtStart) < gapAfter) return;
-    final step = _lastStep, motion = _reportedMotion;
-    // An old speed or steps followed by a rest are insufficient evidence.
-    final recentSteps = step != null && _enoughSteps && now.difference(step) <= const Duration(seconds: 12);
+    final motion = _reportedMotion;
     final measuredMotion = motion != null && now.difference(motion) <= gapAfter * 2;
-    _silentLoss = recentSteps || measuredMotion;
+    _silentLoss = measuredMotion || _walkingAway(now);
   }
 
   List<RetainedFix> add(Position fix, DateTime arrived, Duration elapsed) {
@@ -149,8 +165,7 @@ class TrackFixFilter {
     _lastGood = fix.timestamp;
     _lastGoodAt = elapsed;
     _silentLoss = false;
-    _stepsSinceGood = 0;
-    _lastStep = null;
+    _stepBatches.clear();
     _reportedMotion = null;
   }
 
