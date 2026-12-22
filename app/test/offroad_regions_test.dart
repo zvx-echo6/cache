@@ -374,10 +374,12 @@ void main() {
     }
   });
 
-  for (final (twoPacks, restart, name) in [
-    (false, false, 'needs its missing terrain area'),
-    (true, false, 'packs need each terrain area'),
-    (false, true, 'recovers terrain written before its owner ID was saved'),
+  for (final (twoPacks, restart, earlyFailure, legacy, name) in [
+    (false, false, false, false, 'needs its missing terrain area'),
+    (true, false, false, false, 'packs need each terrain area'),
+    (false, true, false, false, 'recovers terrain written before its owner ID was saved'),
+    (true, false, true, false, 'Review 6: retains later packs when the first terrain start fails'),
+    (true, true, false, true, 'Review 6: stays Ready on an offline cold start with legacy pack records'),
   ]) {
     testWidgets('installed Off-road $name', (tester) async {
       final s = await SettingsRig.create(tester);
@@ -387,16 +389,32 @@ void main() {
       ] : [_idaho]));
       final catalogue = RegionCatalogue(dir: () async => s.dir, fetch: regionWeb().fetch);
       final packs = _Packs();
+      var allowCatalogueFetch = true;
+      var catalogueFetches = 0;
       RegionsState open() => RegionsState(policy: s.policy, supportDir: () async => s.dir, catalogue: catalogue, maps: s.maps,
         opener: (_) async => FakeRegions(tileDir: s.dir.path), packDownloader: packs,
-        offroadCatalogue: OffroadCatalogue(dir: () async => s.dir, fetch: web.fetch));
+        offroadCatalogue: OffroadCatalogue(dir: () async => s.dir, fetch: (uri) {
+          catalogueFetches++;
+          if (!allowCatalogueFetch) throw StateError('Offline');
+          return web.fetch(uri);
+        }));
       var regions = open();
       final record = RegionRecord.drawn(const GeoBounds(west: -114.8, south: 42.4, east: -114.1, north: 42.7));
       try {
         await tester.runAsync(() async {
           await s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
           await regions.init();
-          await regions.download(record, routing: false, map: false, offroad: true);
+          if (earlyFailure) {
+            s.engine.beforeDownload = (_) async => throw StateError('First terrain job failed before admission');
+            await expectLater(regions.download(record, routing: false, map: false, offroad: true), throwsStateError);
+            s.engine.beforeDownload = null;
+            regions.dispose();
+            regions = open();
+            await regions.init();
+            await regions.carryOn(record.id);
+          } else {
+            await regions.download(record, routing: false, map: false, offroad: true);
+          }
           s.engine.finishAll();
         });
         await _settleUntil(tester, () => regions.regionOf(record.id)!.offroad.every((p) => p.done));
@@ -409,8 +427,16 @@ void main() {
             final file = File('${s.dir.path}/$kRegionsAppFile');
             final saved = jsonDecode(await file.readAsString()) as Map;
             final kept = saved['regions'][record.id] as Map;
-            kept['terrain'] = [];
-            (kept['offroad'] as List).single['terrainBounds'] = lost.bounds.toJson();
+            if (legacy) {
+              for (final pack in kept['offroad'] as List) {
+                (pack as Map).remove('terrainBounds');
+              }
+              allowCatalogueFetch = false;
+              await File('${s.dir.path}/offroad-current.json').setLastModified(DateTime.now().subtract(const Duration(days: 2)));
+            } else {
+              kept['terrain'] = [];
+              (kept['offroad'] as List).single['terrainBounds'] = lost.bounds.toJson();
+            }
             regions.dispose();
             await file.writeAsString(jsonEncode(saved));
             s.probe.change(ConnectionKind.mobile);
@@ -418,8 +444,14 @@ void main() {
             await regions.init();
             final restored = regions.regionOf(record.id)!;
             expect(restored.areas, isEmpty);
-            expect(restored.terrain.single.id, lost.id);
+            expect(restored.terrain.map((a) => a.id), unorderedEquals(legacy ? before.terrain.map((a) => a.id) : [lost.id]));
             expect(restored.parts.single.ready, isTrue);
+            expect(catalogueFetches, 1);
+            if (legacy) {
+              final migrated = jsonDecode(await file.readAsString()) as Map;
+              final selections = migrated['regions'][record.id]['offroad'] as List;
+              expect(selections.map((p) => p['terrainBounds']), everyElement(isA<Map>()));
+            }
             return;
           }
           // The core drops a job that failed before it wrote a durable area row.
