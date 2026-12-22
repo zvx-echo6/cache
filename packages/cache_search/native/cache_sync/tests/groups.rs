@@ -622,6 +622,111 @@ fn strikes_survive_restart_and_retire_only_the_invite_they_target() {
     joiner.close();
 }
 
+fn code_announcement_count(e: &SyncEngine) -> usize {
+    call(e, "status", json!({}))["log"].as_array().unwrap().iter()
+        .filter(|row| row["text"].as_str().is_some_and(|text| text.starts_with("Announced for a group code")))
+        .count()
+}
+
+#[test]
+fn groups_off_retires_codes_and_restart_cannot_restore_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (host, joiner) = (at("Host"), at("Joiner"));
+    let group = create(&host, "Family");
+    let invite = call(&host, "group_invite_code", json!({"group": group}));
+    let file = tmp.path().join("Host/group-codes.json");
+    let stale = std::fs::read(&file).unwrap();
+    let wrong = wrong_code(invite["code"].as_str().unwrap());
+    let error = joiner.call("group_join_code", &json!({"code": wrong, "wait_secs": 15})).unwrap_err();
+    assert!(format!("{error:#}").contains("not right"), "{error:#}");
+    call(&host, "groups_set_enabled", json!({"on": false}));
+    let announcements = code_announcement_count(&host);
+    assert!(announcements > 0);
+    let ask = json!({"code": invite["code"], "anchor": invite["anchor"], "wait_secs": 4});
+    let error = joiner.call("group_join_code", &ask).unwrap_err();
+    assert!(format!("{error:#}").contains("not being shown any more"), "{error:#}");
+    assert_eq!(code_announcement_count(&host), announcements);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    host.close();
+
+    // Simulate upgrading a device that had stored codes while Groups was already off.
+    std::fs::write(&file, stale).unwrap();
+    let host = at("Host");
+    assert_eq!(call(&host, "status", json!({}))["groups_off"], true);
+    assert!(joiner.call("group_join_code", &ask).is_err());
+    assert_eq!(code_announcement_count(&host), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    call(&host, "groups_set_enabled", json!({"on": true}));
+    assert!(joiner.call("group_join_code", &ask).is_err());
+    assert_eq!(code_announcement_count(&host), 0);
+    assert!(requests_of(&host).is_empty());
+    host.close();
+    joiner.close();
+}
+
+#[test]
+fn a_new_roster_without_inviter_admin_retires_its_saved_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (host, joiner) = (at("Host"), at("Joiner"));
+    let group = create(&host, "Family");
+    let invite = call(&host, "group_invite_code", json!({"group": group}));
+    let wrong = wrong_code(invite["code"].as_str().unwrap());
+    let error = joiner.call("group_join_code", &json!({"code": wrong, "wait_secs": 15})).unwrap_err();
+    assert!(format!("{error:#}").contains("not right"), "{error:#}");
+    host.close();
+
+    // Install a signed successor roster, as if another branch had won. There is no demotion button.
+    let dir = tmp.path().join("Host");
+    let (signer, _) = cache_sync::identity::load_or_create(&dir).unwrap();
+    let other = cache_store::keys::SecretKey::generate();
+    let file = dir.join("groups.json");
+    let mut saved = cache_groups::Saved::load(&file).unwrap();
+    let state = &mut saved.groups[0];
+    let head = state.chain.head();
+    let mut members = head.members.clone();
+    members[0].admin = false;
+    members.push(cache_groups::Member::new(&other, cache_rns::rid_for(&other), true, head.t + 1, 1));
+    let next = head.next(&head.name, head.epoch, members, &signer, head.t + 1);
+    state.push_roster(next).unwrap();
+    saved.save(&file).unwrap();
+
+    let host = at("Host");
+    assert!(group_of(&host, &group).is_some());
+    assert!(host.call("group_invite_code", &json!({"group": group})).is_err());
+    let ask = json!({"code": invite["code"], "anchor": invite["anchor"], "wait_secs": 4});
+    assert!(joiner.call("group_join_code", &ask).is_err());
+    assert!(requests_of(&host).is_empty());
+    assert_eq!(code_announcement_count(&host), 0);
+    assert_eq!(std::fs::read_to_string(dir.join("group-codes.json")).unwrap(), "[]");
+    host.close();
+    joiner.close();
+}
+
+#[test]
+fn an_unanchored_code_cannot_spend_the_budget_of_multiple_invites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, joiner, family, _hub) = admin_and_stranger(tmp.path());
+    let club = create(&host, "Club");
+    let first = call(&host, "group_invite_code", json!({"group": family}));
+    let second = call(&host, "group_invite_code", json!({"group": club}));
+    let old = wrong_code(first["code"].as_str().unwrap());
+    let (old, _) = old.rsplit_once('-').unwrap();
+    for _ in 0..3 {
+        let error = joiner.call("group_join_code", &json!({"code":old,"wait_secs": 4})).unwrap_err();
+        assert!(format!("{error:#}").contains("use the full invite link"), "{error:#}");
+    }
+    assert_eq!(join_by(&joiner, &host, first["code"].as_str().unwrap())["group"], family);
+    assert_eq!(join_by(&joiner, &host, second["code"].as_str().unwrap())["group"], club);
+    host.close();
+    joiner.close();
+}
+
 #[test]
 fn a_code_nobody_announces_fails_cleanly_and_a_bad_code_is_not_a_code() {
     let tmp = tempfile::tempdir().unwrap();

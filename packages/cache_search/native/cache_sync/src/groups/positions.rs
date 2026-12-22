@@ -800,6 +800,12 @@ fn change_enabled(inner: &Arc<Inner>, on: bool, pause_for_join: bool) -> Result<
         if pause_for_join && s.held {
             bail!("Groups is waiting for the app to read its settings. Try again.");
         }
+        if !on {
+            let _ = inner.groups.codes.clear();
+        } else if s.off {
+            // Never remove the durable Off gate while invalidated codes could still be loaded from disk.
+            inner.groups.codes.clear()?;
+        }
         if !pause_for_join && s.off == !on {
             return Ok(json!({"ok": true, "off": s.off}));
         }

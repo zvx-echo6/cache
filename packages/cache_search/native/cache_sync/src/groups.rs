@@ -403,7 +403,7 @@ struct Took {
 impl Groups {
     /// Reads `groups.json` (a missing file is no groups). A file that does not read or check is moved aside, never deleted, and
     /// the device starts with no groups; the second value says so.
-    pub(crate) fn open(dir: &Path) -> (Self, Option<String>) {
+    pub(crate) fn open(dir: &Path, me: PublicKey) -> (Self, Option<String>) {
         let file = dir.join("groups.json");
         let mut note = None;
         let mut locked = false;
@@ -430,7 +430,7 @@ impl Groups {
         let local_file = dir.join("group-local.json");
         let local = requests::Local::open(&local_file);
         let now = now_ms();
-        let codes = codes::Codes::open(dir, &saved, now);
+        let codes = codes::Codes::open(dir, &saved, me, now);
         let joining: Vec<requests::Joining> = local
             .joining
             .into_iter()
@@ -552,6 +552,11 @@ impl Groups {
         if s.off == off {
             return None;
         }
+        if s.off && !off {
+            if let Err(e) = self.codes.clear() {
+                return Some(format!("Could not retire old group invites: {e:#}"));
+            }
+        }
         s.set_off(off);
         if self.roster_unread && s.groups.is_empty() {
             return None;
@@ -568,7 +573,10 @@ impl Groups {
         if self.locked.load(Ordering::Relaxed) {
             bail!("the saved groups could not be read, so nothing is saved over them");
         }
-        saved.save(&self.file).with_context(|| format!("could not save {}", self.file.display()))
+        saved.save(&self.file).with_context(|| format!("could not save {}", self.file.display()))?;
+        // The saved roster or Off switch still blocks stale codes if the separate code file cannot be rewritten.
+        let _ = self.codes.prune(saved, now_ms());
+        Ok(())
     }
 }
 
@@ -1320,11 +1328,14 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
         #[cfg(feature = "test-hooks")]
         "test_group_heard" => Ok(json!({"heard": inner.net.group_heard(&[])})),
         #[cfg(feature = "test-hooks")]
-        "test_group_state" => Ok(json!({
-            "invites_in": inner.groups.invites_in.lock().unwrap().len(),
-            "invites_out": inner.groups.invites_out.lock().unwrap().len(),
-            "code": inner.groups.codes.announcing(inner.groups.codes.generation(), inner.code_now()),
-        })),
+        "test_group_state" => {
+            let code = !inner.groups.is_off() && inner.has_live_codes(inner.groups.codes.generation());
+            Ok(json!({
+                "invites_in": inner.groups.invites_in.lock().unwrap().len(),
+                "invites_out": inner.groups.invites_out.lock().unwrap().len(),
+                "code": code,
+            }))
+        }
         #[cfg(feature = "test-hooks")]
         "test_group_fetch" => {
             // Fetches the rosters of `group` from `from` now (a linked device or a member): whether they changed this device's.
@@ -2402,6 +2413,9 @@ fn invite_code(e: &SyncEngine, args: &Value) -> Result<Value> {
     let dest = rns_dest_bytes(&dest_hex).ok_or_else(|| anyhow!("bad Reticulum destination"))?;
     let code = {
         let s = inner.groups.saved.lock().unwrap();
+        if s.sharing_off() {
+            bail!("turn on Groups to make an invite");
+        }
         let g = s.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
         if !g.chain.head().is_admin(&me) {
             bail!("this device cannot invite people to this group yet; try again in a minute");
@@ -2703,9 +2717,14 @@ impl Inner {
 
     pub(crate) fn resume_code_announcements(self: &Arc<Self>) {
         let gen = self.groups.codes.generation();
-        if self.groups.codes.announcing(gen, self.code_now()) {
+        if self.has_live_codes(gen) {
             self.start_code_announcements(gen);
         }
+    }
+
+    fn has_live_codes(&self, generation: u64) -> bool {
+        let saved = self.groups.saved.lock().unwrap();
+        self.groups.codes.announcing(generation, &saved, self.code_now())
     }
 
     fn start_code_announcements(self: &Arc<Self>, gen: u64) {
@@ -2717,13 +2736,13 @@ impl Inner {
     /// [`CODE_ANNOUNCE_EARLY`] and then every [`CODE_ANNOUNCE_SECS`], the slow ones (Bluetooth, radio) now, after [`CODE_SLOW_FIRST_SECS`]
     /// and then every [`CODE_SLOW_SECS`] ([`code_announce_gap`]).
     async fn announce_while_code(self: Arc<Self>, gen: u64) {
-        let live = |s: &Self| !s.stop.load(Ordering::Relaxed) && s.groups.codes.announcing(gen, s.code_now());
         // Per class (fast, slow): the round it is at and the second (since the start) its next announce is due.
         let mut due = [(0usize, 0u64); 2];
         let mut elapsed = 0u64;
-        while live(&self) {
+        while !self.stop.load(Ordering::Relaxed) && self.has_live_codes(gen) {
+            // A temporary settings hold suspends traffic without discarding the codes.
             for (i, slow) in [false, true].into_iter().enumerate() {
-                if elapsed >= due[i].1 {
+                if elapsed >= due[i].1 && !self.groups.is_off() && self.has_live_codes(gen) {
                     let (tried, accepted) = self.net.group_announce(slow).await;
                     if !slow || tried > 0 {
                         self.note(format!("Announced for a group code on {accepted} of {tried} {}connections", if slow { "slow " } else { "" }));
@@ -2901,7 +2920,8 @@ impl Inner {
             if req.decline {
                 bail!("not an invite");
             }
-            let c = self.groups.codes.authorize(requested_anchor, now, |secret| right(&code_mac_key(secret)))?;
+            let saved = self.groups.saved.lock().unwrap();
+            let c = self.groups.codes.authorize(requested_anchor, &saved, now, |secret| right(&code_mac_key(secret)))?;
             (c.group, Some(c.anchor()))
         };
         // Joining is for the device itself to ask: an unsigned request (an older Cache) could never be given the group, so it is refused

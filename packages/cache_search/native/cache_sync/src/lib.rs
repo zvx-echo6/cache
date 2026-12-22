@@ -5589,7 +5589,7 @@ impl SyncEngine {
         let store = Blobs::new(raw);
         steps.step("blob store opened");
 
-        let (groups_state, groups_note) = groups::Groups::open(&cfg.dir);
+        let (groups_state, groups_note) = groups::Groups::open(&cfg.dir, secret.public());
         groups_state.hold_at_start(cfg.groups_hold);
         // The Groups switch the app holds, in effect before any loop that shares starts below.
         let off_note = cfg.groups_off.and_then(|off| groups_state.apply_off(off));
