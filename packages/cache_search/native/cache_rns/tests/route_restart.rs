@@ -114,12 +114,8 @@ async fn the_stop_writes_the_routes_too() {
     let dir = tempfile::tempdir().unwrap();
     let (b, c, _kc, pc) = b_learns_c(dir.path()).await;
     assert!(!dir.path().join("routing_table").exists(), "nothing was written yet");
-    b.stop();
-    let end = Instant::now() + Duration::from_secs(10);
-    while !dir.path().join("routing_table").exists() {
-        assert!(Instant::now() < end, "the routes are written when the node stops");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    tokio::task::spawn_blocking(move || b.stop_and_join()).await.unwrap();
+    assert!(dir.path().join("routing_table").exists(), "the routes are written before shutdown returns");
     c.stop();
     wait_closed(pc).await;
     let b2 = start(cfg(&SecretKey::generate(), vec![Iface::Entry(entry(pc, true))], Some(dir.path().to_path_buf()))).await;

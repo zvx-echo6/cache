@@ -6,7 +6,7 @@
 mod common;
 use cache_layers::download::tile_range;
 use cache_layers::pmtiles::{self, Entry, Header};
-use cache_layers::store::Stored;
+use cache_layers::store::{Stored, Table};
 use cache_layers::{AreaReq, Done, Inner};
 use common::*;
 use serde_json::json;
@@ -36,6 +36,10 @@ struct Archive {
 
 /// A clustered archive with leaf directories of [LEAF_ENTRIES] entries: header, root, metadata, leaves, tile data.
 fn archive() -> Archive {
+    archive_with_payloads(false)
+}
+
+fn archive_with_payloads(shared: bool) -> Archive {
     let mut tiles: Vec<(u64, u8, u32, u32)> = Vec::new();
     for z in 0..=ZMAX {
         let (x0, x1, y0, y1) = tile_range(ARCHIVE_BOX, z);
@@ -49,9 +53,16 @@ fn archive() -> Archive {
     let mut data = Vec::new();
     let mut entries = Vec::new();
     for &(id, z, x, y) in &tiles {
-        let b = body(z, x, y);
-        entries.push(Entry { tile_id: id, offset: data.len() as u64, length: b.len() as u32, run_length: 1 });
-        data.extend_from_slice(&b);
+        if shared {
+            entries.push(Entry { tile_id: id, offset: 0, length: 1, run_length: 1 });
+        } else {
+            let b = body(z, x, y);
+            entries.push(Entry { tile_id: id, offset: data.len() as u64, length: b.len() as u32, run_length: 1 });
+            data.extend_from_slice(&b);
+        }
+    }
+    if shared {
+        data.push(b't');
     }
     let mut leaves = Vec::new();
     let mut ptrs = Vec::new();
@@ -103,6 +114,7 @@ enum Kind {
 struct Req {
     kind: Kind,
     start: Instant,
+    bytes: usize,
 }
 
 /// How long a read waits for the others before the stub gives up and records that they never overlapped.
@@ -171,6 +183,10 @@ struct Host {
 /// requests then sat unanswered until the client's 60 s timeout, so a read that was only queued was taken for one that never
 /// overlapped the others.)
 fn host(a: &Archive) -> Host {
+    host_with_hook(a, |_| {})
+}
+
+fn host_with_hook(a: &Archive, hook: impl Fn(Kind) + Send + Sync + 'static) -> Host {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -178,10 +194,12 @@ fn host(a: &Archive) -> Host {
     let (leaf_gate, data_gate) = (Arc::new(Gate::new(4)), Arc::new(Gate::new(2)));
     let (leaf0, data0) = (a.header.leaf_offset, a.header.data_offset);
     let (log2, bytes, lg, dg) = (log.clone(), a.bytes.clone(), leaf_gate.clone(), data_gate.clone());
+    let hook = Arc::new(hook);
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
             let (log, bytes, leaf_gate, data_gate) = (log2.clone(), bytes.clone(), lg.clone(), dg.clone());
+            let hook = hook.clone();
             std::thread::spawn(move || {
                 // the request head (a GET carries no body)
                 let mut head = Vec::new();
@@ -202,6 +220,7 @@ fn host(a: &Archive) -> Host {
                 });
                 let (o, l) = range.unwrap_or((0, bytes.len() as u64));
                 let kind = if o >= data0 { Kind::Data } else if o >= leaf0 { Kind::Leaf } else { Kind::Head };
+                hook(kind);
                 match kind {
                     Kind::Leaf => leaf_gate.pass(),
                     Kind::Data => data_gate.pass(),
@@ -210,7 +229,7 @@ fn host(a: &Archive) -> Host {
                 std::thread::sleep(DELAY);
                 let (s0, e0) = ((o as usize).min(bytes.len()), ((o + l) as usize).min(bytes.len()));
                 let body = &bytes[s0..e0];
-                log.lock().unwrap().push(Req { kind, start });
+                log.lock().unwrap().push(Req { kind, start, bytes: body.len() });
                 let hdr = format!("HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                 let _ = conn.write_all(hdr.as_bytes()).and_then(|_| conn.write_all(body));
             });
@@ -260,6 +279,227 @@ fn def(id: &str, port: u16) -> String {
 
 fn download(inner: &Inner, req: &str) -> Done {
     inner.run_download(&AreaReq::parse(req).unwrap(), &|_, _, _| {}, &|| false).unwrap()
+}
+
+fn terrain_def(port: u16) -> serde_json::Value {
+    let mut definition: serde_json::Value = serde_json::from_str(&def("elevation", port)).unwrap();
+    definition["kind"] = json!("elevation");
+    definition["source"]["encoding"] = json!("terrarium");
+    definition
+}
+
+#[test]
+fn deleting_the_previous_owner_during_planning_cannot_punch_a_hole_in_terrain() {
+    let sc = Scratch::new("terrain-delete-race");
+    let archive = archive();
+    let (at_header, reached_header) = std::sync::mpsc::sync_channel(1);
+    let (resume, resume_header) = std::sync::mpsc::sync_channel(1);
+    let resume_header = Mutex::new(Some(resume_header));
+    let host = host_with_hook(&archive, move |kind| {
+        if let Some(wait) = (kind == Kind::Head).then(|| resume_header.lock().unwrap().take()).flatten() {
+            at_header.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    });
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let seed = AreaReq::parse(r#"{"layer":"elevation","area":"old","bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12}"#).unwrap();
+    let tiles = seed.tiles(12, 12).unwrap();
+    let store = inner.store_create("elevation").unwrap();
+    let rows: Vec<_> = tiles.iter().map(|&(_, z, x, y)| (z, x, y, body(z, x, y))).collect();
+    store.put_batch(Table::Tiles, &rows, "1").unwrap();
+    store.put_area("old", "complete", &json!({"bbox":seed.bbox,"minzoom":12,"maxzoom":12})).unwrap();
+    let installer = common::engine(&sc);
+    let deleting = common::engine(&sc);
+    let mut new = seed.clone();
+    new.area = Some("new".into());
+    new.tile_ring = true;
+    let (deleted, deletion_done) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let install = scope.spawn(|| installer.run_download(&new, &|_, _, _| {}, &|| false).unwrap());
+        reached_header.recv_timeout(Duration::from_secs(5)).unwrap();
+        let delete = scope.spawn(move || {
+            deleted.send(deleting.delete_areas("elevation", Some("old")).unwrap()).unwrap();
+        });
+        let early = deletion_done.recv_timeout(Duration::from_millis(200)).ok();
+        resume.send(()).unwrap();
+        assert!(matches!(install.join().unwrap(), Done::Finished));
+        let result = early.unwrap_or_else(|| deletion_done.recv_timeout(Duration::from_secs(5)).unwrap());
+        delete.join().unwrap();
+        assert_eq!(result["tiles_removed"], 0);
+    });
+    for (z, x, y, bytes) in rows {
+        assert_eq!(store.find(z, x, y).unwrap(), Some(Stored::Tile(bytes)));
+    }
+}
+
+#[test]
+fn a_staged_terrain_fill_can_plan_and_complete_without_fetching_its_replacement_again() {
+    let sc = Scratch::new("terrain-staged");
+    let host = host(&archive());
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let req = AreaReq::parse(r#"{"layer":"elevation","area":"new","bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12,"tile_ring":true}"#).unwrap();
+    let store = inner.store_create("elevation").unwrap();
+    let rows: Vec<_> = req.tiles(12, 12).unwrap().iter().map(|&(_, z, x, y)| (z, x, y, body(z, x, y))).collect();
+    store.put_batch(Table::Tiles, &rows[..1], "old").unwrap();
+    store.put_batch(Table::Staging, &rows, "1").unwrap();
+    inner.set_online(false);
+    let plan = inner.plan(&req).expect("the staged tiles are already on disk, so planning needs no network");
+    assert_eq!(plan["estimated_bytes"], 0);
+    assert_eq!(plan["tiles_to_download"], 0);
+    assert!(matches!(inner.run_download(&req, &|_, _, _| {}, &|| false).unwrap(), Done::Finished));
+    assert_eq!(store.staging_count(), 0);
+    assert_eq!(store.tile_count(), rows.len() as u64);
+    assert_eq!(take(&host).requests, 0);
+}
+
+#[test]
+fn a_resumed_fill_budgets_for_already_staged_payloads_when_it_publishes() {
+    let sc = Scratch::new("terrain-staged-space");
+    let host = host(&archive());
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let req = AreaReq::parse(r#"{"layer":"elevation","area":"resume","bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12,"tile_ring":true}"#).unwrap();
+    let store = inner.store_create("elevation").unwrap();
+    let tiles = req.tiles(12, 12).unwrap();
+    let rows: Vec<_> = tiles.iter().map(|&(_, z, x, y)| (z, x, y, body(z, x, y))).collect();
+    store.put_batch(Table::Tiles, &rows[..1], "old").unwrap();
+    // This revision's earlier staged work can also contain tiles outside the resumed area.
+    let large = 12 << 20;
+    store.put_batch(Table::Staging, &[(12, 0, 0, vec![1; large])], "1").unwrap();
+    store.put_batch(Table::Staging, &rows[..rows.len() - 1], "1").unwrap();
+    store.put_area("resume", "partial", &json!({"bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12,"tile_ring":true})).unwrap();
+    let plan = inner.plan(&req).unwrap();
+    assert_eq!(plan["mode"], "resume");
+    assert_eq!(plan["tiles_to_download"], 1);
+    let transfer = plan["estimated_bytes"].as_u64().unwrap();
+    assert!(transfer > 0 && transfer < large as u64);
+    let required = plan["required_free_bytes"].as_u64().unwrap_or(transfer + transfer / 10 + (8 << 20));
+    assert!(required >= large as u64 + 2 * transfer, "the publish needs another copy of the staged payloads, including the remainder: {plan}");
+}
+
+#[test]
+fn terrain_union_counts_shared_cells_once_across_areas_and_zoom_ranges() {
+    let sc = Scratch::new("terrain-union");
+    let host = host(&archive());
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let first = json!({"layer":"elevation","bbox":[-114.42,42.52,-114.4,42.54],"minzoom":11,"maxzoom":12,"tile_ring":true});
+    let second = json!({"layer":"elevation","bbox":[-114.75,42.32,-114.41,42.55],"minzoom":12,"maxzoom":12});
+    let mut expected = AreaReq::parse(&first.to_string()).unwrap().tiles(11, 12).unwrap();
+    expected.extend(AreaReq::parse(&second.to_string()).unwrap().tiles(12, 12).unwrap());
+    expected.sort_unstable();
+    expected.dedup();
+    let mut combined = first;
+    combined["union"] = json!([second]);
+    let plan = inner.plan(&AreaReq::parse(&combined.to_string()).unwrap()).unwrap();
+    assert_eq!(plan["tiles"], json!(expected.len()));
+    assert_eq!(plan["estimated_bytes"], json!(expected.iter().map(|&(_,z,x,y)| body(z,x,y).len()).sum::<usize>()));
+    assert_eq!(take(&host).data, 0);
+}
+
+#[test]
+fn a_shared_pmtiles_range_is_one_read_but_each_coordinate_needs_disk_space() {
+    let sc = Scratch::new("terrain-shared-range");
+    let host = host(&archive_with_payloads(true));
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let req = r#"{"layer":"elevation","area":"map","bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12,"tile_ring":true}"#;
+    let plan = inner.plan(&AreaReq::parse(req).unwrap()).unwrap();
+    assert!(plan["tiles"].as_u64().unwrap() > 1);
+    assert_eq!(plan["estimated_bytes"], plan["tiles"], "each tile has a one-byte payload on disk");
+    assert!(matches!(download(&inner, req), Done::Finished));
+    let bytes: usize = host.log.lock().unwrap().iter().filter(|r| r.kind == Kind::Data).map(|r| r.bytes).sum();
+    assert_eq!(bytes, 1, "the tile aliases in this batch use one payload read");
+}
+
+#[test]
+fn the_z12_terrain_ring_wraps_at_the_date_line_and_stops_at_the_pole() {
+    let request = AreaReq::parse(r#"{"layer":"elevation","bbox":[179.95,85.048,179.99,85.051],"minzoom":12,"maxzoom":12,"tile_ring":true}"#).unwrap();
+    let cells: std::collections::BTreeSet<_> = request.tiles(12, 12).unwrap().iter().map(|t| (t.2,t.3)).collect();
+    assert_eq!(cells, [(0,0), (0,1), (4094,0), (4094,1), (4095,0), (4095,1)].into());
+}
+
+#[test]
+fn map_terrain_adds_the_ring_at_every_zoom_and_reuses_existing_terrain() {
+    let sc = Scratch::new("terrain-ring");
+    let archive = archive();
+    let host = host(&archive);
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let polygon = r#""polygon":[[-114.42,42.52],[-114.4,42.52],[-114.41,42.54]]"#;
+    let seed = format!(r#"{{"layer":"elevation","area":"directions",{polygon},"minzoom":12,"maxzoom":12}}"#);
+    let request = format!(r#"{{"layer":"elevation","area":"region-map",{polygon},"minzoom":0,"maxzoom":12,"tile_ring":true}}"#);
+    let plain = AreaReq::parse(&seed).unwrap().tiles(0, ZMAX).unwrap();
+    let expected: std::collections::HashSet<_> = plain.iter().flat_map(|&(_, z, x, y)| {
+        let world = 1i64 << z;
+        (i64::from(y) - 1..=i64::from(y) + 1).filter(move |y| (0..world).contains(y))
+            .flat_map(move |y| (i64::from(x) - 1..=i64::from(x) + 1).map(move |x| (z, x.rem_euclid(world) as u32, y as u32)))
+    }).collect();
+    let seeded: std::collections::HashSet<_> = plain.iter().filter(|t| t.1 == ZMAX).map(|t| (t.1, t.2, t.3)).collect();
+    assert!(!seeded.is_empty());
+    assert!(matches!(download(&inner, &seed), Done::Finished));
+    take(&host);
+
+    let req = AreaReq::parse(&request).unwrap();
+    let plan = inner.plan(&req).unwrap();
+    assert_eq!(plan["tiles"], json!(expected.len()));
+    assert_eq!(plan["tiles_already"], json!(seeded.len()));
+    assert_eq!(plan["tiles_to_download"], json!(expected.len() - seeded.len()));
+    assert_eq!(plan["per_zoom"].as_object().unwrap().len(), 13);
+    let missing_bytes: usize = expected.difference(&seeded).filter(|t| archive.tiles.contains(t)).map(|&(z, x, y)| body(z, x, y).len()).sum();
+    assert_eq!(plan["estimated_bytes"], json!(missing_bytes));
+    assert_eq!(take(&host).data, 0, "planning uses directory pages only");
+
+    let job = common::engine(&sc);
+    let overlapping_job = common::engine(&sc);
+    let overlap = request.replace("region-map", "other-map");
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            start.wait();
+            download(&overlapping_job, &overlap)
+        });
+        start.wait();
+        assert!(matches!(download(&job, &request), Done::Finished));
+        assert!(matches!(other.join().unwrap(), Done::Finished));
+    });
+    let fetched: usize = host.log.lock().unwrap().iter().filter(|r| r.kind == Kind::Data).map(|r| r.bytes).sum();
+    assert_eq!(fetched, missing_bytes, "the range reads contain only newly requested terrain tiles");
+    let store = job.store_read("elevation").unwrap();
+    for &(z, x, y) in &expected {
+        let want = if archive.tiles.contains(&(z, x, y)) { Stored::Tile(body(z, x, y)) } else { Stored::Empty };
+        assert_eq!(store.find(z, x, y).unwrap(), Some(want), "{z}/{x}/{y}");
+    }
+    let (_, installed) = store.area("region-map").unwrap().unwrap();
+    assert_eq!(installed["tile_ring"], true);
+    assert_eq!(installed["tiles_requested"], plan["tiles"]);
+    assert_eq!(installed["tiles_present"], json!(expected.iter().filter(|t| archive.tiles.contains(t)).count()));
+    let seed_removed = job.delete_areas("elevation", Some("directions")).unwrap();
+    assert_eq!(seed_removed["tiles_removed"], 0);
+    let (_, x, y) = expected.iter().find(|&&(z, x, y)| z == ZMAX && !seeded.contains(&(z, x, y))).copied().unwrap();
+    let [west, south, east, north] = cache_layers::core::tile_bbox(ZMAX, x, y);
+    let offroad = json!({
+        "layer": "elevation", "area": "offroad", "minzoom": ZMAX, "maxzoom": ZMAX,
+        "bbox": [west + 0.001, south + 0.001, east - 0.001, north - 0.001],
+    });
+    let mut within = req.clone();
+    within.area = None;
+    within.within = serde_json::from_value(offroad["bbox"].clone()).unwrap();
+    within.minzoom = Some(ZMAX);
+    let intersection = job.plan(&within).unwrap();
+    assert_eq!(intersection["tiles"], 1);
+    assert_eq!(intersection["tiles_already"], 1, "a tile outside the outline is shared with Off-road");
+    take(&host);
+    assert!(matches!(download(&job, &offroad.to_string()), Done::Finished));
+    assert_eq!(job.delete_areas("elevation", Some("offroad")).unwrap()["tiles_removed"], 0);
+    assert_eq!(job.delete_areas("elevation", Some("other-map")).unwrap()["tiles_removed"], 0);
+    let update = r#"{"layer":"elevation","area":"region-map","update":true}"#;
+    let update_plan = job.plan(&AreaReq::parse(update).unwrap()).unwrap();
+    assert_eq!(update_plan["per_zoom"], plan["per_zoom"]);
+    assert!(matches!(download(&job, update), Done::Finished));
+    assert_eq!(take(&host).requests, 0, "updating the same release fetches nothing");
 }
 
 /// The directory pages the region's tiles are in.

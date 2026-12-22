@@ -459,6 +459,12 @@ class SearchCore {
 
   bool _noLayersJob = false;
 
+  /// The terrain store can be busy with a download. Delete on a native job so cancellation can still reach that download.
+  Future<void> deleteTerrainArea(Map<String, dynamic> layers, String layer, String area) async {
+    final job = await startJob('layer_delete', {'layers': layers, 'layer': layer, 'area': area});
+    await _jobResult(job.id, 'The terrain deletion');
+  }
+
   /// Starts a long job: kind "index_zim" with {"zim_path","index_dir","heap_mb"} and so on (see cache_search.h).
   Future<CoreJobHandle> startJob(String kind, Map<String, dynamic> params) async =>
       CoreJobHandle._(this, (await _call('jobStart', {'kind': kind, 'params': params})) as int);

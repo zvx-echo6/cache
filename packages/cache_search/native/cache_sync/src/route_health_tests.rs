@@ -483,7 +483,7 @@ fn connector_change_cancels_followup_metadata_and_rejects_old_admission() {
 fn paused_engine(control:Arc<Control>)->(tempfile::TempDir,SyncEngine){
     let dir=tempfile::tempdir().unwrap();CONTROL.with(|slot|*slot.borrow_mut()=Some(control));
     let cfg=serde_json::from_value(json!({"dir":dir.path(),"reticulum":false,"interval_secs":600})).unwrap();
-    let opened=SyncEngine::open_using(cfg,||Ok(tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?));
+    let opened=SyncEngine::open_using(cfg,None,None,||Ok(tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build()?));
     CONTROL.with(|slot|*slot.borrow_mut()=None);let e=opened.unwrap();e.inner.network.store(false,Ordering::Relaxed);(dir,e)
 }
 #[test]

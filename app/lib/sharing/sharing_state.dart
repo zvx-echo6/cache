@@ -60,7 +60,7 @@ class SharingState extends ChangeNotifier {
     this.linkShares = const [],
     this.quiet = const [],
     this.deviceName = 'Cache device',
-    SyncOpener? opener,
+    this._opener,
     int Function(String dir)? reserveBytes,
     bool? reticulum,
     MulticastLock? multicast,
@@ -95,7 +95,6 @@ class SharingState extends ChangeNotifier {
        // The kind travels only in the Nearby name request: Android says phone or tablet; nothing else says.
        _deviceKind = deviceKind ?? (!kIsWeb && Platform.isAndroid ? _androidKind : () => null),
        _reserveBytes = reserveBytes ?? _storageReserve,
-       _opener = opener ?? openSyncCore,
        // The install marker (install_marker.dart) is for Android and iPhone only: on Linux the folder is a file in the person's own
        // data folder, under their own backup choices.
        _marker = installMarker ?? (!kIsWeb && (Platform.isAndroid || Platform.isIOS) ? const ChannelInstallMarkerStore() : null),
@@ -358,7 +357,7 @@ class SharingState extends ChangeNotifier {
 
   /// Ignored in a browser: Cache Server names itself.
   final String deviceName;
-  final SyncOpener _opener;
+  final SyncOpener? _opener;
 
   /// The device-only install marker checked before the engine opens its folder; null where there is none (Linux, a browser).
   final InstallMarkerStore? _marker;
@@ -1427,6 +1426,7 @@ class _PhoneDriver implements SharingDriver {
   bool _starting = false;
   Timer? _poll;
   Timer? _slowStart;
+  Timer? _busyRetry;
   Timer? _drain;
   StreamSubscription<ConnectionKind>? _net;
 
@@ -1620,46 +1620,35 @@ class _PhoneDriver implements SharingDriver {
     unawaited(s.refreshGroupSync());
   }
 
-  Future<void> _start() async {
-    if (_core != null || _starting) return;
+  Future<void> _start({bool retrying = false}) async {
+    if (_core != null || _starting || _disposed) return;
+    _busyRetry?.cancel();
+    _busyRetry = null;
     _starting = true;
-    s.error = null;
-    s._changed();
+    if (!retrying) {
+      s.error = null;
+      s._changed();
+      s._log('Sharing: starting');
+    }
     final took = Stopwatch()..start();
-    s._log('Sharing: starting');
     // Only says so: a start that hangs leaves this line as the trace of where it stopped. Cancelled when the start ends.
     _slowStart = s._timer(SharingState.kSlowStart, () => s._log('Sharing: still starting after ${SharingState.kSlowStart.inSeconds} s'));
     // the engine's own lines about its start, taken (it never calls into Dart) while the start runs
     _drain = s._every(SharingState.kDrainEvery, s._drainNow);
     try {
-      final dir = Directory('${(await s.supportDir()).path}/sync');
-      // Before anything opens the folder: a folder that came in a backup or from another phone is moved aside and this device
-      // starts new and unlinked (install_marker.dart). If it cannot be moved the start fails here and the old key is never opened.
-      final marker = s._marker;
-      if (marker != null) {
-        final found = await prepareSyncFolder(syncDir: dir, store: marker);
-        if (found.state == MarkerState.restored) {
-          s._log('Sharing: the sync folder came from another phone; moved aside, starting as a new device');
-          s.newDevice = true;
-          await _save();
-        }
-      }
-      // The device's key: a key missing from the folder (or the wrong length) comes back from the copy kept beside the marker, for
-      // this install id only; when the copy cannot be checked the engine may not make a new one (identity_keep.dart).
-      final keep = s._keep;
-      var makeIdentity = true;
-      if (marker != null && keep != null) {
-        final kept = await keepIdentity(syncDir: dir, installId: await marker.read(), store: keep);
-        if (kept == KeepState.restored) s._log("Sharing: this device's identity was brought back from its second copy");
-        makeIdentity = kept != KeepState.unknown;
-      }
-      // A background round (background/sync_background.dart) has the engine's folder while it runs: it is asked to stop, and
-      // given time to close its engine, before this one opens (two engines on one folder made "Sharing could not start").
-      final lock = _lock = BackgroundLock(Directory(syncBackgroundDir((await s.supportDir()).path)));
+      final support = (await s.supportDir()).path;
+      if (_disposed) return;
+      final dir = Directory('$support/sync');
+      final lock = _lock ??= BackgroundLock(Directory(syncBackgroundDir(support)));
+      lock.engineStarted(kSyncWork);
+      _ownershipTimer ??= Timer.periodic(BackgroundLock.refreshEvery, (_) => lock.engineStarted(kSyncWork));
       if (lock.runs(kSyncWork)) {
         logInfo('Sync: a background round is running; asking it to stop');
-        if (!await lock.takeOver(kSyncWork)) logInfo('Sync: the background round is still stopping; opening anyway');
+        // The mark signals a possible holder. The native lease determines
+        // whether an open can proceed, including after a process kill.
+        await lock.takeOver(kSyncWork, wait: Duration.zero);
       }
+      if (_disposed) return;
       // What each device builds for itself inside a shared folder never syncs (a library's search index).
       _configuredGroupRoots = s.groupExchange
           ? await s.groupInventoryRoots?.call() ?? {
@@ -1689,7 +1678,7 @@ class _PhoneDriver implements SharingDriver {
         // Cache comes with one entry point (prns.cached.info), offered once to a device that has not had it (the engine's `default_entry`).
         'default_entry': true,
         // The engine keeps the same space free as Storage shows, so This device and Storage agree.
-        'reserve_bytes': s._reserveBytes((await s.supportDir()).path),
+        'reserve_bytes': s._reserveBytes(support),
         'exclude': {for (final k in kinds) ...k.notShared, for (final a in always) a.id: a.exclude},
         'local_deletes': {for (final a in always) a.id: a.localDeletes},
         'last': {'libraries': kLibraryLast, for (final a in always) a.id: a.last},
@@ -1705,23 +1694,56 @@ class _PhoneDriver implements SharingDriver {
         // Send mine).
         'with': {for (final l in linkShares) l.id: l.modes},
         'quiet': s.quiet,
-        if (!makeIdentity) 'make_identity': false,
       };
-      _lastConfig = config;
+      final marker = s._marker;
+      final keep = s._keep;
+      Future<Map<String, Object?>> prepare() async {
+        // This runs under the same native lease the engine will take over.
+        final installMarker = marker!;
+        final found = await prepareSyncFolder(syncDir: dir, store: installMarker);
+        if (found.state == MarkerState.restored) {
+          s._log('Sharing: the sync folder came from another phone; moved aside, starting as a new device');
+          s.newDevice = true;
+          await _save();
+        }
+        if (keep != null) {
+          final kept = await keepIdentity(syncDir: dir, installId: await installMarker.read(), store: keep);
+          if (kept == KeepState.restored) s._log("Sharing: this device's identity was brought back from its second copy");
+          if (kept == KeepState.unknown) config['make_identity'] = false;
+        }
+        return config;
+      }
       // Android hears multicast only while the lock is held; a lock that can't be taken leaves Wi-Fi discovery quiet, not sharing stopped.
       if (s._reticulum && s._multicast != null) {
         _holdsMulticast = true;
         if (!await s._multicast!.acquire()) logInfo('Sharing: the multicast lock was not held; Wi-Fi discovery will be quiet');
       }
-      final core = await s._opener(config);
-      if (_disposed) {
-        await core.close();
+      SyncCoreLike? opened;
+      const busyLimit = Duration(seconds: 30);
+      final busyWait = Stopwatch()..start();
+      while (!_disposed && opened == null) {
+        try {
+          final opener = s._opener;
+          opened = opener == null
+              ? await openSyncCore(config, prepare: marker == null ? null : prepare)
+              : await opener(marker == null ? config : await prepare());
+        } on CacheSearchException catch (e) {
+          if (e.code != 'busy' || retrying || busyWait.elapsed >= busyLimit) rethrow;
+          // An expired mark or timed-out background open can still own the
+          // native lease. The reservation fails before identity preparation.
+          await lock.waitForSyncRelease(const Duration(milliseconds: 250));
+        }
+      }
+      if (_disposed || opened == null) {
+        await opened?.close();
         return;
       }
+      final core = opened;
+      _lastConfig = config;
       _core = core;
+      s.error = null;
       _groupsHeld = config['groups_hold'] == true;
       _sentAnnounceLocation = null; // A fresh owning core must receive even an unchanged/unknown fix.
-      lock.engineStarted(kSyncWork);
       _groupInventoryReleased = config['defer_group_inventory'] != true;
       if (_groupInventoryReleased) _groupPackagePreparation = _prepareGroupPackages();
       s._changed(); // Membership can read as soon as the core opens.
@@ -1757,11 +1779,22 @@ class _PhoneDriver implements SharingDriver {
       await _refreshStatus();
       s._log('Sharing: started in ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s');
     } catch (e) {
-      s.error = 'Sharing could not start: ${e is CacheSearchException ? e.message : e}';
-      if (_core == null) _releaseMulticast();
-      // The kind of failure only: the text can carry paths, and this log is shared.
-      s._log('Sharing: start failed after ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s (${e is CacheSearchException ? e.code : e.runtimeType})');
+      final busy = _core == null && e is CacheSearchException && e.code == 'busy';
+      if (!retrying || !busy) {
+        s.error = 'Sharing could not start: ${e is CacheSearchException ? e.message : e}';
+        // The kind of failure only: the text can carry paths, and this log is shared.
+        s._log('Sharing: start failed after ${(took.elapsedMilliseconds / 1000).toStringAsFixed(1)} s (${e is CacheSearchException ? e.code : e.runtimeType})');
+      }
+      if (busy && _enabled && !_disposed) {
+        // Keep foreground intent while the old owner drains. Each later
+        // attempt checks the lease once and yields back to the app.
+        _busyRetry = s._timer(const Duration(seconds: 1), () => unawaited(_start(retrying: true)));
+      }
     } finally {
+      if (_core == null) {
+        if (_busyRetry == null) _releaseEngineMark();
+        _releaseMulticast();
+      }
       _slowStart?.cancel();
       _slowStart = null;
       _drain?.cancel();
@@ -2005,14 +2038,13 @@ class _PhoneDriver implements SharingDriver {
       }
       // Photos follow the shared entries without waiting for a sync.
       if (_ticks % 15 == 0) await refreshGate();
-      // Refresh the app-engine mark every 30 seconds.
-      if (_ticks % 15 == 0) _lock?.engineStarted(kSyncWork);
     } finally {
       _tickBusy = false;
     }
   }
 
   BackgroundLock? _lock;
+  Timer? _ownershipTimer;
   Map<String, Object?>? _lastConfig;
   String? _snapshot;
 
@@ -2254,15 +2286,30 @@ class _PhoneDriver implements SharingDriver {
   void dispose() {
     _disposed = true;
     _diagnostics.dispose();
+    _busyRetry?.cancel();
+    _busyRetry = null;
     _slowStart?.cancel();
     _drain?.cancel();
     _poll?.cancel();
     _net?.cancel();
     if (_core != null) policy.settings.removeListener(_onSettings);
-    _lock?.engineStopped(kSyncWork);
+    // The native lease stays held through the asynchronous close. Clear the
+    // advisory mark synchronously so shutdown cannot write into a removed folder.
+    _releaseEngineMark();
     unawaited(_bluetooth?.close().catchError((Object e) { s._log('Sharing: Bluetooth shutdown failed (${e.runtimeType})'); }));
-    _core?.close();
+    if (_core case final core?) {
+      unawaited(core.close().catchError((Object e) {
+        s._log('Sharing: shutdown failed (${e.runtimeType})');
+      }));
+    }
     _releaseMulticast();
+  }
+
+  void _releaseEngineMark() {
+    _ownershipTimer?.cancel();
+    _ownershipTimer = null;
+    _lock?.engineStopped(kSyncWork);
+    _lock = null;
   }
 
   bool _holdsMulticast = false;
@@ -2663,9 +2710,9 @@ typedef ServerKeys = ({List<({String name, Set<String> on})> keys, Set<String> i
 typedef SyncOpener = Future<SyncCoreLike> Function(Map<String, Object?> config);
 
 /// The real engine ([SyncCore]) as the state and the background run use it.
-Future<SyncCoreLike> openSyncCore(Map<String, Object?> config) async {
+Future<SyncCoreLike> openSyncCore(Map<String, Object?> config, {Future<Map<String, Object?>> Function()? prepare}) async {
   try {
-    return _RealCore(await SyncCore.open(config));
+    return _RealCore(await SyncCore.open(config, prepare: prepare));
   } finally {
     // the engine's lines about this open (it never calls into Dart): this isolate's log gets them, the background run's too
     drainSyncLogToLog();

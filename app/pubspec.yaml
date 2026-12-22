@@ -130,6 +130,9 @@ dependency_overrides:
     path: ../packages/cache_voice/stubs/sherpa_onnx_web
   sherpa_onnx_windows:
     path: ../packages/cache_voice/stubs/sherpa_onnx_windows
+  # Keep the pinned version with the iOS processing result and submission fixes.
+  workmanager_apple:
+    path: ../third_party/workmanager_apple
 
 dev_dependencies:
   # the PDFium engine under pdfrx (the vendored copy, see dependency_overrides): the test children that start PDFium without Flutter use it directly

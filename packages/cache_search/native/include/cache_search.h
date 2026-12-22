@@ -1335,7 +1335,7 @@ uint8_t *cs_layers_tile(cs_handle *h, const char *layer, int32_t z, int32_t x, i
  *   captions (VTT) are saved and manifest.json is written last. A new download of a video replaces the earlier one.
  *   Progress: done/total in bytes of the video file (total 0 until known). Cancel keeps the partial file.
  * kind "layer_download": {"layers":<the "layers" section of the cs_open config>, "layer", "area"?, "name"?,
- *                         "bbox"|"polygon", "minzoom"?, "maxzoom"?, "update"?}   (see cs_layers_plan)
+ *                         "bbox"|"polygon", "minzoom"?, "maxzoom"?, "update"?, "start_paused"?}   (see cs_layers_plan)
  *   downloads a layer for an area (a box or a polygon) and a zoom range into the layer's ONE merged tile store
  *   (<dir>/store/<layer>.sqlite): only tiles not already stored are fetched, so overlapping areas share tiles; the tile
  *   server serves them at once. cs_job_start fails at once with "not_found" (no such layer), "offline" (an online-only
@@ -1348,6 +1348,9 @@ uint8_t *cs_layers_tile(cs_handle *h, const char *layer, int32_t z, int32_t x, i
  *   in the store, and starting the same request again fetches only what is missing. "update":true re-fetches the area's
  *   tiles that are older than the layer's version into a staging table and swaps them in, with the new version, in one
  *   transaction when complete; until then the old tiles keep serving.
+ *   "start_paused":true holds the worker before planning until cs_job_set with {"paused":false} or cancellation.
+ * kind "layer_delete": {"layers":<the "layers" section of the cs_open config>, "layer", "area"}
+ *   performs cs_layers_delete for one area on a background thread. The same answer is in the job's "result".
  * Resumes from the last checkpoint if index_dir holds an unfinished build. The index format version and the
  * tokenizer (from the ZIM or library language; English stemmer by default) are recorded in index_dir. */
 cs_job *cs_job_start(const char *kind, const char *params_json);
@@ -1389,11 +1392,20 @@ void cs_job_free(cs_job *j);
 /* --- sharing and sync (cache_sync) --- */
 
 typedef struct cs_sync cs_sync;
+typedef struct cs_sync_reservation cs_sync_reservation;
 
 /* Starts the sync engine. config_json: {"dir": "<private folder>", "name": "<device name>", optional "mdns", "dht", "lookup",
  * "relay" (bools, default true), "lookup_url", "relay_urls", "reserve_bytes", "interval_secs", "port"}.
- * NULL on failure (reason in cs_last_error(NULL)). Independent of any cs_handle; runs on its own threads. */
+ * NULL on failure (reason in cs_last_error(NULL)). Independent of any cs_handle; runs on its own threads.
+ * A configured lifetime counts from the start of the open. At expiry native code stops and drains
+ * the session even if the caller disappears. The opaque token then accepts close as a no-op. */
 cs_sync *cs_sync_open(const char *config_json);
+
+/* Reserves the sync folder before caller-side install and identity checks. NULL on failure.
+ * Open consumes the lease. Release frees the reservation handle even after open consumed it. */
+cs_sync_reservation *cs_sync_reserve(const char *dir);
+cs_sync *cs_sync_open_reserved(const char *config_json, cs_sync_reservation *reservation);
+void cs_sync_release(cs_sync_reservation *reservation);
 
 /* The lines cs_sync_open has said since the last call, as a JSON array of strings, oldest first (one short line per step, with the
  * time since the open began); they are cleared. "[]" when there are none. Free with cs_free_string. Thread-safe, also while an open is

@@ -34,7 +34,8 @@ void main() {
     // Hillshade (one of the two), BLM, motor vehicle use map and the Forest Service download are Idaho's map now.
     expect(idaho.areas.map((a) => a.id), unorderedEquals([o.legacy['blm']!.id, o.legacy['mvum']!.id, o.legacy['usfs']!.id, anyOf(o.legacy['hillshade']!.id, o.legacy['hillshade again']!.id)]));
     // The duplicate hillshade is removed (its tiles are the other one's); the rest stay, the stopped one too.
-    expect(engine.allAreas.where((a) => !DirectionsElevation.owns(a)), hasLength(5));
+    Iterable<DownloadedArea> legacyAreas() => engine.allAreas.where((a) => !DirectionsElevation.owns(a) && !a.tileRing);
+    expect(legacyAreas(), hasLength(5));
     expect(engine.allAreas.where((a) => a.layerId == 'hillshade' && a.label == 'Idaho'), hasLength(1));
     expect(o.regions.tidyNote, contains('Removed 1 duplicate'));
     // The old download outside every region is an area of its own: map only, never offered places or off-road.
@@ -44,7 +45,7 @@ void main() {
     expect(o.regions.missesPlaces(utah), isFalse);
     // Running the migration again changes nothing.
     await tester.runAsync(o.regions.migrateOldDownloads);
-    expect(engine.allAreas.where((a) => !DirectionsElevation.owns(a)), hasLength(5));
+    expect(legacyAreas(), hasLength(5));
     await o.dispose(tester);
   });
 
@@ -60,6 +61,72 @@ void main() {
     expect(offer.bytes, isNotNull);
     expect(offerLine(o.idaho, offer), 'State · ${formatBytes(offer.bytes!)} to download');
     await o.dispose(tester);
+  });
+
+  testWidgets('updating the migrated Utah hillshade never starts a Map terrain fill', (tester) async {
+    final o = await OwnerState.boot(tester, legacyOutside: true);
+    try {
+      await tester.runAsync(() async {
+        final utah = o.regions.local.singleWhere((l) => l.name == 'Utah');
+        await o.regions.updateMap(utah.id, anyway: true);
+        o.s.engine.finishAll();
+        final updated = o.regions.regionOf(utah.id)!;
+        expect(updated.areas.map((a) => a.id), [o.legacy['moab']!.id]);
+        expect(updated.parts.single.ready, isTrue);
+        await o.regions.carryOn(utah.id, anyway: true);
+        expect(o.s.engine.areasOf('basemap'), isEmpty);
+      });
+    } finally {
+      await o.dispose(tester);
+    }
+  });
+
+  testWidgets('the Utah standalone layer remains Ready with a ring already left by an earlier build', (tester) async {
+    final o = await OwnerState.boot(tester, legacyOutside: true, legacyUtahRing: true);
+    try {
+      final utah = o.regions.local.singleWhere((l) => l.name == 'Utah');
+      expect(utah.isArea, isTrue);
+      expect(utah.areas.where((a) => a.tileRing), hasLength(1));
+      expect(utah.parts.single.ready, isTrue);
+      await tester.runAsync(() => o.regions.carryOn(utah.id));
+      expect(o.s.engine.areasOf('basemap'), isEmpty);
+    } finally {
+      await o.dispose(tester);
+    }
+  });
+
+  testWidgets('a partial ring left by an earlier build is outside the standalone layer retry', (tester) async {
+    final o = await OwnerState.boot(tester, legacyOutside: true, legacyUtahRing: true);
+    try {
+      final utah = o.regions.local.singleWhere((l) => l.name == 'Utah');
+      final ring = utah.areas.singleWhere((a) => a.tileRing)..phase = AreaPhase.failed;
+      expect(o.regions.regionOf(utah.id)!.parts.single.ready, isTrue);
+      await _show(tester, o, RegionPage(regions: o.regions, id: utah.id));
+      expect(find.byKey(ValueKey('layer-${o.s.engine.downloadLayerOf(ring.layerId)}')), findsNothing);
+      await tester.runAsync(() async {
+        await o.regions.carryOn(utah.id);
+        await o.regions.updateMap(utah.id);
+      });
+      expect(o.s.engine.updatedAreas, [o.legacy['moab']!.id]);
+      expect(ring.phase, AreaPhase.failed);
+    } finally {
+      await o.dispose(tester);
+    }
+  });
+
+  testWidgets('a standalone basemap moved into legacy Directions does not request Map terrain', (tester) async {
+    final o = await OwnerState.boot(tester, legacyIdahoBasemap: true, legacyFiles: false, offroad: false);
+    try {
+      await tester.runAsync(() async {
+        final before = o.regions.regionOf('us-id')!;
+        final base = o.legacy['standalone basemap']!;
+        expect(before.areas.map((a) => a.id), [base.id]);
+        await o.regions.updateMap('us-id', anyway: true);
+        expect(o.regions.regionOf('us-id')!.areas.map((a) => a.id), [base.id]);
+      });
+    } finally {
+      await o.dispose(tester);
+    }
   });
 
   testWidgets('Settings > Maps: one line per region with its fix, no per-layer list', (tester) async {

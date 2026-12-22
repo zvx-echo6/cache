@@ -497,6 +497,7 @@ class CoreLayerEngine extends LayerEngine {
           label: (m['name'] as String?)?.isNotEmpty == true ? m['name'] as String : aid,
           minZoom: (m['minzoom'] as num?)?.toInt() ?? 0,
           maxZoom: (m['maxzoom'] as num?)?.toInt() ?? 0,
+          tileRing: m['tile_ring'] == true,
           totalTiles: (m['tiles_requested'] as num?)?.toInt() ?? 0,
         );
         area
@@ -527,6 +528,7 @@ class CoreLayerEngine extends LayerEngine {
               label: (m['name'] as String?)?.isNotEmpty == true ? m['name'] as String : aid,
               minZoom: saved?.minZoom ?? 0,
               maxZoom: saved?.maxZoom ?? 0,
+              tileRing: saved?.tileRing ?? (m['tile_ring'] == true),
               totalTiles: (m['tiles_total'] as num?)?.toInt() ?? 0,
             );
         area
@@ -562,36 +564,40 @@ class CoreLayerEngine extends LayerEngine {
     logInfo('Layer area ${a.id} under $layer $text');
   }
 
-  /// A page loaded again while the server's downloads go on: each unfinished area whose saved job number is still a running job
-  /// is a running download again, so it shows its progress and Pause reaches the job.
+  /// Reconnect to downloads already transferring on the server and clear any startup gate the previous page left closed.
   Future<void> _reattach(SearchCore core) async {
     // One download is listed under each layer that shares the store (hillshade, contours and elevation): one job, every listing.
-    final ids = {for (final a in _areas.values) if (a.phase == AreaPhase.failed) a.id};
-    for (final id in ids) {
-      final saved = _saved[id];
-      final jobId = saved?.job;
-      if (saved == null || jobId == null || _running.containsKey(id)) continue;
-      final listed = [for (final a in _areas.values) if (a.id == id) a];
+    var changed = false;
+    for (final entry in _saved.entries.toList()) {
+      final id = entry.key;
+      final saved = entry.value;
+      final jobId = saved.job;
+      if (jobId == null || _running.containsKey(id)) continue;
+      final listed = [for (final a in _areas.values) if (a.id == id && a.phase == AreaPhase.failed) a];
       try {
         final job = core.attachJob(jobId);
         final p = await job.progress();
-        if (p.isFinished) {
-          saved.job = null;
+        if (!p.isFinished && p.paused != true) {
+          if (listed.isEmpty) continue;
+          for (final a in listed) {
+            a
+              ..phase = AreaPhase.running
+              ..error = null
+              ..interrupted = false
+              ..paused = false;
+          }
+          _running[id] = _Run(listed.first, job, false, totalFromJob: saved.outline != null);
+          _poll ??= Timer.periodic(pollEvery, (_) => _tick());
           continue;
         }
-        for (final a in listed) {
-          a
-            ..phase = AreaPhase.running
-            ..error = null
-            ..interrupted = false
-            ..paused = false;
-        }
-        _running[id] = _Run(listed.first, job, false, totalFromJob: saved.outline != null);
-        _poll ??= Timer.periodic(pollEvery, (_) => _tick());
-      } catch (_) {
-        saved.job = null;
-      }
+        if (!p.isFinished) await job.cancel();
+        await job.free();
+      } catch (_) {}
+      if (listed.isEmpty) _saved.remove(id);
+      saved.job = null;
+      changed = true;
     }
+    if (changed) await _storeSaved();
   }
 
   /// What was asked for, kept to carry on a download that stopped (the core's list does not hold the shape of an
@@ -672,6 +678,12 @@ class CoreLayerEngine extends LayerEngine {
   List<DownloadedArea> areasOf(String layerId) => [for (final a in _areas.values) if (a.layerId == layerId) a];
 
   @override
+  bool hasInstalledArea(DownloadedArea area) {
+    final installed = _entries[area.layerId]?['installed'] as Map?;
+    return (installed?['areas'] as List?)?.any((row) => row is Map && row['id'] == area.id) ?? false;
+  }
+
+  @override
   String downloadLayerOf(String layerId) => (_entries[layerId]?['download_layer'] as String?) ?? super.downloadLayerOf(layerId);
 
   @override
@@ -725,11 +737,12 @@ class CoreLayerEngine extends LayerEngine {
   static void _closePlanner(Future<SearchCore?> p) => p.then((c) => c?.close()).catchError((_) {});
 
   @override
-  Future<AreaEstimate> estimate(String layerId, GeoBounds area, {int? zoom, List<List<List<double>>>? outline}) {
-    final key = '$layerId ${area.west} ${area.south} ${area.east} ${area.north} $zoom $_online ${outline == null ? '' : jsonEncode(outline).hashCode}';
+  Future<AreaEstimate> estimate(String layerId, GeoBounds area, {int? zoom, bool tileRing = false, List<List<List<double>>>? outline, GeoBounds? within}) {
+    final key = '$layerId ${area.west} ${area.south} ${area.east} ${area.north} $zoom $tileRing $_online'
+        ' ${within?.west} ${within?.south} ${within?.east} ${within?.north} ${outline == null ? '' : jsonEncode(outline).hashCode}';
     final kept = _estimates[key];
     if (kept != null && DateTime.now().difference(kept.at) < estimateFor) return kept.estimate;
-    final f = _estimate(layerId, area, zoom: zoom, outline: outline);
+    final f = _estimate(layerId, area, zoom: zoom, tileRing: tileRing, outline: outline, within: within);
     _estimates[key] = (at: DateTime.now(), estimate: f);
     // A failure (no connection, the source did not answer) is not kept: the next ask tries again.
     void forget() {
@@ -741,14 +754,16 @@ class CoreLayerEngine extends LayerEngine {
     return f;
   }
 
-  Future<AreaEstimate> _estimate(String layerId, GeoBounds area, {int? zoom, List<List<List<double>>>? outline}) async {
+  Future<AreaEstimate> _estimate(String layerId, GeoBounds area, {int? zoom, required bool tileRing, List<List<List<double>>>? outline, GeoBounds? within}) async {
     final def = layer(layerId) ?? (throw StateError('Unknown layer'));
     final entry = _entries[layerId];
     if (def.onlineOnly || entry?['downloadable'] == false) {
       return const AreaEstimate(tiles: 0, bytes: 0, maxZoom: 0, allowed: false, problem: "This layer's terms do not allow keeping it offline.");
     }
     final bbox = [area.west, area.south, area.east, area.north];
-    return _onPlanner((core) => zoom != null ? _estimateAt(core, layerId, bbox, zoom, outline) : _stepDown(core, def, layerId, bbox, outline));
+    return _onPlanner((core) => zoom != null || tileRing || within != null
+        ? _estimateFixed(core, layerId, bbox, zoom ?? def.minZoom, zoom ?? def.maxZoom, outline, tileRing: tileRing, within: within)
+        : _stepDown(core, def, layerId, bbox, outline));
   }
 
   /// The most detail that fits: the layer's top zoom first, then one less at a time, at most five steps down.
@@ -782,22 +797,53 @@ class CoreLayerEngine extends LayerEngine {
         problem ?? 'This area is too big for one download. Zoom in or draw a smaller area.');
   }
 
-  /// One zoom only: no lower zoom to fall back to, so the per-download cap does not apply (the download pop-up still checks the
-  /// space).
-  Future<AreaEstimate> _estimateAt(SearchCore core, String layerId, List<double> bbox, int zoom, List<List<List<double>>>? outline) async {
+  /// Terrain packages keep their requested detail. The core still checks its source limits and available space.
+  Future<AreaEstimate> _estimateFixed(SearchCore core, String layerId, List<double> bbox, int minZoom, int maxZoom,
+      List<List<List<double>>>? outline, {required bool tileRing, GeoBounds? within}) async {
+    return _estimateRequest(core, {
+      'layer': layerId, 'bbox': bbox, 'minzoom': minZoom, 'maxzoom': maxZoom, 'polygon': ?outline,
+      if (tileRing) 'tile_ring': true,
+      if (within != null) 'within': [within.west, within.south, within.east, within.north],
+    }, maxZoom);
+  }
+
+  @override
+  Future<AreaEstimate> estimateTerrain(List<TerrainSelection> selections) async {
+    final first = selections.first;
+    if (selections.length == 1) {
+      return estimate(first.layer, first.bounds, zoom: first.zoom, tileRing: first.tileRing, outline: first.outline);
+    }
+    final def = layer(first.layer) ?? (throw StateError('Unknown terrain layer'));
+    Map<String, Object> area(TerrainSelection s) {
+      final b = s.bounds;
+      return {
+        'layer': first.layer,
+        'bbox': [b.west, b.south, b.east, b.north],
+        'minzoom': s.zoom ?? def.minZoom, 'maxzoom': s.zoom ?? def.maxZoom,
+        'polygon': ?s.outline,
+        if (s.tileRing) 'tile_ring': true,
+      };
+    }
+    return _onPlanner((core) => _estimateRequest(core, {
+      ...area(first), 'union': [for (final s in selections.skip(1)) area(s)],
+    }, def.maxZoom));
+  }
+
+  Future<AreaEstimate> _estimateRequest(SearchCore core, Map<String, Object> request, int maxZoom) async {
     final Map<String, dynamic> plan;
     try {
-      plan = await core.layers('plan', jsonEncode({'layer': layerId, 'bbox': bbox, 'minzoom': zoom, 'maxzoom': zoom, 'polygon': ?outline}));
+      plan = await core.layers('plan', jsonEncode(request));
     } on CacheSearchException catch (e) {
       final problem = e.code == 'offline' ? 'The size is worked out from the source, which needs a connection.' : e.message;
-      return AreaEstimate(tiles: 0, bytes: 0, maxZoom: zoom, allowed: false, problem: problem);
+      return AreaEstimate(tiles: 0, bytes: 0, maxZoom: maxZoom, allowed: false, problem: problem);
     }
     final problems = [for (final p in (plan['problems'] as List? ?? const [])) (p as Map).cast<String, dynamic>()];
     if (problems.any((p) => p['code'] == 'no_space')) {
-      return _estimateOf(plan, zoom, false, 'There is not enough free space on this device for this download.');
+      return _estimateOf(plan, maxZoom, false, 'There is not enough free space on this device for this download.');
     }
     final ok = plan['ok_to_start'] == true;
-    return _estimateOf(plan, zoom, ok, ok ? null : (problems.isNotEmpty ? problems.first['message'] as String? : null) ?? 'This area is too big for one download.');
+    return _estimateOf(plan, (plan['maxzoom'] as num?)?.toInt() ?? maxZoom, ok,
+        ok ? null : (problems.isNotEmpty ? problems.first['message'] as String? : null) ?? 'This area is too big for one download.');
   }
 
   AreaEstimate _estimateOf(Map<String, dynamic> plan, int zoom, bool allowed, String? problem) => AreaEstimate(
@@ -808,6 +854,7 @@ class CoreLayerEngine extends LayerEngine {
         problem: problem,
         tilesAlready: (plan['tiles_already'] as num?)?.toInt() ?? 0,
         bytesAlready: (plan['already_bytes'] as num?)?.toInt() ?? 0,
+        requiredFreeBytes: (plan['required_free_bytes'] as num?)?.toInt(),
       );
 
   String _newAreaId() {
@@ -822,11 +869,11 @@ class CoreLayerEngine extends LayerEngine {
   }
 
   @override
-  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, ({double lat, double lon})? near, List<List<List<double>>>? outline}) async {
+  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline, bool Function(String areaId)? allowTransfer}) async {
     await policy?.checkDownload(anyway: anyway);
     await loadInventory();
     final def = layer(layerId) ?? (throw StateError('Unknown layer'));
-    final est = await estimate(layerId, area, zoom: zoom, outline: outline);
+    final est = await estimate(layerId, area, zoom: zoom, tileRing: tileRing, outline: outline);
     if (!est.allowed) throw StateError(est.problem ?? 'This area cannot be downloaded');
     final id = _newAreaId();
     final minZoom = zoom ?? def.minZoom;
@@ -837,9 +884,10 @@ class CoreLayerEngine extends LayerEngine {
       label: label,
       minZoom: minZoom,
       maxZoom: est.maxZoom,
+      tileRing: tileRing,
       totalTiles: est.tiles,
     );
-    _saved[id] = _Saved(area, minZoom, est.maxZoom, outline: outline);
+    _saved[id] = _Saved(area, minZoom, est.maxZoom, outline: outline, tileRing: tileRing);
     await _storeSaved();
     await _start(a, {
       'layer': layerId,
@@ -850,16 +898,19 @@ class CoreLayerEngine extends LayerEngine {
       'polygon': ?outline,
       'minzoom': minZoom,
       'maxzoom': est.maxZoom,
+      if (tileRing) 'tile_ring': true,
       if (near != null) 'near': [near.lat, near.lon],
-    }, update: false, totalFromJob: outline != null);
+    }, update: false, totalFromJob: outline != null || tileRing, anyway: anyway, allowTransfer: allowTransfer);
     return a;
   }
 
   /// [totalFromJob]: the tiles to fetch are the job's count, not the estimate's (which is of the box, and an outline has fewer).
-  Future<void> _start(DownloadedArea a, Map<String, dynamic> request, {required bool update, bool totalFromJob = false}) async {
+  Future<void> _start(DownloadedArea a, Map<String, dynamic> request, {required bool update, bool totalFromJob = false,
+      bool anyway = false, bool Function(String areaId)? allowTransfer, bool keepOnBlocked = false}) async {
     final core = _core!;
     _estimates.clear();
-    final job = await core.startJob('layer_download', {'layers': layersConfig(), ...request});
+    final gated = allowTransfer != null || (a.tileRing && policy != null);
+    final job = await core.startJob('layer_download', {'layers': layersConfig(), ...request, if (gated) 'start_paused': true});
     a
       ..phase = AreaPhase.running
       ..error = null
@@ -872,10 +923,27 @@ class CoreLayerEngine extends LayerEngine {
       kept.job = job.id;
       await _storeSaved();
     }
-    _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob);
+    final run = _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob);
     _areas[_key(a.layerId, a.id)] = a;
     _poll ??= Timer.periodic(pollEvery, (_) => _tick());
     notifyListeners();
+    if (gated) {
+      try {
+        await policy?.checkDownload(anyway: anyway);
+        if (!identical(_running[a.id], run) || _pausing.contains(a.id) || allowTransfer?.call(a.id) == false) {
+          throw const CacheSearchException('cancelled', 'Download paused before it started.');
+        }
+        final pace = await job.set({'paused': false});
+        if (pace?['paused'] != false) throw StateError('Could not start the terrain transfer.');
+      } catch (_) {
+        if (identical(_running[a.id], run)) {
+          if (keepOnBlocked && !update) _pausing.add(a.id);
+          await job.cancel();
+          await run.done.future;
+        }
+        rethrow;
+      }
+    }
   }
 
   /// One look at every running download. The timer fires every [pollEvery] whether or not the last look has finished, and a look
@@ -1004,12 +1072,23 @@ class CoreLayerEngine extends LayerEngine {
       _enter('progress');
       p = await r.job.progress().timeout(reloadTimeout);
     } catch (e) {
-      // Said when it changes, not at every look: why a running row stays as it was.
-      final msg = e.toString();
-      if (_lastProgressError[r.area.id] != msg) {
-        _lastProgressError[r.area.id] = msg;
-        logError('Layer download ${r.area.id} (${r.area.layerId}): its progress could not be read (${said(e)})', error: e);
+      if (e is! CacheSearchException || e.code != 'not_found') {
+        // Log changes so a stalled row does not repeat the same error at every poll.
+        final message = e.toString();
+        if (_lastProgressError[r.area.id] != message) {
+          _lastProgressError[r.area.id] = message;
+          logError('Layer download ${r.area.id} (${r.area.layerId}): its progress could not be read (${said(e)})', error: e);
+        }
+        return true;
       }
+      // Another tab can free a completed job. Inventory determines what is stored.
+      if (_disposed) return false;
+      final id = r.area.id;
+      _lastProgressError.remove(id);
+      _pausing.remove(id);
+      _running.remove(id);
+      st.settled.add(r);
+      st.reload = st.changed = true;
       return true;
     }
     _lastProgressError.remove(r.area.id);
@@ -1080,7 +1159,7 @@ class CoreLayerEngine extends LayerEngine {
       if (!r.update) {
         // A first download that is cancelled leaves nothing behind.
         try {
-          await _core!.layers('delete', jsonEncode({'layer': _areaLayer[a.id] ?? a.layerId, 'area': a.id})).timeout(reloadTimeout);
+          await _deleteArea(_areaLayer[a.id] ?? a.layerId, a.id).timeout(reloadTimeout);
         } catch (_) {}
         if (_disposed) return false;
         _areas.remove(_key(a.layerId, a.id));
@@ -1136,7 +1215,7 @@ class CoreLayerEngine extends LayerEngine {
     }
     final layer = _areaLayer[areaId] ?? _areas.values.where((a) => a.id == areaId).firstOrNull?.layerId;
     if (layer == null) return;
-    await _core!.layers('delete', jsonEncode({'layer': layer, 'area': areaId}));
+    await _deleteArea(layer, areaId);
     if (_saved.remove(areaId) != null) await _storeSaved();
     _dropPlanner();
     _areas.removeWhere((k, a) => a.id == areaId);
@@ -1144,22 +1223,29 @@ class CoreLayerEngine extends LayerEngine {
     notifyListeners();
   }
 
+  Future<void> _deleteArea(String layerId, String areaId) async {
+    if (layer(downloadLayerOf(layerId))?.raw['kind'] == 'elevation') {
+      await _core!.deleteTerrainArea(layersConfig(), layerId, areaId);
+    } else {
+      await _core!.layers('delete', jsonEncode({'layer': layerId, 'area': areaId}));
+    }
+  }
+
   @override
   Future<int?> updateSpace(DownloadedArea area) => _onPlanner((core) async {
-    final plan = await core.layers('plan', jsonEncode({'layer': area.layerId, 'area': area.id, 'update': true}));
+    final plan = await core.layers('plan', jsonEncode({'layer': area.layerId, 'area': area.id, 'update': area.phase != AreaPhase.failed}));
     final bytes = plan['estimated_bytes'];
     if (plan['ok_to_start'] != true || bytes is! int) return null;
-    // The tile planner adds room for the staging database to its transfer estimate.
-    return bytes + bytes ~/ 10 + (8 << 20);
+    return (plan['required_free_bytes'] as num?)?.toInt() ?? bytes + bytes ~/ 10 + (8 << 20);
   });
 
   final _startingUpdates = <String, Future<void>>{};
 
   @override
-  Future<void> update(String areaId, {bool anyway = false}) =>
-      _startingUpdates[areaId] ??= _update(areaId, anyway: anyway).whenComplete(() { _startingUpdates.remove(areaId); });
+  Future<void> update(String areaId, {bool anyway = false, bool Function(String areaId)? allowTransfer}) =>
+      _startingUpdates[areaId] ??= _update(areaId, anyway: anyway, allowTransfer: allowTransfer).whenComplete(() { _startingUpdates.remove(areaId); });
 
-  Future<void> _update(String areaId, {required bool anyway}) async {
+  Future<void> _update(String areaId, {required bool anyway, bool Function(String areaId)? allowTransfer}) async {
     await loadInventory();
     await policy?.checkDownload(anyway: anyway);
     final a = _areas.values.where((x) => x.id == areaId).firstOrNull;
@@ -1181,10 +1267,14 @@ class CoreLayerEngine extends LayerEngine {
                 if (saved.outline != null) 'polygon': saved.outline,
                 'minzoom': saved.minZoom,
                 'maxzoom': saved.maxZoom,
+                if (saved.tileRing) 'tile_ring': true,
               },
             }
           : {'layer': a.layerId, 'area': areaId, 'update': true},
       update: !partial,
+      anyway: anyway,
+      allowTransfer: allowTransfer,
+      keepOnBlocked: true,
     );
   }
 }
@@ -1210,13 +1300,14 @@ class _Run {
 }
 
 class _Saved {
-  _Saved(this.bounds, this.minZoom, this.maxZoom, {this.outline, this.job});
+  _Saved(this.bounds, this.minZoom, this.maxZoom, {this.outline, this.job, this.tileRing = false});
 
   /// The core's number for the download's job, kept in a browser so a reloaded page finds the running job again.
   int? job;
   final GeoBounds bounds;
   final int minZoom;
   final int maxZoom;
+  final bool tileRing;
 
   /// The outline it was asked for, when not just the box: an unfinished download carries on with the same shape.
   final List<List<List<double>>>? outline;
@@ -1225,6 +1316,7 @@ class _Saved {
         'bbox': [bounds.west, bounds.south, bounds.east, bounds.north],
         'minzoom': minZoom,
         'maxzoom': maxZoom,
+        if (tileRing) 'tile_ring': true,
         if (outline != null) 'polygon': outline,
         if (job != null) 'job': job,
       };
@@ -1234,7 +1326,8 @@ class _Saved {
     final b = j['bbox'], lo = j['minzoom'], hi = j['maxzoom'];
     if (b is! List || b.length != 4 || b.any((v) => v is! num) || lo is! int || hi is! int) return null;
     final v = [for (final x in b) (x as num).toDouble()];
-    return _Saved(GeoBounds(south: v[1], west: v[0], north: v[3], east: v[2]), lo, hi, outline: _rings(j['polygon']), job: j['job'] is int ? j['job'] as int : null);
+    return _Saved(GeoBounds(south: v[1], west: v[0], north: v[3], east: v[2]), lo, hi,
+        outline: _rings(j['polygon']), job: j['job'] is int ? j['job'] as int : null, tileRing: j['tile_ring'] == true);
   }
 
   static List<List<List<double>>>? _rings(Object? p) {

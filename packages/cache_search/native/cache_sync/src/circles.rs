@@ -17,7 +17,7 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{atomic::AtomicU64, Arc, Mutex, OnceLock, RwLock},
+    sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex, OnceLock, RwLock},
 };
 
 pub(crate) const PRIVATE_ITEMS: &str = ".circle-items";
@@ -1743,6 +1743,7 @@ impl Catalogue {
         &self,
         active_linked: &BTreeSet<Folder>,
         exclude: &BTreeMap<String, Vec<String>>,
+        stop: &AtomicBool,
         legacy_index: impl Fn(Folder) -> Index,
     ) -> Result<()> {
         if !self.available {
@@ -1760,33 +1761,39 @@ impl Catalogue {
         };
         let mut errors = Vec::new();
         for (folder, root) in roots {
+            if stop.load(Ordering::Relaxed) {
+                return scan_result(errors);
+            }
             if folder == Folder::Indexes {
                 continue;
             }
             let in_use = root.standalone || folder.kind().is_some_and(|kind| active_kinds.contains(&kind));
             if in_use && !root.inventory_disabled && !active_linked.contains(&folder) {
                 let extra = exclude.get(folder.name()).map_or(&[][..], Vec::as_slice);
-                if let Err(error) = self.scan_root(folder, &root.path, extra, legacy_index(folder)) {
+                if let Err(error) = self.scan_root(folder, &root.path, extra, legacy_index(folder), stop) {
                     errors.push(format!("{}: {error:#}", folder.name()));
                 }
             }
         }
-        if let Err(error) = self.rescan_private() {
+        if let Err(error) = self.rescan_private(stop) {
             errors.push(format!("private items: {error:#}"));
         }
-        if let Err(error) = self.rescan_rooted_groups() {
+        if let Err(error) = self.rescan_rooted_groups(stop) {
             errors.push(format!("rooted group items: {error:#}"));
         }
         scan_result(errors)
     }
 
-    pub(crate) fn rescan_rooted_groups(&self) -> Result<()> {
-        if !self.available || !self.bridge_enabled || self.state.lock().unwrap().rooted_group_items.is_empty() {
+    pub(crate) fn rescan_rooted_groups(&self, stop: &AtomicBool) -> Result<()> {
+        if stop.load(Ordering::Relaxed) || !self.available || !self.bridge_enabled || self.state.lock().unwrap().rooted_group_items.is_empty() {
             return Ok(());
         }
         let errors = self.change(|state| {
             let mut errors = Vec::new();
             for id in &state.rooted_group_items {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 if state.installing.contains_key(id) || state.held.values().any(|row| row.locks_item(id)) {
                     continue;
                 }
@@ -1829,7 +1836,7 @@ impl Catalogue {
         Ok(())
     }
 
-    fn scan_root(&self, folder: Folder, root: &Path, extra: &[String], history: Index) -> Result<()> {
+    fn scan_root(&self, folder: Folder, root: &Path, extra: &[String], history: Index, stop: &AtomicBool) -> Result<()> {
         if matches!(fs::symlink_metadata(root), Err(error) if error.kind() == ErrorKind::NotFound) {
             // A root may be temporarily unmounted. Keep its inventory.
             return Ok(());
@@ -1842,12 +1849,18 @@ impl Catalogue {
         skip.extend_from_slice(extra);
         if let Some(libraries) = &libraries {
             for unit in libraries.keys() {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 if !crate::excluded(&skip, unit) {
-                    walk(root, &root.join(unit), &skip, &hidden, &mut files, &mut complete);
+                    walk(root, &root.join(unit), &skip, &hidden, stop, &mut files, &mut complete);
                 }
             }
         } else {
-            walk(root, root, &skip, &hidden, &mut files, &mut complete);
+            walk(root, root, &skip, &hidden, stop, &mut files, &mut complete);
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
         ensure!(complete, "could not list the complete inventory at {}", root.display());
         // An upgraded root can keep its linked history after its linked switch
@@ -1887,6 +1900,9 @@ impl Catalogue {
         let mut held = BTreeSet::new();
         let mut errors = Vec::new();
         for (rel, path, metadata) in files {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if group_paths.contains(&rel) { continue; }
             let Some(unit) = folder.unit(&rel) else { continue };
             if libraries.as_ref().is_some_and(|roots| !roots.contains_key(unit)) { continue; }
@@ -1928,10 +1944,16 @@ impl Catalogue {
         scan_result(errors)
     }
 
-    fn rescan_private(&self) -> Result<()> {
+    fn rescan_private(&self, stop: &AtomicBool) -> Result<()> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let errors = self.change(|state| {
             let mut errors = Vec::new();
             for (id, item) in &mut state.items {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 if item.location != Location::Private || item.deleted
                     || (item.kind == Kind::Notebooks && notebooks::unit(&item.manifest.files).is_some())
                     || state.held.values().any(|held| held.locks_item(id) && self.recovery_in_progress(held)) {
