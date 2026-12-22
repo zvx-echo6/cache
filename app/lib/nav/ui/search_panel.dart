@@ -363,7 +363,7 @@ class _ResultRow extends StatelessWidget {
     final k = context.t;
     final dist = place.isCategory ? null : resultDistanceLine(nav, fmt, place);
     final sub = switch (place.source) {
-      'member' => ['Group', ?place.detail].join(' · '),
+      'member' => ['Group', if (place.hidden) 'hidden', ?place.detail].join(' · '),
       'mine' => [?place.detail, if (place.hidden) 'hidden'].join(' · '),
       _ => place.isCategory ? 'All nearby' : [place.kind, if (place.address.isNotEmpty) place.address].join(' · '),
     };

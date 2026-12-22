@@ -1144,7 +1144,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       fmt: nav.fmt,
       from: fix == null ? null : (lat: fix.lat, lon: fix.lon),
       onDirections: (m) {
-        final current = g.members.where((other) => other.key == m.key).firstOrNull;
+        final current = g.searchMembers.where((other) => other.key == m.key).firstOrNull;
         if (current == null || current.approximate) return;
         final p = current.position;
         nav.openDirections(MapPlace.pin(p.lat!, p.lon!, name: current.name));
@@ -2309,7 +2309,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   Widget? _searchResultIcon(MapPlace place) {
     if (place.isMember) {
-      final m = widget.groupsMap?.members.where((m) => m.key == place.ref).firstOrNull;
+      final m = widget.groupsMap?.searchMembers.where((m) => m.key == place.ref).firstOrNull;
       if (m == null) return null;
       return CircleAvatar(radius: 13, backgroundColor: m.color,
         child: Text(m.initial, style: const TextStyle(color: Color(0xFF101010), fontWeight: FontWeight.w600)));
@@ -2342,7 +2342,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     }
     if (place.isMember) {
       final groups = widget.groupsMap;
-      final member = groups?.members.where((m) => m.key == ref).firstOrNull;
+      final member = groups?.searchMembers.where((m) => m.key == ref).firstOrNull;
       if (groups == null || member == null) return;
       close();
       if (member.approximate) {

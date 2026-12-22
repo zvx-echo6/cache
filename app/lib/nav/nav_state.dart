@@ -654,6 +654,12 @@ class NavState extends ChangeNotifier {
   // ---- search ------------------------------------------------------------------------------------------------
 
   String? _resultQuery;
+  Timer? _memberAgeTimer;
+
+  void _stopMemberAgeTimer() {
+    _memberAgeTimer?.cancel();
+    _memberAgeTimer = null;
+  }
   List<MapPlace> _resultSaved = const [];
   List<MapPlace> _resultPlaces = const [];
 
@@ -662,8 +668,13 @@ class NavState extends ChangeNotifier {
     _resultSaved = saved;
     _resultPlaces = places;
     final groups = groupsMap;
-    final members = groups == null ? const <MapPlace>[] : memberSearchResults(text, groups.members, mapCentre ?? here, groups.now);
+    final members = groups == null ? const <MapPlace>[] : memberSearchResults(text, groups.searchMembers, mapCentre ?? here, groups.now);
     results = mapSearchResults(text, saved, places, members);
+    if (!searchOpen || !results.any((p) => p.isMember)) {
+      _stopMemberAgeTimer();
+    } else {
+      _memberAgeTimer ??= Timer.periodic(const Duration(seconds: 15), (_) => _onSearchMembersChanged());
+    }
   }
 
   void _onSearchMembersChanged() {
@@ -685,6 +696,7 @@ class NavState extends ChangeNotifier {
     _meaningTimer?.cancel();
     _searchSeq++;
     _resultQuery = null;
+    _stopMemberAgeTimer();
     searchOpen = false;
     searching = false;
     if (clear) {
@@ -700,6 +712,7 @@ class NavState extends ChangeNotifier {
   /// The field changed: show the fast answer (names, categories, coordinates) soon, and the answer by meaning when typing
   /// pauses.
   void onQueryChanged(String text) {
+    _stopMemberAgeTimer();
     _searchSeq++;
     _resultQuery = null;
     query = text;
@@ -818,6 +831,7 @@ class NavState extends ChangeNotifier {
     }
     if (!identical(selected, p)) _invalidateChoice();
     selected = p;
+    _stopMemberAgeTimer();
     searchOpen = false;
     query = p.name;
     notifyListeners();
@@ -830,6 +844,7 @@ class NavState extends ChangeNotifier {
     _invalidateChoice();
     final base = MapPlace.pin(lat, lon, name: pinName(lat, lon), formats: {'decimal': formatDecimal(lat, lon), 'dms': formatDms(lat, lon)});
     selected = base;
+    _stopMemberAgeTimer();
     searchOpen = false;
     // The search bar shows the pin's name, as it does for any chosen place.
     query = base.name;
@@ -1046,6 +1061,7 @@ class NavState extends ChangeNotifier {
     }
     selected = to;
     phase = NavPhase.previewing;
+    _stopMemberAgeTimer();
     searchOpen = false;
     notifyListeners();
     await _fetchRoutes(diagnostics: () => recorder);
@@ -2158,6 +2174,7 @@ class NavState extends ChangeNotifier {
     routeChoiceDataChanges?.removeListener(_onRouteChoiceData);
     coreChanges?.removeListener(_onCoreChanged);
     groupsMap?.removeListener(_onSearchMembersChanged);
+    _stopMemberAgeTimer();
     location.removeListener(_onLocation);
     _searchTimer?.cancel();
     _meaningTimer?.cancel();

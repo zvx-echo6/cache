@@ -147,7 +147,7 @@ void main() {
       final at = g.clock.subtract(const Duration(minutes: 3));
       g.fake
         ..add('g1', 'Family', who: [member('sam', 'Sam')])
-        ..positions['g1'] = [position('sam', 'Sam', precision: 'approx', at: at)];
+        ..positions['g1'] = [position('sam', 'Sam', state: 'last_known', precision: 'approx', at: at)];
       await g.start(tester);
       g.map.setActive(true);
       await g.settle(tester);
@@ -170,13 +170,21 @@ void main() {
       pending.complete(MapSearchResponse(query: 'old', kind: 'text', meaning: 'off', results: [place('old', 'Old')]));
       await earlier;
       expect(maps.results.single.ref, 'sam');
-      expect(maps.results.single.detail, 'Family · 3 min ago · Approximate area');
+      expect(maps.results.single.detail, 'Family · Last known 3 min ago · Approximate area');
       expect(maps.placesState, PlacesState.none);
       final calls = backend.calls.length;
       g.map.setMemberShown('sam', false);
-      expect(maps.results, isEmpty);
+      expect(maps.results.single.hidden, isTrue);
+      expect(g.map.members, isEmpty);
       g.map.setMemberShown('sam', true);
       expect(maps.results.single.name, 'Sam');
+      expect(maps.results.single.hidden, isFalse);
+      g.map.setGroupShown('g1', false);
+      expect(maps.results.single.hidden, isTrue);
+      g.map.setGroupShown('g1', true);
+      g.clock = g.clock.add(const Duration(minutes: 1));
+      await tester.pump(const Duration(seconds: 15));
+      expect(maps.results.single.detail, 'Family · Last known 4 min ago · Approximate area');
       expect(backend.calls.length, calls);
       final members = List.generate(20, (_) => g.map.members.single);
       final samples = <int>[];

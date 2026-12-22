@@ -7,7 +7,7 @@ import '../groups/groups_text.dart' show agoText, memberName;
 import '../notebook/places.dart' show distanceM;
 import 'saved_first.dart';
 
-/// Search uses the visible, device-deduplicated locations that the map draws.
+/// Search uses device-deduplicated group positions, including those hidden on the map.
 List<MapPlace> memberSearchResults(String query, Iterable<MapMember> members, GeoPoint? near, DateTime now) {
   final matches = <(int, MapPlace)>[];
   for (final m in members) {
@@ -19,10 +19,11 @@ List<MapPlace> memberSearchResults(String query, Iterable<MapMember> members, Ge
     final rank = math.min(match ?? 3, rawMatch ?? 3);
     final away = near == null ? null : distanceM(near.lat, near.lon, p.lat!, p.lon!);
     final close = away == null ? 0.5 : math.exp(-away / 25000);
+    final age = agoText(p.at, now);
     matches.add((rank, MapPlace(
       id: 'member:${m.key}', ref: m.key, type: 'member', source: 'member', name: m.name, kind: 'Group',
-      detail: [m.groupName, agoText(p.at, now), if (m.approximate) 'Approximate area'].join(' · '),
-      lat: p.lat!, lon: p.lon!, distanceM: away, approximate: m.approximate,
+      detail: [m.groupName, m.lastKnown ? 'Last known $age' : age, if (m.approximate) 'Approximate area'].join(' · '),
+      lat: p.lat!, lon: p.lon!, distanceM: away, approximate: m.approximate, hidden: m.hidden,
       matched: rank == 0 ? 'name' : 'text', score: 0.42 + 0.3 * close,
     )));
   }
