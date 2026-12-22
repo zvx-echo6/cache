@@ -28,16 +28,9 @@ struct Stamp {
 #[cfg(unix)]
 fn stamp(dir: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     let meta = fs::symlink_metadata(dir).ok()?;
-    if !meta.is_dir() || meta.ctime_nsec() == 0 || meta.ctime() < 0 {
-        return None;
-    }
-    let changed = Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32);
-    // Some filesystems reuse a timestamp for changes within the same clock
-    // tick. Do not cache a directory while it can still acquire that stamp.
-    if SystemTime::now().duration_since(UNIX_EPOCH).ok()?.checked_sub(changed)? < Duration::from_secs(1) {
+    if !meta.is_dir() {
         return None;
     }
     Some(Stamp {
@@ -46,6 +39,20 @@ fn stamp(dir: &Path) -> Option<Stamp> {
         changed: (meta.ctime(), meta.ctime_nsec()),
         modified: (meta.mtime(), meta.mtime_nsec()),
     })
+}
+
+impl Stamp {
+    fn settled(&self) -> bool {
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let (secs, nanos) = self.changed;
+        // A recent change can share the clock tick with a subsequent write.
+        // Keep the raw stamp for change detection, but do not trust d_type
+        // or reuse a manifest entry under such a stamp.
+        secs >= 0 && nanos > 0
+            && SystemTime::now().duration_since(UNIX_EPOCH).ok()
+                .and_then(|now| now.checked_sub(Duration::new(secs as u64, nanos as u32)))
+                .is_some_and(|age| age >= Duration::from_secs(1))
+    }
 }
 
 #[cfg(not(unix))]
@@ -64,9 +71,12 @@ impl Directory {
     fn scan(&mut self, root: &Path, relative: &Path, have: &mut HashSet<String>) -> bool {
         let dir = root.join(relative);
         let stamp_before = stamp(&dir);
-        let reused = stamp_before.is_some() && self.stamp == stamp_before;
+        let reusable = stamp_before.as_ref().is_some_and(Stamp::settled);
+        let reused = reusable && self.stamp == stamp_before && stamp(&dir) == stamp_before;
         if !reused {
-            self.read_entries(&dir, relative, stamp_before);
+            if !self.read_entries(&dir, relative, stamp_before, reusable) {
+                self.read_entries(&dir, relative, stamp(&dir), false);
+            }
         }
         have.extend(self.tiles.iter().cloned());
         // A leaf can change without touching any ancestor's timestamp.
@@ -85,17 +95,17 @@ impl Directory {
         changed
     }
 
-    fn read_entries(&mut self, dir: &Path, relative: &Path, stamp_before: Option<Stamp>) {
+    fn read_entries(&mut self, dir: &Path, relative: &Path, stamp_before: Option<Stamp>, use_hints: bool) -> bool {
         self.stamp = None;
         self.tiles.clear();
         let mut old_children = std::mem::take(&mut self.children);
         // A directory can be listable without allowing lookup of its entries.
         // Match the old per-tile stat in that case, even when d_type is known.
         if fs::symlink_metadata(dir.join(".")).is_err() {
-            return;
+            return true;
         }
         let mut clean = cache_temp::recover_external(dir).is_ok();
-        let Ok(entries) = fs::read_dir(dir) else { return };
+        let Ok(entries) = fs::read_dir(dir) else { return true };
         for entry in entries {
             let Ok(entry) = entry else {
                 clean = false;
@@ -116,7 +126,12 @@ impl Directory {
                 }
                 continue;
             }
-            match entry.file_type() {
+            let kind = if use_hints {
+                entry.file_type()
+            } else {
+                fs::symlink_metadata(entry.path()).map(|m| m.file_type())
+            };
+            match kind {
                 Ok(kind) if kind.is_dir() => {
                     let child = old_children.remove(&name).unwrap_or_default();
                     self.children.insert(name, child);
@@ -133,9 +148,19 @@ impl Directory {
                 _ => {}
             }
         }
-        if clean && stamp(dir) == stamp_before {
+        let stable = stamp(dir) == stamp_before;
+        if clean && use_hints && stable {
             self.stamp = stamp_before;
         }
+        if !stable && !use_hints {
+            // The second pass is bounded. Keep only entries we can still
+            // confirm and leave this directory out of the reusable manifest.
+            self.tiles.retain(|tile| {
+                let name = tile.rsplit('/').next().unwrap_or(tile);
+                fs::symlink_metadata(dir.join(format!("{name}.gph"))).is_ok_and(|m| m.is_file())
+            });
+        }
+        stable
     }
 }
 

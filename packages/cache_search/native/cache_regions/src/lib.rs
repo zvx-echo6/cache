@@ -868,8 +868,17 @@ impl Inner {
                 }
                 Ok(gz) => match Self::verify(t, &gz) {
                     Ok(raw) => {
-                        return write_whole(&self.tile_file(build, &t.path), &raw, self.seq())
-                            .map_err(|e| TileFail::Later(format!("could not write {}: {e}", t.path)))
+                        // Take the state lock before the temporary writer lock,
+                        // in the same order as index and Places operations.
+                        // The download and digest work has already finished.
+                        let mut st = self.st();
+                        if st.build.as_deref() != Some(build) && st.updating.as_deref() != Some(build) {
+                            return Err(TileFail::Later("routing build changed before the tile landed".into()));
+                        }
+                        write_whole(&self.tile_file(build, &t.path), &raw, self.seq())
+                            .map_err(|e| TileFail::Later(format!("could not write {}: {e}", t.path)))?;
+                        st.present.entry(build.to_string()).or_default().insert(t.path.clone());
+                        return Ok(());
                     }
                     Err(m) => {
                         not_there = false;
@@ -885,7 +894,6 @@ impl Inner {
     /// A tile the worker fetched is whole on disk. If its region went while it was on its way, it goes too.
     fn landed(&self, build: &str, path: &str) {
         let mut st = self.st();
-        st.present.entry(build.to_string()).or_default().insert(path.to_string());
         if !st.wants(build, path) {
             let p = path.to_string();
             self.delete_unused(&mut st, build, std::iter::once(&p));
@@ -951,6 +959,26 @@ impl Inner {
                     .filter(|r| r.has(ROUTING))
                     .all(|r| r.lists.get(&target).map(|l| l.keys().all(|p| present.contains(p))).unwrap_or(false));
                 if complete {
+                    // Presence is a startup snapshot. Verify the pending build
+                    // on disk under the same state lock as tile publication,
+                    // eviction and the switch itself.
+                    let root = self.build_dir(&target);
+                    let mut dirs = HashMap::new();
+                    let missing: HashSet<_> = st.regions.iter().filter(|r| r.has(ROUTING))
+                        .filter_map(|r| r.lists.get(&target)).flat_map(|list| list.values())
+                        .filter(|tile| {
+                            let path = self.tile_file(&target, &tile.path);
+                            !path.parent().is_some_and(|parent| parent.ancestors().take_while(|p| p.starts_with(&root))
+                                .all(|p| *dirs.entry(p.to_path_buf()).or_insert_with(|| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))))
+                                || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == tile.bytes)
+                        })
+                        .map(|tile| tile.path.clone()).collect();
+                    if !missing.is_empty() {
+                        if let Some(have) = st.present.get_mut(&target) {
+                            have.retain(|path| !missing.contains(path));
+                        }
+                        return Next::Again;
+                    }
                     match self.switch(&mut st, &target) {
                         Ok(trash) => {
                             drop(st);
@@ -1509,7 +1537,6 @@ impl Inner {
                     let Some(t) = queue.lock().ok().and_then(|mut q| q.next()) else { break };
                     match self.fetch_tile(&build, &t, Some(deadline)) {
                         Ok(()) => {
-                            self.st().present.entry(build.clone()).or_default().insert(t.path.clone());
                             fetched.fetch_add(1, Ordering::Relaxed);
                         }
                         Err(TileFail::Missing(_)) if !asked.swap(true, Ordering::Relaxed) => {
@@ -2039,6 +2066,47 @@ mod near_order_tests {
 
     fn t(level: u8, lon: f64, lat: f64) -> TileRef {
         TileRef { path: geo::tile_path(level, geo::tile_id(level, lon, lat)), bytes: 1, sha256: String::new(), gz: 1 }
+    }
+
+    #[test]
+    fn a_removed_tile_cannot_promote_an_incomplete_build() {
+        let dir = std::env::temp_dir().join(format!("cache-regions-promotion-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = serde_json::from_value(json!({"dir": dir, "base_url": "http://localhost/"})).unwrap();
+        let regions = Regions::open(cfg).unwrap();
+        regions.close();
+        let i = &regions.inner;
+        let tile = t(2, -114.9, 42.1);
+        let old = i.tile_file("old", &tile.path);
+        let new = i.tile_file("new", &tile.path);
+        for path in [&old, &new] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        {
+            let mut st = i.st();
+            st.build = Some("old".into());
+            st.updating = Some("new".into());
+            st.present.insert("new".into(), HashSet::from([tile.path.clone()]));
+            st.regions.push(Region {
+                id: "r".into(), name: "Region".into(), geometry: String::new(), added: 0,
+                error: None, lists: BTreeMap::from([("new".into(), BTreeMap::from([(tile.path.clone(), tile)]))]),
+                parts: vec![ROUTING.into()], places: BTreeMap::new(), places_error: None, near: None,
+            });
+        }
+        std::fs::remove_file(&new).unwrap();
+        let _ = i.next();
+        let retained = old.exists();
+        let active = i.st().build.clone();
+        assert_eq!(active.as_deref(), Some("old"));
+        assert!(retained);
+        let path = i.st().regions[0].lists["new"].keys().next().unwrap().clone();
+        std::fs::write(&new, b"x").unwrap();
+        i.st().present.entry("new".into()).or_default().insert(path);
+        let _ = i.next();
+        let active = i.st().build.clone();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(active.as_deref(), Some("new"));
     }
 
     #[test]
