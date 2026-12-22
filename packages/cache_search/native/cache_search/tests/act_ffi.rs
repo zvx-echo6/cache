@@ -128,7 +128,7 @@ fn definitions_install_with_a_report_and_the_tool_appears_after_calculate() {
     assert_eq!(f.names(), ["search", "read", "calculate", "act"]);
     let schemas: Value = serde_json::from_str(&take(unsafe { cs_tool_schemas(f.h) }).unwrap()).unwrap();
     let d = schemas[3]["function"]["description"].as_str().unwrap();
-    assert!(d.starts_with("Do something in one of the app's modules."), "{d}");
+    assert!(d.starts_with("Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions."), "{d}");
     assert!(!d.contains("\nplaces.save(name:string, place:place, note:string) - Save a place"), "required fields carry a star: {d}");
     assert!(d.contains("\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\n"), "{d}");
     assert!(d.ends_with("\nbook.add(address:string*, name:string) - Add a contact. (confirm)"), "{d}");

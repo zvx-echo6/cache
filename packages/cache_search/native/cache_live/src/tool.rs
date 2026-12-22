@@ -315,7 +315,7 @@ impl Tool for LiveDataTool {
         Some(json!({"type": "function", "function": {
             "name": "live_data",
             "description": format!(
-                "Downloaded live data for a place. Data is downloaded while online and expires. Sources on this phone: {}. \
+                "Current conditions that change with time, downloaded for a place: weather, alerts and the other sources listed here. Not for general facts or how-to questions, and only when a listed source covers the subject. Data is downloaded while online and expires. Sources on this phone: {}. \
                  Set when to read one period: {WHEN_VALUES} (with days).",
                 list.join("; ")
             ),
