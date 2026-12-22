@@ -271,8 +271,8 @@ fn entry_ids(e: &SyncEngine) -> Vec<String> {
 
 #[test]
 fn an_entry_added_on_a_reaches_a_quiet_b_within_seconds() {
-    // Timer and safety rounds are 600 s on both and both hold the other as quiet: only a notice that carries the new `entries_v`
-    // can make B ask `cache.entries`.
+    // Timer and safety rounds are 600 s and both devices hold the other as quiet.
+    // A pending reachability round can still fetch the entry before the coalesced notice arrives.
     let t = pair(&[("first.txt", "one")], &[], &[], (600, 600), (600, 600));
     let fb = t.fb.clone();
     t.until("the first file on B", || fb.join("first.txt").exists());
@@ -281,9 +281,10 @@ fn an_entry_added_on_a_reaches_a_quiet_b_within_seconds() {
     let started = Instant::now();
     // Nothing listens on this port: the entry only has to be in the list.
     let id = call(t.a(), "entry_point_set", json!({"host": "127.0.0.1", "port": free_port()}))["id"].as_str().unwrap().to_string();
-    wait("the entry on B", 12, || entry_ids(t.b()).contains(&id));
-    eprintln!("the entry reached B after {:?}", started.elapsed());
-    assert!(notices(t.b()).1 > before.1, "B took a notice: {before:?} {:?}", notices(t.b()));
+    wait_dbg("the entry and a notice on B", 12, || {
+        entry_ids(t.b()).contains(&id) && notices(t.b()).1 > before.1
+    }, || format!("notices before {before:?}, after {:?}", notices(t.b())));
+    eprintln!("the entry and its notice reached B after {:?}", started.elapsed());
     // And a removal travels the same way.
     call(t.a(), "entry_point_remove", json!({"id": id}));
     wait("the removal on B", 12, || !entry_ids(t.b()).contains(&id));
