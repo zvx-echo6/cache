@@ -1003,6 +1003,8 @@ void _screenTests() {
       final book = await notebooks.ensureSavedPlaces();
       final pin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
         title: 'Quiet spring', place: const NbPlace(lat: 42.5, lon: -113.5, key: 'k0'));
+      final oldPin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
+        title: 'Quiet camp', place: const NbPlace(lat: 42.5, lon: -113.5));
       final m = _Maps()
         ..groups = g.map
         ..notebooks = notebooks;
@@ -1035,6 +1037,14 @@ void _screenTests() {
       await tester.tap(find.byKey(const ValueKey('map-result-saved:k0')));
       await g.settle(tester);
       expect(tester.widget<NotebookPinSheet>(find.byType(NotebookPinSheet)).entry.id, pin.id);
+      Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
+      await g.settle(tester);
+      m.nav.onQueryChanged('uiet');
+      await m.nav.submitSearch();
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('map-result-saved:k1')));
+      await g.settle(tester);
+      expect(tester.widget<NotebookPinSheet>(find.byType(NotebookPinSheet)).entry.id, oldPin.id);
       Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
       await g.settle(tester);
       g.map.setMemberShown('sam', false);

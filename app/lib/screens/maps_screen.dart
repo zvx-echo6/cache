@@ -2399,8 +2399,17 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       try {
         final notebooks = widget.notebooks;
         if (notebooks != null) {
-          entry = book == null ? await notebooks.entry(ref.substring(6)) :
-            (await notebooks.pins(notebookId: book.id)).where((e) => e.place?.key == ref.substring(6)).firstOrNull;
+          if (book == null) {
+            entry = await notebooks.entry(ref.substring(6));
+          } else {
+            final pins = await notebooks.pins(notebookId: book.id);
+            entry = pins.where((e) => e.place?.key == ref.substring(6)).firstOrNull;
+            entry ??= pins.where((e) {
+              final at = e.place;
+              return at != null && (at.key ?? '').isEmpty && entryTitle(e) == place.name
+                  && (at.lat - place.lat).abs() < 1e-6 && (at.lon - place.lon).abs() < 1e-6;
+            }).singleOrNull;
+          }
         }
       } catch (e) {
         logError('Map search notebook entry', error: e);
