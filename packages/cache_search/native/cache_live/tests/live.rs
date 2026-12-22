@@ -695,6 +695,26 @@ fn weather(env: &Env, geo: Option<&dyn Geocoder>, place: Option<&str>, loc: Opti
 }
 
 #[test]
+fn an_unresolved_forecast_place_does_not_use_the_phones_weather() {
+    let pack = Pack::fixture("unknown-forecast-place");
+    let (env, _srv) = weather_env("unknown-forecast-place");
+    let here = Location { lat: 42.529, lon: -113.785, accuracy_m: None, fixed_at: T0.into() };
+    env.weather(json!({
+        "source": "weather",
+        "place": { "key": "at:42.53,-113.79", "name": "current location", "lat": here.lat, "lon": here.lon },
+        "now": T0,
+    })).unwrap();
+
+    let local = weather(&env, Some(pack.geo()), None, Some(&here)).unwrap();
+    assert_eq!(local["place"], "current location");
+    let error = weather(&env, Some(pack.geo()), Some("Cassia Summit"), Some(&here)).unwrap_err();
+    assert_eq!(error.code, "geocode_empty");
+    assert_eq!(error.detail, "no place called \"Cassia Summit\" was found");
+    let hospital = weather(&env, Some(pack.geo()), Some("Cassia Regional Hospital"), Some(&here));
+    assert!(hospital.is_ok(), "{hospital:?}");
+}
+
+#[test]
 fn live_data_takes_a_misspelt_town_like_navigate_and_locate() {
     let pack = Pack::fixture("slip");
     let (env, _srv) = burley_data("slip");

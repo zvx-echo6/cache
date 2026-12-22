@@ -175,6 +175,12 @@ class SearchCore {
     await _call('mapSearch', {'request': {'release_map_items': true}});
   }
 
+  /// Region names from the places packs the core can open. This does not search or prepare tiles.
+  Future<List<String>> placePackRegions() async {
+    final inventory = await _map('mapSearch', {'request': {'places_inventory': true}});
+    return (inventory['regions'] as List?)?.whereType<String>().toList() ?? const [];
+  }
+
   /// The place the places build linked a base-map chip to (`poi_links`), by the chip's tile [kind] ("attraction"), [name] and point.
   /// `place` is null when the build has no link for it; `linksPresent` false when the places data has none at all (an old build,
   /// see [MapPoiLink]). Nothing is searched or guessed here.
