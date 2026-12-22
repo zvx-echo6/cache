@@ -632,9 +632,11 @@ class _GroupPageState extends State<GroupPage> {
     final wantsAlways = choice == ExplainerChoice.continueOn;
     if (!await _allowLocation()) return null;
     // "All the time" is a second step, after "while using" (Android 11 and later and iPhone both work that way): Yes goes on to it.
-    if (wantsAlways && await probe.read() == LocationAccess.whileUsing) await probe.upgrade();
-    await _readAlways();
-    return wantsAlways;
+    if (!mounted) return null;
+    if (wantsAlways && await probe.read() == LocationAccess.whileUsing && mounted) await probe.upgrade();
+    final always = await probe.read() == LocationAccess.always;
+    if (mounted) setState(() => _always = always);
+    return wantsAlways && always;
   }
 
   /// "Keep sharing when Cache is closed" for this group alone.

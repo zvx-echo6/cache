@@ -714,11 +714,16 @@ void _extra() {
 
 void _always() {
   testWidgets('starting sharing asks once and saves the choice, upgrading permission only when needed', (tester) async {
-    for (final (keepSharing, alreadyAlways) in [(true, false), (false, false), (true, true)]) {
+    for (final (keepSharing, alreadyAlways, grantAlways) in [
+      (true, false, true),
+      (false, false, true),
+      (true, true, true),
+      (true, false, false),
+    ]) {
       final g = await GroupsRig.create(tester);
       g.fake.add('g1', 'Family', who: family());
       final access = FakeAccess(alreadyAlways ? LocationAccess.always : LocationAccess.denied)
-        ..afterUpgrade = LocationAccess.always;
+        ..afterUpgrade = grantAlways ? LocationAccess.always : LocationAccess.whileUsing;
       final source = RigPositionSource(permissionState: alreadyAlways ? LocationPermissionState.granted : LocationPermissionState.notAsked)
         ..onCurrent = () {
           if (!alreadyAlways) access.value = LocationAccess.whileUsing;
@@ -736,7 +741,7 @@ void _always() {
       expect(source.asked, alreadyAlways ? 0 : 1);
       expect(access.upgrades, keepSharing && !alreadyAlways ? 1 : 0);
       expect(g.fake.argsOf['group_set_location'], hasLength(1));
-      expect(g.fake.argsOf['group_set_location']!.single, containsPair('background', keepSharing));
+      expect(g.fake.argsOf['group_set_location']!.single, containsPair('background', keepSharing && grantAlways));
       expect(g.fake.argsOf['group_set_location']!.single, containsPair('on', true));
       expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
       loc.dispose();
