@@ -4,7 +4,7 @@ use crate::coord::{self, plus_code, usng};
 use crate::geo::{bearing_deg, compass8, dms, haversine_km, km_to_mi, round_to, valid_elevation_m, GreatCircle};
 use crate::geocoder::named_hit;
 use crate::line_of_sight;
-use crate::{resolve_center, Geocoder, PackSet};
+use crate::{place_not_found, resolve_center, Geocoder, PackSet};
 use cache_tool::places::PointElevationSlot;
 use cache_tool::user::UserPointsSlot;
 use cache_tool::{Tool, ToolCtx, ToolError, ToolOutput};
@@ -105,8 +105,7 @@ impl LocateTool {
         if self.packs.current().is_empty() {
             return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
         }
-        let hit = named_hit(&*self.geo, name, bias)
-            .ok_or_else(|| ToolError::new("geocode_empty", format!("no place matches {:?}", name.trim())).with("query", name.trim()))?;
+        let hit = named_hit(&*self.geo, name, bias).ok_or_else(|| place_not_found(name))?;
         Ok(LocatedPlace {
             lat: hit.lat, lon: hit.lon, name: hit.label, address: hit.address,
             kind: hit.kind_id.zip(hit.kind_label), population: hit.population, ele_m: hit.ele_m,

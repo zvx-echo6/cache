@@ -107,6 +107,12 @@ pub trait Geocoder: Send + Sync {
         self.resolve(text, near).map(|(name, lat, lon)| ResolvedPlace { name, lat, lon, ..Default::default() })
     }
 
+    /// Resolve an explicitly named destination for local data. A partial business name that merely shares words with
+    /// the query is not a destination. Supply the phone's position only to rank matches.
+    fn resolve_named(&self, text: &str, near: Option<(f64, f64)>) -> Option<ResolvedPlace> {
+        self.resolve_full(text, near)
+    }
+
     /// Where a point is, in words a person recognises: "12 mi NE of Stanley" (the distance in miles to one decimal, the
     /// compass point the point lies in from the nearest town, and the town as it is shown). `None` when the data does not
     /// know a town near it; the default knows none.

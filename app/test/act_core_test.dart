@@ -61,6 +61,32 @@ class ActNative extends FakeNative implements CsActNative {
 
 CsNative actNative() => ActNative();
 
+class SetupInventoryNative extends ActNative implements CsMapNative {
+  @override
+  bool get hasMap => true;
+
+  @override
+  String? mapSearch(int handle, String requestJson) {
+    final request = jsonDecode(requestJson) as Map;
+    if (request.length != 1 || request['places_inventory'] != true) {
+      throw StateError('Expected a read-only places inventory request.');
+    }
+    return jsonEncode({'regions': ['Idaho']});
+  }
+
+  @override
+  String? live(int handle, String op, String requestJson) {
+    if (op != 'sources') throw StateError('Expected an installed live sources request.');
+    return jsonEncode({
+      'sources': [
+        {'id': 'openmeteo-forecast', 'title': 'Weather forecast (Open-Meteo)'},
+      ],
+    });
+  }
+}
+
+CsNative setupInventoryNative() => SetupInventoryNative();
+
 /// The app's own actions as the captures' rows have them: the Places list is just "Home".
 Future<ActionRegistry> _appRegistry() async {
   final reg = ActionRegistry();
@@ -191,6 +217,27 @@ void main() {
   });
 
   group('the core\'s act calls', () {
+    test('Ask setup reads core inventory when the headless profile supplies empty sections', () async {
+      final registry = await _appRegistry();
+      final core = await SearchCore.open(const [], native: setupInventoryNative);
+      final numbering = CoreNumbering(core.newConversation);
+      addTearDown(core.close);
+      addTearDown(numbering.dispose);
+      final host = CoreToolHost(core: core, numbering: numbering, runAction: registry.run);
+
+      final r = await host.call('act', {'action': 'app.setup_status'}, DateTime(2026));
+      final result = jsonDecode(r.content)['reply']['result'];
+      final sections = <String, dynamic>{
+        for (final section in result['sections']) section['address'] as String: section['items'],
+      };
+      expect(sections['app:setup/regions'], [{'label': 'Idaho', 'value': 'places'}]);
+      expect(sections['app:setup/live_data'], [{'label': 'Weather forecast (Open-Meteo)', 'value': 'installed'}]);
+      expect(sections['app:setup/places'], [
+        {'label': 'Opening hours and phone numbers', 'value': 'from the Idaho region'},
+      ]);
+      expect(sections['app:setup/libraries'], [{'label': 'Libraries', 'value': 'none installed'}]);
+    });
+
     test('a read action handed back as host_run runs in the app and the core\'s answer is the tool message', () async {
       final core = await SearchCore.open(const [], native: actNative);
       final numbering = CoreNumbering(core.newConversation);

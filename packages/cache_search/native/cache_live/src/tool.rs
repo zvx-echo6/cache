@@ -286,7 +286,7 @@ fn resolve_asked(ctx: &ToolCtx, text: Option<&str>) -> Result<Asked, ToolError> 
             let near = ctx.location.map(|l| (l.lat, l.lon));
             match ctx.geocoder {
                 Some(g) => g
-                    .resolve_full(name, near)
+                    .resolve_named(name, near)
                     .map(|p| Asked { name: p.name.clone(), lat: p.lat, lon: p.lon, key: None, facts: Some(p) })
                     .ok_or_else(|| err("geocode_empty", format!("no place called {:?} was found", name.trim()))),
                 None => Err(err("geocode_empty", format!("no saved place called {:?}", name.trim()))),
