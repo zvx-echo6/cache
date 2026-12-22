@@ -342,17 +342,21 @@ void main(){
         configured();final r=componentRecording();final error=CacheSearchException(entry.key,'PRIVATE_MESSAGE /PRIVATE_PATH');
         final core=_Core();if(stage=='policy')core.policyError=error;if(stage=='status')core.statusError=error;
         final future=job(core,diagnostics:()=>r,opener:stage=='open'?(_)async=>throw error:null);
+        final retryOpen = stage == 'open' && entry.key == 'busy';
         if(stage=='status'){
           await expectLater(future,throwsA(same(error)));expect(core.calls,['set_policy','status']);
+        }else if(retryOpen){
+          await expectLater(future,throwsA(isA<BackgroundRetry>()));
+          expect(core.calls,isEmpty);
         }else{
           expect(await future,'skipped: the engine could not be opened');
           expect(core.calls,stage=='open'?<String>[]:['set_policy']);
         }
         final op=stage=='open'?DiagnosticSuboperation.syncBackgroundOpen:
           stage=='policy'?DiagnosticSuboperation.syncBackgroundAdmission:DiagnosticSuboperation.syncBackgroundRound;
-        final end=ends(r,op).last;expect((end.outcome,end.reason),(expected,entry.value));
+        final end=ends(r,op).last;expect((end.outcome,end.reason),(retryOpen?DiagnosticOutcome.held:expected,entry.value));
         final run=ends(r,DiagnosticSuboperation.syncBackgroundRun).single;
-        expect((run.outcome,run.reason),(expected,entry.value));
+        expect((run.outcome,run.reason),(retryOpen?DiagnosticOutcome.held:expected,entry.value));
         expect(core.closes,stage=='open'?0:1);
         expect(BackgroundLock(Directory(syncBackgroundDir(dir.path))).runs(kSyncWork),isFalse);
         expect(componentExport(r),isNot(contains('PRIVATE')));

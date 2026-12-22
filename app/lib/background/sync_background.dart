@@ -422,7 +422,8 @@ Future<String> syncBackgroundJob({
     logInfo('Background sync: a round starts (${budget.inSeconds} s at most)');
     try {
       openingSpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundOpen);
-      final opening = opener({
+      var metered = reticulumMetered(facts.connection, facts.mobileData);
+      Future<SyncCoreLike> open() => opener({
         // A snapshot written by an older build can still contain its retired flag.
         for (final entry in config!.entries)
           if (entry.key != 'group_exchange') entry.key: entry.value,
@@ -430,35 +431,77 @@ Future<String> syncBackgroundJob({
         // The stored entry points only: no Wi-Fi discovery, as the Wi-Fi multicast lock is held by the app and a round has none, so no
         // multicast runs without it. Bluetooth is not started here either.
         'reticulum': 'entries',
+        'network': false,
         // The default entry point is offered here too (once, as in the app).
         'default_entry': true,
         'dir': '$support${Platform.pathSeparator}sync',
         // one automatic round (the engine's first); the engine stops itself shortly after the budget if this run is cut off
         'interval_secs': 3600,
         // On mobile data with downloads not allowed the engine starts metered (notes and files up to 10 MB go, the rest waits for Wi-Fi).
-        'metered': reticulumMetered(facts.connection, facts.mobileData),
+        'metered': metered,
         'lifetime_secs': (budget + kSyncEngineGrace).inSeconds,
         // Never a new identity here: a key missing from the folder is brought back (or, when every copy is gone, made) by the app's
         // own start, which can reach the second copy beside the install marker (sharing/identity_keep.dart). The open fails and the
         // round is skipped until then.
         'make_identity': false,
       });
-      try {
-        core = await opening.timeout(openLimit);
-        _syncEnd(openingSpan, DiagnosticOutcome.succeeded);
-      } on TimeoutException {
-        _syncEnd(openingSpan, DiagnosticOutcome.timedOut, DiagnosticReason.timeout);
-        finalOutcome = DiagnosticOutcome.timedOut;
-        finalReason = DiagnosticReason.timeout;
-        // The open is left to finish (it cannot be called back); an engine it opens late is closed at once.
-        unawaited(opening.then((c) => _requestLateSyncClose(c, recorder), onError: (Object _) {}));
-        drain();
-        logInfo('Background sync: the engine did not open within ${openLimit.inSeconds} s; the round is given up');
-        return 'skipped: the engine did not open in time';
+      const busyWindow = Duration(seconds: 5);
+      final elapsed = Stopwatch()..start();
+      final first = clock?.call();
+      Duration left() => busyWindow - (first == null ? elapsed.elapsed : clock!().difference(first));
+      while (core == null) {
+        final opening = Future<SyncCoreLike>.sync(open);
+        try {
+          core = await opening.timeout(openLimit);
+          _syncEnd(openingSpan, DiagnosticOutcome.succeeded);
+        } on TimeoutException {
+          _syncEnd(openingSpan, DiagnosticOutcome.timedOut, DiagnosticReason.timeout);
+          finalOutcome = DiagnosticOutcome.timedOut;
+          finalReason = DiagnosticReason.timeout;
+          // An engine that opens after this timeout is closed when it returns.
+          unawaited(opening.then((c) => _requestLateSyncClose(c, recorder), onError: (Object _) {}));
+          drain();
+          logInfo('Background sync: the engine did not open within ${openLimit.inSeconds} s; the round is given up');
+          return 'skipped: the engine did not open in time';
+        } on CacheSearchException catch (e) {
+          if (e.code != 'busy') rethrow;
+          final remaining = left();
+          if (remaining <= Duration.zero) throw const BackgroundRetry();
+          const tick = Duration(milliseconds: 250);
+          await (sleep ?? l.waitForSyncStop)(remaining < tick ? remaining : tick);
+          if (l.stopAsked(kSyncWork) || l.runs(kAddPdfWork) || !_sharingOn(support)) {
+            finalOutcome = DiagnosticOutcome.held;
+            finalReason = DiagnosticReason.policyHeld;
+            return 'skipped: sync admission changed while waiting for the engine';
+          }
+          final held = syncHeld(await battery());
+          if (held != null) {
+            finalOutcome = DiagnosticOutcome.held;
+            finalReason = DiagnosticReason.policyHeld;
+            return 'held: $held';
+          }
+          final current = await (connection ?? ConnectivityProbe().current)();
+          if (current == ConnectionKind.none) {
+            finalOutcome = DiagnosticOutcome.skipped;
+            finalReason = DiagnosticReason.offline;
+            return 'skipped: no network';
+          }
+          metered = reticulumMetered(current, mobileData ?? await _mobileDataAllowed());
+        }
+      }
+      if (l.stopAsked(kSyncWork) || l.runs(kAddPdfWork)) {
+        finalOutcome = DiagnosticOutcome.held;
+        finalReason = DiagnosticReason.policyHeld;
+        return 'skipped: sync admission changed while the engine opened';
       }
       policySpan = _syncSpan(recorder, DiagnosticSuboperation.syncBackgroundAdmission);
-      await core.call('set_policy', {'network': true, 'metered': reticulumMetered(facts.connection, facts.mobileData)});
+      await core.call('set_policy', {'network': true, 'metered': metered});
       _syncEnd(policySpan, DiagnosticOutcome.completedUnknown, DiagnosticReason.unknown);
+    } on BackgroundRetry {
+      finalOutcome = DiagnosticOutcome.held;
+      finalReason = DiagnosticReason.coreBusy;
+      _syncEnd(openingSpan, finalOutcome, finalReason);
+      rethrow;
     } catch (e) {
       _syncFailure(openingSpan, e);
       _syncFailure(policySpan, e);
@@ -519,6 +562,8 @@ Future<String> syncBackgroundJob({
     );
     logInfo('Background sync: ${r.words}');
     return r.words;
+  } on BackgroundRetry {
+    rethrow;
   } catch (e) {
     finalOutcome = _syncFailureOutcome(e);
     finalReason = _syncReason(e);
@@ -654,6 +699,9 @@ Future<String> syncRefreshRun({
   String outcome;
   try {
     outcome = await runWithDiagnosticContext(span, sync);
+  } on BackgroundRetry {
+    _syncEnd(span, DiagnosticOutcome.held, DiagnosticReason.coreBusy);
+    rethrow;
   } catch (e) {
     _syncFailure(span, e);
     rethrow;

@@ -29,21 +29,31 @@ Map<String, BackgroundJob> backgroundJobs({DiagnosticRecorderGetter? diagnostics
     final recorder = diagnosticRecorder(diagnostics);
     return syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetAndroid, diagnostics: () => recorder);
   },
-  kSyncRefreshTask: (_) {
+  kSyncRefreshTask: (_) async {
     final recorder = diagnosticRecorder(diagnostics);
-    return syncRefreshRun(diagnostics: () => recorder,
-        sync: () async => syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetRefresh, diagnostics: () => recorder));
+    try {
+      return await syncRefreshRun(diagnostics: () => recorder,
+          sync: () async => syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetRefresh, diagnostics: () => recorder));
+    } on BackgroundRetry {
+      await backgroundScheduler.periodic(kSyncRefreshTask, every: kSyncEvery, constraints: BackgroundPresets.network());
+      rethrow;
+    }
   },
   kSyncProcessingTask: (_) async {
     final recorder = diagnosticRecorder(diagnostics);
+    var retry = false;
     try {
       return await syncBackgroundJob(support: await appSupportPath(), budget: kSyncBudgetProcessing, diagnostics: () => recorder);
+    } on BackgroundRetry {
+      retry = true;
+      rethrow;
     } finally {
       // a processing task runs once: the next is asked for as this one ends
       final schedule = diagnosticBegin(() => recorder, DiagnosticOperation.backgroundRun,
           suboperation: DiagnosticSuboperation.syncBackgroundSchedule);
       try {
-        await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(), delay: kSyncEvery);
+        await scheduleProcessing(kSyncProcessingTask, constraints: BackgroundPresets.syncCharging(),
+            delay: retry ? const Duration(minutes: 1) : kSyncEvery);
         schedule?.end(DiagnosticOutcome.completedUnknown, reason: DiagnosticReason.unknown);
       } catch (_) {
         schedule?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.exception);

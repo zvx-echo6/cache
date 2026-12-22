@@ -403,6 +403,35 @@ void main() {
       expect(lock.runs(kSyncWork), isFalse);
     });
 
+    test('a scheduled round survives a foreground engine closing', () async {
+      appLeaves();
+      final core = RoundCore();
+      var attempts = 0;
+      final result = await run(core, opener: (_) async {
+        if (++attempts == 1) throw const CacheSearchException('busy', 'foreground close in progress');
+        return core;
+      });
+      expect(result, contains('synced'));
+      expect(attempts, 2);
+      expect(core.closed, isTrue);
+    });
+
+    test('persistent native contention asks the scheduler to retry', () async {
+      appLeaves();
+      var attempts = 0;
+      final tasks = BackgroundTasks(
+        battery: () async => null,
+        jobs: {kSyncTask: (_) => run(RoundCore(), opener: (_) async {
+          attempts++;
+          throw const CacheSearchException('busy', 'foreground close in progress');
+        })},
+      );
+      expect(await tasks.run(kSyncTask, null), isFalse);
+      expect(tasks.lastLine, contains('retry: sync folder still in use'));
+      expect(attempts, greaterThan(1));
+      expect(lock.runs(kSyncWork), isFalse);
+    });
+
     test('Add PDF starting during the round stops it, and the engine is closed', () async {
       appLeaves();
       final core = RoundCore(roundsAfter: null, onStatus: (n) {
