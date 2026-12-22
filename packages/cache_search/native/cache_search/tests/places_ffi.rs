@@ -271,6 +271,12 @@ fn map_items_timing_fixture() {
     let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
     assert!(cold["results"].as_array().unwrap().iter().any(|row| row["type"] == "layer_pin" && row["matched"] == "text"), "{cold}");
     eprintln!("First query with 10,000 long layer descriptions, no region: {cold_ms:.3} ms");
+    assert_eq!(h.search(json!({"release_map_items": true}))["released"], true);
+    assert_eq!(h.search(json!({"release_map_items": true}))["released"], false);
+    let reopened_at = std::time::Instant::now();
+    let reopened = h.search(map_items_request("Northwest ridge"));
+    assert_eq!(reopened["results"], cold["results"]);
+    eprintln!("First query after releasing the layer index: {:.3} ms", reopened_at.elapsed().as_secs_f64() * 1000.0);
     for installed in [false, true] {
         if installed {
             h.refresh(Some(&json!({"packs": [pack]}).to_string())).unwrap();

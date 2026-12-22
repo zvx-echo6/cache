@@ -52,6 +52,7 @@ class CoreMapBackend implements MapBackend {
   final SearchCore Function() _core;
   final QueryEmbedder? embedder;
   final bool Function() _isAvailable;
+  int _mapSearchGeneration = 0;
 
   @override
   bool get available => _isAvailable();
@@ -64,7 +65,17 @@ class CoreMapBackend implements MapBackend {
   Future<MapSearchResponse> searchMap(String query, {GeoPoint? near, required int limit, required bool meaning}) =>
       _search(query, near: near, limit: limit, meaning: meaning, mapItems: true);
 
+  Future<void> releaseMapSearch() async {
+    _mapSearchGeneration++;
+    try {
+      await _core().releaseMapSearch();
+    } catch (_) {
+      // Older cores do not provide a layer index to release.
+    }
+  }
+
   Future<MapSearchResponse> _search(String query, {GeoPoint? near, required int limit, required bool meaning, required bool mapItems}) async {
+    final generation = _mapSearchGeneration;
     MapQueryVector? vector;
     if (meaning && embedder != null && query.trim().isNotEmpty) {
       try {
@@ -72,6 +83,9 @@ class CoreMapBackend implements MapBackend {
       } catch (_) {
         vector = null;
       }
+    }
+    if (mapItems && generation != _mapSearchGeneration) {
+      return MapSearchResponse(query: query, kind: 'text', meaning: 'off', results: const []);
     }
     final core = _core();
     try {

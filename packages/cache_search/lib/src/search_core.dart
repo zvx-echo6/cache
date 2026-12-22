@@ -171,6 +171,10 @@ class SearchCore {
       })) as Map)
           .cast<String, dynamic>());
 
+  Future<void> releaseMapSearch() async {
+    await _call('mapSearch', {'request': {'release_map_items': true}});
+  }
+
   /// The place the places build linked a base-map chip to (`poi_links`), by the chip's tile [kind] ("attraction"), [name] and point.
   /// `place` is null when the build has no link for it; `linksPresent` false when the places data has none at all (an old build,
   /// see [MapPoiLink]). Nothing is searched or guessed here.

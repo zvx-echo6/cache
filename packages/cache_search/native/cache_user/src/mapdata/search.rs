@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Keep repeated descriptions once, and read unusually large sets of distinct descriptions as needed.
-const MAX_CACHED_NOTES_BYTES: usize = 32 << 20;
+const MAX_CACHED_NOTES_BYTES: usize = 8 << 20;
 
 /// The map position and stable key of a matched item. Shape bounds are south, west, north, east.
 pub struct MapItemMatch {
@@ -34,7 +34,7 @@ struct SearchItem {
     list: i64,
     ord: u32,
     repeater: bool,
-    detail: String,
+    detail: Arc<str>,
     hidden: bool,
     name: String,
     name_words: Vec<String>,
@@ -68,9 +68,18 @@ impl SearchIndex {
         )?;
         let mut rows = stmt.query([])?;
         let mut items = Vec::new();
+        let mut list_names = HashMap::<i64, Arc<str>>::new();
         let mut notes_by_text: HashMap<String, Arc<[String]>> = HashMap::new();
         let mut note_bytes = 0usize;
         while let Some(row) = rows.next()? {
+            let list = row.get(0)?;
+            let detail = if let Some(name) = list_names.get(&list) {
+                Arc::clone(name)
+            } else {
+                let name: Arc<str> = row.get::<_, String>(2)?.into();
+                list_names.insert(list, Arc::clone(&name));
+                name
+            };
             let name: String = row.get(5)?;
             let name_words: Vec<_> = words(&name).map(str::to_lowercase).collect();
             let name_key = name_words.join(" ");
@@ -96,7 +105,7 @@ impl SearchIndex {
                 _ => None,
             };
             items.push(SearchItem {
-                list: row.get(0)?, ord: row.get(4)?, repeater, detail: row.get(2)?, hidden: !row.get::<_, bool>(3)?,
+                list, ord: row.get(4)?, repeater, detail, hidden: !row.get::<_, bool>(3)?,
                 name, name_words, name_key, notes, position,
             });
         }
@@ -178,7 +187,7 @@ impl MapItemSearch {
             }
             let prefix = if item.repeater { 'l' } else { 'y' };
             found.insert(i, (rank, MapItemMatch {
-                key: format!("{prefix}{}/{}", item.list, item.ord), name: item.name.clone(), detail: item.detail.clone(),
+                key: format!("{prefix}{}/{}", item.list, item.ord), name: item.name.clone(), detail: item.detail.to_string(),
                 kind: position.kind, hidden: item.hidden, name_match, lat: position.lat, lon: position.lon, bbox: position.bbox,
             }));
             found.truncate(limit);

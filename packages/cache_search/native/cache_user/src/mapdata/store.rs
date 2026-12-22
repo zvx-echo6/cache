@@ -881,6 +881,11 @@ impl MapStore {
         }
         search.as_mut().expect("opened above").search(terms, score, limit)
     }
+
+    /// Drop the index and its read connection when the Maps search field closes.
+    pub fn release_map_search(&self) -> bool {
+        self.search.lock().unwrap_or_else(|e| e.into_inner()).take().is_some()
+    }
 }
 
 impl UserPoints for MapStore {

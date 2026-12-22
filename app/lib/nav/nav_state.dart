@@ -691,14 +691,20 @@ class NavState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void closeSearch({bool clear = true}) {
+  void _finishSearch() {
     _searchTimer?.cancel();
     _meaningTimer?.cancel();
     _searchSeq++;
     _resultQuery = null;
     _stopMemberAgeTimer();
+    final b = backend;
+    if (searchOpen && b is CoreMapBackend) unawaited(b.releaseMapSearch());
     searchOpen = false;
     searching = false;
+  }
+
+  void closeSearch({bool clear = true}) {
+    _finishSearch();
     if (clear) {
       query = '';
       results = const [];
@@ -762,6 +768,10 @@ class NavState extends ChangeNotifier {
       // An old core without saved places: the place search alone.
     }
     try {
+      if (seq != _searchSeq) {
+        _navEnd(span, DiagnosticOutcome.staleResult, DiagnosticReason.staleGeneration);
+        return;
+      }
       final b = backend;
       final near = mapCentre ?? here;
       final r = await (b is CoreMapBackend
@@ -798,7 +808,7 @@ class NavState extends ChangeNotifier {
       placesState = PlacesState.ok;
     } finally {
       if (seq == _searchSeq) searching = false;
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
@@ -836,8 +846,7 @@ class NavState extends ChangeNotifier {
     }
     if (!identical(selected, p)) _invalidateChoice();
     selected = p;
-    _stopMemberAgeTimer();
-    searchOpen = false;
+    _finishSearch();
     query = p.name;
     notifyListeners();
     refreshSaved();
@@ -849,8 +858,7 @@ class NavState extends ChangeNotifier {
     _invalidateChoice();
     final base = MapPlace.pin(lat, lon, name: pinName(lat, lon), formats: {'decimal': formatDecimal(lat, lon), 'dms': formatDms(lat, lon)});
     selected = base;
-    _stopMemberAgeTimer();
-    searchOpen = false;
+    _finishSearch();
     // The search bar shows the pin's name, as it does for any chosen place.
     query = base.name;
     notifyListeners();
@@ -1066,8 +1074,7 @@ class NavState extends ChangeNotifier {
     }
     selected = to;
     phase = NavPhase.previewing;
-    _stopMemberAgeTimer();
-    searchOpen = false;
+    _finishSearch();
     notifyListeners();
     await _fetchRoutes(diagnostics: () => recorder);
   }
@@ -2179,10 +2186,8 @@ class NavState extends ChangeNotifier {
     routeChoiceDataChanges?.removeListener(_onRouteChoiceData);
     coreChanges?.removeListener(_onCoreChanged);
     groupsMap?.removeListener(_onSearchMembersChanged);
-    _stopMemberAgeTimer();
+    _finishSearch();
     location.removeListener(_onLocation);
-    _searchTimer?.cancel();
-    _meaningTimer?.cancel();
     _guidanceLogTimer?.cancel();
     _guidanceLogTimer = null;
     _cancelArrivalEnd();
