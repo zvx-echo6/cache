@@ -1290,9 +1290,10 @@ class RegionsState extends ChangeNotifier {
     final layer = _mapElevation;
     if (layer == null || !_eligible) return false;
     final areas = _areasOf(k).where((a) => a.sharedFrom == null);
-    if (!areas.any((a) => a.phase == AreaPhase.done)) return false;
     final terrain = areas.where((a) => a.tileRing && maps.engine.downloadLayerOf(a.layerId) == layer.id).firstOrNull;
     if (terrain != null && terrain.phase != AreaPhase.failed) return false;
+    final installedMap = areas.where((a) => a.id != terrain?.id);
+    if (installedMap.isEmpty || installedMap.any((a) => a.phase != AreaPhase.done)) return false;
     final next = terrain == null ? null : _nextMapAttempt[terrain.id];
     if (next != null && now.isBefore(next)) return false;
     final rec = await recordOf(k.id);

@@ -34,7 +34,8 @@ void main() {
     // Hillshade (one of the two), BLM, motor vehicle use map and the Forest Service download are Idaho's map now.
     expect(idaho.areas.map((a) => a.id), unorderedEquals([o.legacy['blm']!.id, o.legacy['mvum']!.id, o.legacy['usfs']!.id, anyOf(o.legacy['hillshade']!.id, o.legacy['hillshade again']!.id)]));
     // The duplicate hillshade is removed (its tiles are the other one's); the rest stay, the stopped one too.
-    expect(engine.allAreas.where((a) => !DirectionsElevation.owns(a)), hasLength(5));
+    Iterable<DownloadedArea> legacyAreas() => engine.allAreas.where((a) => !DirectionsElevation.owns(a) && !a.tileRing);
+    expect(legacyAreas(), hasLength(5));
     expect(engine.allAreas.where((a) => a.layerId == 'hillshade' && a.label == 'Idaho'), hasLength(1));
     expect(o.regions.tidyNote, contains('Removed 1 duplicate'));
     // The old download outside every region is an area of its own: map only, never offered places or off-road.
@@ -44,7 +45,7 @@ void main() {
     expect(o.regions.missesPlaces(utah), isFalse);
     // Running the migration again changes nothing.
     await tester.runAsync(o.regions.migrateOldDownloads);
-    expect(engine.allAreas.where((a) => !DirectionsElevation.owns(a)), hasLength(5));
+    expect(legacyAreas(), hasLength(5));
     await o.dispose(tester);
   });
 
