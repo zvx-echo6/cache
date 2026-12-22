@@ -97,6 +97,15 @@ void main() {
     expect(resumed.steps, 3);
   });
 
+  test('a cumulative Android reading catches up after a gap in callbacks', () {
+    final interval = StepInterval(1, t0, approximate: true);
+    expect(interval.add(reading(1, 430, 0, bootMs: 1000)), isTrue);
+    expect(interval.add(reading(1, 782, 180, bootMs: 181000)), isTrue);
+    expect(interval.steps, 352);
+    expect(interval.add(reading(1, 783, 181, bootMs: 182000)), isTrue);
+    expect(interval.steps, 353);
+  });
+
   test('the iPhone interval query replaces overlapping callbacks once', () {
     final interval = StepInterval(1, t0, approximate: false);
     interval.add(reading(1, 0, 0));

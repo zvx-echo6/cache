@@ -1,26 +1,15 @@
 package com.happylittlellc.cache.tracks
 
 import android.Manifest
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Build
-import android.os.IBinder
 import android.os.SystemClock
-import androidx.core.app.NotificationCompat
-import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
-import com.happylittlellc.cache.OpenMaps
-import com.happylittlellc.cache.R
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.embedding.engine.plugins.activity.ActivityAware
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding
@@ -33,15 +22,17 @@ import io.flutter.plugin.common.PluginRegistry
 class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandler,
     MethodChannel.MethodCallHandler, PluginRegistry.RequestPermissionsResultListener {
     private lateinit var context: Context
+    private lateinit var sensors: SensorManager
     private lateinit var methods: MethodChannel
     private lateinit var events: EventChannel
     private var activityBinding: ActivityPluginBinding? = null
     private var prompt: MethodChannel.Result? = null
     private var sink: EventChannel.EventSink? = null
-    private var epoch: Long? = null
+    private var counter: CounterRegistration? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
+        sensors = context.getSystemService(SensorManager::class.java)
         methods = MethodChannel(binding.binaryMessenger, "co.cache/track_motion").also { it.setMethodCallHandler(this) }
         events = EventChannel(binding.binaryMessenger, "co.cache/track_motion_events").also { it.setStreamHandler(this) }
     }
@@ -53,7 +44,6 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
     }
 
     private fun status(): String {
-        val sensors = context.getSystemService(SensorManager::class.java)
         if (sensors.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) == null) return "unavailable"
         if (Build.VERSION.SDK_INT < 29 || ContextCompat.checkSelfPermission(
                 context, Manifest.permission.ACTIVITY_RECOGNITION
@@ -68,14 +58,17 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
             "authorize" -> authorize(result)
             "start" -> {
                 val requested = call.argument<Number>("epoch")?.toLong()
-                if (requested == null || status() != "allowed" || activityBinding == null) {
-                    result.error("motion_unavailable", "Physical Activity access or the phone screen is unavailable", null)
+                if (requested == null || status() != "allowed") {
+                    result.error("motion_unavailable", "Physical Activity access or the step sensor is unavailable", null)
                     return
                 }
                 try {
-                    epoch = requested
-                    TrackMotionService.start(context, requested)
-                    result.success(null)
+                    if (start(requested)) {
+                        result.success(null)
+                    } else {
+                        stop()
+                        result.error("motion_unavailable", "The step sensor could not start", null)
+                    }
                 } catch (_: IllegalStateException) {
                     stop()
                     result.error("motion_unavailable", "Open Cache to count steps", null)
@@ -118,20 +111,43 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
 
     override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) {
         sink = eventSink
-        TrackMotionService.deliver = { event ->
-            if (event["epoch"] == epoch) sink?.success(event)
-        }
+        counter?.readings?.flush(eventSink::success)
     }
 
     override fun onCancel(arguments: Any?) {
         sink = null
-        TrackMotionService.deliver = null
         stop()
     }
 
+    private fun start(epoch: Long): Boolean {
+        stop()
+        val sensor = sensors.getDefaultSensor(Sensor.TYPE_STEP_COUNTER) ?: return false
+        val registration = CounterRegistration(epoch)
+        counter = registration
+        return sensors.registerListener(registration, sensor, SensorManager.SENSOR_DELAY_NORMAL)
+    }
+
     private fun stop() {
-        epoch = null
-        TrackMotionService.stop()
+        val registration = counter ?: return
+        counter = null
+        sensors.unregisterListener(registration)
+    }
+
+    // The shared engine survives Activity loss. During recording its location
+    // service keeps the process alive, and the registered sensor can report a
+    // cumulative count when the phone wakes.
+    private inner class CounterRegistration(epoch: Long) : SensorEventListener {
+        val readings = StepCounterReadings(epoch, SystemClock.elapsedRealtimeNanos())
+
+        override fun onSensorChanged(event: SensorEvent) {
+            if (counter !== this || event.sensor.type != Sensor.TYPE_STEP_COUNTER || event.values.isEmpty()) return
+            readings.add(
+                event.values[0], event.timestamp, SystemClock.elapsedRealtimeNanos(),
+                System.currentTimeMillis(), sink?.let { it::success },
+            )
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
     }
 
     override fun onAttachedToActivity(binding: ActivityPluginBinding) {
@@ -153,122 +169,6 @@ class TrackMotionPlugin : FlutterPlugin, ActivityAware, EventChannel.StreamHandl
     }
 }
 
-/**
- * Opted-in step counting runs in a health service. The shared location service
- * can run without Physical Activity permission. This service is never sticky
- * or auto-started.
- */
-class TrackMotionService : Service(), SensorEventListener {
-    private lateinit var sensors: SensorManager
-    private var epoch: Long = -1
-    private var startId = 0
-    private var timeline: StepSensorTimeline? = null
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        sensors = getSystemService(SensorManager::class.java)
-        instance = this
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val requested = intent?.getLongExtra("epoch", -1) ?: -1L
-        this.startId = startId
-        try {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.createNotificationChannel(NotificationChannel(CHANNEL, "Walking pace count", NotificationManager.IMPORTANCE_LOW))
-            val notice: Notification = NotificationCompat.Builder(this, CHANNEL)
-                .setSmallIcon(R.drawable.ic_stat_cache)
-                .setContentTitle("Counting walking steps")
-                .setContentText("Open Cache to pause or stop")
-                .setContentIntent(OpenMaps.pending(this, NOTIFICATION))
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .build()
-            val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH else 0
-            ServiceCompat.startForeground(this, NOTIFICATION, notice, type)
-            // Even a cancelled start must satisfy the foreground-service deadline.
-            if (requested < 0 || requested != wantedEpoch) {
-                if (wantedEpoch == null) stopCounting()
-                return START_NOT_STICKY
-            }
-            sensors.unregisterListener(this)
-            epoch = requested
-            timeline = StepSensorTimeline(SystemClock.elapsedRealtimeNanos())
-            val counter = sensors.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)
-            if (counter == null || !sensors.registerListener(this, counter, SensorManager.SENSOR_DELAY_NORMAL)) {
-                fail(requested)
-            }
-        } catch (_: IllegalStateException) {
-            fail(requested)
-        } catch (_: SecurityException) {
-            fail(requested)
-        }
-        return START_NOT_STICKY
-    }
-
-    private fun fail(requested: Long) {
-        if (requested == wantedEpoch) {
-            deliver?.invoke(mapOf("epoch" to requested, "error" to "Step sensor unavailable"))
-            wantedEpoch = null
-        }
-        stopCounting()
-    }
-
-    private fun stopCounting() {
-        sensors.unregisterListener(this)
-        epoch = -1
-        timeline = null
-        if (startId != 0) stopSelfResult(startId)
-    }
-
-    override fun onSensorChanged(event: SensorEvent) {
-        if (event.sensor.type != Sensor.TYPE_STEP_COUNTER || event.values.isEmpty()) return
-        val steps = event.values[0]
-        if (!steps.isFinite() || steps < 0) return
-        val receivedAt = SystemClock.elapsedRealtimeNanos()
-        val bootNanos = timeline?.record(event.timestamp, receivedAt) ?: return
-        val age = (receivedAt - bootNanos) / 1_000_000
-        deliver?.invoke(mapOf(
-            "epoch" to epoch,
-            "count" to steps.toLong(),
-            "time_ms" to System.currentTimeMillis() - age,
-            "boot_ms" to bootNanos / 1_000_000,
-        ))
-    }
-
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
-
-    override fun onDestroy() {
-        if (instance === this) instance = null
-        sensors.unregisterListener(this)
-        if (epoch >= 0) deliver?.invoke(mapOf("epoch" to epoch, "error" to "Step sensor stopped"))
-        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        super.onDestroy()
-    }
-
-    companion object {
-        private const val CHANNEL = "cache_track_paces"
-        private const val NOTIFICATION = 6288
-        internal var deliver: ((Map<String, Any>) -> Unit)? = null
-        private var instance: TrackMotionService? = null
-        private var wantedEpoch: Long? = null
-
-        internal fun start(context: Context, epoch: Long) {
-            wantedEpoch = epoch
-            ContextCompat.startForegroundService(context,
-                Intent(context, TrackMotionService::class.java).putExtra("epoch", epoch))
-        }
-
-        internal fun stop() {
-            wantedEpoch = null
-            // A pending onStartCommand performs the promotion and stops itself.
-            instance?.stopCounting()
-        }
-    }
-}
-
 /** The cumulative sensor can deliver its last cached count on registration. */
 internal class StepSensorTimeline(private val registeredAt: Long) {
     private var previous: Long? = null
@@ -287,5 +187,38 @@ internal class StepSensorTimeline(private val registeredAt: Long) {
         }
         lastBootTime = bootTime
         return bootTime
+    }
+}
+
+internal class StepCounterReadings(private val epoch: Long, registeredAt: Long) {
+    private val timeline = StepSensorTimeline(registeredAt)
+    private var pendingBaseline: Map<String, Long>? = null
+    private var pendingLatest: Map<String, Long>? = null
+
+    fun add(count: Float, timestamp: Long, receivedAt: Long, wallTimeMs: Long, emit: ((Map<String, Long>) -> Unit)?) {
+        if (!count.isFinite() || count < 0) return
+        val bootNanos = timeline.record(timestamp, receivedAt) ?: return
+        val reading = mapOf(
+            "epoch" to epoch,
+            "count" to count.toLong(),
+            "time_ms" to wallTimeMs - (receivedAt - bootNanos) / 1_000_000,
+            "boot_ms" to bootNanos / 1_000_000,
+        )
+        // The method and event channels can attach in either order. Keep the
+        // baseline and newest cumulative count until the event channel is ready.
+        if (emit != null) {
+            emit(reading)
+        } else if (pendingBaseline == null) {
+            pendingBaseline = reading
+        } else {
+            pendingLatest = reading
+        }
+    }
+
+    fun flush(emit: (Map<String, Long>) -> Unit) {
+        pendingBaseline?.let(emit)
+        pendingLatest?.let(emit)
+        pendingBaseline = null
+        pendingLatest = null
     }
 }

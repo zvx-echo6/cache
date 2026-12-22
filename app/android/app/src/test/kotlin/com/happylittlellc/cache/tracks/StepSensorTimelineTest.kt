@@ -23,4 +23,23 @@ class StepSensorTimelineTest {
         assertNull(timeline.record(200, 1150))
         assertEquals(1200L, timeline.record(300, 1200))
     }
+
+    @Test
+    fun lateEventChannelReceivesTheBaselineAndLatestCumulativeCountOnce() {
+        val readings = StepCounterReadings(epoch = 7, registeredAt = 1_000_000_000L)
+        val delivered = mutableListOf<Map<String, Long>>()
+        readings.add(Float.NaN, 100L, 1_005_000_000L, 10_005L, null)
+        readings.add(500f, 200L, 1_006_000_000L, 10_006L, null)
+        readings.add(505f, 2_000_000_000L, 2_003_000_000L, 11_003L, null)
+        readings.add(550f, 31_000_000_000L, 31_004_000_000L, 40_004L, null)
+
+        readings.flush(delivered::add)
+        readings.flush(delivered::add)
+        readings.add(554f, 33_000_000_000L, 33_002_000_000L, 42_002L, delivered::add)
+
+        assertEquals(listOf(500L, 550L, 554L), delivered.map { it["count"] })
+        assertEquals(listOf(7L, 7L, 7L), delivered.map { it["epoch"] })
+        assertEquals(listOf(1000L, 31000L, 33000L), delivered.map { it["boot_ms"] })
+        assertEquals(listOf(10000L, 40000L, 42000L), delivered.map { it["time_ms"] })
+    }
 }
