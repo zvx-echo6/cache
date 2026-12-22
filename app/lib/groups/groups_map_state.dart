@@ -11,13 +11,14 @@ import 'groups_text.dart';
 
 /// One member of a group, as the map draws and the member sheet describes them.
 class MapMember {
-  const MapMember({required this.group, required this.groupName, required this.position, this.label});
+  const MapMember({required this.group, required this.groupName, required this.position, this.label, this.hidden = false});
 
   final String group;
   final String groupName;
   final GroupPosition position;
   /// What the member is called, numbered where two share a name ("iPhone (2)"); null: just their name.
   final String? label;
+  final bool hidden;
 
   String get dev => position.dev;
   String get key => dev;
@@ -30,6 +31,7 @@ class MapMember {
   /// Picks the place to draw when the same device is shown in more than one group.
   /// Live beats last-known, then exact beats approximate, then newer wins. A tie keeps [a].
   static MapMember prefer(MapMember a, MapMember b) {
+    if (a.hidden != b.hidden) return a.hidden ? b : a;
     final aLive = a.position.state == GroupPositionState.live;
     final bLive = b.position.state == GroupPositionState.live;
     if (aLive != bLive) return aLive ? a : b;
@@ -144,14 +146,20 @@ class GroupsMapState extends ChangeNotifier {
   Map<String, String> _labelsOf(String group) => memberLabels([for (final p in positionsOf(group)) (dev: p.dev, name: p.name, me: p.thisDevice)]);
 
   /// The members to draw: other devices with a place, in a group and as a member not hidden.
-  List<MapMember> get members {
+  List<MapMember> get members => _members(includeHidden: false);
+
+  List<MapMember> get searchMembers => _members(includeHidden: true);
+
+  List<MapMember> _members({required bool includeHidden}) {
     final candidates = <String, List<MapMember>>{};
     for (final g in groups.groups) {
-      if (!groupShown(g.id)) continue;
+      final groupHidden = !groupShown(g.id);
+      if (groupHidden && !includeHidden) continue;
       final labels = _labelsOf(g.id);
       for (final p in positionsOf(g.id)) {
-        if (p.dev.isNotEmpty && !p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && memberShown(p.dev)) {
-          candidates.putIfAbsent(p.dev, () => []).add(MapMember(group: g.id, groupName: g.name, position: p, label: labels[p.dev]));
+        final hidden = groupHidden || !memberShown(p.dev);
+        if (p.dev.isNotEmpty && !p.thisDevice && p.hasPlace && p.state != GroupPositionState.paused && p.state != GroupPositionState.off && (includeHidden || !hidden)) {
+          candidates.putIfAbsent(p.dev, () => []).add(MapMember(group: g.id, groupName: g.name, position: p, label: labels[p.dev], hidden: hidden));
         }
       }
     }
@@ -161,9 +169,9 @@ class GroupsMapState extends ChangeNotifier {
       final contributingGroups = <String>{};
       final names = <String>[];
       for (final choice in choices) {
-        if (contributingGroups.add(choice.group)) names.add(choice.groupName);
+        if (choice.hidden == chosen.hidden && contributingGroups.add(choice.group)) names.add(choice.groupName);
       }
-      out.add(MapMember(group: chosen.group, groupName: names.join(' · '), position: chosen.position, label: chosen.label));
+      out.add(MapMember(group: chosen.group, groupName: names.join(' · '), position: chosen.position, label: chosen.label, hidden: chosen.hidden));
     }
     return out;
   }

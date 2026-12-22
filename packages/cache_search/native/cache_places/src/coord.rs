@@ -125,7 +125,7 @@ pub fn plus_code(lat: f64, lon: f64) -> Option<String> {
 pub struct Parsed {
     pub lat: f64,
     pub lon: f64,
-    /// "decimal", "dms", "usng" or "plus_code".
+    /// "decimal", "dms", "ddm", "utm", "usng" or "plus_code".
     pub format: &'static str,
     pub precision_m: f64,
 }
@@ -153,6 +153,106 @@ pub fn from_utm(easting: f64, northing: f64, zone: u32, south: bool) -> (f64, f6
     let lon0 = ((zone as f64 - 1.0) * 6.0 - 180.0 + 3.0).to_radians();
     let lon = lon0 + eta.sinh().atan2(xi.cos());
     (phi.to_degrees(), lon.to_degrees())
+}
+
+/// Plain UTM in whole metres, with the latitude band to identify the hemisphere unambiguously.
+pub fn utm(lat: f64, lon: f64) -> Option<String> {
+    if !lon.is_finite() {
+        return None;
+    }
+    let band = lat_band(lat)?;
+    let zone = utm_zone(lat, lon);
+    let (e, n) = to_utm(lat, lon, zone);
+    Some(format!("{zone}{band} {e:.0} {n:.0}"))
+}
+
+/// UTM from a GPS or map: `11T 563412 4812345` or `11N 563412E 4812345N`.
+pub fn parse_utm(text: &str) -> Option<Parsed> {
+    let text = text.to_ascii_uppercase();
+    let mut fields = text.split(|c: char| c.is_whitespace() || c == ',').filter(|s| !s.is_empty()).peekable();
+    let first = fields.next()?;
+    let zone_len = first.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=2).contains(&zone_len) {
+        return None;
+    }
+    let zone: u32 = first[..zone_len].parse().ok()?;
+    if !(1..=60).contains(&zone) {
+        return None;
+    }
+    let designation = if zone_len == first.len() { fields.next()? } else { &first[zone_len..] };
+    let mut read = |suffix: &str, metres: &str| {
+        let raw = fields.next()?;
+        let digits = raw.strip_suffix(metres).or_else(|| raw.strip_suffix(suffix)).unwrap_or_else(|| {
+            fields.next_if(|unit| *unit == suffix || *unit == metres);
+            raw
+        });
+        if !digits.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        let decimals = digits.split_once('.').map_or(0, |(_, tail)| tail.len());
+        Some((digits.parse::<f64>().ok()?, decimals))
+    };
+    let (e, ed) = read("E", "ME")?;
+    let (n, nd) = read("N", "MN")?;
+    if fields.next().is_some() || !(100_000.0..=900_000.0).contains(&e) || !(0.0..=10_000_000.0).contains(&n) {
+        return None;
+    }
+    let precision_m = 10.0f64.powi(-(ed.min(nd) as i32));
+    let parse = |south: bool| {
+        let (lat, lon) = from_utm(e, n, zone, south);
+        if !(-80.00001..=84.00001).contains(&lat) {
+            return None;
+        }
+        let lon = (lon + 180.0).rem_euclid(360.0) - 180.0;
+        Some(Parsed { lat: lat.clamp(-80.0, 84.0), lon, format: "utm", precision_m })
+    };
+    if matches!(designation, "NORTH" | "SOUTH") {
+        return parse(designation == "SOUTH");
+    }
+    let [band] = *designation.as_bytes() else { return None };
+    let band = band as char;
+    // Both readings of N use the northern projection. For S the band has priority,
+    // including with spaces and units. "South" disambiguates a southern northing in band S's range.
+    if band == 'N' {
+        return parse(false);
+    }
+    let index = "CDEFGHJKLMNPQRSTUVWX".find(band)?;
+    let min = index as f64 * 8.0 - 80.0;
+    let max = if band == 'X' { 84.0 } else { min + 8.0 };
+    let in_band = parse(band < 'N').filter(|p| (min - 0.00001..=max + 0.00001).contains(&p.lat));
+    if band == 'S' { in_band.or_else(|| parse(true)) } else { in_band }
+}
+
+/// A map margin labels easting and northing in metres and prints the grid zone elsewhere.
+/// With a map centre, use its UTM zone and hemisphere for the two explicitly labelled values.
+pub(crate) fn parse_local_utm(text: &str, reference: Option<(f64, f64)>) -> Option<Parsed> {
+    let (lat, lon) = reference?;
+    lat_band(lat)?;
+    if !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let text = text.to_ascii_uppercase();
+    let mut fields = text.split_whitespace();
+    let e = fields.next()?.strip_suffix("ME")?;
+    let n = fields.next()?.strip_suffix("MN")?;
+    if fields.next().is_some() {
+        return None;
+    }
+    let zone = utm_zone(lat, lon);
+    let hemisphere = if lat < 0.0 { "South" } else { "North" };
+    parse_utm(&format!("{zone} {hemisphere} {e} {n}"))
+}
+
+/// Degrees and decimal minutes, rounding through a degree boundary when needed.
+pub fn ddm(lat: f64, lon: f64) -> String {
+    let part = |v: f64, positive: char, negative: char| {
+        let units = (v.abs() * 60000.0).round() as u32;
+        let minutes = (units % 60000) as f64 / 1000.0;
+        let hemi = if v.is_sign_negative() { negative } else { positive };
+        format!("{}° {minutes:.3}′ {hemi}", units / 60000)
+    };
+    format!("{} {}", part(lat, 'N', 'S'), part(lon, 'E', 'W'))
 }
 
 /// `12T VN 64780 10230`, `12TVN6478010230`, `12T VN 6478 1023` (a coarser cell, read at its middle) or `12T VN` (a 100 km
@@ -360,7 +460,6 @@ fn parse_degrees(text: &str) -> Option<Parsed> {
     }
     let mut vals = [0.0f64; 2];
     let mut precision = f64::MAX;
-    let mut dms = symbol || groups.iter().any(|g| g.len() > 1);
     for (k, g) in groups.iter().enumerate() {
         if g.is_empty() || g.len() > 3 {
             return None;
@@ -405,15 +504,21 @@ fn parse_degrees(text: &str) -> Option<Parsed> {
             vals.swap(0, 1);
         }
     }
-    let _ = &mut dms;
     let (lat, lon) = (vals[0], vals[1]);
     if lat.abs() > 90.0 || lon.abs() > 180.0 {
         return None;
     }
-    Some(Parsed { lat, lon, format: if dms { "dms" } else { "decimal" }, precision_m: precision })
+    let format = if groups.iter().all(|g| g.len() == 2) {
+        "ddm"
+    } else if symbol || groups.iter().any(|g| g.len() > 1) {
+        "dms"
+    } else {
+        "decimal"
+    };
+    Some(Parsed { lat, lon, format, precision_m: precision })
 }
 
-/// Any supported coordinate text, tried as a Plus Code, then USNG / MGRS, then degrees. `reference` is the map centre, which
+/// Any supported coordinate text, tried as a Plus Code, then USNG / MGRS, UTM and degrees. `reference` is the map centre, which
 /// a short Plus Code needs.
 pub fn parse(text: &str, reference: Option<(f64, f64)>) -> Option<Parsed> {
     let t = text.trim();
@@ -428,7 +533,7 @@ pub fn parse(text: &str, reference: Option<(f64, f64)>) -> Option<Parsed> {
     if let Some(p) = parse_usng(t) {
         return Some(p);
     }
-    parse_degrees(t)
+    parse_utm(t).or_else(|| parse_degrees(t))
 }
 
 #[cfg(test)]
@@ -525,6 +630,59 @@ mod tests {
             let (la, lo) = from_utm(e, n, zone, lat < 0.0);
             assert!((la - lat).abs() < 1e-7 && (lo - lon).abs() < 1e-7, "{lat},{lon} -> {la},{lo}");
         }
+    }
+
+    #[test]
+    fn plain_utm_reads_bands_hemispheres_and_zone_edges() {
+        for (lat, lon) in [
+            (43.6, -116.2), (-33.8688, 151.2093), (42.0, -114.00001), (42.0, -113.99999),
+            (0.0, -180.0), (0.0, 179.99999), (32.0, -117.0), (60.0, 5.0), (78.0, 15.0),
+        ] {
+            let text = utm(lat, lon).unwrap();
+            let parsed = parse(&text, None).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(parsed.format, "utm");
+            near(parsed, lat, lon, 1.1);
+            let zone = utm_zone(lat, lon);
+            let (e, n) = to_utm(lat, lon, zone);
+            let hemisphere = if lat < 0.0 { 'S' } else { 'N' };
+            let explicit = format!("{zone} {hemisphere} {e:.2} E {n:.2} N");
+            near(parse(&explicit, None).unwrap_or_else(|| panic!("{explicit}")), lat, lon, 0.02);
+        }
+        let a = parse("11T 563412 4812345", None).unwrap();
+        let b = parse("11N 563412E 4812345N", None).unwrap();
+        near(b, a.lat, a.lon, 0.001);
+        for invalid in ["0T 563412 4812345", "11I 563412 4812345", "11T 999999 4812345", "11T 563412 10000001", "11T 563412 2345", "11T 563412N 4812345E"] {
+            assert!(parse(invalid, None).is_none(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn utm_band_s_is_north_with_spaces_and_units() {
+        let reference = from_utm(482795.0, 3761298.0, 11, false);
+        for query in ["11 S 0482795 3761298", "11S 482795E 3761298N", "11S 482795 3761298"] {
+            near(parse(query, None).unwrap(), reference.0, reference.1, 0.001);
+        }
+        let south = from_utm(482795.0, 3761298.0, 11, true);
+        near(parse("11 South 482795mE 3761298mN", None).unwrap(), south.0, south.1, 0.001);
+        let sydney = (-33.8688, 151.2093);
+        let (e, n) = to_utm(sydney.0, sydney.1, 56);
+        near(parse(&format!("56 S {e:.2}mE {n:.2}mN"), None).unwrap(), sydney.0, sydney.1, 0.02);
+        let p = parse("11T 563412 4812345", None).unwrap();
+        near(parse("11T 563412mE 4812345mN", None).unwrap(), p.lat, p.lon, 0.001);
+        near(parse_local_utm("563412mE 4812345mN", Some((43.6, -116.2))).unwrap(), p.lat, p.lon, 0.001);
+        near(parse_local_utm(&format!("{e:.2}mE {n:.2}mN"), Some(sydney)).unwrap(), sydney.0, sydney.1, 0.02);
+        assert!(parse_local_utm("563412mE 4812345mN", None).is_none());
+        assert!(parse_local_utm("563412 4812345", Some((43.6, -116.2))).is_none());
+    }
+
+    #[test]
+    fn degrees_decimal_minutes_round_trip_and_carry() {
+        let p = parse("43 30.512 N 114 18.2 W", None).unwrap();
+        assert_eq!(p.format, "ddm");
+        near(p, 43.0 + 30.512 / 60.0, -114.0 - 18.2 / 60.0, 0.001);
+        let text = ddm(42.99999999, -113.7);
+        assert!(text.starts_with("43° 0.000′ N"));
+        near(parse(&text, None).unwrap(), 43.0, -113.7, 0.001);
     }
 
     #[test]

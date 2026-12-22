@@ -54,6 +54,7 @@ import '../platform/phone_window.dart';
 import '../maps/measure.dart';
 import '../maps/ui/ring_menu.dart';
 import '../maps/user_layers.dart';
+import '../notebook/places.dart' show distanceM;
 import '../roads/road_chips.dart';
 import '../roads/road_event.dart' show RoadEventKind;
 import '../roads/road_event_card.dart';
@@ -1141,28 +1142,37 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         final id = h is Map && h['properties'] is Map ? (h['properties'] as Map)['id'] : null;
         final m = g.members.where((m) => m.key == id).firstOrNull;
         if (m == null || !mounted) continue;
-        HapticFeedback.selectionClick();
-        final fix = location.fix;
-        await showMemberSheet(
-          context,
-          state: g,
-          member: m,
-          fmt: nav.fmt,
-          from: fix == null ? null : (lat: fix.lat, lon: fix.lon),
-          onDirections: (m) {
-            final p = m.position;
-            if (p.hasPlace) nav.openDirections(MapPlace.pin(p.lat!, p.lon!, name: m.name));
-          },
-          onShowArea: (m) {
-            if (!m.position.hasPlace) return;
-            final b = groupAreaBox(m.position);
-            _fitArea(c, GeoBounds(south: b.south, west: b.west, north: b.north, east: b.east));
-          },
-        );
+        await _memberCard(g, m);
         return true;
       }
     } catch (_) {}
     return false;
+  }
+
+  Future<void> _memberCard(GroupsMapState g, MapMember member) {
+    HapticFeedback.selectionClick();
+    final fix = location.fix;
+    return showMemberSheet(
+      context,
+      state: g,
+      member: member,
+      fmt: nav.fmt,
+      from: fix == null ? null : (lat: fix.lat, lon: fix.lon),
+      onDirections: (m) {
+        final current = g.searchMembers.where((other) => other.key == m.key).firstOrNull;
+        if (current == null || current.approximate) return;
+        final p = current.position;
+        nav.openDirections(MapPlace.pin(p.lat!, p.lon!, name: current.name));
+      },
+      onShowArea: _showMemberArea,
+    );
+  }
+
+  void _showMemberArea(MapMember member) {
+    final c = _controller;
+    if (c == null || !member.position.hasPlace) return;
+    final b = groupAreaBox(member.position);
+    unawaited(_fitArea(c, GeoBounds(south: b.south, west: b.west, north: b.north, east: b.east)));
   }
 
   /// "Sharing with Family", under the search bar, while this device shares its location with a group (or has paused).
@@ -1757,7 +1767,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     if (c == null || !_styleReady) return;
     final mark = _stepPoint() ?? _spot;
     final choice = nav.routeChoice;
-    final sig = '${nav.routes.map((r) => r.routeId).join('+')}|${nav.routeIndex}|${nav.selected?.id}|${nav.phase == NavPhase.previewing}|${_area?.place.id}|${nav.searchOpen ? nav.results.map((r) => r.id).join(',') : ''}|${mark?.lat},${mark?.lon}|$_notebookSig|${choice?.token}';
+    final results = nav.searchOpen ? nav.results.where((r) => !r.isMember).toList() : const <MapPlace>[];
+    final selected = nav.selected ?? _searchSheetPin ?? _hiddenRepeaterPin;
+    final sig = '${nav.routes.map((r) => r.routeId).join('+')}|${nav.routeIndex}|${selected?.id}|${nav.phase == NavPhase.previewing}|${_area?.place.id}|${results.map((r) => r.id).join(',')}|${mark?.lat},${mark?.lon}|$_notebookSig|${choice?.token}';
     if (sig == _navSig) return;
     _navSig = sig;
     try {
@@ -1771,7 +1783,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       final pinImages = await _placePinImages();
       if (!mounted || c != _controller || sig != _navSig) return;
       final areaOn = _area != null && nav.selected?.id == _area!.place.id;
-      await c.setGeoJsonSource(kPinSource, pinGeoJson(areaOn ? null : nav.selected, nav.searchOpen ? nav.results : const [], mark: mark, pinImages: pinImages));
+      await c.setGeoJsonSource(kPinSource, pinGeoJson(areaOn ? null : selected, results, mark: mark, pinImages: pinImages));
     } catch (e) {
       appLog.add(LogLevel.standard, 'ERROR', 'map pins and routes not drawn: $e');
     }
@@ -1810,7 +1822,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       }
     }
     if (nb == null || _pins.isEmpty) return out;
-    final places = [?sel, if (nav.searchOpen) ...nav.results];
+    final places = [?sel, if (nav.searchOpen) ...nav.results.where((p) => !p.isMember)];
     for (final p in places) {
       if (p.isCategory) continue;
       final e = notebookEntryFor(p, _pins, savedKey: nav.savedFor(p)?.key);
@@ -1873,6 +1885,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     }
     // Another card, or none: the area's outline goes with its card.
     if (_area != null && nav.selected?.id != _area!.place.id) _area = null;
+    if (_searchOutline?.$1 != nav.selected?.id) _searchOutline = null;
     // A place was chosen: bring it into view (a town or county: the whole area).
     final sel = nav.selected;
     if (nav.phase == NavPhase.browsing && sel != null && _focusFor != sel.id) {
@@ -1880,6 +1893,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       final a = _area;
       if (a != null && a.place.id == sel.id) {
         _fitAreaOutline(a);
+      } else if (sel.bbox != null) {
+        unawaited(_fitSearchBounds(sel));
       } else if (sel.matched == 'pin') {
         unawaited(_lookUpPinCounty(sel));
         _focusPin(sel);
@@ -2417,7 +2432,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   Future<bool> _tapRepeater(math.Point<double> point) async {
     final c = _controller;
     final u = widget.userLayers;
-    if (c == null || u == null || u.repeaterLists.isEmpty) return false;
+    if (c == null || u == null || u.drawnRepeaters.isEmpty) return false;
     try {
       final hits = await c.queryRenderedFeatures(point, [kUserRepeaters], null);
       for (final h in hits) {
@@ -2438,19 +2453,214 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final c = _controller;
     if (c == null || nav.results.isEmpty) return false;
     try {
-      final hits = await c.queryRenderedFeatures(point, [kPinResults], null);
+      final hits = await c.queryRenderedFeatures(point, [kPinResults, if (_pinImages != null) kPinResultsIcon], null);
       for (final h in hits) {
         final props = h is Map ? h['properties'] : null;
         final id = props is Map ? props['id'] : null;
         final p = nav.results.where((r) => r.id == id && !r.isCategory).firstOrNull;
         if (p != null) {
-          HapticFeedback.selectionClick();
-          nav.select(p);
+          await _selectSearchResult(p);
           return true;
         }
       }
     } catch (_) {}
     return false;
+  }
+
+  MapPlace? _searchSheetPin;
+  (String, Map<String, dynamic>)? _searchOutline;
+
+  Widget? _searchResultIcon(MapPlace place) {
+    if (place.isMember) {
+      final m = widget.groupsMap?.searchMembers.where((m) => m.key == place.ref).firstOrNull;
+      if (m == null) return null;
+      return CircleAvatar(radius: 13, backgroundColor: m.color,
+        child: Text(m.initial, style: const TextStyle(color: Color(0xFF101010), fontWeight: FontWeight.w600)));
+    }
+    final ref = place.ref;
+    if (ref == null || !ref.startsWith('entry:')) return null;
+    final e = _pins.where((e) => e.id == ref.substring(6)).firstOrNull;
+    if (e == null) {
+      return Icon(place.type == 'repeater' ? Icons.cell_tower : Icons.push_pin_outlined,
+        color: pinTint(context, markerColor(place.pinColor).color), size: 26);
+    }
+    final look = PinLook.of(e, widget.notebooks?.notebook(e.notebookId), tactical: widget.themeId == CacheThemeId.tactical);
+    return Icon(look.glyph, color: look.tint, size: 26);
+  }
+
+  /// Both the result row and its map marker use this selection path.
+  Future<void> _selectSearchResult(MapPlace place) async {
+    final ref = place.ref;
+    final saved = ref?.startsWith('saved:') == true;
+    final book = saved ? widget.notebooks?.savedPlaces : null;
+    if (!place.isMine && !place.isMember && !saved) {
+      nav.select(place);
+      return;
+    }
+    final seq = ++_tapSeq;
+    final query = nav.query;
+    bool current() => mounted && seq == _tapSeq && nav.searchOpen && query == nav.query && nav.phase == NavPhase.browsing;
+    void unavailable() {
+      if (!current()) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(const SnackBar(content: Text('No longer available')));
+    }
+
+    void close() {
+      nav.closeSearch();
+      nav.clearSelection();
+      widget.userLayers?.clearRepeater();
+    }
+    if (place.isMember) {
+      final groups = widget.groupsMap;
+      final member = groups?.searchMembers.where((m) => m.key == ref).firstOrNull;
+      if (groups == null || member == null) {
+        unavailable();
+        return;
+      }
+      close();
+      if (member.approximate) {
+        _showMemberArea(member);
+      } else {
+        final lat = member.position.lat!, lon = member.position.lon!;
+        if (member.hidden) {
+          _searchSheetPin = MapPlace.pin(lat, lon, name: member.name);
+          unawaited(_pushNav());
+        }
+        unawaited(_showSpot(lat, lon));
+      }
+      try {
+        await _memberCard(groups, member);
+      } finally {
+        if (member.hidden && !member.approximate) {
+          _searchSheetPin = null;
+          if (mounted) unawaited(_pushNav());
+        }
+      }
+      return;
+    }
+    if (ref == null) {
+      unavailable();
+      return;
+    }
+    if (saved && book == null) {
+      try {
+        final records = await nav.backend.savedPlaces();
+        if (!current()) return;
+        if (records.any((s) => s.key == ref.substring(6))) {
+          nav.select(place);
+          return;
+        }
+      } catch (e) {
+        logError('Map search saved place', error: e);
+      }
+      unavailable();
+      return;
+    }
+    if (ref.startsWith('entry:') || book != null) {
+      NbEntry? entry;
+      try {
+        final notebooks = widget.notebooks;
+        if (notebooks != null) {
+          if (book == null) {
+            entry = await notebooks.entry(ref.substring(6));
+          } else {
+            final pins = await notebooks.pins(notebookId: book.id);
+            entry = pins.where((e) => e.place?.key == ref.substring(6)).firstOrNull;
+            entry ??= pins.where((e) {
+              final at = e.place;
+              return at != null && (at.key ?? '').isEmpty && entryTitle(e) == place.name
+                  && (at.lat - place.lat).abs() < 1e-6 && (at.lon - place.lon).abs() < 1e-6;
+            }).singleOrNull;
+          }
+        }
+      } catch (e) {
+        logError('Map search notebook entry', error: e);
+      }
+      final picked = entry;
+      if (!current()) return;
+      if (picked == null || picked.draft || !picked.onMap || picked.place == null) {
+        unavailable();
+        return;
+      }
+      close();
+      await _notebookCard(picked, fromSearch: true);
+      return;
+    }
+    if (!ref.startsWith('item:')) {
+      unavailable();
+      return;
+    }
+    final parts = ref.substring(5).split('/');
+    if (parts.length != 2) {
+      unavailable();
+      return;
+    }
+    final ord = int.tryParse(parts.last);
+    final layers = widget.userLayers;
+    if (layers == null || ord == null) {
+      unavailable();
+      return;
+    }
+    try {
+      if (place.type == 'repeater') {
+        final r = (await layers.repeaterSource(parts.first))?.rows.where((r) => r.item == ord).firstOrNull;
+        if (!current()) return;
+        if (r == null || !r.located) {
+          unavailable();
+          return;
+        }
+        close();
+        layers.showRepeater(r);
+        return;
+      }
+      final found = await layers.layerFeature(parts.first, ord);
+      if (!current()) return;
+      if (found == null) {
+        unavailable();
+        return;
+      }
+      final (layer, feature) = found;
+      final hit = tapFeatureFrom(feature, source: TapSource.imported, kind: layer.name,
+        tapLat: place.lat, tapLon: place.lon, notebookId: layer.notebookId);
+      if (hit == null) {
+        unavailable();
+        return;
+      }
+      final choice = tapChoiceFor(hit, bbox: place.bbox, itemRef: ref);
+      final geometry = feature['geometry'];
+      if (!layer.visible && place.bbox != null && geometry is Map) {
+        _searchOutline = (choice.place.id, Map<String, dynamic>.from(geometry));
+      }
+      HapticFeedback.selectionClick();
+      _openTapChoice(choice);
+    } catch (e) {
+      logError('Map search selection', error: e);
+      unavailable();
+    }
+  }
+
+  Future<void> _fitSearchBounds(MapPlace place) async {
+    final b = place.bbox;
+    final c = _controller;
+    if (b == null || c == null) return;
+    if ((b[3] - b[1]).abs() < 1 && distanceM(b[0], b[1], b[2], b[3]) < 5) {
+      await _showSpot(place.lat, place.lon);
+      return;
+    }
+    maps.setFollow(FollowMode.free);
+    WidgetsBinding.instance.ensureVisualUpdate();
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted || nav.selected?.id != place.id || c != _controller) return;
+    final pad = areaFitPadding(map: _fitMapSize(), header: _boxOf(_headerKey), chip: _boxOf(_chipKey),
+      buttons: _boxOf(_controlsKey), panel: _boxOf(_panelKey));
+    _camPad = null;
+    try {
+      await c.animateCamera(
+        CameraUpdate.newLatLngBounds(LatLngBounds(southwest: LatLng(b[0], b[1]), northeast: LatLng(b[2], b[3])),
+          left: pad.left, right: pad.right, top: pad.top, bottom: pad.bottom),
+        duration: const Duration(milliseconds: 600),
+      );
+    } catch (_) {}
   }
 
   /// A repeater was chosen: its card shows; one chosen outside the map (its list notebook) is brought into view.
@@ -2462,7 +2672,18 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       if (nav.selected != null) nav.clearSelection();
       if (r.located) _focusCard('repeater:${r.address}', r.lat!, r.lon!);
     }
+    unawaited(_pushNav());
     if (mounted) setState(() {});
+  }
+
+  MapPlace? get _hiddenRepeaterPin {
+    final layers = widget.userLayers;
+    final r = layers?.selectedRepeater.value;
+    if (r == null || !r.located) return null;
+    final entry = r.notebookEntry;
+    final hidden = entry == null ? layers?.layerById(r.listId)?.visible == false : !_pins.any((e) => e.id == entry.id);
+    if (!hidden) return null;
+    return MapPlace.pin(r.lat!, r.lon!, name: r.name);
   }
 
   /// The card of the repeater chosen on the map (null when none, or a place card or route is showing).
@@ -2471,6 +2692,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final r = u?.selectedRepeater.value;
     if (u == null || r == null) return null;
     final here = nav.here;
+    final entry = r.notebookEntry;
+    final openEntry = widget.onOpenEntry;
+    final openList = widget.onOpenRepeaterList;
     return RepeaterCard(
       repeater: r,
       distance: repeaterDistance(r, nav.fmt, fromLat: here?.lat ?? _lat, fromLon: here?.lon ?? _lon, fromMapCentre: here == null),
@@ -2481,7 +2705,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
               u.clearRepeater();
               nav.openDirections(MapPlace.pin(r.lat!, r.lon!, name: r.name));
             },
-      onOpenList: widget.onOpenRepeaterList == null ? null : () => widget.onOpenRepeaterList!(r),
+      onOpenList: entry != null
+          ? (openEntry == null ? null : () => openEntry(entry))
+          : (openList == null ? null : () => openList(r)),
     );
   }
 
@@ -2749,7 +2975,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         oldData = !a.linksPresent;
       } catch (_) {}
     }
-    if ((f.tier == TapTier.label && f.named && !f.poi) || (oldData && f.named)) {
+    if ((f.source == TapSource.basemap && f.tier == TapTier.label && f.named && !f.poi) || (oldData && f.named)) {
       // The places data the search box reads, for the label's name near it: the card then has what a search result has.
       try {
         candidates = (await nav.backend.search(f.name!, near: GeoPoint(f.lat, f.lon), limit: 5, meaning: false).timeout(const Duration(seconds: 3))).results;
@@ -2763,11 +2989,15 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       appLog.add(LogLevel.standard, 'INFO',
           'map tap ${f.poi ? 'poi' : 'label'} name="${f.name}" kind=${f.rawKind.isEmpty ? (f.kind.isEmpty ? '-' : f.kind) : f.rawKind} ${f.poi && !oldData ? 'link=${linked == null ? 'none' : 'found'}' : '${f.poi ? 'oldData ' : ''}candidates=${candidates.length} reachM=${reachM.round()}'} -> ${choice.place.id} ${choice.place.matched == kPoiMatched || choice.place.id.startsWith('loc:') ? 'no-match' : 'matched'}');
     }
+    _openTapChoice(choice);
+    return true;
+  }
+
+  void _openTapChoice(TapChoice choice) {
     final book = choice.notebookId;
     _tappedBook = book == null ? null : (placeId: choice.place.id, notebookId: book);
     widget.userLayers?.clearRepeater();
     nav.select(choice.place);
-    return true;
   }
 
   /// The card and outline of the town (or, on empty ground, the county) at a point, from what is on the phone: the catalogue's kept
@@ -2912,18 +3142,41 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final on = a != null && nav.selected?.id == a.place.id;
     if (!on) _areaPad = null;
     try {
-      await c.setGeoJsonSource(kAreaSource, areaOutlineGeoJson(on ? a.geometry : null));
+      final search = _searchOutline;
+      final geometry = on ? a.geometry : search != null && nav.selected?.id == search.$1 && nav.phase == NavPhase.browsing ? search.$2 : null;
+      await c.setGeoJsonSource(kAreaSource, areaOutlineGeoJson(geometry));
     } catch (_) {}
     await _pushAreaFade(c);
   }
 
-  void _notebookCard(NbEntry e) {
+  Future<void> _notebookCard(NbEntry e, {bool fromSearch = false}) async {
     final book = widget.notebooks?.notebook(e.notebookId);
-    showFittedSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => NotebookPinSheet(entry: e, book: book, nav: nav, onOpenEntry: widget.onOpenEntry),
-    );
+    final layers = widget.userLayers;
+    if (layers != null && book != null && book.isRepeaters) {
+      nav.clearSelection();
+      layers.showRepeater(Repeater.fromNotebook(e, book), focus: fromSearch);
+      return;
+    }
+    final at = e.place;
+    if (fromSearch && at != null) {
+      if (!_pins.any((p) => p.id == e.id)) {
+        _searchSheetPin = MapPlace.pin(at.lat, at.lon, name: entryTitle(e));
+        unawaited(_pushNav());
+      }
+      unawaited(_showSpot(at.lat, at.lon));
+    }
+    try {
+      await showFittedSheet<void>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => NotebookPinSheet(entry: e, book: book, nav: nav, onOpenEntry: widget.onOpenEntry),
+      );
+    } finally {
+      if (fromSearch && _searchSheetPin != null) {
+        _searchSheetPin = null;
+        if (mounted) unawaited(_pushNav());
+      }
+    }
   }
 
   Future<void> _onMapTap(math.Point<double> point, LatLng at) async {
@@ -3889,6 +4142,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final regions = widget.regions;
     return NavSearchBar(
       nav: nav, fmt: nav.fmt, regions: regions,
+      onResult: (p) => unawaited(_selectSearchResult(p)),
+      resultIcon: _searchResultIcon,
       localArea: widget.offerFirstArea && regions != null && nav.selected == null
           ? FirstAreaOffer(regions: regions, fix: fix, locate: () => _locate(explained: true))
           : null,

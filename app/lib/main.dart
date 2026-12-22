@@ -1500,6 +1500,7 @@ class _CacheAppState extends State<CacheApp> {
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
     diagnostics: _diagnostics,
+    groupsMap: groupsMap,
     placeRecovery: notebooks,
     onPlaceRestored: () async { await placeNotebookDeps.placesChanged?.call(); },
     savedPlacesShared: () => notebooks.notebooks.any((book) => book.savedPlaces && _notebookDeleteIsShared(book, null)),

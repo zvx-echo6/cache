@@ -7,6 +7,7 @@ import 'package:cache/location/location_service.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/maps/maps_state.dart';
 import 'package:cache/nav/nav_state.dart';
+import 'package:cache/nav/map_search_results.dart';
 import 'package:cache/nav/saved_first.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/search/app_search_providers.dart';
@@ -69,6 +70,55 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('the rule', () {
+    test('Maps keeps the actual saved entry, then name matches, then exact members and scored results', () {
+      final saved = savedAsPlace(const SavedPlaceRecord(key: 'q', name: 'Rally', lat: 42.5, lon: -113.5));
+      MapPlace hit(String id, String source, String matched, double score, {double lon = -113.5}) =>
+          MapPlace(id: id, ref: id, type: 'place', name: 'Rally', kind: '', lat: 42.5, lon: lon, source: source, matched: matched, score: score);
+      final rows = mapSearchResults('Rally', [saved], [
+        hit('entry:a', 'mine', 'saved', 0.9),
+        hit('entry:b', 'mine', 'name', 0.8, lon: -113.6),
+        hit('item:y2/1', 'mine', 'name', 0.7, lon: -113.7),
+        hit('duplicate', 'places', 'name', 1.0),
+        hit('nearby', 'places', 'name', 0.8, lon: -113.65),
+        hit('weak', 'mine', 'text', 0.5, lon: -113.67),
+      ], [hit('member:exact', 'member', 'name', 0.6), hit('member:prefix', 'member', 'text', 0.55)]);
+      expect(rows.map((p) => p.id), ['entry:a', 'entry:b', 'item:y2/1', 'nearby', 'member:exact', 'member:prefix', 'weak']);
+      final pin = MapPlace.pin(42.5, -113.5);
+      expect(mapSearchResults('42.5,-113.5', [saved], [pin], rows), [pin]);
+    });
+
+    test('Maps reserves three personal slots and three nearest exact place slots for a chain name', () {
+      MapPlace hit(String id, String type, {String source = 'places', double score = 0.8, double? metres}) =>
+          MapPlace(id: id, ref: id, type: type, source: source, name: 'Maverik', kind: '',
+            lat: 42.5, lon: -113.5, matched: 'name', score: score, distanceM: metres);
+      final rows = mapSearchResults('Maverik', const [], [
+        for (var i = 12; i >= 1; i--) hit('place:$i', 'place', metres: i * 100.0),
+        hit('item:layer', 'layer_pin', source: 'mine'),
+        hit('entry:pin', 'entry', source: 'mine'),
+        hit('street:maverik', 'street', score: 0.95),
+      ], [
+        hit('member:1', 'member', source: 'member'),
+        hit('member:2', 'member', source: 'member'),
+      ]);
+      expect(rows.take(7).map((p) => p.id), [
+        'entry:pin', 'item:layer', 'member:1', 'place:1', 'place:2', 'place:3', 'street:maverik',
+      ]);
+      expect(rows.where((p) => p.type == 'place'), hasLength(12));
+    });
+
+    test('Maps protects an exact town and a category, and only promotes three name starts', () {
+      MapPlace own(String id, String name, double score) =>
+          MapPlace(id: id, type: 'entry', name: name, kind: '', lat: 43, lon: -116, source: 'mine', matched: 'name', score: score);
+      const town = MapPlace(id: 'town:b', type: 'town', name: 'Boise', kind: 'City', lat: 43, lon: -116);
+      const category = MapPlace(id: 'category:camp', type: 'category', name: 'Campground', kind: 'Category', lat: 0, lon: 0);
+      const place = MapPlace(id: 'place:c', type: 'place', name: 'Boise Park', kind: 'Park', lat: 43, lon: -116, score: 0.8);
+      final rows = mapSearchResults('Boise', const [], [
+        own('later', 'Camp Boise', 0.5), town, category, place,
+        for (var i = 1; i <= 4; i++) own('pin$i', 'Boise pin $i', 0.6),
+      ], const []);
+      expect(rows.map((p) => p.id), ['town:b', 'category:camp', 'pin1', 'pin2', 'pin3', 'place:c', 'pin4', 'later']);
+    });
+
     test('whole name, then a start of the name or of a word, then held anywhere; case, apostrophes and spaces do not matter', () {
       expect(savedMatch("Rowan's House", "Rowan's House"), 0);
       expect(savedMatch("Rowan's House", "rowan's house"), 0);

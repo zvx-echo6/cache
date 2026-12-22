@@ -72,6 +72,8 @@ pub struct SearchOpts {
     pub prepared: Option<PrepareAnswer>,
     /// A tapped chip of the base map: the answer is the place the build linked it to, never a search.
     pub poi: Option<PoiProbe>,
+    /// Include results available only in the interactive Maps search.
+    pub map_items: bool,
 }
 
 /// A chip as the base map's `pois` layer gives it: its tile `kind`, its name and its point.
@@ -85,7 +87,7 @@ pub struct PoiProbe {
 
 impl Default for SearchOpts {
     fn default() -> Self {
-        SearchOpts { near: None, limit: 10, meaning: true, vector: None, prepared: None, poi: None }
+        SearchOpts { near: None, limit: 10, meaning: true, vector: None, prepared: None, poi: None, map_items: false }
     }
 }
 
@@ -147,6 +149,54 @@ fn stems(s: &str) -> Vec<String> {
 
 fn norm(s: &str) -> String {
     words(s).join(" ")
+}
+
+/// A user's own map item, supplied by the host after ruling out coordinates and chip lookups.
+pub struct PersonalHit {
+    pub key: String,
+    pub kind: &'static str,
+    pub name: String,
+    pub detail: String,
+    pub lat: f64,
+    pub lon: f64,
+    pub bbox: Option<[f64; 4]>,
+    pub hidden: bool,
+    pub pin_color: Option<String>,
+    /// Saved place, notebook, layer, or a match in text other than the name.
+    pub name_rank: u8,
+}
+
+fn map_score(relevance: f64, centre: Option<(f64, f64)>, lat: f64, lon: f64) -> f64 {
+    let close = centre.map_or(0.5, |(la, lo)| (-haversine_km(la, lo, lat, lon) / CLOSE_KM).exp());
+    W_RELEVANCE * relevance + (1.0 - W_RELEVANCE) * close
+}
+
+impl PersonalHit {
+    fn score(&self, centre: Option<(f64, f64)>) -> f64 {
+        map_score(if self.name_rank > 0 { 1.0 } else { 0.6 }, centre, self.lat, self.lon)
+    }
+
+    fn matches_place(&self, place: &Cand) -> bool {
+        norm(&self.name) == norm(&place.name) && haversine_km(self.lat, self.lon, place.lat, place.lon) <= 0.01
+    }
+
+    fn to_json(&self, near: Option<(f64, f64)>, score: f64) -> Value {
+        let mut m = json!({
+            "id": self.key, "ref": self.key, "source": "mine", "type": self.kind, "name": self.name,
+            "detail": self.detail, "hidden": self.hidden, "lat": self.lat, "lon": self.lon,
+            "matched": match self.name_rank { 3 => "saved", 1 | 2 => "name", _ => "text" },
+            "score": round_to(score, 3),
+        });
+        let row = m.as_object_mut().expect("object");
+        from_near(near, self.lat, self.lon, row);
+        if let Some(bbox) = self.bbox {
+            row.insert("bbox".into(), json!(bbox));
+        }
+        if let Some(color) = &self.pin_color {
+            row.insert("pin_color".into(), json!(color));
+        }
+        m
+    }
 }
 
 // ---- results ---------------------------------------------------------------------------------------------------------
@@ -349,6 +399,10 @@ pub fn coordinates_json(core: &PlacesCore, lat: f64, lon: f64, near: Option<(f64
     let mut formats = Map::new();
     formats.insert("decimal".into(), json!(format!("{:.5}, {:.5}", lat, lon)));
     formats.insert("dms".into(), json!(dms(lat, lon)));
+    formats.insert("ddm".into(), json!(coord::ddm(lat, lon)));
+    if let Some(u) = coord::utm(lat, lon) {
+        formats.insert("utm".into(), json!(u));
+    }
     if let Some(u) = coord::usng(lat, lon) {
         formats.insert("usng".into(), json!(u));
     }
@@ -517,6 +571,13 @@ impl PlacesCore {
 
     /// One query. `embed` makes the query vector when `opts` has none and the pack has vectors.
     pub fn search(&self, query: &str, opts: &SearchOpts, embed: Option<Embed>) -> Result<Value, MapError> {
+        self.search_with_personal(query, opts, embed, |_, _| Vec::new())
+    }
+
+    pub fn search_with_personal(
+        &self, query: &str, opts: &SearchOpts, embed: Option<Embed>,
+        personal: impl FnOnce(&str, Option<(f64, f64)>) -> Vec<PersonalHit>,
+    ) -> Result<Value, MapError> {
         let q = query.trim();
         let packs = self.packs.current();
         let limit = opts.limit.clamp(1, 30);
@@ -542,6 +603,9 @@ impl PlacesCore {
 
         // 1. coordinates (a short Plus Code followed by a town name takes that town as its reference)
         let mut parsed = coord::parse(q, opts.near);
+        if parsed.is_none() && opts.map_items {
+            parsed = coord::parse_local_utm(q, opts.near);
+        }
         if parsed.is_none() {
             if let Some((code, town)) = q.split_once(char::is_whitespace) {
                 if code.contains('+') && !town.trim().is_empty() {
@@ -563,11 +627,7 @@ impl PlacesCore {
             out.insert("warning_code".into(), json!(code));
         }
         if !installed {
-            out.insert("interpreted".into(), json!({"kind": "text"}));
-            out.insert("meaning".into(), json!("off"));
-            out.insert("results".into(), json!([]));
             out.insert("warning".into(), json!("no places data is installed"));
-            return Ok(Value::Object(out));
         }
 
         // 2. an anchor town
@@ -576,6 +636,24 @@ impl PlacesCore {
         let anchor = self.anchor(&packs, q, &vocab);
         let rest = anchor.as_ref().map(|(_, r)| r.clone());
         let centre = anchor.as_ref().map(|(l, _)| (l.lat, l.lon)).or(opts.near);
+        let query_name = norm(q);
+        let starts_name = |hit: &PersonalHit| hit.name_rank > 0 && !query_name.is_empty() && norm(&hit.name).starts_with(&query_name);
+        let mine = personal(q, centre);
+        let mut mine: Vec<_> = mine.into_iter().map(|hit| {
+            let starts = starts_name(&hit);
+            let score = if starts { hit.score(centre) } else { map_score(0.6, centre, hit.lat, hit.lon) };
+            (starts, score, hit)
+        }).collect();
+        let compare = |(a_starts, a_score, a): &(bool, f64, PersonalHit), (b_starts, b_score, b): &(bool, f64, PersonalHit)| {
+            b_starts.cmp(a_starts).then_with(|| if *a_starts { b.name_rank.cmp(&a.name_rank) } else { std::cmp::Ordering::Equal })
+                .then_with(|| b_score.total_cmp(a_score)).then_with(|| a.key.cmp(&b.key))
+        };
+        let cap = limit.min(8);
+        if mine.len() > cap {
+            mine.select_nth_unstable_by(cap, compare);
+            mine.truncate(cap);
+        }
+        mine.sort_unstable_by(compare);
         let q_words = stems(rest.as_deref().unwrap_or(q));
         // A house number and street in a named town ("321 2nd Ave E, Twin Falls"): only addresses in or near that town answer
         // it, and none means nothing was found there (not the same number on a street of that name in another town).
@@ -594,7 +672,7 @@ impl PlacesCore {
         }
 
         // 5. meaning
-        let mut meaning = if opts.meaning && in_town.is_none() { "no_vectors" } else { "off" };
+        let mut meaning = if installed && opts.meaning && in_town.is_none() { "no_vectors" } else { "off" };
         let mut meaning_places: Vec<(Cand, f64)> = Vec::new();
         let with_vectors: Vec<&Arc<Pack>> = if opts.meaning && in_town.is_none() { packs.iter().filter(|p| p.embedding().is_some()).collect() } else { Vec::new() };
         if !with_vectors.is_empty() {
@@ -684,8 +762,11 @@ impl PlacesCore {
         let mut name_hits: Vec<GeoHit> = self.geo.forward(q, centre, 12);
         // A town whose name is the query ("Filer") is what was searched for: it leads the places, ahead of the streets, shops
         // and addresses named after it, however near they are.
-        let exact_towns: HashSet<String> =
-            name_hits.iter().filter(|h| h.kind == HitKind::Locality && h.name_match >= EXACT_NAME_MATCH).map(|h| h.address.clone()).collect();
+        let exact_town = |h: &&GeoHit| h.kind == HitKind::Locality && h.name_match >= EXACT_NAME_MATCH;
+        let exact_towns: HashSet<_> = name_hits.iter().filter(exact_town).map(|h| h.address.clone()).collect();
+        let exact_places: HashSet<_> = name_hits.iter().filter(|h| {
+            opts.map_items && h.kind == HitKind::Place && norm(&h.name) == query_name
+        }).map(|h| h.address.clone()).collect();
         if let Some(r) = rest.as_deref().filter(|r| !r.trim().is_empty()) {
             name_hits.extend(self.geo.forward(r, centre, 8));
         }
@@ -777,12 +858,10 @@ impl PlacesCore {
         let mut scored: Vec<(bool, f64, Value)> = Vec::new();
         let mut keep: Vec<(f64, Cand)> = Vec::new();
         for c in uniq {
-            let close = match centre {
-                Some((la, lo)) => (-haversine_km(la, lo, c.lat, c.lon) / CLOSE_KM).exp(),
-                None => 0.5,
-            };
-            let score = W_RELEVANCE * c.rel + (1.0 - W_RELEVANCE) * close;
-            keep.push((score, c));
+            if mine.iter().all(|(_, _, item)| !(item.matches_place(&c)
+                && (item.key.starts_with("entry:") || (!exact_towns.contains(&c.id) && !exact_places.contains(&c.id))))) {
+                keep.push((map_score(c.rel, centre, c.lat, c.lon), c));
+            }
         }
         // the same shop listed twice (an OSM and an Overture record) shows once
         keep.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -793,17 +872,69 @@ impl PlacesCore {
             }
             kept.push((s, c));
         }
+        let mut towns = Vec::new();
+        let mut places = Vec::new();
         for (s, c) in kept {
-            scored.push((exact_towns.contains(&c.id), s, cand_json(&c, opts.near, s)));
+            let row = cand_json(&c, opts.near, s);
+            let town = exact_towns.contains(&c.id);
+            if opts.map_items && town {
+                towns.push(row);
+            } else if exact_places.contains(&c.id) {
+                let distance = centre.map_or(0.0, |(lat, lon)| haversine_km(lat, lon, c.lat, c.lon));
+                places.push((distance, s, row));
+            } else {
+                scored.push((town, s, row));
+            }
         }
-        // category rows lead (they are what "pharmacy" means), then places by score
-        let mut results: Vec<Value> = Vec::new();
+        // Categories and exact towns lead. Reserve space for personal matches before
+        // promoting exact places, since a chain can supply an entire page of names.
+        let mut results = Vec::new();
         let mut cat_sorted = rows_json;
         cat_sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let cat_n = cat_sorted.len().min(2);
         results.extend(cat_sorted.into_iter().take(cat_n).map(|(_, v)| v));
+        let mut remaining = limit;
+        let town_count = towns.len().min(remaining);
+        results.extend(towns.into_iter().take(town_count));
+        remaining -= town_count;
+        let lead = mine.iter().take_while(|(starts, _, _)| *starts).count().min(3).min(remaining);
+        for (_, score, hit) in mine.iter().take(lead) {
+            results.push(hit.to_json(opts.near, *score));
+        }
+        remaining -= lead;
+        for (_, _, hit) in mine.iter().skip(lead) {
+            let score = map_score(0.6, centre, hit.lat, hit.lon);
+            scored.push((false, score, hit.to_json(opts.near, score)));
+        }
+        places.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        let place_count = places.len().min(3).min(remaining);
+        for (i, (_, score, row)) in places.into_iter().enumerate() {
+            if i < place_count {
+                results.push(row);
+            } else {
+                scored.push((false, score, row));
+            }
+        }
+        remaining -= place_count;
+        if opts.map_items {
+            let trailing_town = anchor.as_ref().map(|(town, rest)| (rest.as_str(), town.name.as_str()));
+            let street_hits = crate::geocoder::street_names(&packs, q, centre, trailing_town, !opts.meaning);
+            for street in street_hits {
+                let [south, west, north, east] = street.bbox;
+                let (lat, lon) = ((south + north) / 2.0, (west + east) / 2.0);
+                let score = map_score(street.relevance, centre, lat, lon);
+                let mut row = Map::new();
+                from_near(opts.near, lat, lon, &mut row);
+                row.extend(json!({
+                    "id": street.id, "name": street.name, "type": "street", "kind": "Street",
+                    "address": street.detail, "lat": lat, "lon": lon, "bbox": street.bbox,
+                    "score": round_to(score, 3), "matched": "name",
+                }).as_object().expect("object").clone());
+                scored.push((false, score, Value::Object(row)));
+            }
+        }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)));
-        results.extend(scored.into_iter().map(|(_, _, v)| v).take(limit));
+        results.extend(scored.into_iter().map(|(_, _, v)| v).take(remaining));
 
         out.insert(
             "interpreted".into(),
@@ -883,12 +1014,12 @@ fn nearest_of_kind(packs: &[Arc<Pack>], kind: &str, lat: f64, lon: f64, limit: u
 }
 
 /// The request of `cs_map_search`: `{"query", "near"?: {"lat","lon"}, "limit"?, "meaning"?, "query_vector"?: {"model","vector"},
-/// "poi"?: {"kind","name","lat","lon"}}`. With `poi` the answer is the place the places build linked that chip to (`results` has
+/// "map_items"?, "poi"?: {"kind","name","lat","lon"}}`. With `poi` the answer is the place the places build linked that chip to (`results` has
 /// that one place with `matched` "link", or nothing when the build has no link for it); `query` is not searched.
 pub fn parse_request(v: &Value) -> Result<(String, SearchOpts), MapError> {
     let o = v.as_object().ok_or_else(|| bad("the request must be a JSON object"))?;
     for k in o.keys() {
-        if !["query", "near", "limit", "meaning", "query_vector", "poi"].contains(&k.as_str()) {
+        if !["query", "near", "limit", "meaning", "query_vector", "poi", "map_items"].contains(&k.as_str()) {
             return Err(bad(format!("{k}: not allowed")));
         }
     }
@@ -925,7 +1056,11 @@ pub fn parse_request(v: &Value) -> Result<(String, SearchOpts), MapError> {
             lon: p["lon"].as_f64().filter(|x| x.abs() <= 180.0).ok_or_else(|| bad("poi.lon must be a number in range"))?,
         }),
     };
-    Ok((query, SearchOpts { near, limit, meaning, vector, prepared: None, poi }))
+    let map_items = match o.get("map_items") {
+        None => false,
+        Some(m) => m.as_bool().ok_or_else(|| bad("map_items must be true or false"))?,
+    };
+    Ok((query, SearchOpts { near, limit, meaning, vector, prepared: None, poi, map_items }))
 }
 
 #[cfg(test)]
