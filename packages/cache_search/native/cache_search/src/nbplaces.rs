@@ -103,6 +103,9 @@ impl Ext {
     /// `cs_notebook`: one op of Notebooks (cache_search.h lists them), with the saved places and the map layers kept in step.
     pub fn notebook(&self, op: &str, args_json: Option<&str>) -> Result<String> {
         let nb = self.nb()?;
+        if op.starts_with("track_") {
+            return nb.call(op, args_json).map_err(nb_err);
+        }
         let _guard = PLACE_OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
         self.ready_places();
         self.migrate_repeaters_once();
@@ -545,15 +548,27 @@ impl Ext {
         }
         let path = args.get("path").and_then(Value::as_str).ok_or_else(|| Error::bad_json("path is missing"))?;
         let file = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
-        let meta = std::fs::metadata(path).map_err(|e| Error::io(format!("{path}: {e}")))?;
+        use std::io::Read;
+        let input = std::fs::File::open(path).map_err(|e| Error::io(format!("{path}: {e}")))?;
+        let meta = input.metadata().map_err(|e| Error::io(format!("{path}: {e}")))?;
         if meta.len() > mapdata::MAX_FILE_BYTES {
             return Err(Error::bad_json(format!("{file}: larger than {} MB", mapdata::MAX_FILE_BYTES >> 20)));
         }
-        let bytes = std::fs::read(path).map_err(|e| Error::io(format!("{path}: {e}")))?;
+        let mut bytes = Vec::new();
+        input.take(mapdata::MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| Error::io(format!("{path}: {e}")))?;
+        if bytes.len() as u64 > mapdata::MAX_FILE_BYTES {
+            return Err(Error::bad_json(format!("{file}: larger than {} MB", mapdata::MAX_FILE_BYTES >> 20)));
+        }
         let kind = mapdata::file_kind(&file, &bytes)
             .filter(|k| *k != mapdata::FileKind::ChirpCsv)
             .ok_or_else(|| Error::bad_json(format!("{file}: places come from a .kml, .kmz, .gpx, .geojson or .json file")))?;
-        let parsed = mapdata::parse_layer(kind, &bytes).map_err(|e| Error::bad_json(format!("{file}: {}", e.message)))?;
+        let parsed_error = |e: cache_user::Error| Error::bad_json(format!("{file}: {}", e.message));
+        let (parsed, tracks, empty_tracks) = if kind == mapdata::FileKind::Gpx {
+            let gpx = mapdata::gpx::parse_tracks(&bytes).map_err(parsed_error)?;
+            (gpx.layer, gpx.tracks, gpx.empty_tracks)
+        } else {
+            (mapdata::parse_layer(kind, &bytes).map_err(parsed_error)?, Vec::new(), 0)
+        };
         let when = args.get("now").and_then(Value::as_str).map(str::to_string).unwrap_or_else(now_iso);
         let nb_id = match args.get("notebook_id").and_then(Value::as_str) {
             Some(id) => {
@@ -561,7 +576,14 @@ impl Ext {
                 if n["template"] != "places" {
                     return Err(Error::bad_json("places are imported into a Places notebook"));
                 }
-                id.to_string()
+                if n["tracks_book"] == true {
+                    if !parsed.features.is_empty() {
+                        return Err(Error::bad_json("choose an ordinary Places notebook for waypoints or routes"));
+                    }
+                    String::new()
+                } else {
+                    id.to_string()
+                }
             }
             // A file with no points makes no empty notebook: its lines and areas become a map layer of their own (below).
             None if !parsed.features.iter().any(|f| matches!(f.geom, Geom::Point(..))) => String::new(),
@@ -669,7 +691,17 @@ impl Ext {
             None => 0,
         };
         let notebook = if nb_id.is_empty() { Value::Null } else { self.nb_call("notebook", &json!({"id": nb_id}))? };
-        Ok(json!({"notebook": notebook, "places": places, "updated": updated, "lines": lines, "areas": areas, "skipped": shapes.len() - kept, "layer": layer_made}))
+        let track_count = tracks.len();
+        let added = if tracks.is_empty() {
+            json!({"track_ids": [], "tracks_notebook_id": null})
+        } else {
+            self.nb()?.import_tracks(tracks, &when).map_err(nb_err)?
+        };
+        Ok(json!({
+            "notebook": notebook, "places": places, "updated": updated, "lines": lines, "areas": areas,
+            "skipped": shapes.len() - kept, "layer": layer_made, "tracks": track_count, "empty_tracks": empty_tracks,
+            "track_ids": added["track_ids"], "tracks_notebook_id": added["tracks_notebook_id"],
+        }))
     }
 }
 

@@ -41,7 +41,9 @@ class HttpDemTiles implements DemTiles {
 /// The map's own tile server on this device (127.0.0.1): the elevation layer's downloaded tiles, and the ones viewed before.
 /// Used inside the background isolate, so it carries only the address.
 class LocalServerDemTiles implements DemTiles {
-  LocalServerDemTiles(this.urlTemplate);
+  LocalServerDemTiles(this.urlTemplate, {this.timeout = const Duration(seconds: 20)});
+
+  final Duration timeout;
 
   /// `http://127.0.0.1:<port>/layers/<id>/{z}/{x}/{y}`.
   final String urlTemplate;
@@ -49,17 +51,17 @@ class LocalServerDemTiles implements DemTiles {
 
   @override
   Future<Uint8List?> tile(int z, int x, int y) async {
-    final c = _client ??= (HttpClient()..connectionTimeout = const Duration(seconds: 3));
+    final c = _client ??= (HttpClient()..connectionTimeout = (timeout < const Duration(seconds: 3) ? timeout : const Duration(seconds: 3)));
     final url = urlTemplate.replaceAll('{z}', '$z').replaceAll('{x}', '$x').replaceAll('{y}', '$y');
     try {
       final req = await c.getUrl(Uri.parse(url));
-      final res = await req.close().timeout(const Duration(seconds: 20));
+      final res = await req.close().timeout(timeout);
       if (res.statusCode != 200) {
         await res.drain<void>();
         return null;
       }
       final b = BytesBuilder(copy: false);
-      await for (final chunk in res) {
+      await for (final chunk in res.timeout(timeout)) {
         b.add(chunk);
       }
       return b.takeBytes();

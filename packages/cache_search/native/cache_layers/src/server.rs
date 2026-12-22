@@ -229,6 +229,8 @@ fn handle(inner: &Arc<Inner>, sched: &Arc<Sched>, port: u16, first_base: &Arc<On
             match inner.tile_local(id, z, x, y) {
                 Ok(Some(t)) => tile_response(req, Ok(t), marker.as_deref()),
                 Err(e) => tile_response(req, Err(e), None),
+                Ok(None) if url.split_once('?').is_some_and(|(_, query)| query.split('&').any(|p| p == "local=1")) =>
+                    respond(req, 404, Vec::new(), vec![]),
                 Ok(None) => {
                     let cap = inner.def(id).map(|d| d.max_parallel()).unwrap_or(4);
                     sched.submit(

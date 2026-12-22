@@ -15,6 +15,12 @@ import '../groups/groups_map_ui.dart';
 import '../location/coords.dart';
 import '../linux_ui.dart';
 import '../location/location_service.dart';
+import '../tracks/track_map.dart';
+import '../tracks/track_model.dart';
+import '../tracks/track_recorder.dart';
+import '../tracks/pace_counter.dart';
+import '../tracks/pace_controls.dart';
+import '../tracks/track_strip.dart';
 import '../location/location_web_ui.dart';
 import '../location/position_source.dart';
 import '../maps/geo.dart';
@@ -346,7 +352,7 @@ const Duration kCreditsFoldAfter = Duration(seconds: 5);
 void resetCreditsLaunch() => _creditsShownThisLaunch = false;
 
 class MapsScreen extends StatefulWidget {
-  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.offerFirstArea = false, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings});
+  const MapsScreen({super.key, required this.location, required this.maps, required this.nav, required this.themeId, this.offerFirstArea = false, this.glyphsLoader, this.regions, this.notebooks, this.onOpenEntry, this.onNewEntryAt, this.userLayers, this.onOpenRepeaterList, this.onOpenNotebook, this.onOpenList, this.about, this.elevation, this.snapshotter, this.imagePixelRatio, this.drive, this.active = true, this.onBackToJump, this.areas, this.roadEvents, this.groupsMap, this.onOpenSettings, this.tracks, this.paces});
 
   /// The screen's pixels per point, for the images drawn for the map (the pins: pinImageRatio); null: this screen's own. The
   /// guide's map pictures stand for another screen than the one their test draws on, and give that screen's.
@@ -388,6 +394,8 @@ class MapsScreen extends StatefulWidget {
 
   /// Where the groups' members are: drawn as dots and areas, with the sharing chip and the member sheet; null leaves them off the map.
   final GroupsMapState? groupsMap;
+  final TrackRecorder? tracks;
+  final PaceCounter? paces;
 
   /// Opens Maps settings: the gear, the top round button above Layers (left out when null: the browser and the tests that have no Settings).
   final VoidCallback? onOpenSettings;
@@ -696,7 +704,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   /// The layer sheet ([focus]: the layer whose switch is brought into view).
   Future<void> _openLayers({String? focus}) => showLayerSheet(context, maps, location,
-      regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, groupsMap: widget.groupsMap, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
+      regions: widget.regions, notebooks: widget.notebooks, userLayers: widget.userLayers, groupsMap: widget.groupsMap, onOpenTrack: widget.onOpenEntry, onOpenNotebook: widget.onOpenNotebook, onOpenList: widget.onOpenList, focusLayer: focus);
 
   /// The whole of [r] in view, clear of what covers the map (any phase: the route fit of the preview is [_fitRoute]).
   Future<void> _fitWhole(MapLibreMapController c, MapRoute r, {List<MapRoute> candidates = const []}) async {
@@ -750,6 +758,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     nav.addListener(_onNav);
     widget.notebooks?.addListener(_pushNotebooks);
     widget.notebooks?.addListener(_notebooksChanged);
+    widget.tracks?.addListener(_tracksChanged);
+    _trackStripShown = _showTrackStrip;
     widget.userLayers?.addListener(_pushUser);
     widget.userLayers?.selectedRepeater.addListener(_onRepeater);
     // A repeater chosen before this screen existed (a cold launch from its list): the listener will not tell of it, so look once.
@@ -804,6 +814,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       _beginMapTiming();
       if (_controller != null) unawaited(_observeFirstBaseTile());
       if (_mapSettled) unawaited(maps.loadInventory());
+      unawaited(_pushTracks());
     }
     if (!old.active && widget.active) _takeLayerAsk();
     if (old.active && !widget.active && _peek) {
@@ -830,6 +841,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     nav.removeListener(_onNav);
     widget.notebooks?.removeListener(_pushNotebooks);
     widget.notebooks?.removeListener(_notebooksChanged);
+    widget.tracks?.removeListener(_tracksChanged);
     widget.userLayers?.removeListener(_pushUser);
     widget.userLayers?.selectedRepeater.removeListener(_onRepeater);
     widget.roadEvents?.removeListener(_onRoadEvents);
@@ -972,6 +984,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
 
   void _onMapIdle() {
     if (!_styleReady) return;
+    unawaited(_pushTracks());
     final hadOnlyBase = _baseOnly;
     _mapSettled = true;
     _mapTiming('first map idle');
@@ -1055,6 +1068,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     _userSig = -1;
     await _pushUser();
     await _pushMeasure();
+    await _pushTracks();
     await _pushRoadEvents();
     _groupsSig = null;
     await _pushGroups();
@@ -2227,11 +2241,159 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   int _userSig = -1;
   int _notebookSeen = -1;
 
+  bool _trackStripShown = false, _drawingTracks = false, _drawTracksAgain = false;
+  int _savedTrackRevision = -1, _trackStyle = -1, _liveCount = 0;
+  int _trackDisplayLimit = 0;
+  String? _liveId;
+  List<NbEntry> _savedTrackEntries = const [];
+  final _savedTrackGeometry = SavedTrackGeometryCache();
+  Map<String, dynamic> _savedTrackData = emptyTracksGeoJson;
+  TrackGeometry? _liveTrack;
+
+  bool get _showTrackStrip {
+    final tracks = widget.tracks;
+    return tracks != null && (tracks.summary != null || tracks.problem != null || tracks.lastSaved != null);
+  }
+
+  void _tracksChanged() {
+    if (!mounted || !widget.active) return;
+    if (_showTrackStrip != _trackStripShown) {
+      setState(() => _trackStripShown = _showTrackStrip);
+      if (nav.route case final route? when nav.phase == NavPhase.previewing && !_fitTouched) {
+        _fitRoute(route);
+      }
+    }
+    unawaited(_pushTracks());
+  }
+
+  Future<void> _pushTracks() async {
+    final c = _controller, tracks = widget.tracks;
+    if (c == null || tracks == null || !_styleReady || !_mapSettled || _baseOnly || !widget.active || !phoneWindow.visible.value) return;
+    if (_drawingTracks) {
+      _drawTracksAgain = true;
+      return;
+    }
+    _drawingTracks = true;
+    final style = _styleGeneration;
+    bool valid() => mounted && widget.active && identical(c, _controller) && style == _styleGeneration;
+    try {
+      final rev = widget.notebooks?.revision ?? 0;
+      final limit = _zoom < 8 ? 700 : _zoom < 12 ? 2000 : _zoom < 15 ? 7000 : 16000;
+      final rescale = limit != _trackDisplayLimit;
+      final reload = rev != _savedTrackRevision;
+      final restyle = style != _trackStyle;
+      if (reload) {
+        final entries = await tracks.visible();
+        if (!valid()) return;
+        await _savedTrackGeometry.refresh(entries, tracks.readGeometry);
+        if (!valid()) return;
+        if ((widget.notebooks?.revision ?? 0) != rev) {
+          _drawTracksAgain = true;
+          return;
+        }
+        _savedTrackEntries = entries;
+        _savedTrackRevision = rev;
+      }
+      if (reload || rescale) {
+        _savedTrackData = trackGeoJson(_savedTrackGeometry.geometry, perSegment: limit);
+      }
+      if (reload || rescale || restyle) await c.setGeoJsonSource(kSavedTrackSource, _savedTrackData);
+      if (!valid()) return;
+      final active = tracks.summary;
+      final redraw = active?.id != _liveId || (active?.count ?? 0) != _liveCount;
+      if (redraw) {
+        if (active?.id != _liveId) {
+          _liveTrack = null;
+          _liveCount = 0;
+          _liveId = active?.id;
+        }
+        if (active != null && active.count > _liveCount) {
+          final added = await tracks.readGeometry(active.id, from: _liveCount);
+          if (!valid() || tracks.summary?.id != active.id) return;
+          final segments = [...?_liveTrack?.segments];
+          if (added.firstContinues && segments.isNotEmpty && added.segments.isNotEmpty) {
+            final previous = segments.removeLast();
+            final first = added.segments.first;
+            final points = [...previous.points, ...first.points];
+            // Bound the live display tail while retaining the original samples
+            // in the store, including those from early segments.
+            final retained = points.length <= 32000 ? points : [
+              ...displayTrackPoints(points.sublist(0, 16000), 8000), ...points.skip(16000),
+            ];
+            segments.add((reason: previous.reason, points: retained));
+            segments.addAll(added.segments.skip(1));
+          } else {
+            segments.addAll(added.segments);
+          }
+          _liveTrack = TrackGeometry(added.track, segments);
+          _liveCount = added.track.count;
+        }
+      }
+      if (redraw || restyle || rescale) {
+        final live = _liveTrack;
+        await c.setGeoJsonSource(kLiveTrackSource, live == null ? emptyTracksGeoJson : trackGeoJson([live], perSegment: limit));
+      }
+      _trackStyle = style;
+      _trackDisplayLimit = limit;
+    } catch (_) {
+      _savedTrackRevision = -1;
+      _trackStyle = -1;
+    } finally {
+      _drawingTracks = false;
+      if (_drawTracksAgain) {
+        _drawTracksAgain = false;
+        unawaited(_pushTracks());
+      }
+    }
+  }
+
+  Future<bool> _tapTrack(math.Point<double> point) async {
+    final c = _controller, open = widget.onOpenEntry;
+    if (c == null || open == null || _savedTrackEntries.isEmpty) return false;
+    final hits = await _query(c, point, [kSavedTrackLine]);
+    for (final hit in hits) {
+      final properties = hit is Map ? hit['properties'] : null;
+      final id = properties is Map ? properties['entry'] : null;
+      final entry = _savedTrackEntries.where((e) => e.id == id).firstOrNull;
+      if (entry != null && mounted) {
+        open(entry);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _explainTrack() => confirmTrackLocation(context);
+
+  Widget _trackLayout(Widget map) {
+    final tracks = widget.tracks;
+    if (tracks == null) return map;
+    return LayoutBuilder(builder: (context, c) => Column(
+      children: [
+        Expanded(child: map),
+        if (_showTrackStrip) ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: math.min(c.maxHeight, math.max(110, c.maxHeight * .52))),
+          child: ListenableBuilder(
+            listenable: tracks,
+            builder: (context, _) {
+              final pace = widget.paces;
+              return TrackStrip(recorder: tracks, fmt: nav.fmt, open: widget.onOpenEntry,
+                extra: pace == null ? null : PaceControls(counter: pace),
+                paceStatus: pace == null ? null : PaceStatus(counter: pace),
+              );
+            },
+          ),
+        ),
+      ],
+    ));
+  }
+
   /// A notebook's change can change its layer (a file's lines and areas, its map switch): the user layers are read again.
   void _notebooksChanged() {
     final nb = widget.notebooks;
     if (nb == null || nb.revision == _notebookSeen) return;
     _notebookSeen = nb.revision;
+    unawaited(_pushTracks());
     widget.userLayers?.reload();
   }
 
@@ -3038,6 +3200,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     }
     if (!nav.searchOpen && await _tapGroupMember(point)) return;
     if (!nav.searchOpen && await _tapNotebookPin(point)) return;
+    if (!nav.searchOpen && nav.phase == NavPhase.browsing && await _tapTrack(point)) return;
     if (!nav.searchOpen && await _tapStackMarker(point)) return;
     if (!nav.searchOpen && await _tapStack(point)) return;
     if (!nav.searchOpen && await _tapRepeater(point)) return;
@@ -3219,6 +3382,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     }
     final all = [
       for (final n in widget.notebooks?.notebooks ?? const <Notebook>[])
+        if (!n.tracksBook)
         RingItem(
           id: n.id,
           label: n.name,
@@ -3232,7 +3396,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     return ringPage(all, r.page);
   }
 
-  int _ringPageCount() => ringPages([for (final n in widget.notebooks?.notebooks ?? const <Notebook>[]) RingItem(id: n.id, label: n.name, icon: Icons.book)]);
+  int _ringPageCount() => ringPages([for (final n in widget.notebooks?.notebooks ?? const <Notebook>[]) if (!n.tracksBook) RingItem(id: n.id, label: n.name, icon: Icons.book)]);
 
   void _ringPick(RingItem item) {
     final r = _ring;
@@ -3755,8 +3919,8 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
         }
       },
       child: Scaffold(
-        resizeToAvoidBottomInset: false,
-        body: style == null ? _waiting(context) : _mapStack(context, style, k),
+        resizeToAvoidBottomInset: _showTrackStrip,
+        body: _trackLayout(style == null ? _waiting(context) : _mapStack(context, style, k)),
       ),
     );
     final drive = widget.drive;
@@ -3822,7 +3986,25 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     } else {
       body = const CircularProgressIndicator();
     }
-    return SafeArea(child: Center(child: Padding(padding: const EdgeInsets.all(24), child: body)));
+    return SafeArea(child: Stack(
+      fit: StackFit.expand,
+      children: [
+        Center(child: Padding(padding: const EdgeInsets.all(24), child: body)),
+        if (widget.tracks != null && (plat.isAndroid || plat.isIOS) && !_showTrackStrip)
+          Align(
+            alignment: Alignment.bottomRight,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: MapOverlay(child: MapButton(
+                key: const ValueKey('record-track'),
+                icon: Icons.fiber_manual_record,
+                tooltip: 'Record track',
+                onPressed: () => widget.tracks!.start(explain: _explainTrack),
+              )),
+            ),
+          ),
+      ],
+    ));
   }
 
   Widget _mapStack(BuildContext context, String style, CacheTokens k) {
@@ -3981,7 +4163,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final searching = nav.searchOpen && nav.phase == NavPhase.browsing && nav.query.trim().isNotEmpty;
     return SafeArea(
       child: Padding(
-        padding: EdgeInsets.fromLTRB(12, 12, 12, 12 + (searching ? MediaQuery.viewInsetsOf(context).bottom : 0)),
+        padding: EdgeInsets.fromLTRB(12, 12, 12, 12 + (searching && !_showTrackStrip ? MediaQuery.viewInsetsOf(context).bottom : 0)),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4031,6 +4213,15 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
             onPressed: _openLayers,
           ),
         if (!nav.guiding) const SizedBox(height: 12),
+        if (widget.tracks != null && (plat.isAndroid || plat.isIOS) && !_showTrackStrip) ...[
+          MapButton(
+            key: const ValueKey('record-track'),
+            icon: Icons.fiber_manual_record,
+            tooltip: 'Record track',
+            onPressed: () => widget.tracks!.start(explain: _explainTrack),
+          ),
+          const SizedBox(height: 12),
+        ],
         MapButton(
           icon: switch (follow) {
             FollowMode.free => fix == null ? Icons.location_searching : Icons.my_location,
@@ -4131,7 +4322,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final Widget scaleBar = KeyedSubtree(key: _scaleKey, child: ScaleBarWidget(lat: _scaleView.$1, zoom: _scaleView.$2));
     return SafeArea(
       child: Padding(
-        padding: EdgeInsets.fromLTRB(12, 12, 12, 8 + (searching ? MediaQuery.viewInsetsOf(context).bottom : 0)),
+        padding: EdgeInsets.fromLTRB(12, 12, 12, 8 + (searching && !_showTrackStrip ? MediaQuery.viewInsetsOf(context).bottom : 0)),
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [

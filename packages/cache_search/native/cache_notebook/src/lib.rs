@@ -112,6 +112,11 @@ impl Notebook {
         self.with_conn(|c| store::map_search(c, query))
     }
 
+    /// Saves all validated GPX tracks in one transaction, independently of waypoints and map layers.
+    pub fn import_tracks(&self, tracks: Vec<cache_user::mapdata::gpx::GpxTrack>, when: &str) -> Result<Value> {
+        self.with_conn(|c| store::tracks::exchange::import(c, tracks, when))
+    }
+
     /// The saved-places notebook's id, made the first time (see the `saved_places` op).
     pub fn saved_places_id(&self) -> Result<String> {
         self.with_conn(|c| {
@@ -206,6 +211,7 @@ impl Notebook {
             "search" => store::search(c, &args)?,
             "map_search" => store::map_search_op(c, &args)?,
             "pins" => store::pins(c, &args)?,
+            op if op.starts_with("track_") => store::tracks::call(c, op, &args)?,
             "saved_places" => store::saved_places(c, &args)?,
             "group_sync_identities" => store::group_sync::identities(c)?,
             "group_sync_save_notebook" => store::group_sync::save_notebook(c, &args)?,

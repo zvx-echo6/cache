@@ -84,6 +84,41 @@ class _Rig {
 }
 
 void main() {
+  testWidgets('Tracks opens through Places and edits without a pin', (tester) async {
+    final r = _Rig();
+    await r.nb.start();
+    final book = await r.nb.saveNotebook(
+      template: 'places', private: true,
+      def: const NotebookDef(name: 'Tracks', fields: []),
+    );
+    final entry = await r.nb.saveEntry(
+      notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00', title: 'Creek walk', private: true,
+    );
+    r.store.notebooks.firstWhere((n) => n['id'] == book.id)['tracks_book'] = true;
+    r.store.entries.firstWhere((e) => e['id'] == entry.id)['track'] = {
+      'id': entry.id, 'state': 'finished', 'started_local': entry.occurredAt, 'checkpoint_ms': 1797890520000,
+      'active_ms': 120000, 'epoch': 0, 'sampling': 'balanced', 'count': 2, 'lines': 1, 'timed': 2, 'metres': 200,
+    };
+    await r.nb.reload();
+    await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+    expect(find.text('Creek walk'), findsOneWidget);
+    expect(find.byKey(const ValueKey('add-place')), findsNothing);
+    await tester.tap(find.text('Creek walk'));
+    await tester.pumpAndSettle();
+    expect(find.text('Average pace'), findsOneWidget);
+    await tester.tap(find.text('Export GPX'));
+    await tester.pumpAndSettle();
+    expect(r.store.calls, contains('track_export'));
+    expect(find.byKey(const ValueKey('place-directions')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('track-edit')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('place-search')), findsNothing);
+    await tester.enterText(find.byKey(const ValueKey('place-name')), 'Creek loop');
+    await tester.tap(find.byKey(const ValueKey('place-save')));
+    await tester.pumpAndSettle();
+    expect(r.store.entries.firstWhere((e) => e['id'] == entry.id)['title'], 'Creek loop');
+  });
+
   group('the Places notebook', () {
     testWidgets('lists only the person\'s own places, each with its marker; tapping the marker hides and shows it', (tester) async {
       final r = _Rig();

@@ -117,7 +117,7 @@ ShareItem? modelRemoteItem(String share, String path, int bytes) => path.toLower
 /// sync and sharing" is on.
 List<ShareItem> notebookItems(NotebookState notebooks) => [
   for (final n in notebooks.notebooks)
-    if (n.groupOrigin == null)
+    if (!n.tracksBook && n.groupOrigin == null)
     ShareItem(
       share: 'notebooks',
       path: NotebookSync.folderNameOf(n),
@@ -139,7 +139,7 @@ ShareItem? notebookRemoteItem(String share, String path, int bytes) =>
 /// Switches a private notebook on or off: its "Include in sync and sharing".
 Future<void> setNotebookShared(NotebookState notebooks, ShareItem it, bool on) async {
   final n = notebooks.notebooks.where((n) => NotebookSync.folderNameOf(n) == it.path).firstOrNull;
-  if (n == null) return;
+  if (n == null || n.tracksBook) return;
   await notebooks.privateSharing?.setIncluded(n.id, on);
 }
 
