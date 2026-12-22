@@ -234,7 +234,7 @@ tiles for this search still on their way. `warning_code` is left out when there 
 | `fetching` | A tile for this area is still arriving. |
 
 Before it searches, `cs_map_search` fetches the tiles around the search centre (waiting up to 3 seconds) when the network
-may be used; `nearby` and the navigate tool's `to_type` wait up to 20 seconds. Results can also be addresses:
+may be used. `nearby` waits up to 20 seconds. Results can also be addresses:
 `"type": "address"`, `"kind": "Address"`, `"kind_id": "address"`, `"name": "350 N State St"`, `"address": "350 N State St,
 Salt Lake City, UT"`, `"id": "addr:<uid>/<number>"` (a route end for `cs_map_route`), and `"approximate": true` when the
 number was placed between its neighbours rather than found. A kind of place matched by meaning is a row

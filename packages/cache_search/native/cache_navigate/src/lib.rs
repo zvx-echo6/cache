@@ -20,7 +20,7 @@ pub mod roadnotes;
 pub mod voice;
 mod resolve;
 
-pub use cache_offroad::{elevation::ElevError, ElevationSource, ElevationTiles, TileElevation};
+pub use cache_offroad::{elevation::ElevError, grid::global_pixel, ElevationSource, ElevationTiles, PmtilesElevation, TileElevation};
 pub use config::{NavigateCfg, OffroadCfg, ValhallaCfg};
 pub use resolve::parse_latlon;
 
@@ -30,7 +30,7 @@ use cache_offroad::pack::PackSource;
 use cache_offroad::router::{Boundary, RouteOptions};
 use cache_offroad::shim::{config_for_tile_dir, config_for_tiles, ShimValhalla};
 use cache_offroad::valhalla::Valhalla;
-use cache_offroad::{PmtilesElevation, SqlitePack};
+use cache_offroad::SqlitePack;
 use cache_tool::places::PlaceSource;
 use cache_tool::{Tool, ToolCtx, ToolError, ToolOutput};
 use serde_json::{json, Map, Value};

@@ -1282,14 +1282,6 @@ class _CacheAppState extends State<CacheApp> {
       needsKey: (r) => weather.rowSources(r).any((c) => !weather.keyReady(c)),
       setOn: weather.setRowOn,
     ),
-    navigation: NavigationDeps(
-      supportsLiveNavigation: nav.supportsLiveNavigation,
-      route: (id) async => (sources.core ?? (throw StateError('The search core is not available'))).mapRouteById(id),
-      guiding: () => nav.guiding,
-      preview: nav.previewSnapshot,
-      start: nav.start,
-      show: nav.requestMap,
-    ),
   );
   // Notebooks: kept by the core (cs_notebook) in the support folder; their Log notebooks and the Journal publish act actions.
   late final NotebookState notebooks = NotebookState(

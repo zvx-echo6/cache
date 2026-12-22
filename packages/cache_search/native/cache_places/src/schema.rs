@@ -13,7 +13,7 @@ pub const MIN_FORMAT_VERSION: u32 = 1;
 pub const SCHEMA: &str = r#"
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 
--- The categories the assistant's tools offer (nearby, navigate). "rules" is the JSON the builder used to fill the
+-- The categories offered by nearby and Maps. "rules" is the JSON the builder used to fill the
 -- category: data, not code. place_count is the number of places in this pack.
 CREATE TABLE categories (
   id TEXT PRIMARY KEY,
@@ -76,7 +76,9 @@ CREATE TABLE places (
   confidence REAL,
   arrival_lat REAL,
   arrival_lon REAL,
-  about TEXT
+  about TEXT,
+  -- OSM ele in metres. Older packs omit this column.
+  ele_m REAL
 );
 CREATE INDEX places_category ON places(category);
 -- A map result's id ("place:<source_id>") is looked up by this.
@@ -255,7 +257,9 @@ CREATE TABLE places (
   confidence REAL,
   arrival_lat REAL,
   arrival_lon REAL,
-  about TEXT
+  about TEXT,
+  -- OSM ele in metres. Older packs omit this column.
+  ele_m REAL
 );
 
 CREATE TABLE localities (
@@ -389,7 +393,9 @@ CREATE TABLE places (
   confidence REAL,
   arrival_lat REAL,
   arrival_lon REAL,
-  about TEXT
+  about TEXT,
+  -- OSM ele in metres. Older packs omit this column.
+  ele_m REAL
 );
 CREATE INDEX places_category ON places(category);
 CREATE INDEX places_source_id ON places(source_id);

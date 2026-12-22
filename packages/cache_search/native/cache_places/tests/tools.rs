@@ -27,7 +27,7 @@ fn setup(name: &str) -> (Dir, Vec<Box<dyn Tool>>, String) {
     let pack = d.0.join("places.sqlite");
     write_fixture_pack(&pack);
     let path = pack.to_string_lossy().into_owned();
-    (d, tools(&PlacesCfg { packs: vec![path.clone()], merged_dir: None }), path)
+    (d, tools(&PlacesCfg { packs: vec![path.clone()], merged_dir: None, elevation_pmtiles: None }), path)
 }
 
 fn tool<'a>(ts: &'a [Box<dyn Tool>], n: &str) -> &'a dyn Tool {
@@ -71,7 +71,7 @@ fn nearby_pharmacy_around_burley() {
     assert_eq!(v["map_region_age"], "12 days old");
     // Field order is TOOLS.md's.
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["category", "center", "ranked_by", "places", "hours_note", "map_region", "map_region_age"]);
+    assert_eq!(keys, ["category", "center", "ranked_by", "places", "distance_note", "hours_note", "map_region", "map_region_age"]);
     assert_eq!(v["hours_note"], "Opening hours come from the map data (12 days old) and can be wrong, especially on holidays.");
     let pk: Vec<&String> = p.as_object().unwrap().keys().collect();
     assert_eq!(pk, ["address", "name", "kind", "kind_label", "street", "locality", "state", "distance_mi", "direction", "phone", "hours", "open_status"]);
@@ -79,6 +79,63 @@ fn nearby_pharmacy_around_burley() {
     assert_eq!(p["open_status"], "Open now (closes 22:00)");
     assert_eq!(v["places"][1]["open_status"], "Hours not known");
     assert_eq!((p["kind"].as_str(), p["kind_label"].as_str()), (Some("pharmacy"), Some("Pharmacy")));
+}
+
+#[test]
+fn nearby_towns_have_population_and_no_hours() {
+    let (_d, ts, _) = setup("town");
+    let result = run(tool(&ts, "nearby"), Some(&loc(42.5357, -113.7928)), json!({"category": "town", "limit": 1}));
+    let town = &result["places"][0];
+    assert_eq!(town["name"], "Burley");
+    assert_eq!(town["kind_label"], "City");
+    assert_eq!(town["population"], 10345);
+    assert!(town["address"].as_str().unwrap().starts_with("town:"));
+    assert!(town.get("open_status").is_none());
+    assert!(result["distance_note"].as_str().unwrap().starts_with("Distances are straight-line"));
+    let from_town = run(tool(&ts, "nearby"), None, json!({"category": "town", "near": "Burley, Idaho"}));
+    let rows = from_town["places"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["name"] != "Burley" && row["distance_mi"] != 0.0), "{from_town}");
+}
+
+#[test]
+fn nearby_and_maps_keep_distinct_bald_mountains_and_fish_lakes() {
+    let (_d, ts, path) = setup("same-name-outdoor");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (category, title, count) in [("peak", "Peak", 2), ("lake", "Lake", 3), ("river_stream", "River or stream", 2)] {
+        db.execute("INSERT INTO categories(id, title, description, rules, place_count) VALUES (?1, ?2, ?2, '[]', ?3)",
+            rusqlite::params![category, title, count]).unwrap();
+    }
+    for (id, name, category, kind, lat, ele) in [
+        (1001, "Bald Mountain", "peak", "peak", 43.616, 2800),
+        (1002, "Bald Mountain", "peak", "peak", 43.617, 2802),
+        (1003, "Fish Lake", "lake", "lake", 43.620, 1800),
+        (1004, "Fish Lake", "lake", "lake", 43.640, 1801),
+        (1005, "Fish Lake", "lake", "lake", 43.622, 1800),
+        (1006, "Cottonwood Creek", "river_stream", "river", 43.620, 800),
+        (1007, "Cottonwood Creek", "river_stream", "stream", 43.640, 800),
+    ] {
+        db.execute("INSERT INTO places(id, name, category, kind_id, lat, lon, source, source_id, ele_m)
+            VALUES (?1, ?2, ?3, ?4, ?5, -116.202, 'osm', ?6, ?7)",
+            rusqlite::params![id, name, category, kind, lat, format!("osm:n{id}"), ele]).unwrap();
+        db.execute("INSERT INTO places_rt VALUES (?1, ?2, ?2, -116.202, -116.202)", rusqlite::params![id, lat]).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+    }
+    drop(db);
+    let fix = loc(43.615, -116.202);
+    let core = cache_places::PlacesCore::new(&PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None });
+    for (category, name, expected, source) in [
+        ("peak", "Bald Mountain", &["place:osm:n1001", "place:osm:n1002"][..], "map data (surveyed summit elevation)"),
+        ("lake", "Fish Lake", &["place:osm:n1003", "place:osm:n1004"][..], "map data (mapped elevation)"),
+        ("river_stream", "Cottonwood Creek", &["place:osm:n1006"][..], "map data (mapped elevation)"),
+    ] {
+        let nearby = run(tool(&ts, "nearby"), Some(&fix), json!({"category": category}));
+        assert_eq!(nearby["places"].as_array().unwrap().iter().filter_map(|p| p["address"].as_str()).collect::<Vec<_>>(), expected, "{nearby}");
+        assert_eq!(nearby["elevation_source"], source);
+        let maps = core.search(name, &cache_places::map::SearchOpts { near: Some((fix.lat, fix.lon)), ..Default::default() }, None).unwrap();
+        let matches = maps["results"].as_array().unwrap().iter().filter(|p| p["name"] == name).filter_map(|p| p["id"].as_str()).collect::<Vec<_>>();
+        assert_eq!(matches, expected, "{maps}");
+    }
 }
 
 #[test]
@@ -151,14 +208,15 @@ fn nearby_errors() {
 fn schema_is_filled_from_the_pack_and_absent_without_one() {
     let (_d, ts, _) = setup("n4");
     let sc = tool(&ts, "nearby").schema().unwrap();
+    assert_eq!(sc["function"]["description"], "List the nearest places or natural features of one kind, with straight-line distance and compass direction. It gives no routes or travel times. A row may include elevation_ft, about (a short summary) and wikipedia (its article title); read its number to open the article.");
     let cat = &sc["function"]["parameters"]["properties"]["category"];
     // Only categories with places in the pack; urgent_care has none.
-    assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter"]));
+    assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter", "town"]));
     let d = cat["description"].as_str().unwrap();
     assert!(d.contains("emergency_room = hospital emergency rooms; for a hospital in an emergency use emergency_room"), "{d}");
     assert!(!d.contains("urgent_care"));
 
-    let none = tools(&PlacesCfg { packs: vec!["/definitely/not/here/places.sqlite".into()], merged_dir: None });
+    let none = tools(&PlacesCfg { packs: vec!["/definitely/not/here/places.sqlite".into()], merged_dir: None, elevation_pmtiles: None });
     assert!(tool(&none, "nearby").schema().is_none());
     assert!(tool(&none, "locate").schema().is_some());
     let e = run(tool(&none, "nearby"), Some(&loc(42.5, -113.8)), json!({"category": "fuel"}));
@@ -169,7 +227,7 @@ fn schema_is_filled_from_the_pack_and_absent_without_one() {
 fn a_pack_that_appears_later_is_picked_up() {
     let d = Dir::new("n5");
     let pack = d.0.join("places.sqlite");
-    let ts = tools(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None });
+    let ts = tools(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     assert!(tool(&ts, "nearby").schema().is_none());
     write_fixture_pack(&pack);
     assert!(tool(&ts, "nearby").schema().is_some());
@@ -198,7 +256,7 @@ fn locate_places_and_current_location() {
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
     assert_eq!(
         keys,
-        ["address", "place_name", "lat", "lon", "lat_lon_dms", "nearest_town", "distance_to_town_mi", "accuracy_m", "fixed_at", "usng", "plus_code"]
+        ["address", "place_name", "lat", "lon", "lat_lon_dms", "elevation_unavailable", "nearest_town", "distance_to_town_mi", "accuracy_m", "fixed_at", "usng", "plus_code"]
     );
 
     assert_eq!(run(l, None, json!({}))["error"]["type"], "no_location");
@@ -206,8 +264,85 @@ fn locate_places_and_current_location() {
 }
 
 #[test]
+fn locate_reports_elevation_sources_and_reads_old_packs() {
+    use cache_tool::places::{PointElevation, PointElevationSlot};
+
+    struct Terrain(Option<f64>);
+    impl PointElevation for Terrain {
+        fn elevation_m(&self, _lat: f64, _lon: f64) -> Option<f64> {
+            self.0
+        }
+    }
+
+    let (_d, _tools, path) = setup("elevation");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE places SET kind_id = 'peak', ele_m = 3859
+        WHERE name = 'Cassia Regional Hospital';").unwrap();
+    let make_tool = |terrain| {
+        let packs = Arc::new(PackSet::new(vec![PathBuf::from(&path)], None));
+        let geo = Arc::new(PackGeocoder::new(packs.clone()));
+        let slot: PointElevationSlot = Arc::new(std::sync::RwLock::new(Some(Arc::new(Terrain(terrain)))));
+        cache_places::LocateTool::new(packs, geo).with_elevation(slot)
+    };
+    let named = json!({"place": "Cassia Regional Hospital"});
+    let v = run(&make_tool(Some(824.2)), None, named.clone());
+    assert_eq!(v["elevation_m"], 3859);
+    assert_eq!(v["elevation_ft"], 12661);
+    assert_eq!(v["elevation_source"], "map data (surveyed summit elevation)");
+
+    db.execute_batch("UPDATE places SET kind_id = 'hospital' WHERE name = 'Cassia Regional Hospital';").unwrap();
+    let v = run(&make_tool(None), None, named.clone());
+    assert_eq!(v["elevation_source"], "map data (mapped elevation)");
+
+    db.execute_batch("ALTER TABLE places DROP COLUMN ele_m;").unwrap();
+    let v = run(&make_tool(Some(824.2)), None, named.clone());
+    assert_eq!(v["elevation_source"], "terrain data (about 15 m grid)");
+    assert_eq!(v["elevation_m"], 824);
+    db.execute_batch("UPDATE places SET kind_id = 'peak' WHERE name = 'Cassia Regional Hospital';").unwrap();
+    let l = make_tool(Some(824.2));
+    let v = run(&l, None, named.clone());
+    assert_eq!(v["elevation_m"], 824);
+    assert_eq!(v["elevation_ft"], 2704);
+    assert_eq!(v["elevation_source"], "terrain data (about 15 m grid); a summit can read low");
+    let v = run(&l, Some(&loc(43.615, -116.202)), json!({}));
+    assert_eq!(v["elevation_source"], "terrain data (about 15 m grid)");
+
+    let v = run(&make_tool(None), None, named);
+    assert!(v.get("elevation_m").is_none());
+    assert_eq!(v["elevation_unavailable"], "terrain data for this area is not on this phone");
+}
+
+#[test]
+fn locate_distance_and_direction_use_the_requested_origin() {
+    let (_d, ts, _) = setup("locate-origin");
+    let tool = tool(&ts, "locate");
+    let schema = tool.schema().unwrap();
+    assert_eq!(schema["function"]["description"], "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.");
+    let properties = &schema["function"]["parameters"]["properties"];
+    assert!(properties.get("near").is_none());
+    assert_eq!(properties["from"]["type"], "string");
+
+    let fix = loc(43.615, -116.202);
+    let args = json!({"place": "Burley, Idaho"});
+    let v = run(tool, Some(&fix), args.clone());
+    assert_eq!(v["direction"], "SE");
+    assert_eq!(v["distance_note"], "straight-line from the phone's location");
+    assert!(v["population"].as_i64().unwrap() > 0);
+    assert_eq!(v, run(tool, Some(&fix), json!({"place": "Burley, Idaho", "near": "ignored"})));
+    assert!(run(tool, None, args).get("distance_mi").is_none());
+    assert!(run(tool, Some(&fix), json!({})).get("direction").is_none());
+
+    let v = run(tool, None, json!({"place": "Boise, Idaho", "from": "Burley, Idaho"}));
+    assert_eq!(v["direction"], "NW");
+    assert_eq!(v["distance_note"], "straight-line from Burley, ID");
+    assert_eq!(v["distance_mi"], 142.6);
+    assert_eq!(run(tool, Some(&fix), json!({"place": "Boise", "from": "Nowhereville"}))["error"]["type"], "geocode_empty");
+    assert_eq!(run(tool, Some(&fix), json!({"from": "Boise"}))["error"]["type"], "bad_arguments");
+}
+
+#[test]
 fn locate_works_without_a_pack_for_a_gps_fix() {
-    let none = tools(&PlacesCfg { packs: vec![], merged_dir: None });
+    let none = tools(&PlacesCfg { packs: vec![], merged_dir: None, elevation_pmtiles: None });
     let v = run(tool(&none, "locate"), Some(&loc(43.615, -116.202)), json!({}));
     assert_eq!(v["lat"], 43.615);
     assert!(v.get("nearest_town").is_none());
@@ -272,7 +407,7 @@ fn place_source_for_navigate() {
     use cache_tool::places::{GeocodeQuery, NearestQuery};
     let d = Dir::new("ps1");
     let pack = d.0.join("places.sqlite");
-    let none = cache_places::tools_and_source(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None }).1;
+    let none = cache_places::tools_and_source(&PlacesCfg { packs: vec![pack.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None }).1;
     assert!(none.categories().is_none());
     assert_eq!(none.geocode(&GeocodeQuery { text: "Burley", near: None, bias: None, limit: 3 }).unwrap_err().code, "not_set_up");
     assert_eq!(none.nearest(&NearestQuery { category: "fuel", from: (42.5, -113.8), limit: 3 }).unwrap_err().code, "not_set_up");
@@ -306,7 +441,7 @@ fn place_source_for_navigate() {
 
 fn source(name: &str) -> (Dir, Arc<dyn cache_tool::places::PlaceSource>) {
     let (d, _, path) = setup(name);
-    let (_, source) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None });
+    let (_, source) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None });
     (d, source)
 }
 
@@ -374,7 +509,7 @@ fn a_misspelt_town_in_two_states_goes_to_the_one_asked_for_or_the_nearer_one() {
 fn a_misspelt_town_resolves_the_same_in_navigate_locate_and_live_data() {
     use cache_tool::places::GeocodeQuery;
     let (_d, ts, path) = setup("slip1");
-    let (_, src) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None });
+    let (_, src) = cache_places::tools_and_source(&PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None });
     for text in ["Islnd Park", "Islnd Park, Idaho", "islnd park id", "Ilsand Park"] {
         // navigate: `PlaceSource::geocode`
         let a = src.geocode(&GeocodeQuery { text, near: None, bias: None, limit: 3 }).unwrap();
@@ -480,6 +615,7 @@ fn nearby_rows_carry_website_hours_and_open_status() {
                  "locality": "Rupert", "state": "ID", "distance_mi": v["places"][2]["distance_mi"], "direction": v["places"][2]["direction"],
                  "hours": "Mo-Fr 08:00-17:00; PH off", "open_status": "Hours not understood"}
             ],
+            "distance_note": "Distances are straight-line to the nearest mapped point of each place, not travel distance.",
             "hours_note": "Opening hours come from the map data (16 days old) and can be wrong, especially on holidays.",
             "map_region": "Idaho", "map_region_age": "16 days old"
         }))
@@ -555,6 +691,43 @@ fn nearby_a_name_that_starts_a_places_name_is_still_accepted() {
     let v = run(tool(&ts, "nearby"), Some(&l), json!({"category": "pharmacy", "near": "Cassia Reg"}));
     assert!(v["center"].as_str().unwrap().starts_with("Cassia Regional Hospital"), "{v}");
     assert_eq!(v["places"][0]["name"], "Walgreens");
+}
+
+#[test]
+fn locate_rejects_a_place_that_only_shares_one_word() {
+    let (_d, ts, path) = setup("weak-place-name");
+    let geo = PackGeocoder::new(Arc::new(PackSet::new(vec![PathBuf::from(path)], None)));
+    let hits = geo.forward("Cassia Summit", None, 1);
+    assert_eq!(hits[0].name, "Cassia Regional Hospital");
+    let locate = tool(&ts, "locate");
+    for args in [json!({"place": "Cassia Summit"}), json!({"place": "Boise", "from": "Cassia Summit"})] {
+        assert_eq!(run(locate, None, args)["error"]["type"], "geocode_empty");
+    }
+}
+
+#[test]
+fn locate_accepts_a_good_distant_name_when_a_weak_nearby_hit_ranks_first() {
+    let (_d, ts, path) = setup("locate-distant-name");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (id, name, category, lat, lon) in [
+        (1001, "Wilderness Sawtooth Outfitters", Some("shelter"), 43.615, -116.202),
+        (1002, "Sawtooth Wilderness Preserve", None, 45.4, -114.7),
+    ] {
+        db.execute("INSERT INTO places(id, name, category, lat, lon, source, source_id) VALUES (?1, ?2, ?3, ?4, ?5, 'osm', ?6)",
+            rusqlite::params![id, name, category, lat, lon, format!("osm:n{id}")]).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+    }
+    drop(db);
+    let geo = PackGeocoder::new(Arc::new(PackSet::new(vec![PathBuf::from(path)], None)));
+    let hits = geo.forward("Sawtooth Wilderness", Some((43.615, -116.202)), 2);
+    assert_eq!(hits[0].name, "Wilderness Sawtooth Outfitters");
+    assert_eq!(hits[1].name, "Sawtooth Wilderness Preserve");
+    let l = tool(&ts, "locate");
+    let fix = loc(43.615, -116.202);
+    let found = run(l, Some(&fix), json!({"place": "Sawtooth Wilderness"}));
+    assert_eq!(found["place_name"], "Sawtooth Wilderness Preserve");
+    let from = run(l, Some(&fix), json!({"place": "Boise", "from": "Sawtooth Wilderness"}));
+    assert_eq!(from["distance_note"], "straight-line from Sawtooth Wilderness Preserve");
 }
 
 #[test]

@@ -254,6 +254,23 @@ fn read_by_number() {
 }
 
 #[test]
+fn routing_config_does_not_offer_or_run_navigate() {
+    let tmp = TempDir::new("routing");
+    let tiles = tmp.0.join("tiles.tar");
+    let shim = tmp.0.join("libvalhalla_shim.so");
+    std::fs::write(&tiles, []).unwrap();
+    std::fs::write(&shim, []).unwrap();
+    let cfg = json!({"sources": [], "routing": {"valhalla": {"tiles": tiles, "shim": shim}}});
+    let h = unsafe { cs_open(cstr(&cfg.to_string()).as_ptr()) };
+    assert!(!h.is_null());
+    let f = Fx { _tmp: tmp, h, c: cs_conversation_new() };
+    let schemas: Value = serde_json::from_str(&take(unsafe { cs_tool_schemas(f.h) }).unwrap()).unwrap();
+    assert!(schemas.as_array().unwrap().iter().all(|s| s["function"]["name"] != "navigate"));
+    assert_eq!(f.tool("navigate", "{}")["content"],
+        r#"{"ok":false,"error":{"type":"bad_arguments","detail":"no tool named navigate"}}"#);
+}
+
+#[test]
 fn bad_arguments_and_unknown_tools_are_content() {
     let f = Fx::new("bad");
     for (name, args, detail) in [

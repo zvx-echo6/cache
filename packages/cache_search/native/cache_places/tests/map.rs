@@ -27,7 +27,7 @@ impl Drop for Tmp {
 }
 
 fn core(t: &Tmp) -> PlacesCore {
-    PlacesCore::new(&PlacesCfg { packs: vec![t.pack().to_string_lossy().into_owned()], merged_dir: None })
+    PlacesCore::new(&PlacesCfg { packs: vec![t.pack().to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None })
 }
 
 fn search(c: &PlacesCore, q: &str, near: Option<(f64, f64)>) -> Value {
@@ -36,6 +36,31 @@ fn search(c: &PlacesCore, q: &str, near: Option<(f64, f64)>) -> Value {
 
 const BURLEY: (f64, f64) = (42.5357, -113.7928);
 const STANLEY: (f64, f64) = (44.2210, -114.9360);
+
+#[test]
+fn outdoor_results_collapse_to_the_nearest_segment() {
+    let t = Tmp::new("outdoor-segments");
+    write_fixture_pack(&t.pack());
+    let db = Connection::open(t.pack()).unwrap();
+    for (id, lat, kind) in [
+        (1001, 43.79, "river"),
+        (1002, 43.61, "river"),
+        (1003, 43.645, "stream"),
+        (1004, 43.68, "river"),
+        (1005, 43.715, "river"),
+        (1006, 43.75, "river"),
+    ] {
+        db.execute("INSERT INTO places(id, name, category, kind_id, lat, lon, source, source_id)
+            VALUES (?1, 'Boise River', 'river_stream', ?2, ?3, -116.202, 'osm', ?4)",
+            params![id, kind, lat, format!("osm:w{id}")]).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, 'Boise River')", [id]).unwrap();
+    }
+    drop(db);
+    let out = search(&core(&t), "Boise River", Some((43.615, -116.202)));
+    let matches: Vec<_> = out["results"].as_array().unwrap().iter().filter(|r| r["name"] == "Boise River").collect();
+    assert_eq!(matches.len(), 1, "{out}");
+    assert_eq!(matches[0]["id"], "place:osm:w1002");
+}
 
 #[test]
 fn map_ranking_protects_exact_towns_and_categories_and_promotes_at_most_three_name_starts() {

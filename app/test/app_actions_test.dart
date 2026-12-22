@@ -7,7 +7,6 @@ import 'package:cache/weather/places.dart';
 import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'nav_fakes.dart';
 
 class Fakes {
   final saved = <SavedPlaceRecord>[const SavedPlaceRecord(key: 'k1', name: 'Home', lat: 43.6, lon: -116.2, label: 'Boise')];
@@ -15,10 +14,6 @@ class Fakes {
   final rowsOn = <String>{};
   bool available = true;
   bool missingKey = false;
-  bool guiding = false;
-  bool supportsLiveNavigation = true;
-  bool previewOk = true;
-  final calls = <String>[];
 
   AppActions actions(ActionRegistry reg) => AppActions(
         registry: reg,
@@ -53,17 +48,6 @@ class Fakes {
           needsKey: (_) => missingKey,
           setOn: (r, on) async => on ? rowsOn.add(r.title) : rowsOn.remove(r.title),
         ),
-        navigation: NavigationDeps(
-          supportsLiveNavigation: supportsLiveNavigation,
-          route: (id) async => id == 'r1' ? MapRoute.fromJson(fakeRouteJson(id: 'r1')) : throw StateError('evicted'),
-          guiding: () => guiding,
-          preview: (r) {
-            calls.add('preview ${r.routeId}');
-            return previewOk;
-          },
-          start: () async => calls.add('start'),
-          show: () => calls.add('show'),
-        ),
       );
 }
 
@@ -80,10 +64,10 @@ void main() {
   test('every app action is installed, in module order', () {
     expect(reg.rejected, isEmpty);
     expect([for (final d in reg.definitions) d['id']],
-        ['app.setup_status', 'places.save', 'places.list', 'weather.watch_add', 'weather.watch_remove', 'home.source_switch', 'navigation.start']);
+        ['app.setup_status', 'places.save', 'places.list', 'weather.watch_add', 'weather.watch_remove', 'home.source_switch']);
     expect(reg.definition('places.save')!.json['effect'], 'change');
     expect(reg.definition('places.list')!.json['effect'], 'read');
-    expect(reg.definition('navigation.start')!.json['effect'], 'open');
+    expect(reg.definition('navigation.start'), isNull);
     expect((reg.definition('weather.watch_add')!.json['fields'] as Map)['place']['enum'], ['Where I am', 'Home']);
     expect((reg.definition('home.source_switch')!.json['fields'] as Map)['source']['enum'], [for (final r in kCurated) sourceValue(r)]);
   });
@@ -144,36 +128,6 @@ void main() {
     expect(noKey['detail'], "That source isn't available right now.");
     f.available = false;
     expect((await reg.run('home.source_switch', {'source': 'weather_alerts', 'on': true}))['error']['type'], 'not_set_up');
-  });
-
-  test('navigation.start previews the planned route, opens Maps and starts guidance', () async {
-    final r = await reg.run('navigation.start', {'route_id': 'r1'});
-    expect(r['result'], {'opened': 'Guidance to Cassia Regional Hospital'});
-    expect(f.calls, ['preview r1', 'show', 'start']);
-  });
-
-  test('a Linux host omits live guidance and rejects a stale action without opening Maps', () async {
-    f.supportsLiveNavigation = false;
-    f.actions(reg).publishNavigation();
-    expect(reg.definition('navigation.start'), isNull);
-    final result = await reg.run('navigation.start', {'route_id': 'r1'});
-    expect(result['ok'], isFalse);
-    expect(result['error']['type'], 'unknown_action');
-    expect(result.containsKey('result'), isFalse);
-    expect(f.calls, isEmpty, reason: 'unsupported guidance must not preview, show or start');
-    expect(reg.definition('places.list'), isNotNull);
-    expect(reg.definition('places.save'), isNotNull);
-    expect(reg.rejected, isEmpty);
-  });
-
-  test('navigation.start fails when guiding or the route is gone', () async {
-    f.guiding = true;
-    expect((await reg.run('navigation.start', {'route_id': 'r1'}))['error']['type'], 'busy');
-    f.guiding = false;
-    expect((await reg.run('navigation.start', {'route_id': 'old'}))['error']['type'], 'not_found');
-    f.previewOk = false;
-    expect((await reg.run('navigation.start', {'route_id': 'r1'}))['error']['type'], 'not_found');
-    expect(f.calls, ['preview r1']);
   });
 
   test('places.save gives its card the place to open, and its Done the place that was saved', () async {

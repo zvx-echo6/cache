@@ -6,7 +6,7 @@
 //! set, receives each answer as pretty JSON (map-<step>.json).
 
 use cache_places::fixture::{fake_embed, write_fixture_pack_with_vectors, FAKE_MODEL, FIXTURE_NOW};
-use cache_search_cli::engine::{Conv, Core};
+use cache_search_cli::engine::Core;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -235,21 +235,8 @@ fn map_route_and_progress_are_identical_through_the_three_doors() {
         assert_eq!(m["index"], i);
         assert!(m["begin_index"].as_u64().unwrap() <= m["end_index"].as_u64().unwrap());
     }
-    // the same engine as the tool: same route id and the same time
-    let nav = {
-        let mut conv = Conv::new().unwrap();
-        d.core.set_location(BURLEY.0, BURLEY.1, -1.0, FIXTURE_NOW).unwrap();
-        let out = d.core.tool(&mut conv, "navigate", &json!({"to": format!("{},{}", to["lat"], to["lon"]), "mode": "drive"}).to_string(), FIXTURE_NOW).unwrap();
-        d.core.clear_location().unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        serde_json::from_str::<Value>(v["content"].as_str().unwrap()).unwrap()
-    };
-    assert_eq!(nav["route_id"], drive["route_id"], "the map and the tool route with the same code");
-    assert!(nav.get("steps").is_none() && nav.get("step_count").is_none());
-    let retained: Value = serde_json::from_str(&d.core.map_route(&json!({"route_id":nav["route_id"]}).to_string()).unwrap()).unwrap();
-    assert_eq!(retained["geometry"], drive["geometry"], "opening tool route must retain exact geometry");
-    assert_eq!(retained["maneuvers"], drive["maneuvers"], "all turns belong to Maps, none dropped");
-    assert!((nav["duration_minutes"].as_f64().unwrap() * 60.0 - drive["duration_s"].as_f64().unwrap()).abs() < 4.0, "the tool rounds to 0.1 min");
+    let schemas: Value = serde_json::from_str(&d.core.tool_schemas().unwrap()).unwrap();
+    assert!(schemas.as_array().unwrap().iter().all(|s| s["function"]["name"] != "navigate"));
 
     // 2. walking from a point in the Sawtooths to Stanley: off-road legs, with their own kind in the geometry
     let walk = d.json("route", &json!({"from": {"lat": 44.0543, "lon": -115.4237, "name": "Sawtooth trailhead"}, "to": {"lat": 44.2210, "lon": -114.9318, "name": "Stanley"}, "mode": "walk"}), None);

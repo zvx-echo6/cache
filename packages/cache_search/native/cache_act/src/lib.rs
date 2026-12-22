@@ -4,7 +4,7 @@
 //! the host (`host_run`) and its reply is given back to the model. The core never runs an action itself.
 //!
 //! - `def`: parsing and refusing definitions. `render`: the description and schema the model reads (byte-exact; the model is
-//!   trained on it). `check`: the call's fields against the definition. `place`: `place` fields, resolved like `navigate`'s `to`.
+//!   trained on it). `check`: the call's fields against the definition. `place`: `place` fields, resolved by the place resolver.
 //! - `state`: `ActState` (the installed set, shared with the handle) and `ActTool`.
 //! - `reply`: the host's reply to a run and the outcome of a tap.
 

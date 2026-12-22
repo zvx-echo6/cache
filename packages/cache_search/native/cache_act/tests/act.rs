@@ -88,7 +88,7 @@ fn the_description_is_the_contracts_text_byte_for_byte() {
     let s = a.schema().unwrap();
     assert_eq!(
         s["function"]["description"].as_str().unwrap(),
-        "Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\n\
+        "Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\n\
 places.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\n\
 places.list() - The user's saved places.\n\
 home.source_switch(source:wildfires|alerts|weather*, on:boolean*) - Turn a Home data source on or off. (confirm)"
@@ -101,7 +101,7 @@ fn the_schema_is_two_bare_parameters_with_no_enum_on_action() {
     a.set_definitions(&json!([defs()[1]])).unwrap();
     assert_eq!(
         serde_json::to_string(&a.schema().unwrap()).unwrap(),
-        r#"{"type":"function","function":{"name":"act","description":"Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\nplaces.list() - The user's saved places.","parameters":{"type":"object","properties":{"action":{"type":"string"},"fields":{"type":"object"}},"required":["action"],"additionalProperties":false}}}"#
+        r#"{"type":"function","function":{"name":"act","description":"Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\nplaces.list() - The user's saved places.","parameters":{"type":"object","properties":{"action":{"type":"string"},"fields":{"type":"object"}},"required":["action"],"additionalProperties":false}}}"#
     );
     assert_eq!(ActTool(std::sync::Arc::new(ActState::new())).name(), "act");
 }

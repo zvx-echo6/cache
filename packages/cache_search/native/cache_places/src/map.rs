@@ -32,7 +32,7 @@ use crate::feed::{places_state, FeedSlot, PlacesFeed, PrepareAnswer};
 use crate::geo::{bearing_deg, compass8, dms, haversine_km, round_to};
 use crate::geocoder::{GeoHit, Geocoder, HitKind, ADDRESS_AREA_KM, EXACT_NAME_MATCH};
 use crate::kind::{humanize, kind_of};
-use crate::nearby::ranked;
+use crate::nearby::{distinct_ranked_rows, outdoor_category, outdoor_representatives, ranked, OutdoorPoint};
 use crate::pack::{Category, LocalityRow, Pack, PackSet, PlaceRow};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -119,8 +119,7 @@ fn bad(m: impl Into<String>) -> MapError {
 pub struct PlacesCore {
     pub packs: Arc<PackSet>,
     pub geo: Arc<dyn Geocoder>,
-    /// Plugged in by the search host (the regions engine): fetches places tiles before a search. The `nearby` tool and the
-    /// navigate tool's place source made with this core share the slot.
+    /// Plugged in by the regions engine to fetch places tiles before a search. Shared with `nearby`.
     pub feed: FeedSlot,
 }
 
@@ -863,15 +862,31 @@ impl PlacesCore {
                 keep.push((map_score(c.rel, centre, c.lat, c.lon), c));
             }
         }
-        // the same shop listed twice (an OSM and an Overture record) shows once
+        // Preserve relevance order, but pick the closest point to represent each outdoor feature.
         keep.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let representatives = outdoor_representatives(&keep, |(_, c)| {
+            Some(OutdoorPoint {
+                category: c.category.as_deref()?,
+                kind: c.kind_id.as_deref().unwrap_or(&c.kind),
+                name: if c.unnamed { "" } else { &c.name },
+                lat: c.lat,
+                lon: c.lon,
+            })
+        }, |(_, c)| centre.map_or(0.0, |(lat, lon)| haversine_km(lat, lon, c.lat, c.lon)));
         let mut kept: Vec<(f64, Cand)> = Vec::new();
-        for (s, c) in keep {
-            if kept.iter().any(|(_, k)| k.kind_t == c.kind_t && norm(&k.name) == norm(&c.name) && haversine_km(k.lat, k.lon, c.lat, c.lon) < 0.3) {
+        for ((s, c), representative) in keep.into_iter().zip(representatives) {
+            if !representative {
+                continue;
+            }
+            let peak = crate::kind::is_peak(c.kind_id.as_deref()) || matches!(c.kind.as_str(), "Peak" | "Volcano");
+            if !peak && !c.category.as_deref().is_some_and(outdoor_category)
+                && kept.iter().any(|(_, k)| k.kind_t == c.kind_t && norm(&k.name) == norm(&c.name) && haversine_km(k.lat, k.lon, c.lat, c.lon) < 0.3)
+            {
                 continue;
             }
             kept.push((s, c));
         }
+        kept.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut towns = Vec::new();
         let mut places = Vec::new();
         for (s, c) in kept {
@@ -1005,10 +1020,11 @@ impl PlacesCore {
 /// The nearest places of one kind across the packs, nearest first, the same place once.
 fn nearest_of_kind(packs: &[Arc<Pack>], kind: &str, lat: f64, lon: f64, limit: usize) -> Vec<(PlaceRow, f64)> {
     let ids = [kind.to_string()];
-    let mut found: Vec<(PlaceRow, f64)> = packs.iter().flat_map(|p| p.nearby_kind(&ids, lat, lon, crate::nearby::MAX_KM, limit).unwrap_or_default()).collect();
+    let outdoor = packs.iter().filter_map(|p| p.kind(kind)).filter_map(|k| k.category.as_deref()).any(outdoor_category);
+    let candidates = limit * if outdoor { 12 } else { 1 };
+    let mut found: Vec<(PlaceRow, f64)> = packs.iter().flat_map(|p| p.nearby_kind(&ids, lat, lon, crate::nearby::MAX_KM, candidates).unwrap_or_default()).collect();
     found.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut seen: HashSet<String> = HashSet::new();
-    found.retain(|(r, _)| seen.insert(r.source_id.clone()));
+    let mut found = distinct_ranked_rows(found);
     found.truncate(limit);
     found
 }

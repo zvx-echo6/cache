@@ -93,6 +93,8 @@ pub struct KindInfo {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaceRow {
+    /// Elevation in metres from the place's OSM ele tag.
+    pub ele_m: Option<f64>,
     pub id: i64,
     pub name: Option<String>,
     pub category: Option<String>,
@@ -148,11 +150,12 @@ pub struct StateRow {
 }
 
 /// The columns of a place row, in `place_row`'s order. `kind_id` is column 4 (a format 1 pack has none: see `Pack::place_cols`).
-const PLACE_COLS: &str = "p.id, p.name, p.category, p.kind, p.kind_id, p.lat, p.lon, p.street, p.locality, p.county, p.state, p.country, p.phone, p.hours, p.website, p.source, p.source_id, p.confidence, p.wikidata_id, p.wikipedia_title, p.summary, p.arrival_lat, p.arrival_lon, p.about";
+const PLACE_COLS: &str = "p.id, p.name, p.category, p.kind, p.kind_id, p.lat, p.lon, p.street, p.locality, p.county, p.state, p.country, p.phone, p.hours, p.website, p.source, p.source_id, p.confidence, p.wikidata_id, p.wikipedia_title, p.summary, p.arrival_lat, p.arrival_lon, p.about, p.ele_m";
 const LOC_COLS: &str = "l.id, l.name, l.kind, l.lat, l.lon, l.population, l.county, l.state, l.country, l.source_id, l.wikipedia_title, l.summary, l.about";
 
 fn place_row(r: &rusqlite::Row) -> rusqlite::Result<PlaceRow> {
     Ok(PlaceRow {
+        ele_m: r.get(24)?,
         id: r.get(0)?,
         name: r.get(1)?,
         category: r.get(2)?,
@@ -218,6 +221,7 @@ pub struct Pack {
     /// The places / localities tables have the `about` column (S14; packs, tiles and databases built after it was added).
     about: bool,
     loc_about: bool,
+    ele: bool,
     /// Source ids of hospitals that an emergency room row was matched to.
     pub matched: HashSet<String>,
     /// The merged database's level 1 tiles (its `tiles` table); None for a single-region pack.
@@ -288,6 +292,7 @@ impl Pack {
         };
         let arrival = crate::merged::has_column(&conn, "main", "places", "arrival_lat")?;
         let about = crate::merged::has_column(&conn, "main", "places", "about")?;
+        let ele = crate::merged::has_column(&conn, "main", "places", "ele_m")?;
         let loc_about = crate::merged::has_column(&conn, "main", "localities", "about")?;
         let data_version: i64 = conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         let tiles = if version >= MERGED_FORMAT_VERSION {
@@ -307,6 +312,7 @@ impl Pack {
             arrival,
             about,
             loc_about,
+            ele,
             matched,
             tiles,
             conn: Mutex::new(conn),
@@ -359,7 +365,8 @@ impl Pack {
     fn place_cols(&self) -> String {
         let cols = if self.format >= 2 { PLACE_COLS.to_string() } else { PLACE_COLS.replace("p.kind_id", "NULL") };
         let cols = if self.arrival { cols } else { cols.replace("p.arrival_lat, p.arrival_lon", "NULL, NULL") };
-        if self.about { cols } else { cols.replace("p.about", "NULL") }
+        let cols = if self.about { cols } else { cols.replace("p.about", "NULL") };
+        if self.ele { cols } else { cols.replace("p.ele_m", "NULL") }
     }
 
     /// The locality columns: a pack built before the `about` step has no `about`, which then reads as NULL.

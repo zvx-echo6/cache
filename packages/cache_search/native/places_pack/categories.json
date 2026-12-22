@@ -113,7 +113,7 @@
     {
       "id": "water",
       "title": "Water",
-      "description": "drinking water taps and fountains, water points, wells and springs; a result's kind says which",
+      "description": "springs, wells, drinking water taps and water points; a result's kind says which",
       "rules": [
         {"source": "osm", "tags": {"amenity": "drinking_water"}, "not": {"drinking_water": "no"}},
         {"source": "osm", "tags": {"amenity": "water_point"}},
@@ -129,9 +129,68 @@
         {"source": "osm", "tags": {"amenity": "shelter"}, "not": {"shelter_type": "public_transport|bicycle_parking|bus_stop"}},
         {"source": "osm", "tags": {"tourism": "wilderness_hut|alpine_hut"}}
       ]
+    },
+    {
+      "id": "peak",
+      "title": "Peak",
+      "description": "named mountain peaks and summits, with elevation when the map has it",
+      "rules": [
+        {"source": "osm", "tags": {"natural": "peak|volcano", "name": "*"}}
+      ]
+    },
+    {
+      "id": "river_stream",
+      "title": "River or stream",
+      "description": "rivers, streams, creeks and canals; a result's kind says which",
+      "rules": [
+        {"source": "osm", "tags": {"waterway": "river|stream|canal", "name": "*"}, "way_only": true}
+      ]
+    },
+    {
+      "id": "lake",
+      "title": "Lake",
+      "description": "lakes, reservoirs and ponds; a result's kind says which",
+      "rules": [
+        {"source": "osm", "tags": {"natural": "water", "name": "*"}, "not": {"water": "river|stream|canal|lock|wastewater|basin|reflecting_pool", "landuse": "basin"}}
+      ]
+    },
+    {
+      "id": "trail",
+      "title": "Trail",
+      "description": "named hiking, horse and bike trails",
+      "rules": [
+        {"source": "osm", "tags": {"highway": "path|footway|bridleway|cycleway", "name": "*"}, "not": {"footway": "sidewalk|crossing", "indoor": "yes|corridor|room|area"}, "way_only": true}
+      ]
     }
   ],
   "kinds": [
+    {"id": "peak", "label": "Peak", "category": "peak",
+     "description": "a mountain peak or summit",
+     "rules": [{"source": "osm", "tags": {"natural": "peak"}} ]},
+    {"id": "volcano", "label": "Volcano", "category": "peak",
+     "description": "a volcanic summit",
+     "rules": [{"source": "osm", "tags": {"natural": "volcano"}} ]},
+    {"id": "river", "label": "River", "category": "river_stream",
+     "description": "a river",
+     "rules": [{"source": "osm", "tags": {"waterway": "river"}} ]},
+    {"id": "stream", "label": "Stream", "category": "river_stream",
+     "description": "a stream or creek",
+     "rules": [{"source": "osm", "tags": {"waterway": "stream"}} ]},
+    {"id": "canal", "label": "Canal", "category": "river_stream",
+     "description": "a canal",
+     "rules": [{"source": "osm", "tags": {"waterway": "canal"}} ]},
+    {"id": "reservoir", "label": "Reservoir", "category": "lake",
+     "description": "a reservoir",
+     "rules": [{"source": "osm", "tags": {"water": "reservoir"}} ]},
+    {"id": "pond", "label": "Pond", "category": "lake",
+     "description": "a pond",
+     "rules": [{"source": "osm", "tags": {"water": "pond"}} ]},
+    {"id": "lake", "label": "Lake", "category": "lake",
+     "description": "a lake",
+     "rules": [{"source": "osm", "tags": {"natural": "water"}} ]},
+    {"id": "trail", "label": "Trail", "category": "trail",
+     "description": "a hiking, horse or bike trail",
+     "rules": [{"source": "osm", "tags": {"highway": "path|footway|bridleway|cycleway"}} ]},
     {"id": "emergency_room", "label": "Emergency room", "category": "emergency_room",
      "description": "a hospital emergency room or emergency department",
      "rules": [{"source": "overture", "basic_category": ["emergency_department"]}]},

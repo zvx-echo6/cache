@@ -94,7 +94,7 @@ pub struct NearestQuery<'a> {
 }
 
 /// A name to one point: the lookup a tool needs when it only wants to know where a place is (`live_data`). `cache_places`
-/// implements it over the installed places pack, with the same resolver `navigate` and `locate` use.
+/// implements it over the installed places pack, through the shared place resolver.
 pub trait Geocoder: Send + Sync {
     /// The best match for `text` ("Island Park, Idaho", "island park", a close misspelling of a town): its name as it is shown
     /// ("Island Park, ID") and its position. `near` is a point to prefer when several places share the name (the phone's
@@ -161,3 +161,11 @@ pub trait PlaceSource: Send + Sync {
     fn geocode(&self, q: &GeocodeQuery) -> Result<GeocodeAnswer, ToolError>;
     fn nearest(&self, q: &NearestQuery) -> Result<GeocodeAnswer, ToolError>;
 }
+
+/// Offline terrain elevation at a single point, in metres.
+pub trait PointElevation: Send + Sync {
+    fn elevation_m(&self, lat: f64, lon: f64) -> Option<f64>;
+}
+
+/// The elevation reader can be attached after the places tools are configured.
+pub type PointElevationSlot = std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dyn PointElevation>>>>;

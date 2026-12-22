@@ -24,10 +24,10 @@ const kDirectionsLandmarkKinds = {
 };
 
 /// The sections of the cs_open config besides the ZIM sources (cache_search.h): saved places (`user`), live data (`live`), places
-/// (`places`: nearby and locate), routing (`routing`: navigate) and the region engine (`regions`).
+/// (`places`: nearby and locate), Maps routing (`routing`) and the region engine (`regions`).
 ///
 /// Everything comes from region downloads (there is no folder of hand-placed packs any more): the region engine keeps road routing
-/// tiles in `SUPPORT/regions/tiles/BUILD` (the navigate tool routes on that folder, so routing is always configured, with the shim,
+/// tiles in `SUPPORT/regions/tiles/BUILD` (Maps routes on that folder, so routing is always configured, with the shim,
 /// and a region that finishes downloading is used by the next route), merges places into one database under
 /// `SUPPORT/regions/places`, and the app keeps the off-road packs in `SUPPORT/regions/offroad` (regions_state.dart), read with
 /// the map's elevation layer. `live-defs/*.json` under [filesDir] are the live data sources that are switched on (the app keeps

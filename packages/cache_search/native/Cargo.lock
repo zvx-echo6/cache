@@ -1105,6 +1105,7 @@ dependencies = [
  "edge",
  "flate2",
  "html-escape",
+ "image-webp",
  "jni 0.21.1",
  "libc",
  "personal-rns",

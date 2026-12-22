@@ -24,6 +24,10 @@ pub fn kind_of(packs: &[Arc<Pack>], row: &PlaceRow) -> Option<(String, String)> 
     Some((id.to_string(), label))
 }
 
+pub(crate) fn is_peak(kind: Option<&str>) -> bool {
+    matches!(kind, Some("peak" | "volcano" | "natural=peak" | "natural=volcano"))
+}
+
 /// How a place is shown: its name (or, when it has none, its kind's label), whether it had none, and its kind.
 pub struct Shown {
     pub name: String,
