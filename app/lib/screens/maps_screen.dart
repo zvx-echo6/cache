@@ -2681,7 +2681,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       final u = widget.userLayers;
       if (u != null) {
         note.write(' | user:');
-        for (final raw in await _query(c, point, const [kUserPins, kUserLines, kUserAreas], note)) {
+        for (final raw in await _query(c, point, const [kUserLines, kUserAreas], note)) {
           final props = raw is Map ? raw['properties'] : null;
           final layer = props is Map && props['layer'] is String ? u.layerById(props['layer'] as String) : null;
           final f = read(raw, TapSource.imported, layer?.name ?? '', notebookId: layer?.notebookId);
@@ -3074,7 +3074,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     // What a click opens, in the order a tap ranks it: the app's own pins, the public places' chips, the base map's labels, then
     // the lines and areas of imported files.
     final groups = [
-      present(const [kNotebookPins, kUserPins, kUserRepeaters, kPinResults]),
+      present(const [kNotebookPins, kUserRepeaters, kPinResults]),
       present(poiLayerIds),
       present([for (final l in _basemapLabels()) if (!poiLayerIds.contains(l)) l]),
       present(const [kUserLines, kUserAreas]),

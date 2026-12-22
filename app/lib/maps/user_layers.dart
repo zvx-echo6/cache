@@ -333,8 +333,8 @@ class UserLayersState extends ChangeNotifier {
         } else {
           for (final f in (g['features'] as List? ?? const [])) {
             final m = f as Map;
-            // Notebook pins already have their own layer, with the entry's style and card.
-            if (l.notebookId != null && (m['geometry'] as Map?)?['type'] == 'Point') continue;
+            // Imported points remain available through layerFeature. The user source draws shapes and repeater pins.
+            if ((m['geometry'] as Map?)?['type'] == 'Point') continue;
             features.add({'type': 'Feature', 'geometry': m['geometry'], 'properties': {'layer': l.id, 'name': (m['properties'] as Map?)?['name']}});
           }
         }

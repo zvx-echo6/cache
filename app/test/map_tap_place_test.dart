@@ -1049,6 +1049,18 @@ void _screenTests() {
 }
 
 void main() {
+  test('a layer point is readable for search without drawing it in the user layer', () async {
+    final point = {..._raw('Point', [-113.5, 42.5], {'name': 'Camp'}), 'id': 1};
+    final line = {..._raw('LineString', [[-113.5, 42.5], [-113.6, 42.6]], {'name': 'Approach'}), 'id': 2};
+    final layers = UserLayersState((op, [id]) async => op == 'list'
+        ? {'layers': [{'id': 'layer', 'kind': 'layer', 'name': 'Camp', 'visible': true}]}
+        : {'features': [point, line]});
+    addTearDown(layers.dispose);
+    await layers.reload();
+    expect((await layers.layerFeature('layer', 1))?.$2, point);
+    final features = (await layers.mapGeoJson())['features'] as List;
+    expect(features.single['geometry'], line['geometry']);
+  });
   areaFitSettle = Duration.zero;
   TestWidgetsFlutterBinding.ensureInitialized();
   _pureTests();

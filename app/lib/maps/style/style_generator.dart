@@ -58,7 +58,6 @@ const String kAreaCasing = 'area-casing';
 const String kAreaLine = 'area-line';
 const String kUserAreas = 'user-areas';
 const String kUserLines = 'user-lines';
-const String kUserPins = 'user-pins';
 const String kUserRepeaters = 'user-repeaters';
 
 /// The markers of grouped icons (a disc with a count badge): one point per group, naming its picture (`img`) and its number (`gid`).
@@ -504,7 +503,6 @@ List<Map<String, dynamic>> _areaLayers(MapPalette p) => [
 List<Object> userRepeatersFilter([Iterable<String> grouped = const []]) => [
       'all',
       ['==', ['geometry-type'], 'Point'],
-      ['has', 'list'],
       if (grouped.isNotEmpty) ['!', ['in', ['get', 'key'], ['literal', grouped.toList()]]],
     ];
 
@@ -610,19 +608,12 @@ List<Map<String, dynamic>> _routeLayers(MapPalette p, PinStyle? pinStyle) => [
         'layout': {'line-cap': 'round', 'line-join': 'round'},
         'paint': {'line-color': p.css('routeOffroad'), 'line-width': 3, 'line-dasharray': [2, 1]},
       },
-      {
-        'id': kUserPins,
-        'type': 'circle',
-        'source': kUserSource,
-        'filter': ['all', ['==', ['geometry-type'], 'Point'], ['has', 'layer']],
-        'paint': {'circle-radius': 5, 'circle-color': p.css('routeOffroad'), 'circle-stroke-width': 2, 'circle-stroke-color': p.css('routeCasing')},
-      },
       if (pinStyle == null)
         {
           'id': kUserRepeaters,
           'type': 'circle',
           'source': kUserSource,
-          'filter': userRepeatersFilter(),
+          'filter': ['==', ['geometry-type'], 'Point'],
           'paint': {'circle-radius': 5, 'circle-color': p.css('routeCasing'), 'circle-stroke-width': 2, 'circle-stroke-color': p.css('route')},
         }
       else
@@ -799,7 +790,6 @@ List<String> expectedLayerIds(Map<String, dynamic> omtTemplate, List<StyleLayerU
     kAreaLine,
     kUserAreas,
     kUserLines,
-    kUserPins,
     kUserRepeaters,
     kStackMarkers,
     kNotebookPins,
