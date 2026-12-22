@@ -22,6 +22,11 @@ class InviteAssociationTest(unittest.TestCase):
                     {"application-identifier": IDENTITY, ENTITLEMENT: domains}, IDENTITY, signed=False,
                 ))
 
+    def test_profile_accepts_apple_string_wildcard(self):
+        self.assertTrue(CHECK["accepts_invite_entitlement"](
+            {"application-identifier": IDENTITY, ENTITLEMENT: "*"}, IDENTITY, signed=False,
+        ))
+
     def test_profile_refuses_missing_domain_and_wrong_identity(self):
         for entitlements in (
             {},
