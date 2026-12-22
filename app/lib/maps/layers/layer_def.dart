@@ -268,11 +268,15 @@ class AreaEstimate {
     this.problem,
     this.tilesAlready = 0,
     this.bytesAlready = 0,
+    this.requiredFreeBytes,
   });
 
   /// The tiles this download fetches (those not on the phone yet).
   final int tiles;
   final int bytes;
+
+  /// Space the core needs for the download and any staging it publishes.
+  final int? requiredFreeBytes;
 
   /// What an earlier download already put on the phone for this area, which is not fetched again.
   final int tilesAlready;

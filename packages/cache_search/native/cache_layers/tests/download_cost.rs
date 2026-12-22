@@ -355,6 +355,31 @@ fn a_staged_terrain_fill_can_plan_and_complete_without_fetching_its_replacement_
 }
 
 #[test]
+fn a_resumed_fill_budgets_for_already_staged_payloads_when_it_publishes() {
+    let sc = Scratch::new("terrain-staged-space");
+    let host = host(&archive());
+    let inner = common::engine(&sc);
+    inner.save_user_def(&terrain_def(host.port).to_string()).unwrap();
+    let req = AreaReq::parse(r#"{"layer":"elevation","area":"resume","bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12,"tile_ring":true}"#).unwrap();
+    let store = inner.store_create("elevation").unwrap();
+    let tiles = req.tiles(12, 12).unwrap();
+    let rows: Vec<_> = tiles.iter().map(|&(_, z, x, y)| (z, x, y, body(z, x, y))).collect();
+    store.put_batch(Table::Tiles, &rows[..1], "old").unwrap();
+    // This revision's earlier staged work can also contain tiles outside the resumed area.
+    let large = 12 << 20;
+    store.put_batch(Table::Staging, &[(12, 0, 0, vec![1; large])], "1").unwrap();
+    store.put_batch(Table::Staging, &rows[..rows.len() - 1], "1").unwrap();
+    store.put_area("resume", "partial", &json!({"bbox":[-114.42,42.52,-114.4,42.54],"minzoom":12,"maxzoom":12,"tile_ring":true})).unwrap();
+    let plan = inner.plan(&req).unwrap();
+    assert_eq!(plan["mode"], "resume");
+    assert_eq!(plan["tiles_to_download"], 1);
+    let transfer = plan["estimated_bytes"].as_u64().unwrap();
+    assert!(transfer > 0 && transfer < large as u64);
+    let required = plan["required_free_bytes"].as_u64().unwrap_or(transfer + transfer / 10 + (8 << 20));
+    assert!(required >= large as u64 + 2 * transfer, "the publish needs another copy of the staged payloads, including the remainder: {plan}");
+}
+
+#[test]
 fn terrain_union_counts_shared_cells_once_across_areas_and_zoom_ranges() {
     let sc = Scratch::new("terrain-union");
     let host = host(&archive());

@@ -564,36 +564,40 @@ class CoreLayerEngine extends LayerEngine {
     logInfo('Layer area ${a.id} under $layer $text');
   }
 
-  /// A page loaded again while the server's downloads go on: each unfinished area whose saved job number is still a running job
-  /// is a running download again, so it shows its progress and Pause reaches the job.
+  /// Reconnect to downloads already transferring on the server and clear any startup gate the previous page left closed.
   Future<void> _reattach(SearchCore core) async {
     // One download is listed under each layer that shares the store (hillshade, contours and elevation): one job, every listing.
-    final ids = {for (final a in _areas.values) if (a.phase == AreaPhase.failed) a.id};
-    for (final id in ids) {
-      final saved = _saved[id];
-      final jobId = saved?.job;
-      if (saved == null || jobId == null || _running.containsKey(id)) continue;
-      final listed = [for (final a in _areas.values) if (a.id == id) a];
+    var changed = false;
+    for (final entry in _saved.entries.toList()) {
+      final id = entry.key;
+      final saved = entry.value;
+      final jobId = saved.job;
+      if (jobId == null || _running.containsKey(id)) continue;
+      final listed = [for (final a in _areas.values) if (a.id == id && a.phase == AreaPhase.failed) a];
       try {
         final job = core.attachJob(jobId);
         final p = await job.progress();
-        if (p.isFinished) {
-          saved.job = null;
+        if (!p.isFinished && p.paused != true) {
+          if (listed.isEmpty) continue;
+          for (final a in listed) {
+            a
+              ..phase = AreaPhase.running
+              ..error = null
+              ..interrupted = false
+              ..paused = false;
+          }
+          _running[id] = _Run(listed.first, job, false, totalFromJob: saved.outline != null);
+          _poll ??= Timer.periodic(pollEvery, (_) => _tick());
           continue;
         }
-        for (final a in listed) {
-          a
-            ..phase = AreaPhase.running
-            ..error = null
-            ..interrupted = false
-            ..paused = false;
-        }
-        _running[id] = _Run(listed.first, job, false, totalFromJob: saved.outline != null);
-        _poll ??= Timer.periodic(pollEvery, (_) => _tick());
-      } catch (_) {
-        saved.job = null;
-      }
+        if (!p.isFinished) await job.cancel();
+        await job.free();
+      } catch (_) {}
+      if (listed.isEmpty) _saved.remove(id);
+      saved.job = null;
+      changed = true;
     }
+    if (changed) await _storeSaved();
   }
 
   /// What was asked for, kept to carry on a download that stopped (the core's list does not hold the shape of an
@@ -844,6 +848,7 @@ class CoreLayerEngine extends LayerEngine {
         problem: problem,
         tilesAlready: (plan['tiles_already'] as num?)?.toInt() ?? 0,
         bytesAlready: (plan['already_bytes'] as num?)?.toInt() ?? 0,
+        requiredFreeBytes: (plan['required_free_bytes'] as num?)?.toInt(),
       );
 
   String _newAreaId() {
@@ -912,7 +917,7 @@ class CoreLayerEngine extends LayerEngine {
       kept.job = job.id;
       await _storeSaved();
     }
-    final run = _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob);
+    final run = _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob, keepOnBlocked: keepOnBlocked);
     _areas[_key(a.layerId, a.id)] = a;
     _poll ??= Timer.periodic(pollEvery, (_) => _tick());
     notifyListeners();
@@ -1061,13 +1066,18 @@ class CoreLayerEngine extends LayerEngine {
       _enter('progress');
       p = await r.job.progress().timeout(reloadTimeout);
     } catch (e) {
-      // Said when it changes, not at every look: why a running row stays as it was.
-      final msg = e.toString();
-      if (_lastProgressError[r.area.id] != msg) {
-        _lastProgressError[r.area.id] = msg;
-        logError('Layer download ${r.area.id} (${r.area.layerId}): its progress could not be read (${said(e)})', error: e);
+      if (e is! CacheSearchException || e.code != 'not_found') {
+        // Log changes so a stalled row does not repeat the same error at every poll.
+        final message = e.toString();
+        if (_lastProgressError[r.area.id] != message) {
+          _lastProgressError[r.area.id] = message;
+          logError('Layer download ${r.area.id} (${r.area.layerId}): its progress could not be read (${said(e)})', error: e);
+        }
+        return true;
       }
-      return true;
+      // An unreleased startup gate can expire on the server. Keep any earlier partial work.
+      if (r.keepOnBlocked) _pausing.add(r.area.id);
+      p = const JobProgress(state: JobState.cancelled, done: 0, total: 0);
     }
     _lastProgressError.remove(r.area.id);
     if (_disposed) return false;
@@ -1137,7 +1147,7 @@ class CoreLayerEngine extends LayerEngine {
       if (!r.update) {
         // A first download that is cancelled leaves nothing behind.
         try {
-          await _core!.layers('delete', jsonEncode({'layer': _areaLayer[a.id] ?? a.layerId, 'area': a.id})).timeout(reloadTimeout);
+          await _deleteArea(_areaLayer[a.id] ?? a.layerId, a.id).timeout(reloadTimeout);
         } catch (_) {}
         if (_disposed) return false;
         _areas.remove(_key(a.layerId, a.id));
@@ -1193,7 +1203,7 @@ class CoreLayerEngine extends LayerEngine {
     }
     final layer = _areaLayer[areaId] ?? _areas.values.where((a) => a.id == areaId).firstOrNull?.layerId;
     if (layer == null) return;
-    await _core!.layers('delete', jsonEncode({'layer': layer, 'area': areaId}));
+    await _deleteArea(layer, areaId);
     if (_saved.remove(areaId) != null) await _storeSaved();
     _dropPlanner();
     _areas.removeWhere((k, a) => a.id == areaId);
@@ -1201,13 +1211,20 @@ class CoreLayerEngine extends LayerEngine {
     notifyListeners();
   }
 
+  Future<void> _deleteArea(String layerId, String areaId) async {
+    if (layer(downloadLayerOf(layerId))?.raw['kind'] == 'elevation') {
+      await _core!.deleteTerrainArea(layersConfig(), layerId, areaId);
+    } else {
+      await _core!.layers('delete', jsonEncode({'layer': layerId, 'area': areaId}));
+    }
+  }
+
   @override
   Future<int?> updateSpace(DownloadedArea area) => _onPlanner((core) async {
-    final plan = await core.layers('plan', jsonEncode({'layer': area.layerId, 'area': area.id, 'update': true}));
+    final plan = await core.layers('plan', jsonEncode({'layer': area.layerId, 'area': area.id, 'update': area.phase != AreaPhase.failed}));
     final bytes = plan['estimated_bytes'];
     if (plan['ok_to_start'] != true || bytes is! int) return null;
-    // The tile planner adds room for the staging database to its transfer estimate.
-    return bytes + bytes ~/ 10 + (8 << 20);
+    return (plan['required_free_bytes'] as num?)?.toInt() ?? bytes + bytes ~/ 10 + (8 << 20);
   });
 
   final _startingUpdates = <String, Future<void>>{};
@@ -1258,7 +1275,7 @@ class _LookState {
 }
 
 class _Run {
-  _Run(this.area, this.job, this.update, {this.totalFromJob = false});
+  _Run(this.area, this.job, this.update, {this.totalFromJob = false, this.keepOnBlocked = false});
 
   /// The job's count of tiles to fetch is the total (see `_start`).
   final bool totalFromJob;
@@ -1268,6 +1285,7 @@ class _Run {
   final DownloadedArea area;
   final CoreJobHandle job;
   final bool update;
+  final bool keepOnBlocked;
 }
 
 class _Saved {

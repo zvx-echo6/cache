@@ -257,6 +257,7 @@ impl Job {
             "video_download" => Self::start_video_download(params_json),
             "video_repair" => Self::start_video_repair(params_json),
             "layer_download" => Self::start_layer_download(params_json),
+            "layer_delete" => Self::start_layer_delete(params_json),
             "pdfindex_finish" => Self::start_pdfindex_finish(params_json),
             "index_seal" => Self::start_index_seal(params_json),
             "test_pace" => Self::start_test_pace(params_json),
@@ -630,6 +631,21 @@ impl Job {
                 Ok(cache_layers::Done::Cancelled) => Ok(Outcome::Cancelled),
                 Err(e) => Err(conv(e)),
             }
+        })
+    }
+
+    /// A terrain delete can wait for an active writer. Keep the dispatch worker free to cancel that writer.
+    fn start_layer_delete(params_json: &str) -> Result<Job> {
+        #[derive(Deserialize)]
+        struct P {
+            layers: cache_layers::LayersCfg,
+            layer: String,
+            area: String,
+        }
+        let p: P = serde_json::from_str(params_json)?;
+        Self::spawn_result("cs-layer-delete", move |_| {
+            let layers = cache_layers::Layers::new(p.layers).map_err(crate::ext::layers_err)?;
+            layers.inner.delete_areas(&p.layer, Some(&p.area)).map_err(crate::ext::layers_err)
         })
     }
 

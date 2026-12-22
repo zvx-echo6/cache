@@ -153,6 +153,11 @@ impl Store {
         Ok(())
     }
 
+    /// Payload of every staged row the next publish at this revision will copy into the live table.
+    pub fn staging_bytes(&self, ver: &str) -> Result<u64> {
+        Ok(lock(&self.conn)?.query_row("SELECT COALESCE(SUM(length(data)), 0) FROM staging WHERE ver=?1", [ver], |r| r.get(0))?)
+    }
+
     /// Move the staged tiles into the store in one transaction, and record the area's new manifest in the same one.
     pub fn apply_staging(&self, area: &str, meta: &Value) -> Result<()> {
         let mut c = lock(&self.conn)?;

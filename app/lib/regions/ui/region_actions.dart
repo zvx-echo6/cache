@@ -261,8 +261,10 @@ Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOf
   // A region without catalogue sizes can still be queued offline. Keep directions
   // in its request unless the plan establishes that there is no coverage.
   var routing = o.routing || (rec.sizes == null && regions.routingAvailable);
+  var mapUnavailable = false;
   try {
     final p = await (plan ?? regions.plan(rec));
+    mapUnavailable = regions.maps.engine.online && p.mapAllowed.isEmpty;
     final r = p.routing;
     if (r != null) {
       // A terrain estimate can fail even when the region's roads are confirmed.
@@ -276,13 +278,14 @@ Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOf
     covered = await regions.offroadCoveredNow(rec.id);
   } catch (_) {}
   final offroad = covered ?? o.offroad;
-  return _with(o, routing: routing, offroad: offroad);
+  return _with(o, routing: routing, offroad: offroad,
+    map: o.map && !(mapUnavailable && (routing || o.places || offroad)));
 }
 
-RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad}) => RegionOffer(
+RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad, bool? map}) => RegionOffer(
   o.kind,
   routing: routing,
-  map: o.map,
+  map: map ?? o.map,
   places: o.places,
   offroad: offroad,
   bytes: o.bytes,

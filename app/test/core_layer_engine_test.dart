@@ -9,6 +9,7 @@ import 'package:cache/platform/app_log.dart';
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/data_policy.dart';
 import 'package:cache_search/cache_search.dart';
+import 'package:cache_search/src/core_dispatch.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support/layers_native_fake.dart';
@@ -151,6 +152,67 @@ void main() {
     expect(calls.singleWhere((c) => c.startsWith('job:layer_download:')), contains('"start_paused":true'));
     expect(calls.any((c) => c.startsWith('jobCancel:')), isTrue);
     expect(calls.any((c) => c.startsWith('jobSet:')), isFalse);
+  });
+
+  test('a terrain deletion waiting for the store leaves the dispatch worker free to pause an automatic fill', () async {
+    final otherCore = await SearchCore.open(const [], extra: {'test_hold_for_cancellation': true}, native: makeLayersNative);
+    final other = CoreLayerEngine(openCore: () async => otherCore, layersConfig: () => {'dir': layersDir.path},
+        pollEvery: const Duration(milliseconds: 20));
+    addTearDown(otherCore.close);
+    addTearDown(other.dispose);
+    await other.start();
+    final a = await other.download('elevation', home, label: 'installed');
+    await until(() => a.phase == AreaPhase.done);
+    final b = await other.download('elevation', home, label: 'automatic fill', tileRing: true);
+    final removing = other.delete(a.id);
+    // delete() yields while it loads inventory. Once its request is dispatched, the probe below
+    // queues after it and still returns while the asynchronous delete is waiting.
+    await Future<void>.delayed(Duration.zero);
+    final deleting = ((await otherCore.layers('test_calls'))['calls'] as List).cast<String>();
+    expect(deleting.any((c) => c.startsWith('job:layer_delete:') || c.startsWith('delete:')), isTrue);
+    await other.pause(b.id);
+    await removing;
+    final calls = ((await otherCore.layers('test_calls'))['calls'] as List).cast<String>();
+    expect(calls.indexWhere((c) => c.startsWith('jobCancel:')), lessThan(calls.indexOf('deleteFinished')));
+    expect(b.paused, isTrue);
+  });
+
+  test('a dispatcher with no returning tab expires and frees a gated terrain job', () async {
+    final native = LayersNative();
+    final dispatcher = CoreDispatcher(() => native);
+    dispatcher.handle('open', {'sources': []});
+    addTearDown(() => dispatcher.handle('close', {}));
+    runZoned(() => dispatcher.handle('jobStart', {'kind': 'layer_download', 'params': {
+        'layer': 'elevation', 'area': 'orphan', 'name': 'before inventory', 'start_paused': true,
+      }}), zoneSpecification: ZoneSpecification(createTimer: (_, parent, zone, duration, callback) {
+        expect(duration, const Duration(seconds: 30));
+        return parent.createTimer(zone, Duration.zero, callback);
+      }));
+    await Future<void>.delayed(Duration.zero);
+    expect(dispatcher.jobs, isEmpty);
+    expect(native.calls.where((c) => c.startsWith('jobCancel:')), hasLength(1));
+    expect(native.frees, 1);
+  });
+
+  test('a reloaded page cancels unreleased terrain jobs with or without an unfinished area', () async {
+    final saved = <String, Object>{};
+    for (final (id, name) in [('unlisted', 'before inventory'), ('resume', 'partial')]) {
+      final job = await core.startJob('layer_download', {
+        'layer': 'elevation', 'area': id, 'name': name, 'start_paused': true,
+        'bbox': [home.west, home.south, home.east, home.north], 'minzoom': 0, 'maxzoom': 12, 'tile_ring': true,
+      });
+      saved[id] = {'job': job.id, 'bbox': [home.west, home.south, home.east, home.north], 'minzoom': 0, 'maxzoom': 12, 'tile_ring': true};
+    }
+    await File('${layersDir.path}/unfinished-downloads.json').writeAsString(jsonEncode(saved));
+    engine.dispose();
+    engine = CoreLayerEngine(openCore: () async => core, layersConfig: () => {'dir': layersDir.path},
+        reattachJobs: true, pollEvery: const Duration(milliseconds: 20));
+    await engine.start();
+    await engine.loadInventory();
+    final calls = ((await core.layers('test_calls'))['calls'] as List).cast<String>();
+    expect(calls.where((c) => c.startsWith('jobCancel:')), hasLength(2));
+    expect(calls.where((c) => c.startsWith('jobSet:')), isEmpty);
+    expect(engine.areasOf('elevation').single.phase, AreaPhase.failed);
   });
 
   test('estimates run on a core of their own, so the main core is never held up by them; the same one is asked once', () async {

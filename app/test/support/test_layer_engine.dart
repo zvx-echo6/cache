@@ -194,12 +194,15 @@ class TestLayerEngine extends LayerEngine {
   /// What share of the box's tiles an outline touches (an estimate asked with an outline is that share of the box's).
   double outlineShare = 1.0;
 
+  Future<void> Function(String layerId)? beforeDownload;
+
   /// The outline each download (by label, then layer) was asked for; null for a box.
   final Map<String, Map<String, List<List<List<double>>>?>> outlineOf = {};
 
   @override
   Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline, bool Function(String areaId)? allowTransfer}) async {
     await policy?.checkDownload(anyway: anyway);
+    await beforeDownload?.call(layerId);
     nearOf[label] = near;
     (outlineOf[label] ??= {})[layerId] = outline;
     final def = layer(layerId) ?? (throw StateError('Unknown layer'));

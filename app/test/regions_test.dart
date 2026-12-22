@@ -1138,6 +1138,55 @@ void main() {
     }
   });
 
+  testWidgets('a basemap that fails sizing again at launch leaves no terrain-only Map', (tester) async {
+    final r = await _Rig.boot(tester, places: true);
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        final base = r.s.engine.layer('basemap')!;
+        r.s.engine.autoFinish = false;
+        r.s.engine.beforeDownload = (layer) async {
+          if (layer == base.id) {
+            await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+          }
+        };
+        await expectLater(r.regions.download(r.county, routing: false, map: true), throwsStateError);
+        r.s.engine.finishAll();
+        expect(r.s.engine.allAreas, isEmpty);
+        expect(r.regions.regionOf(_county), isNull);
+        await r.s.engine.saveDefinition(jsonEncode(base.raw));
+        final other = r.us['us-ut']!;
+        await expectLater(r.regions.download(other, routing: true, map: true, places: true), throwsStateError);
+        expect(r.core.added.single['parts'], ['places', 'routing']);
+        final saved = jsonDecode(await File('${r.s.dir.path}/$kRegionsAppFile').readAsString()) as Map;
+        expect(saved['regions'][other.id]['routing'], isTrue);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('the normal region offer still starts Directions and Places when Map is unavailable', (tester) async {
+    final r = await _Rig.boot(tester, places: true);
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        final base = r.s.engine.layer('basemap')!;
+        await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+        final c = r.county;
+        final record = RegionRecord(id: c.id, name: c.name, kind: c.kind, bbox: c.bbox, country: c.country,
+            sizes: RegionSizes(routing: c.sizes!.routing, places: 16 << 20, map: c.sizes!.map));
+        final offer = await honestOffer(r.regions, record, r.regions.offer(record));
+        await r.regions.download(record, routing: offer.routing, map: offer.map, places: offer.places, offroad: offer.offroad);
+        expect(r.core.added.single['parts'], ['places', 'routing']);
+        expect(offer.map, isFalse);
+        expect(r.regions.regionOf(_county)!.hasMap, isFalse);
+      });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
   testWidgets('selecting a region and an overlapping area counts the same terrain once', (tester) async {
     final r = await _Rig.boot(tester);
     try {

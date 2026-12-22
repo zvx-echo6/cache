@@ -1318,7 +1318,9 @@ class RegionsState extends ChangeNotifier {
     final outline = await _mapOutline(rec);
     final engine = maps.engine;
     final estimate = terrain == null ? await engine.estimate(layer.id, bounds, tileRing: true, outline: outline) : null;
-    final needed = terrain == null ? (estimate!.allowed ? estimate.bytes : null) : await engine.updateSpace(terrain);
+    final needed = terrain == null
+        ? (estimate!.allowed ? estimate.requiredFreeBytes ?? estimate.bytes : null)
+        : await engine.updateSpace(terrain);
     if (needed == null) {
       if (!automatic) throw StateError(estimate?.problem ?? 'Could not work out the size of the terrain.');
       return false;
@@ -1983,6 +1985,7 @@ class RegionsState extends ChangeNotifier {
     final outline = (map || routing) && bounds != null ? await _mapOutline(r) : null;
     final engine = maps.engine;
     final mapDownload = <MapLayerPlan>[];
+    Object? mapFailure;
     final combined = offroad || (map && _mapElevation != null && (routing || places))
         ? await _plan(r, outline: outline, routingAndPlaces: routing || places, offroadData: offroad, mapData: map)
         : null;
@@ -1991,7 +1994,7 @@ class RegionsState extends ChangeNotifier {
       final owned = kept == null ? const <DownloadedArea>[] : _areasOf(kept);
       final selected = combined?.map ?? (await _planMap(bounds, outline)).layers;
       if (_mapElevation != null && !selected.any((m) => m.def.isBase)) {
-        throw StateError(combined?.mapProblem ?? 'A base map is required to download this map.');
+        mapFailure = StateError(combined?.mapProblem ?? 'A base map is required to download this map.');
       }
       for (final layer in selected) {
         if (owned.any((a) => engine.downloadLayerOf(a.layerId) == engine.downloadLayerOf(layer.def.id) &&
@@ -2001,12 +2004,18 @@ class RegionsState extends ChangeNotifier {
         if (layer.canDownload) {
           mapDownload.add(layer);
         } else if (layer.requiredForMap) {
-          throw StateError(layer.estimate.problem ?? 'Could not prepare ${layer.def.title}.');
+          mapFailure = StateError(layer.estimate.problem ?? 'Could not prepare ${layer.def.title}.');
+          break;
         }
       }
     }
+    if (mapFailure != null) {
+      if (!routing && !places && !offroad) throw mapFailure;
+      mapDownload.clear();
+    }
     if (checkSpace || offroad || mapDownload.any((layer) => layer.tileRing)) {
-      var bytes = mapDownload.fold<int>(0, (total, layer) => total + layer.estimate.bytes);
+      var bytes = mapDownload.fold<int>(0, (total, layer) =>
+          total + ((layer.tileRing ? layer.estimate.requiredFreeBytes : null) ?? layer.estimate.bytes));
       if (combined == null) {
         bytes += knownDownloadBytes(r, routing: routing, map: false, places: places, offroad: offroad);
       } else {
@@ -2059,15 +2068,21 @@ class RegionsState extends ChangeNotifier {
       if (places) k.places = true;
     }
     if (bounds != null) {
-      for (final layer in mapDownload) {
+      // Establish basemap ownership before starting any terrain or optional layers.
+      for (final layer in [...mapDownload.where((m) => m.def.isBase), ...mapDownload.where((m) => !m.def.isBase)]) {
         // Recheck ownership after any waits in this start, including adding Directions.
         if (_areasOf(k).any((a) => engine.downloadLayerOf(a.layerId) == engine.downloadLayerOf(layer.def.id) &&
             (!layer.tileRing || a.tileRing))) {
           continue;
         }
-        final a = await engine.download(layer.def.id, bounds, label: r.name, anyway: anyway, near: near, outline: outline, tileRing: layer.tileRing);
-        k.areas.add(a.id);
-        if (held) await engine.pause(a.id);
+        try {
+          final a = await engine.download(layer.def.id, bounds, label: r.name, anyway: anyway, near: near, outline: outline, tileRing: layer.tileRing);
+          k.areas.add(a.id);
+          if (held) await engine.pause(a.id);
+        } catch (error) {
+          mapFailure = error;
+          break;
+        }
       }
     }
     // The off-road part never fails silently: what stopped it is kept and said after the other parts are saved (they have started).
@@ -2077,6 +2092,7 @@ class RegionsState extends ChangeNotifier {
     await _save();
     await refresh();
     notifyListeners();
+    if (mapFailure != null) throw mapFailure;
     // WORDING (for cache-pm): the sentences below reach the person as "Couldn't add off-road to <region>: <sentence>".
     if (offroadProblem != null) {
       // A region download asked for while paused (not the Add off-road request, which keeps its own words): Resume starts it.

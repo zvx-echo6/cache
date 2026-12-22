@@ -635,7 +635,19 @@ impl Inner {
         }
         let probe: PathBuf = if self.dir.join("store").exists() { self.dir.join("store") } else { self.dir.clone() };
         let free = available_bytes(&probe).ok();
-        let needed = est + est / 10 + 8 * 1024 * 1024;
+        // Publishing copies all retained staging rows into the live table before clearing them.
+        // Reserve space for that copy as well as the remaining payload that will first enter staging.
+        let publish = if p.mode == "update" || p.replaces_elevation {
+            let staged = match self.store_read(&p.base.id) {
+                Some(store) if !p.version.is_empty() => store.staging_bytes(&p.version)?,
+                _ => 0,
+            };
+            staged.saturating_add(est)
+        } else {
+            0
+        };
+        let payload = est.saturating_add(publish);
+        let needed = payload.saturating_add(payload / 10).saturating_add(8 * 1024 * 1024);
         if let Some(f) = free {
             if needed > f {
                 problems.push(json!({"code": "no_space", "message": format!("needs about {needed} bytes free, {f} available"), "needed": needed, "available": f}));
@@ -655,6 +667,7 @@ impl Inner {
             "minzoom": p.zmin,
             "maxzoom": p.zmax,
             "estimated_bytes": est,
+            "required_free_bytes": needed,
             "estimate_method": method,
             "limits": {
                 "max_tiles_per_download": o.and_then(|o| o.max_tiles_per_download),
