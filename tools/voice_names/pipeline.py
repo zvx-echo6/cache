@@ -6,6 +6,7 @@ import os
 from collections import Counter, defaultdict
 from fractions import Fraction
 
+from batch import BatchPaused
 from ipa import canonical, to_joe
 from language_context import LANGUAGES, flags_for, metadata
 from spend import (
@@ -442,7 +443,7 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
     strata = {row["id"]: stratum(row) for row in items}
     rates = batch_receipt_rates(ledger, strata)
     states = {
-        (phase, stage): ledger.stage_progress(f"{phase}/{stage}")
+        (phase, stage): ledger.stage_progress(f"{phase}/{stage}", forecast=True)
         for phase in ("cal", "full") for stage in BATCH_STAGES
     }
     counts = defaultdict(Counter)
@@ -461,6 +462,8 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
             reads[stage] = results.get(item_id)
             if reads[stage] is None and item_id not in blocked:
                 ready.add(stage)
+        if reads["luna"] is None and "luna" not in ready:
+            ready.discard("sol")
         for stage in ("luna", "sol"):
             if reads[stage] is None:
                 if stage in ready:
@@ -472,7 +475,8 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
             count["unknown_blinds"] += 1
             continue
         count["finished_blinds"] += 1
-        choices = judge_candidates(row, reads["luna"], reads["sol"])
+        choices = (None if any(reads[stage] is None for stage in ("luna", "sol"))
+                   else judge_candidates(row, reads["luna"], reads["sol"]))
         if not choices:
             continue
         count["judge_eligible"] += 1
@@ -497,8 +501,10 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
                 held.add(item_id)
 
     details = {}
+    reserves = ledger.in_flight_reserves()
+    accounted = ledger.spent - sum(reserves.values())
     stage_totals = {
-        stage: {"cap_nusd": cap, "accounted_nusd": ledger.stage_spend[stage],
+        stage: {"cap_nusd": cap, "accounted_nusd": ledger.stage_spend[stage] - reserves[stage],
                 "trend_remaining_nusd": 0, "high_remaining_nusd": 0}
         for stage, cap in STAGE_CAP_NUSD.items()
     }
@@ -538,9 +544,10 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
             stage_totals[allowance]["trend_remaining_nusd"] += trend_cost
             stage_totals[allowance]["high_remaining_nusd"] += high_cost
     return {
-        "accounted_nusd": ledger.spent, "dispatch_cap_nusd": ledger.dispatch_cap,
-        "trend_total_nusd": ledger.spent + sum(row["trend_remaining_nusd"] for row in stage_totals.values()),
-        "high_total_nusd": ledger.spent + sum(row["high_remaining_nusd"] for row in stage_totals.values()),
+        "accounted_nusd": accounted, "dispatch_cap_nusd": ledger.dispatch_cap,
+        "in_flight_reserved_nusd": sum(reserves.values()),
+        "trend_total_nusd": accounted + sum(row["trend_remaining_nusd"] for row in stage_totals.values()),
+        "high_total_nusd": accounted + sum(row["high_remaining_nusd"] for row in stage_totals.values()),
         "stages": stage_totals, "strata": details,
     }, dict(remaining), sorted(held)
 
@@ -567,11 +574,29 @@ def record_reservation_stop(ledger, items, published, event):
     })
 
 
+def refresh_cap_stop(ledger, items, published):
+    stop = ledger.cap_stop
+    if stop is None or stop["collected_batches"] == ledger.collected_batches:
+        return
+    eligible = eligible_items(items, published, include_no_baseline=True)
+    sample = ledger.notes.get("batch_calibration", {}).get("ids")
+    sample_ids = set(sample) if sample is not None else {row["id"] for row in calibration_sample(eligible)}
+    stats, remaining, held = batch_projection(ledger, eligible, sample_ids, published, map_guards(items))
+    trend, high = stats["trend_total_nusd"], stats["high_total_nusd"]
+    ledger.append({"event": "cap_stop_progress", "stop_id": stop["stop_id"],
+                   "collected_batches": ledger.collected_batches,
+                   "settled_forecast": {"trend_total_nusd": trend, "high_total_nusd": high,
+                                        "trend_limits": projection_limits(stats, "trend"),
+                                        "high_limits": projection_limits(stats, "high")}}
+                  | pending_work(remaining, held))
+    print(f"Projection after settlement at cap stop: ${usd(trend)} trend, ${usd(high)} high.", flush=True)
+
+
 def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=None, protected=None):
     ledger.require_dispatch()
     checkpoint = {
         "collected_batches": ledger.collected_batches, "calibrated": calibrated,
-        "accounted_nusd": ledger.spent,
+        "accounted_nusd": ledger.spent - sum(ledger.in_flight_reserves().values()),
     }
     previous = ledger.notes.get("projection", {})
     if (previous.get("dispatch_cap_nusd") == ledger.dispatch_cap
@@ -597,6 +622,33 @@ def check_batch_projection(ledger, items, sample_ids, *, calibrated, published=N
     ledger.append(snapshot | {"event": "projection"})
 
 
+def next_stage_batch(ledger, phase, ordered):
+    """Pick the first ready stage in priority order and gather matching work."""
+    luna, luna_blocked = ledger.stage_progress(f"{phase}/luna")
+    sol, sol_blocked = ledger.stage_progress(f"{phase}/sol")
+    judge, judge_blocked = ledger.stage_progress(f"{phase}/judge")
+    work = defaultdict(list)
+    choices = {}
+    for row in ordered:
+        item_id = row["id"]
+        band = phase == "cal" or priority(row)
+        if item_id not in luna:
+            if item_id not in luna_blocked:
+                work["luna", band].append(row)
+        elif item_id not in sol:
+            if item_id not in sol_blocked:
+                work["sol", band].append(row)
+        elif item_id not in judge and item_id not in judge_blocked:
+            candidates = judge_candidates(row, luna[item_id], sol[item_id])
+            if candidates:
+                work["judge", band].append(row)
+                choices[item_id] = candidates
+    if work:
+        (stage, _), group = next(iter(work.items()))
+        return f"{phase}/{stage}", group, choices if stage == "judge" else None
+    return None
+
+
 def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
     protected = map_guards(items)
     if published is not None:
@@ -610,15 +662,19 @@ def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
     if "openai_complete" in ledger.notes:
         return
 
-    def run_group(phase, rows):
-        luna = fetch(f"{phase}/luna", rows)
-        sol = fetch(f"{phase}/sol", rows)
-        choices = select_judges(rows, luna, sol, DEFAULT_SOL_SELECTION)
-        if choices:
-            fetch(f"{phase}/judge", [row for row in rows if row["id"] in choices], choices)
+    def dispatch_ready(phase, ordered):
+        work = next_stage_batch(ledger, phase, ordered)
+        if work is not None:
+            stage, group, choices = work
+            if choices is None:
+                fetch(stage, group)
+            else:
+                fetch(stage, group, choices)
 
     if not calibrated:
-        run_group("cal", sample)
+        dispatch_ready("cal", sample)
+        if any(job["stage"].startswith("cal/") for job in ledger.pending_batches.values()):
+            raise BatchPaused("Awaiting the active calibration batches.")
         ledger.append({"event": "batch_calibration", "ids": [row["id"] for row in sample]})
         check_batch_projection(ledger, items, sample_ids, calibrated=True,
                                published=published, protected=protected)
@@ -626,7 +682,9 @@ def run_batch_passes(ledger, items, fetch, *, sample=None, published=None):
         (row for row in items if row["id"] not in sample_ids),
         key=lambda row: (not priority(row), -row["frequency"], row["id"]),
     )
-    run_group("full", remaining)
+    dispatch_ready("full", remaining)
+    if ledger.pending_batches:
+        raise BatchPaused("Awaiting results for the submitted OpenAI batches.")
     if "openai_complete" not in ledger.notes:
         _, pending, held = batch_projection(ledger, items, sample_ids, published, protected)
         ledger.append({

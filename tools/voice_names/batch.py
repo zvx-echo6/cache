@@ -231,6 +231,10 @@ class BatchSession:
         stamp = document.get(self.status(document) + "_at")
         return None if stamp is None else datetime.fromtimestamp(stamp, BOISE)
 
+    def overdue(self, batch):
+        submitted = batch.get("batch_create_intent", {}).get("at")
+        return bool(submitted and datetime.fromisoformat(submitted).astimezone(BOISE).date() < self.now().date())
+
     def recover(self, batch):
         # The create endpoint does not document an idempotency guarantee.
         # A lost reply permits lookup, never a second create for this intent.
@@ -306,7 +310,7 @@ class BatchSession:
             })
             return None
 
-    def drain(self, batch, batch_id, document):
+    def drain(self, batch, batch_id, document, *, one_poll=False):
         """Request cancellation, then wait for a terminal status before settlement."""
         cancel_sent = document is not None and self.status(document) == self.cancelling
         while document is None or self.status(document) in self.active:
@@ -320,6 +324,8 @@ class BatchSession:
                 if reply is not None:
                     document = self.verify_batch(batch, batch_id, reply)
                     cancel_sent = self.status(document) in self.terminal | {self.cancelling}
+            if one_poll:
+                break
             if document is None or self.status(document) in self.active:
                 now = self.now()
                 deadline = collection_deadline(now)
@@ -330,31 +336,33 @@ class BatchSession:
                     cancel_sent |= self.status(document) == self.cancelling
         return document
 
-    def collect(self, *, closeout=False):
-        if closeout:
-            self.window("closeout")
-        batch = self.ledger.pending_batch
+    def collect(self, *, closeout=False, batch=None, one_poll=False):
+        batch = self.ledger.pending_batch if batch is None else batch
         if batch is None or "batch_create_intent" not in batch:
+            if closeout:
+                self.window("closeout")
             return
         submitted = batch["batch_create_intent"].get("at")
-        overdue = submitted and datetime.fromisoformat(submitted).astimezone(BOISE).date() < self.now().date()
+        overdue = self.overdue(batch)
         closing = closeout or self.now().hour >= 21 or overdue
         batch_id = None
         try:
+            if closeout:
+                self.window("closeout")
             self.window("collect")
             batch_id = (batch["batch_submitted"]["batch_id"] if "batch_submitted" in batch
                         else self.recover(batch))
             if closing:
                 reply = self.closeout_request(batch, batch_id, "retrieve", lambda: self.api.retrieve(batch_id))
                 document = self.verify_batch(batch, batch_id, reply) if reply is not None else None
-                document = self.drain(batch, batch_id, document)
+                document = self.drain(batch, batch_id, document, one_poll=one_poll)
             else:
                 self.window("collect")
                 document = self.verify_batch(batch, batch_id, self.api.retrieve(batch_id))
                 if self.status(document) in self.active:
                     if self.now().hour >= 21:
                         closing = True
-                        document = self.drain(batch, batch_id, document)
+                        document = self.drain(batch, batch_id, document, one_poll=one_poll)
                     else:
                         state = self.status(document)
                         raise BatchPaused(
@@ -368,6 +376,8 @@ class BatchSession:
                 })
                 raise Stop(f"Batch {batch_id or 'submission'} closeout unconfirmed. {error}", error.code) from None
             raise
+        if document is None or self.status(document) in self.active:
+            raise BatchPaused(f"Waiting for {batch_id} to finish closing.")
         if overdue:
             cutoff = collection_deadline(datetime.fromisoformat(submitted).astimezone(BOISE))
             terminal_at = self.terminal_time(document)
@@ -499,6 +509,33 @@ class BatchSession:
         data = "".join(lines).encode()
         if len(data) > MAX_FILE_BYTES:
             raise Stop("Batch request file exceeds the local upload bound")
-        store_file(self.artifact(key, "input"), data)
-        batch = self.ledger.reserve_batch(key, stage, specs, digest(data))
+        batch = self.ledger.reserve_batch(
+            key, stage, specs, digest(data), save_input=lambda: store_file(self.artifact(key, "input"), data),
+        )
         self.submit(batch)
+
+
+def collect_pending(ledger, session_for, clock_session, *, closeout=False):
+    """Settle each ready job. On closeout, send cancels across the queue and poll in rounds."""
+    waiting = dict(ledger.pending_batches)
+    errors = []
+    while waiting:
+        for key, job in list(waiting.items()):
+            if "batch_create_intent" not in job:
+                if closeout:
+                    ledger.abandon_unsubmitted(job)
+                del waiting[key]
+                continue
+            try:
+                session_for(job).collect(closeout=closeout, batch=job, one_poll=True)
+            except BatchPaused:
+                if closeout:
+                    continue
+            except (Stop, OSError, ValueError, KeyError, TypeError) as error:
+                errors.append(error)
+            del waiting[key]
+        if waiting:
+            now = clock_session.now()
+            clock_session.sleep(max(0, min(CLOSEOUT_POLL_SECONDS, (collection_deadline(now) - now).total_seconds())))
+    if errors:
+        raise errors[0]

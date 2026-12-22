@@ -30,6 +30,7 @@ STAGE_ALLOWANCES = {"blind": 71, "judge": 36, "tie-breaker": 3.5}
 STAGE_CAP_NUSD = {stage: int(cap * NANODOLLARS) for stage, cap in STAGE_ALLOWANCES.items()}
 OVERALL_USD = 110
 HELD_USD = 3
+MAX_IN_FLIGHT = 10
 ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
@@ -389,16 +390,20 @@ class Ledger:
 
 
 class BatchLedger(Ledger):
-    """One cumulative budget and at most one unsettled provider job per slate."""
+    """One cumulative budget for all unsettled provider jobs on the slate."""
 
-    def __init__(self, path, contract, pricing, *, budget_predecessor=None):
+    def __init__(self, path, contract, pricing, *, budget_predecessor=None,
+                 resume_sources=(), max_in_flight=MAX_IN_FLIGHT):
+        if not 1 <= max_in_flight <= MAX_IN_FLIGHT:
+            raise Stop(f"Batch concurrency must be 1..{MAX_IN_FLIGHT}.", 2)
         self.budget = {
             "allowances_usd": STAGE_ALLOWANCES,
             "anthropic_cap_usd": ANTHROPIC_USD,
             "held_reserve_usd": HELD_USD,
             "overall_cap_usd": OVERALL_USD,
         }
-        super().__init__(path, contract | {"pricing": pricing.record} | self.budget, OVERALL_USD * NANODOLLARS)
+        super().__init__(path, contract | {"pricing": pricing.record} | self.budget, OVERALL_USD * NANODOLLARS,
+                         resume_sources=resume_sources)
         self.previous_budget_contract = None
         if budget_predecessor is not None:
             self.previous_budget_contract = self.contract | {
@@ -412,7 +417,8 @@ class BatchLedger(Ledger):
         self.dispatch_cap = (OVERALL_USD - HELD_USD) * NANODOLLARS
         self.stage_spend = dict.fromkeys(STAGE_ALLOWANCES, 0)
         self.provider_spend = dict.fromkeys(("openai", "anthropic"), 0)
-        self.pending_batch = None
+        self.pending_batches = {}
+        self.max_in_flight = max_in_flight
         self.collected_batches = 0
         self.actual_pusd = 0
         self.cap_stop = None
@@ -423,8 +429,12 @@ class BatchLedger(Ledger):
         return super().matches_run_contract(head)
 
     def compatible_source_update(self):
+        previous = self.active_contract.get("source_sha256")
+        if previous in self.resume_sources and self.matches_run_contract({"contract": self.active_contract}):
+            return {"event": "source_update", "previous_source_sha256": previous,
+                    "source_sha256": self.contract["source_sha256"]}
         if (self.active_contract != self.previous_budget_contract or self.halted
-                or self.pending_batch is not None or "batch_calibration" not in self.notes):
+                or self.pending_batches or "batch_calibration" not in self.notes):
             raise Stop("ledger does not match this feed or request contract")
         return {
             "event": "source_update", "previous_source_sha256": self.active_contract["source_sha256"],
@@ -434,35 +444,50 @@ class BatchLedger(Ledger):
     def apply(self, event):
         kind = event["event"]
         if kind == "source_update":
-            if (self.active_contract != self.previous_budget_contract or event.get("budget") != self.budget
-                    or event.get("source_sha256") != self.contract["source_sha256"]):
-                raise Stop("ledger budget update does not match the approved cap change")
+            current = self.contract["source_sha256"]
+            if "budget" in event:
+                if (self.active_contract != self.previous_budget_contract or event["budget"] != self.budget
+                        or event["source_sha256"] not in (*self.resume_sources, current)):
+                    raise Stop("ledger budget update does not match the approved cap change")
+            elif (self.active_contract.get("source_sha256") not in self.resume_sources
+                  or not self.matches_run_contract({"contract": self.active_contract})
+                  or event["source_sha256"] != current):
+                raise Stop("ledger source update does not match the approved predecessor")
             super().apply(event)
-            self.active_contract |= event["budget"]
+            self.active_contract |= event.get("budget", {})
             return
         if kind in ("projection_stop", "reservation_stop"):
             self.cap_stop = event
+        elif kind == "cap_stop_progress":
+            if self.cap_stop is None or self.cap_stop["stop_id"] != event["stop_id"]:
+                raise Stop("The settlement progress does not match the active cap stop.")
+            self.cap_stop = self.cap_stop | {key: value for key, value in event.items() if key != "event"}
         elif kind == "cap_resume":
             if self.cap_stop is None or self.cap_stop["stop_id"] != event["stop_id"]:
                 raise Stop("The resume record does not match the active cap stop.")
             self.cap_stop = None
         if kind == "batch_start":
-            if self.pending_batch is not None:
-                raise Stop("ledger contains overlapping Batch jobs")
-            self.pending_batch = dict(event)
+            if event["key"] in self.pending_batches or len(self.pending_batches) >= MAX_IN_FLIGHT:
+                raise Stop("ledger contains a duplicate Batch job or exceeds the concurrency ceiling")
+            running = self.in_flight_ids(event["stage"])
+            if any(running.intersection(request["ids"]) for request in event["requests"]):
+                raise Stop("ledger contains overlapping Batch requests for the same stage and ID")
+            self.pending_batches[event["key"]] = dict(event)
             for request in event["requests"]:
                 self.apply(request)
             return
         if kind in ("batch_upload", "batch_create_intent", "batch_create_deferred",
                     "batch_submitted", "batch_terminal"):
-            batch = self.pending_batch
-            if batch is None or event["key"] != batch["key"]:
+            batch = self.pending_batches.get(event["key"])
+            if batch is None:
                 raise Stop("ledger Batch checkpoint does not match the active job")
             if kind == "batch_terminal":
+                if {r["attempt"] for r in event["responses"]} != {r["attempt"] for r in batch["requests"]}:
+                    raise Stop("terminal receipts do not match the reserved Batch job")
                 for response in event["responses"]:
                     self.apply(response)
-                self.pending_batch = None
-                self.collected_batches += 1
+                del self.pending_batches[event["key"]]
+                self.collected_batches += event.get("batch") is not None
                 if "haiku_review" in event:
                     self.notes["haiku_review"] = event["haiku_review"]
             elif kind == "batch_create_deferred":
@@ -487,12 +512,32 @@ class BatchLedger(Ledger):
         self.stage_spend[request["allowance"]] += delta
         self.provider_spend[request["provider"]] += delta
 
-    def stage_progress(self, stage):
+    @property
+    def pending_batch(self):
+        """Convenience for callers that explicitly operate on a single job."""
+        if len(self.pending_batches) > 1:
+            raise Stop("select a Batch job by key when several are pending")
+        return next(iter(self.pending_batches.values()), None)
+
+    def in_flight_ids(self, stage):
+        return {item_id for batch in self.pending_batches.values() if batch["stage"] == stage
+                for request in batch["requests"] for item_id in request["ids"]}
+
+    def in_flight_reserves(self):
+        reserved = Counter()
+        for batch in self.pending_batches.values():
+            for request in batch["requests"]:
+                reserved[request["allowance"]] += request["reserve_nusd"]
+        return reserved
+
+    def stage_progress(self, stage, *, forecast=False):
         accepted = {}
         attempted = Counter()
         blocked = set()
+        pending = {request["attempt"] for batch in self.pending_batches.values()
+                   for request in batch["requests"]} if forecast else ()
         for request in self.attempts.values():
-            if request["stage"] != stage:
+            if request["stage"] != stage or request["attempt"] in pending:
                 continue
             receipt = request.get("response")
             if not receipt or receipt.get("disposition") != "cancelled_unfinished":
@@ -616,14 +661,20 @@ class BatchLedger(Ledger):
 
     def reserve_batch(self, key, stage, specs, file_sha256, *, provider="openai", save_input=None):
         with self.lock:
-            if self.pending_batch is not None:
-                raise Stop("collect the existing Batch job before reserving a new one")
+            if len(self.pending_batches) >= self.max_in_flight:
+                raise Stop("collect a Batch job before reserving another")
             pilot = provider == "anthropic" and self.haiku_pilot()
             if provider == "anthropic":
                 if "haiku_review" in self.notes and not self.haiku_review_approved():
                     raise Stop("Haiku review approval is required before another batch.", HAIKU_REVIEW_STOP)
                 if pilot and sum(len(spec["ids"]) for spec in specs) > HAIKU_REVIEW_LIMIT:
                     raise Stop("The Haiku review batch may cover at most 200 IDs.")
+                if pilot and any(batch["provider"] == "anthropic" for batch in self.pending_batches.values()):
+                    raise Stop("Collect the in-flight Haiku review batch before opening another.", HAIKU_REVIEW_STOP)
+            accepted, blocked = self.stage_progress(stage)
+            ids = [item_id for spec in specs for item_id in spec["ids"]]
+            if len(set(ids)) != len(ids) or any(item_id in accepted or item_id in blocked for item_id in ids):
+                raise Stop("Batch reservation repeats an accepted, held or in-flight ID")
             requests = [
                 self.reservation(stage, provider, spec, number)
                 for number, spec in enumerate(specs, len(self.attempts) + 1)
@@ -635,7 +686,17 @@ class BatchLedger(Ledger):
                 "event": "batch_start", "key": key, "stage": stage,
                 "file_sha256": file_sha256, "requests": requests, "provider": provider, "pilot": pilot,
             })
-            return self.pending_batch
+            return self.pending_batches[key]
+
+    def abandon_unsubmitted(self, batch):
+        if "batch_create_intent" in batch or "batch_submitted" in batch:
+            raise Stop("a submitted Batch job requires provider settlement")
+        self.append({
+            "event": "batch_terminal", "key": batch["key"], "batch": None, "files": {},
+            "responses": [self.receipt(request, None, None, [], "cancelled_unfinished")
+                          for request in batch["requests"]],
+            "cancelled_unfinished_ids": [item_id for request in batch["requests"] for item_id in request["ids"]],
+        })
 
     def reserve_tiebreak(self, stage, spec):
         with self.lock:

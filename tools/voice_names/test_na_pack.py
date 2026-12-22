@@ -55,7 +55,7 @@ class PartialPackTest(unittest.TestCase):
         self.assertIsNone(self.read()[2])
 
     def test_in_flight_or_mixed_snapshot_cannot_be_packed(self):
-        self.events.append({"event": "batch_start"})
+        self.events.append({"event": "batch_start", "key": "pending-job"})
         self.write_snapshot([self.base])
         with self.assertRaisesRegex(ValueError, "settled cap stop"):
             self.read()

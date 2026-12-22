@@ -38,18 +38,22 @@ def read_snapshot(feed, ledger, decisions):
         raise ValueError("the ledger belongs to a different feed")
     source = None
     stop = None
-    in_flight = False
+    in_flight = set()
     complete = False
     for event in events:
         kind = event["event"]
         if kind == "published_selection":
             source = event
         elif kind == "batch_start":
-            in_flight = True
+            in_flight.add(event["key"])
         elif kind == "batch_terminal":
-            in_flight = False
+            in_flight.remove(event["key"])
         elif kind in ("projection_stop", "reservation_stop"):
             stop = event
+        elif kind == "cap_stop_progress":
+            if stop is None or event["stop_id"] != stop["stop_id"]:
+                raise ValueError("settlement progress does not match the active cap stop")
+            stop = stop | event
         elif kind == "cap_resume":
             stop = None
         elif kind == "haiku_complete":

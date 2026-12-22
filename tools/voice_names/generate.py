@@ -14,7 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 
 from batch import (
-    BATCH_GROUPING, BatchAPI, BatchPaused, BatchSession, NoRedirect, admin_region, digest, replace_file, strict_json,
+    BATCH_GROUPING, BatchAPI, BatchPaused, BatchSession, NoRedirect, admin_region, collect_pending, digest,
+    replace_file, strict_json,
 )
 import haiku
 from ipa import to_joe
@@ -22,10 +23,10 @@ from language_context import FIELDS as LANGUAGE_FIELDS, flags_for, metadata, val
 from na_feed import NA_FEED_NAME
 from pipeline import (
     DEFAULT_SOL_SELECTION, SOL_SELECTIONS, PublishedSelection, eligible_items, language_counts,
-    record_reservation_stop, run_batch_passes, run_passes, save_decisions, tiebreak_work,
+    record_reservation_stop, refresh_cap_stop, run_batch_passes, run_passes, save_decisions, tiebreak_work,
 )
 from spend import (
-    BATCH_MODELS, LUNA, NANODOLLARS, RATES, SOL, BatchLedger, BatchPricing, Ledger, ReservationStop, Stop,
+    BATCH_MODELS, LUNA, MAX_IN_FLIGHT, NANODOLLARS, RATES, SOL, BatchLedger, BatchPricing, Ledger, ReservationStop, Stop,
     check_window, encode, resolved_model,
 )
 
@@ -600,7 +601,17 @@ PRE_CAP_RAISE_SOURCE = {
     "spend.py": "70860d91c3c2b5c2d1c7fc311cf818f27ae3d9660afe1eece5973c1a55ebd3e3",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
-LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE)
+PRE_PARALLEL_SOURCE = {
+    "generate.py": "19cc94963c704b260b522f3b081a52ac7bc416167951dbbd0342280b824085cb",
+    "pipeline.py": "c1608c65df13f191b7b3f959c1f7d9b974ebf58b9221331e87a4beeea368eb46",
+    "spend.py": "be86107d2a489666d3ab88fda96a0853aeaf6ed247723651f32bb425c8477dcf",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
+PRE_PARALLEL_TRANSPORT = {
+    "batch.py": "0cc2e7161a2b79bc77b7f1fb58903214896a2adca443f9eb96acd649010af787",
+    "haiku.py": "2fcfbbe91e1e93fdd72e377482b83899ff93f2c17f2cd03e9bf958efc5f2c9cd",
+}
+LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE)
 SEQUENTIAL_SOURCE = {
     "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
     "pipeline.py": "1eec5042a8011f295011e0a22fdb99a08ea03a2ecb8611eaeca2db5413da63b9",
@@ -763,14 +774,41 @@ def batch_contract(raw_items, args):
     return contract
 
 
-def open_batch_ledger(path, contract, pricing):
-    predecessor = contract["source_sha256"] | PRE_CAP_RAISE_SOURCE
-    return BatchLedger(path, contract, pricing, budget_predecessor=predecessor)
+def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
+    sources = contract["source_sha256"]
+    # Migrate only the normal current transport, never a caller-supplied source replacement.
+    prior_transport = {
+        name: old for name, old in PRE_PARALLEL_TRANSPORT.items()
+        if sources[name] == digest(pathlib.Path(__file__).with_name(name).read_bytes())
+    }
+    return BatchLedger(
+        path, contract, pricing, max_in_flight=max_in_flight,
+        budget_predecessor=sources | prior_transport | PRE_CAP_RAISE_SOURCE,
+        resume_sources=(sources | prior_transport | PRE_PARALLEL_SOURCE,),
+    )
+
+
+def fill_batch_slots(ledger, work):
+    """Continue after a successful submission while this session has room for another."""
+    while True:
+        before = len(ledger.pending_batches)
+        try:
+            return work()
+        except BatchPaused as pause:
+            count = len(ledger.pending_batches)
+            if count == before:
+                raise
+            print(pause, flush=True)
+            resume = ledger.notes.get("cap_resume", {})
+            if count >= ledger.max_in_flight or (
+                not resume.get("reforecast") and resume.get("collected_batches") == ledger.collected_batches
+            ):
+                raise BatchPaused(f"{count} Batch jobs awaiting collection.") from None
 
 
 def batch_live(args):
     if args.cap_usd is not None or args.workers != 1 or args.sol_selection != DEFAULT_SOL_SELECTION:
-        raise Stop("Batch mode uses the fixed NA budget, both blind readers and one in-flight job.", 2)
+        raise Stop("Batch mode uses the fixed NA budget, both blind readers and --max-in-flight.", 2)
     if not 1 <= args.batch_requests <= 100:
         raise Stop("Batch requests per job must be 1..100.", 2)
     if pathlib.Path(args.items).name != NA_FEED_NAME:
@@ -808,24 +846,40 @@ def batch_live(args):
     if approved_path.resolve() in (items_path, ledger_path, out_path):
         raise Stop("The Haiku approval file must use a separate path.", 2)
     haiku_enabled = bool(args.haiku_key_env or args.haiku_loopback_port)
-    with open_batch_ledger(ledger_path, contract, pricing) as ledger:
-        if ledger.halted and ledger.pending_batch is None and not args.collect_and_cancel:
-            raise Stop("ledger halted because previous response accounting failed")
+    with open_batch_ledger(ledger_path, contract, pricing,
+                           max_in_flight=args.max_in_flight or MAX_IN_FLIGHT) as ledger:
         session = BatchSession(
             ledger, client,
             lambda stage, group, choices: batch_request_body(stage, group, args.max_output_tokens, choices),
             accept, args.batch_requests,
         )
 
+        anthropic = None
+
         def anthropic_session():
+            nonlocal anthropic
+            if anthropic is not None:
+                return anthropic
             if not haiku_enabled:
                 raise Stop("Configure the Anthropic environment variable name with --haiku-key-env.", 2)
             key = ("claude-loopback-fixture-key" if args.haiku_loopback_port is not None
                    else haiku.key_from_environment(args.haiku_key_env))
-            return haiku.HaikuSession(
+            anthropic = haiku.HaikuSession(
                 ledger, haiku.HaikuAPI(key, args.haiku_loopback_port), clock=session.now,
                 reconcile_id=args.haiku_reconcile_batch_id,
             )
+            return anthropic
+
+        def session_for(job):
+            return anthropic_session() if job["provider"] == "anthropic" else session
+
+        def check_slot():
+            if len(ledger.pending_batches) >= ledger.max_in_flight:
+                raise BatchPaused(f"{len(ledger.pending_batches)} Batch jobs awaiting collection.")
+            resume = ledger.notes.get("cap_resume", {})
+            if (ledger.pending_batches and not resume.get("reforecast")
+                    and resume.get("collected_batches") == ledger.collected_batches):
+                raise BatchPaused("Awaiting the single job authorized by this cap resume.")
 
         try:
             if selection is not None and "published_selection" not in ledger.notes:
@@ -836,33 +890,37 @@ def batch_live(args):
                 session.window("closeout")
             elif collect_only:
                 session.window("collect")
-            pending = ledger.pending_batch
-            active = session
-            if pending is not None and pending.get("provider") == "anthropic":
-                active = anthropic_session()
-            if pending is not None and "batch_create_intent" not in pending:
-                if collect_only:
-                    raise BatchPaused("The saved Batch reservation is awaiting submission.")
-                active.submit(pending)
-            active.collect(closeout=closeout)
-            collect_only |= session.now().hour >= 21
+            collect_pending(ledger, session_for, session, closeout=closeout)
+            if not closeout and session.now().hour >= 21:
+                collect_pending(ledger, session_for, session, closeout=True)
+                collect_only = True
             if ledger.halted:
                 raise Stop("ledger halted because previous response accounting failed")
             if "batch_closeout_overdue" in ledger.notes:
                 raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
+            if any(session.overdue(job) for job in ledger.pending_batches.values()):
+                raise BatchPaused("An overdue Batch job is still closing. New submissions are paused.")
             if args.resume_cap_stop:
-                if collect_only or ledger.pending_batch is not None:
+                if collect_only or ledger.pending_batches:
                     raise Stop("A cap stop can be resumed only in a daytime dispatch session.", 3)
                 session.window("submit")
                 haiku.review_gate(ledger, approved_path)
                 ledger.resume_cap_stop(args.resume_cap_stop)
+
+            def submit(stage, group, choices=None):
+                check_slot()
+                return session.fetch(stage, group, args.batch_size, choices, collect_only=collect_only)
+
+            openai_items = items if selection is not None else eligible_items(items)
             try:
-                run_batch_passes(
-                    ledger, items if selection is not None else eligible_items(items),
-                    lambda stage, group, choices=None: session.fetch(
-                        stage, group, args.batch_size, choices, collect_only=collect_only,
-                    ),
-                    published=selection,
+                # A local reservation without create intent is safe to return to the
+                # scheduler. This also lets the fresh projection run before resubmission.
+                if not collect_only:
+                    for job in list(ledger.pending_batches.values()):
+                        if "batch_create_intent" not in job:
+                            ledger.abandon_unsubmitted(job)
+                fill_batch_slots(
+                    ledger, lambda: run_batch_passes(ledger, openai_items, submit, published=selection),
                 )
             except Stop as error:
                 if error.code == 3:
@@ -870,11 +928,17 @@ def batch_live(args):
                 raise
             haiku.review_gate(ledger, approved_path)
             if haiku_enabled:
-                for stage, work in tiebreak_work(ledger, items, selection):
-                    if work:
-                        if active is session:
-                            active = anthropic_session()
-                        active.fetch_work(stage, work, collect_only=collect_only)
+                def submit_haiku():
+                    if any(job["pilot"] for job in ledger.pending_batches.values()):
+                        raise BatchPaused("Awaiting the Haiku review batch.")
+                    for stage, work in tiebreak_work(ledger, items, selection):
+                        if work:
+                            check_slot()
+                            anthropic_session().fetch_work(stage, work, collect_only=collect_only)
+                    if ledger.pending_batches:
+                        raise BatchPaused("Awaiting results for the submitted Haiku batches.")
+
+                fill_batch_slots(ledger, submit_haiku)
                 if "haiku_complete" not in ledger.notes:
                     ledger.append({"event": "haiku_complete", "confirmed": len(haiku.corroborations(ledger))})
                 print("OpenAI and Haiku passes finished.", flush=True)
@@ -883,8 +947,12 @@ def batch_live(args):
         except BatchPaused as pause:
             print(pause, flush=True)
         except ReservationStop as error:
-            record_reservation_stop(ledger, items, selection, error.event)
+            if ledger.pending_batches:
+                print(f"{error} Waiting for the in-flight reservations to settle.", flush=True)
+            else:
+                record_reservation_stop(ledger, items, selection, error.event)
         finally:
+            refresh_cap_stop(ledger, items, selection)
             finish_batch_session(ledger, out_path, items, selection)
     return 0
 
@@ -910,6 +978,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--workers", type=int, default=1, help="maximum in-flight live requests")
     parser.add_argument("--batch-requests", type=int, default=100, help="Responses requests per Batch job")
+    parser.add_argument("--max-in-flight", type=int,
+                        help=f"unsettled Batch jobs, 1..{MAX_IN_FLIGHT} (default {MAX_IN_FLIGHT})")
     parser.add_argument("--collect-only", action="store_true", help="poll and collect without opening a new Batch job")
     parser.add_argument("--collect-and-cancel", action="store_true",
                         help="from 21:00 MT, cancel any active Batch job and collect its partial output")
@@ -930,8 +1000,11 @@ def main():
         if args.mode != "batch" and (
             args.collect_and_cancel or args.resume_cap_stop or args.published_readings or args.kokoro_tokens or args.haiku_key_env
             or args.haiku_review_approval or args.haiku_reconcile_batch_id or args.haiku_loopback_port is not None
+            or args.max_in_flight is not None
         ):
             raise Stop("Published-first input and Batch closeout require --mode batch.", 2)
+        if args.max_in_flight is not None and not 1 <= args.max_in_flight <= MAX_IN_FLIGHT:
+            raise Stop(f"Batch concurrency must be 1..{MAX_IN_FLIGHT}.", 2)
         if args.loopback_port is not None and not 1 <= args.loopback_port <= 65535:
             raise Stop("loopback port must be 1..65535", 2)
         if args.haiku_loopback_port is not None and (

@@ -770,7 +770,8 @@ class BatchTest(unittest.TestCase):
             loopback_port=None, published_readings=None,
         ))
         old_contract = contract | {
-            "source_sha256": contract["source_sha256"] | generate.PRE_CAP_RAISE_SOURCE,
+            "source_sha256": (contract["source_sha256"] | generate.PRE_PARALLEL_TRANSPORT
+                              | generate.PRE_CAP_RAISE_SOURCE),
         }
         for trend, blind, limits in (
             (105_740_000_000, 69_620_000_000, []),
