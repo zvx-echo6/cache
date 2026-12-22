@@ -16,7 +16,7 @@ abstract class RegionsCoreLike {
 
 typedef RegionsOpener = Future<RegionsCoreLike> Function(Map<String, Object?> config);
 
-/// Opens the core's region engine with {"dir","base_url"}: the same engine the search core's navigate tool routes on (one per
+/// Opens the core's region engine with {"dir","base_url"}: the same engine Maps routes on (one per
 /// folder in the process).
 Future<RegionsCoreLike> openRealRegions(Map<String, Object?> config) async => _RealRegions(await RegionsCore.open(config));
 
