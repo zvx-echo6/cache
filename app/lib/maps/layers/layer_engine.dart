@@ -124,6 +124,9 @@ abstract class LayerEngine extends ChangeNotifier {
   /// Downloaded and downloading areas of a layer.
   List<DownloadedArea> areasOf(String layerId);
 
+  /// Whether the store lists this area as complete.
+  bool hasInstalledArea(DownloadedArea area) => area.phase == AreaPhase.done;
+
   /// The layer [layerId]'s tiles are downloaded as: hillshade and contour lines are drawn from the elevation layer's tiles, so their
   /// areas are the elevation layer's (and list under all three). Itself for any other layer.
   String downloadLayerOf(String layerId) => layer(layerId)?.raw['derived_from'] as String? ?? layerId;

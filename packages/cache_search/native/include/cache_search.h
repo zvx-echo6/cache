@@ -1335,7 +1335,7 @@ uint8_t *cs_layers_tile(cs_handle *h, const char *layer, int32_t z, int32_t x, i
  *   captions (VTT) are saved and manifest.json is written last. A new download of a video replaces the earlier one.
  *   Progress: done/total in bytes of the video file (total 0 until known). Cancel keeps the partial file.
  * kind "layer_download": {"layers":<the "layers" section of the cs_open config>, "layer", "area"?, "name"?,
- *                         "bbox"|"polygon", "minzoom"?, "maxzoom"?, "update"?}   (see cs_layers_plan)
+ *                         "bbox"|"polygon", "minzoom"?, "maxzoom"?, "update"?, "start_paused"?}   (see cs_layers_plan)
  *   downloads a layer for an area (a box or a polygon) and a zoom range into the layer's ONE merged tile store
  *   (<dir>/store/<layer>.sqlite): only tiles not already stored are fetched, so overlapping areas share tiles; the tile
  *   server serves them at once. cs_job_start fails at once with "not_found" (no such layer), "offline" (an online-only
@@ -1348,6 +1348,9 @@ uint8_t *cs_layers_tile(cs_handle *h, const char *layer, int32_t z, int32_t x, i
  *   in the store, and starting the same request again fetches only what is missing. "update":true re-fetches the area's
  *   tiles that are older than the layer's version into a staging table and swaps them in, with the new version, in one
  *   transaction when complete; until then the old tiles keep serving.
+ *   "start_paused":true holds the worker before planning until cs_job_set with {"paused":false} or cancellation.
+ * kind "layer_delete": {"layers":<the "layers" section of the cs_open config>, "layer", "area"}
+ *   performs cs_layers_delete for one area on a background thread. The same answer is in the job's "result".
  * Resumes from the last checkpoint if index_dir holds an unfinished build. The index format version and the
  * tokenizer (from the ZIM or library language; English stemmer by default) are recorded in index_dir. */
 cs_job *cs_job_start(const char *kind, const char *params_json);

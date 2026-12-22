@@ -352,6 +352,7 @@ class LocalRegion {
     this.routing,
     this.places,
     this.areas = const [],
+    this.basemapMissing = false,
     this.wantsRouting = false,
     this.wantsPlaces = false,
     this.asked = true,
@@ -397,6 +398,7 @@ class LocalRegion {
   /// The core's status of this region's places part (`parts.places`), or null when the region has none.
   final Map<String, dynamic>? places;
   final List<DownloadedArea> areas;
+  final bool basemapMissing;
 
   /// Road routing was asked for (it may not be in the core's status yet).
   final bool wantsRouting;
@@ -540,8 +542,11 @@ class LocalRegion {
             noSpace: members.any((p) => p.noSpace));
       }
     }
+    final map = tiles(RegionPartKind.map, areas);
     return [
-      ?rated(tiles(RegionPartKind.map, areas)),
+      ?rated(basemapMissing && map?.ready == true
+          ? RegionPartStatus(RegionPartKind.map, PartState.stopped, bytes: map!.bytes)
+          : map),
       ?rated(directions),
       if (!groupDirections || roads == null) ?rated(search),
       ?rated(off()),
@@ -909,7 +914,7 @@ class RegionsState extends ChangeNotifier {
       for (final w in go) {
         // Its space was checked when the person chose it (the pop-up), and there is nowhere to say a refusal now: it starts as it
         // always has, with each part's own check.
-        await _download(w.$1, routing: w.$2, map: w.$3, places: w.$4, offroad: w.$5, anyway: false, checkSpace: false);
+        await _download(w.$1, routing: w.$2, map: w.$3, places: w.$4, offroad: w.$5, mapDeferred: w.$6, anyway: false, checkSpace: false);
       }
     }
     if (reconcile && _restored && ok && !held && !askHolds) unawaited(recheckPublished());
@@ -931,17 +936,17 @@ class RegionsState extends ChangeNotifier {
 
   /// Regions the person chose to download once on Wi-Fi ("Wait for Wi-Fi"), with the parts picked; they start when the connection
   /// allows it (kept while the app runs).
-  final List<(RegionRecord, bool, bool, bool, bool)> _waiting = [];
+  final List<(RegionRecord, bool, bool, bool, bool, bool)> _waiting = [];
 
   /// The ids of the regions waiting for Wi-Fi.
   Set<String> get waitingIds => {for (final w in _waiting) w.$1.id};
 
   /// Downloads [r] once on Wi-Fi: now if the connection already allows it, else when it does.
-  Future<void> downloadOnWifi(RegionRecord r, {required bool routing, required bool map, bool places = false, bool offroad = false}) async {
-    if (!await policy.blocksDownload()) return download(r, routing: routing, map: map, places: places, offroad: offroad);
+  Future<void> downloadOnWifi(RegionRecord r, {required bool routing, required bool map, bool places = false, bool offroad = false, bool mapDeferred = false}) async {
+    if (!await policy.blocksDownload()) return download(r, routing: routing, map: map, places: places, offroad: offroad, mapDeferred: mapDeferred);
     _waiting
       ..removeWhere((w) => w.$1.id == r.id)
-      ..add((r, routing, map, places, offroad));
+      ..add((r, routing, map, places, offroad, mapDeferred));
     notifyListeners();
   }
 
@@ -1617,14 +1622,20 @@ class RegionsState extends ChangeNotifier {
       for (final p in peer?.offroad ?? const <Map<String, dynamic>>[]) (p['path'] as String? ?? ''): _KeptPack.fromJson(p),
       for (final p in k?.offroad ?? const <_KeptPack>[]) p.path: p,
     };
+    final kind = k?.kind ?? peer?.kind ?? (id.startsWith('drawn-') ? kDrawnRegionKind : null);
+    final areas = _areasOfIds([...?k?.areas, ...?peer?.areas]);
+    final engine = maps.engine;
     return LocalRegion(
       id: id,
       name: k?.name ?? r?['name'] as String? ?? peer?.name ?? id,
-      kind: k?.kind ?? peer?.kind ?? (id.startsWith('drawn-') ? kDrawnRegionKind : null),
+      kind: kind,
       bbox: k?.bbox ?? peer?.bbox,
       routing: _routingOf(r) ?? (k?.routing == true ? null : peer?.routingPart),
       places: _placesOf(r) ?? (k?.places == true ? null : peer?.placesPart),
-      areas: _areasOfIds([...?k?.areas, ...?peer?.areas]),
+      areas: areas,
+      // Standalone layer downloads kept from older releases retain their own status.
+      basemapMissing: areas.isNotEmpty && (kind != kAreaRegionKind || areas.any((a) => a.tileRing)) &&
+          !areas.any((a) => engine.layer(a.layerId)?.isBase == true && engine.hasInstalledArea(a)),
       // A part asked for is waited for until the core lists the region; once it does, a part it does not have was never added
       // (1.0.27 waited for places the core had left out, "Places waiting" for ever).
       wantsRouting: (k?.routing ?? false) && (r == null || _routingOf(r) != null),
@@ -1873,7 +1884,10 @@ class RegionsState extends ChangeNotifier {
   /// region page, the Regions sheet, the menu, the Downloads tab's rows) and opens nothing.
   bool offroadMissingNoPack(String id) {
     final l = regionOf(id);
-    if (l == null || l.hasOffroad || l.isArea || offroadCatalogue == null || placesNowAvailable(l)) return false;
+    if (l == null || l.hasOffroad || l.isArea || offroadCatalogue == null || placesNowAvailable(l) ||
+        (_kept[id]?.mapDeferred == true && mapNowAvailable(l))) {
+      return false;
+    }
     return offroadCovered(id) == false;
   }
 
@@ -1922,8 +1936,9 @@ class RegionsState extends ChangeNotifier {
   /// Starts downloading the parts of [r] that were picked. Throws [MobileDataBlocked] before anything starts when the phone is on
   /// mobile data and downloads may not use it, unless [anyway]. Throws the core's `no_space`, also before anything starts, when
   /// what is known of the picked parts does not fit the phone ([_checkSpace]).
-  Future<void> download(RegionRecord r, {required bool routing, required bool map, bool places = false, bool offroad = false, bool anyway = false}) =>
-      _download(r, routing: routing, map: map, places: places, offroad: offroad, anyway: anyway, checkSpace: true);
+  Future<void> download(RegionRecord r, {required bool routing, required bool map, bool places = false, bool offroad = false,
+      bool mapDeferred = false, bool anyway = false}) =>
+      _download(r, routing: routing, map: map, places: places, offroad: offroad, mapDeferred: mapDeferred, anyway: anyway, checkSpace: true);
 
   /// What the picked parts of [r] would download, from the sizes the app already has: the region catalogue's, as [costOf] reads
   /// them (for off-road, the terrain heights and only the packs not on the phone). A part with no size there counts as nothing:
@@ -1955,12 +1970,13 @@ class RegionsState extends ChangeNotifier {
     required bool map,
     required bool places,
     required bool offroad,
+    required bool mapDeferred,
     required bool anyway,
     required bool checkSpace,
   }) async {
     _downloadsInProgress++;
     try {
-      await _startDownload(r, routing: routing, map: map, places: places, offroad: offroad, anyway: anyway, checkSpace: checkSpace);
+      await _startDownload(r, routing: routing, map: map, places: places, offroad: offroad, mapDeferred: mapDeferred, anyway: anyway, checkSpace: checkSpace);
     } finally {
       _downloadsInProgress--;
       if (_downloadsInProgress == 0) {
@@ -1976,6 +1992,7 @@ class RegionsState extends ChangeNotifier {
     required bool map,
     required bool places,
     required bool offroad,
+    required bool mapDeferred,
     required bool anyway,
     required bool checkSpace,
   }) async {
@@ -2088,6 +2105,7 @@ class RegionsState extends ChangeNotifier {
     // The off-road part never fails silently: what stopped it is kept and said after the other parts are saved (they have started).
     String? offroadProblem;
     if (offroad) offroadProblem = await _addOffroad(k, r, anyway: anyway, only: !routing && !map && !places, combined: combined);
+    if (map || mapDeferred) k.mapDeferred = mapDeferred || mapFailure != null;
     if (!k.routing && !k.places && k.areas.isEmpty && k.offroad.isEmpty) _kept.remove(r.id);
     await _save();
     await refresh();
@@ -2526,6 +2544,10 @@ class RegionsState extends ChangeNotifier {
     final l = regionOf(id);
     if (l == null) return;
     final k = _kept[id];
+    if (l.basemapMissing && !l.areas.any((a) => maps.engine.layer(a.layerId)?.isBase == true)) {
+      final rec = await recordOf(id);
+      if (rec != null) await addParts(rec, map: true, anyway: anyway);
+    }
     for (final a in {...l.areas, ...l.terrain, ...l.directionsTerrain}) {
       if (a.phase == AreaPhase.failed) await maps.engine.update(a.id, anyway: anyway);
     }
@@ -2677,6 +2699,8 @@ class RegionsState extends ChangeNotifier {
   /// The off-road pack [id] is on the phone, or on its way for another region.
   bool _packIdHere(String id) => _kept.values.any((k) => k.offroad.any((p) => p.path.split('/').elementAtOrNull(1) == id));
 
+  bool mapNowAvailable(LocalRegion l) => !l.hasMap && !l.isArea && boundsOf(l.id) != null && mapLayers.any((layer) => layer.isBase);
+
   /// What tapping [r] offers: download it (its parts and size from the catalogue: nothing is worked out on the phone), carry on with
   /// what stopped, add the parts it does not have yet (off-road, or places once they are published), or nothing to do.
   RegionOffer offer(RegionRecord r) {
@@ -2727,16 +2751,19 @@ class RegionsState extends ChangeNotifier {
       case RegionPhase.downloading || RegionPhase.paused:
         return RegionOffer(RegionOfferKind.busy, already: here.bytes);
       case RegionPhase.ready:
-        if (missingOffroad || missingPlaces) {
-          return RegionOffer(RegionOfferKind.addParts, offroad: missingOffroad, places: missingPlaces, bytes: sized ? add : null, already: here.bytes, offroadShared: cost.offroadShared);
+        final missingMap = _kept[r.id]?.mapDeferred == true && mapNowAvailable(here);
+        if (missingMap || missingOffroad || missingPlaces) {
+          final bytes = missingMap && cost.map == null ? null : add + (missingMap ? cost.map! : 0);
+          return RegionOffer(RegionOfferKind.addParts, map: missingMap, offroad: missingOffroad, places: missingPlaces, bytes: sized ? bytes : null,
+              already: here.bytes, offroadShared: cost.offroadShared);
         }
         return RegionOffer(RegionOfferKind.onPhone, already: here.bytes);
     }
   }
 
-  /// Adds the parts [r] is missing ([offroad], [places]) to a region on the phone.
-  Future<void> addParts(RegionRecord r, {bool offroad = false, bool places = false, bool anyway = false}) =>
-      download(r, routing: false, map: false, places: places, offroad: offroad, anyway: anyway);
+  /// Adds the parts [r] is missing to a region on the phone.
+  Future<void> addParts(RegionRecord r, {bool map = false, bool offroad = false, bool places = false, bool anyway = false}) =>
+      download(r, routing: false, map: map, places: places, offroad: offroad, anyway: anyway);
 
   // ---- map downloads from before regions -----------------------------------------------------------------------------------
 
@@ -3156,7 +3183,7 @@ class RegionsState extends ChangeNotifier {
 
 /// What the app remembers of one region: its name and the parts it asked for.
 class _Kept {
-  _Kept({required this.id, required this.name, this.routing = false, this.places = false, List<String>? areas, List<_KeptPack>? offroad, List<String>? terrain, List<String>? directionsTerrain, this.directionsTerrainVersion, this.directionsTerrainBytes, this.kind, this.bbox, int? added})
+  _Kept({required this.id, required this.name, this.routing = false, this.places = false, this.mapDeferred = false, List<String>? areas, List<_KeptPack>? offroad, List<String>? terrain, List<String>? directionsTerrain, this.directionsTerrainVersion, this.directionsTerrainBytes, this.kind, this.bbox, int? added})
     : added = added ?? DateTime.now().millisecondsSinceEpoch,
       areas = areas ?? [],
       offroad = offroad ?? [],
@@ -3177,6 +3204,7 @@ class _Kept {
   List<double>? bbox;
   bool routing;
   bool places;
+  bool mapDeferred;
   final List<String> areas;
 
   /// Its off-road packs and the terrain-height areas they read.
@@ -3191,6 +3219,7 @@ class _Kept {
     'added': added,
     'routing': routing,
     'places': places,
+    if (mapDeferred) 'mapDeferred': true,
     'areas': areas,
     if (offroad.isNotEmpty) 'offroad': [for (final p in offroad) p.toJson()],
     if (terrain.isNotEmpty) 'terrain': terrain,
@@ -3207,6 +3236,7 @@ class _Kept {
     added: (j['added'] as num?)?.toInt() ?? 0,
     routing: j['routing'] == true,
     places: j['places'] == true,
+    mapDeferred: j['mapDeferred'] == true,
     areas: [for (final a in (j['areas'] as List? ?? const [])) a as String],
     offroad: [
       for (final p in (j['offroad'] as List? ?? const []))
@@ -3278,7 +3308,7 @@ enum RegionOfferKind {
   /// A part failed: try again.
   tryAgain,
 
-  /// On the phone without off-road (or places): add them.
+  /// On the phone with a package still available to add.
   addParts,
 
   /// Downloading or paused: nothing to start.
@@ -3290,13 +3320,15 @@ enum RegionOfferKind {
 
 /// What tapping a region offers, with its parts and sizes.
 class RegionOffer {
-  const RegionOffer(this.kind, {this.routing = false, this.map = false, this.places = false, this.offroad = false, this.bytes, this.already = 0, this.addBytes = 0, this.offroadShared = false});
+  const RegionOffer(this.kind, {this.routing = false, this.map = false, this.places = false, this.offroad = false, this.mapDeferred = false, this.bytes, this.already = 0, this.addBytes = 0, this.offroadShared = false});
 
   final RegionOfferKind kind;
 
-  /// The parts it downloads (for [RegionOfferKind.download]), or adds (off-road and places, for [RegionOfferKind.addParts] and as
-  /// an extra with carry on).
+  /// The parts it downloads or adds.
   final bool routing, map, places, offroad;
+
+  /// Map was requested but its source is unavailable for this download.
+  final bool mapDeferred;
 
   /// What it downloads (for carry on, what is left); null when the catalogue has no size for it.
   final int? bytes;

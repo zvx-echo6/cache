@@ -678,6 +678,12 @@ class CoreLayerEngine extends LayerEngine {
   List<DownloadedArea> areasOf(String layerId) => [for (final a in _areas.values) if (a.layerId == layerId) a];
 
   @override
+  bool hasInstalledArea(DownloadedArea area) {
+    final installed = _entries[area.layerId]?['installed'] as Map?;
+    return (installed?['areas'] as List?)?.any((row) => row is Map && row['id'] == area.id) ?? false;
+  }
+
+  @override
   String downloadLayerOf(String layerId) => (_entries[layerId]?['download_layer'] as String?) ?? super.downloadLayerOf(layerId);
 
   @override
@@ -917,7 +923,7 @@ class CoreLayerEngine extends LayerEngine {
       kept.job = job.id;
       await _storeSaved();
     }
-    final run = _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob, keepOnBlocked: keepOnBlocked);
+    final run = _running[a.id] = _Run(a, job, update, totalFromJob: totalFromJob);
     _areas[_key(a.layerId, a.id)] = a;
     _poll ??= Timer.periodic(pollEvery, (_) => _tick());
     notifyListeners();
@@ -1075,9 +1081,15 @@ class CoreLayerEngine extends LayerEngine {
         }
         return true;
       }
-      // An unreleased startup gate can expire on the server. Keep any earlier partial work.
-      if (r.keepOnBlocked) _pausing.add(r.area.id);
-      p = const JobProgress(state: JobState.cancelled, done: 0, total: 0);
+      // Another tab can free a completed job. Inventory determines what is stored.
+      if (_disposed) return false;
+      final id = r.area.id;
+      _lastProgressError.remove(id);
+      _pausing.remove(id);
+      _running.remove(id);
+      st.settled.add(r);
+      st.reload = st.changed = true;
+      return true;
     }
     _lastProgressError.remove(r.area.id);
     if (_disposed) return false;
@@ -1275,7 +1287,7 @@ class _LookState {
 }
 
 class _Run {
-  _Run(this.area, this.job, this.update, {this.totalFromJob = false, this.keepOnBlocked = false});
+  _Run(this.area, this.job, this.update, {this.totalFromJob = false});
 
   /// The job's count of tiles to fetch is the total (see `_start`).
   final bool totalFromJob;
@@ -1285,7 +1297,6 @@ class _Run {
   final DownloadedArea area;
   final CoreJobHandle job;
   final bool update;
-  final bool keepOnBlocked;
 }
 
 class _Saved {

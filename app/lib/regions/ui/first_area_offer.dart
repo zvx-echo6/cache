@@ -90,9 +90,9 @@ class _FirstAreaOfferState extends State<FirstAreaOffer> {
       if (regions.regionOf(rec.id) != null || regions.waitingIds.contains(rec.id)) return;
       _committed = true;
       if (wifi) {
-        await regions.downloadOnWifi(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad);
+        await regions.downloadOnWifi(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad, mapDeferred: offer.mapDeferred);
       } else {
-        await regions.download(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad, anyway: anyway);
+        await regions.download(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad, mapDeferred: offer.mapDeferred, anyway: anyway);
       }
     } catch (e) {
       if (mounted) {

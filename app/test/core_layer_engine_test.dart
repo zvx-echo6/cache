@@ -215,6 +215,43 @@ void main() {
     expect(engine.areasOf('elevation').single.phase, AreaPhase.failed);
   });
 
+  test('a second browser tab can free a completed job without losing the installed area', () async {
+    engine.dispose();
+    CoreLayerEngine tab() => CoreLayerEngine(openCore: () async => core, layersConfig: () => {'dir': layersDir.path},
+        connected: () async => true, reattachJobs: true);
+    engine = tab();
+    await engine.start();
+    late void Function() poll;
+    final a = await runZoned(() => engine.download('basemap', home, label: 'finished between polls'),
+        zoneSpecification: ZoneSpecification(createPeriodicTimer: (_, parent, zone, duration, callback) {
+      final timer = parent.createPeriodicTimer(zone, const Duration(days: 1), callback);
+      poll = () => callback(timer);
+      return timer;
+    }));
+    final saved = jsonDecode(await File('${layersDir.path}/unfinished-downloads.json').readAsString()) as Map;
+    final job = core.attachJob(saved[a.id]['job'] as int);
+    await job.progress();
+    await job.progress();
+    expect((await job.progress()).state, JobState.done);
+
+    final other = tab();
+    addTearDown(other.dispose);
+    await other.start();
+    await other.loadInventory();
+    await expectLater(job.progress(), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'not_found')));
+    final before = ((await core.layers('test_calls'))['calls'] as List).where((c) => '$c'.startsWith('list:')).length;
+    poll();
+    for (var i = 0; i < 100; i++) {
+      final calls = ((await core.layers('test_calls'))['calls'] as List).where((c) => '$c'.startsWith('list:')).length;
+      if (calls > before) break;
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    await until(() => engine.areasOf('basemap').every((area) => area.phase != AreaPhase.running));
+    expect(engine.areasOf('basemap'), hasLength(1));
+    expect(engine.areasOf('basemap').single.phase, AreaPhase.done);
+    expect((await core.layers('test_calls'))['calls'], isNot(contains(startsWith('delete:'))));
+  });
+
   test('estimates run on a core of their own, so the main core is never held up by them; the same one is asked once', () async {
     final opened = <Map<String, dynamic>>[];
     SearchCore? planner;

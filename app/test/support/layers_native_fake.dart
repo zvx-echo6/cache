@@ -18,6 +18,7 @@ class LayersNative implements CsNative, CsJobNative {
   int planMs = 0;
   String? startMarker;
   bool holdForCancellation = false;
+  bool failBasemapBeforeInventory = false;
 
   /// After a job has reported done, every list call takes this long (a call that queues behind a long one at the server).
   int listBlockMs = 0;
@@ -90,6 +91,7 @@ class LayersNative implements CsNative, CsJobNative {
     planMs = ((jsonDecode(configJson) as Map)['test_plan_ms'] as num?)?.toInt() ?? 0;
     startMarker = (jsonDecode(configJson) as Map)['test_start_marker'] as String?;
     holdForCancellation = (jsonDecode(configJson) as Map)['test_hold_for_cancellation'] == true;
+    failBasemapBeforeInventory = (jsonDecode(configJson) as Map)['test_fail_basemap_before_inventory'] == true;
     listBlockMs = ((jsonDecode(configJson) as Map)['test_list_block_ms'] as num?)?.toInt() ?? 0;
     initialListMs = ((jsonDecode(configJson) as Map)['test_initial_list_ms'] as num?)?.toInt() ?? 0;
     supportsDefinitions = (jsonDecode(configJson) as Map)['test_definitions'] == true;
@@ -187,7 +189,9 @@ class LayersNative implements CsNative, CsJobNative {
       return id;
     }
     // A resumed download (the same area id) carries on the unfinished one.
-    if (p['update'] != true && p['name'] != 'before inventory' && !areas.any((a) => a['id'] == p['area'])) {
+    final failPlanning = failBasemapBeforeInventory && p['layer'] == 'basemap';
+    if (failPlanning) failBasemapBeforeInventory = false;
+    if (!failPlanning && p['update'] != true && p['name'] != 'before inventory' && !areas.any((a) => a['id'] == p['area'])) {
       areas.add({
         'id': p['area'],
         'name': p['name'],
@@ -203,7 +207,7 @@ class LayersNative implements CsNative, CsJobNative {
       });
     }
     jobs[id] = {'area': p['area'], 'update': p['update'] == true, 'polls': 0, 'cancelled': false, 'fail': p['name'] == 'fails',
-      'paused': p['start_paused'] == true, 'hold': holdForCancellation && p['name'] == 'automatic fill'};
+      'paused': p['start_paused'] == true, 'hold': holdForCancellation && p['name'] == 'automatic fill', 'failPlanning': failPlanning};
     if (startMarker case final marker?) {
       File(marker).writeAsStringSync('started');
       sleep(const Duration(milliseconds: 250));
@@ -223,6 +227,9 @@ class LayersNative implements CsNative, CsJobNative {
       return jsonEncode({'state': 'done', 'done': 0, 'total': 0, 'result': {'layer': j['layer'], 'removed': [j['area']]}});
     }
     if (j['cancelled'] == true) return jsonEncode({'state': 'cancelled', 'done': 3, 'total': 20, 'error': null});
+    if (j['failPlanning'] == true) {
+      return jsonEncode({'state': 'failed', 'done': 0, 'total': 0, 'error': {'code': 'no_space', 'message': 'No room at launch'}});
+    }
     if (j['paused'] == true || j['hold'] == true) {
       return jsonEncode({'state': 'running', 'done': 0, 'total': 0, 'error': null, 'paused': j['paused']});
     }

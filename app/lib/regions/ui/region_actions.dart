@@ -170,7 +170,7 @@ Future<void> openRegionOffer(BuildContext context, RegionsState regions, RegionR
   var offer = regions.offer(rec);
   // Add off-road where no pack covers the region: no offer to confirm, but never silent either: it says why (the same words as the
   // greyed rows), whichever row or button asked.
-  if (offer.kind == RegionOfferKind.addParts && offer.offroad && !offer.places) {
+  if (offer.kind == RegionOfferKind.addParts && offer.offroad && !offer.places && !offer.map) {
     final covered = await regions.offroadCoveredNow(rec.id);
     if (!context.mounted) return;
     if (covered == false) {
@@ -278,14 +278,15 @@ Future<RegionOffer> honestOffer(RegionsState regions, RegionRecord rec, RegionOf
     covered = await regions.offroadCoveredNow(rec.id);
   } catch (_) {}
   final offroad = covered ?? o.offroad;
-  return _with(o, routing: routing, offroad: offroad,
-    map: o.map && !(mapUnavailable && (routing || o.places || offroad)));
+  final mapDeferred = o.map && mapUnavailable && (routing || o.places || offroad);
+  return _with(o, routing: routing, offroad: offroad, mapDeferred: mapDeferred || o.mapDeferred);
 }
 
-RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad, bool? map}) => RegionOffer(
+RegionOffer _with(RegionOffer o, {required bool routing, required bool offroad, bool? mapDeferred}) => RegionOffer(
   o.kind,
   routing: routing,
-  map: map ?? o.map,
+  map: o.map && mapDeferred != true,
+  mapDeferred: mapDeferred ?? o.mapDeferred,
   places: o.places,
   offroad: offroad,
   bytes: o.bytes,
@@ -359,9 +360,9 @@ Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List
   for (final (rec, o) in await checked) {
     unawaited(_run(m, 'download ${rec.name}', () async {
       if (choice == DownloadChoice.now) {
-        await regions.download(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, anyway: true);
+        await regions.download(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, mapDeferred: o.mapDeferred, anyway: true);
       } else {
-        await regions.downloadOnWifi(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad);
+        await regions.downloadOnWifi(rec, routing: o.routing, map: o.map, places: o.places, offroad: o.offroad, mapDeferred: o.mapDeferred);
       }
     }, retry: () => askDownloadRegions(context, regions, [rec]), resume: (e) => regions.resumeAndStart(e.region)));
   }
@@ -426,11 +427,11 @@ Future<void> _askAddParts(BuildContext context, RegionsState regions, RegionReco
   if (!context.mounted) return;
   final l = regions.regionOf(rec.id);
   final have = l == null ? '' : partsSentence(map: l.hasMap, routing: l.hasRouting, places: l.hasPlaces).replaceFirst(RegExp(r'\.$'), '');
-  final adds = [if (o.offroad) 'off-road', if (o.places) 'places'].join(' and ');
+  final adds = [if (o.map) 'map', if (o.offroad) 'off-road', if (o.places) 'places'].join(' and ');
   final m = ScaffoldMessenger.of(context);
   if (o.bytes == 0) {
     tell(m, 'Adding $adds to ${rec.name}');
-    await _run(m, 'add $adds to ${rec.name}', () => regions.addParts(rec, offroad: o.offroad, places: o.places));
+    await _run(m, 'add $adds to ${rec.name}', () => regions.addParts(rec, map: o.map, offroad: o.offroad, places: o.places));
     return;
   }
   final choice = await askToDownload(
@@ -448,8 +449,17 @@ Future<void> _askAddParts(BuildContext context, RegionsState regions, RegionReco
   );
   if (choice == DownloadChoice.cancel) return;
   tell(m, 'Adding $adds to ${rec.name}');
-  await _run(m, 'add $adds to ${rec.name}', () => regions.addParts(rec, offroad: o.offroad, places: o.places, anyway: choice == DownloadChoice.now),
+  await _run(m, 'add $adds to ${rec.name}', () => choice == DownloadChoice.whenWifi
+      ? regions.downloadOnWifi(rec, routing: false, map: o.map, offroad: o.offroad, places: o.places)
+      : regions.addParts(rec, map: o.map, offroad: o.offroad, places: o.places, anyway: true),
       retry: () => _askAddParts(context, regions, rec, o));
+}
+
+/// Adds a missing Map to an installed region.
+Future<void> askAddMap(BuildContext context, RegionsState regions, String id) async {
+  final rec = await regions.recordOf(id);
+  if (rec == null || !context.mounted) return;
+  await _askAddParts(context, regions, rec, RegionOffer(RegionOfferKind.addParts, map: true, bytes: regions.costOf(rec).map));
 }
 
 /// Adds places to a region downloaded before they were published for its area (its page's "Now available" row).
@@ -463,8 +473,8 @@ Future<void> askAddPlaces(BuildContext context, RegionsState regions, String id)
 Future<void> askAddOffroad(BuildContext context, RegionsState regions, String id) async {
   final rec = await regions.recordOf(id);
   if (rec == null || !context.mounted) return;
-  final o = regions.offer(rec);
-  await _askAddParts(context, regions, rec, RegionOffer(RegionOfferKind.addParts, offroad: true, bytes: o.kind == RegionOfferKind.addParts ? o.bytes : regions.costOf(rec).offroad, offroadShared: o.offroadShared));
+  final cost = regions.costOf(rec);
+  await _askAddParts(context, regions, rec, RegionOffer(RegionOfferKind.addParts, offroad: true, bytes: cost.offroad, offroadShared: cost.offroadShared));
 }
 
 /// "Download this area" under a route that is outside the downloaded maps: of the route's places ([ends], where to first), the

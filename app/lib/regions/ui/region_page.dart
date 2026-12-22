@@ -164,6 +164,13 @@ class RegionPage extends StatelessWidget {
                         )
                       else
                         _PartRow(key: ValueKey('part-${p.kind.name}'), regions: regions, region: l, part: p, parts: parts),
+                    if (regions.mapNowAvailable(l))
+                      SettingsRow(
+                        key: const ValueKey('part-map-add'),
+                        title: 'Map',
+                        status: const [Part('Not on this device')],
+                        trailing: RowButton(key: const ValueKey('add-map'), label: 'Add', onPressed: () => askAddMap(context, regions, l.id)),
+                      ),
                     // Published since this region was downloaded: offered here.
                     if (canAddPlaces)
                       SettingsRow(
@@ -354,7 +361,7 @@ String offerLine(RegionRecord r, RegionOffer o, {List<String> offroadFrom = cons
     RegionOfferKind.download => '${o.bytes == null ? sizeWords(null) : regionSizeLine(download: o.bytes)}$shared',
     RegionOfferKind.carryOn => o.bytes == null ? 'Stopped' : '${formatBytes(o.bytes!)} to download',
     RegionOfferKind.tryAgain => "Couldn't finish",
-    RegionOfferKind.addParts => 'On this device · off-road not added',
+    RegionOfferKind.addParts => o.map ? 'On this device · map not added' : 'On this device · off-road not added',
     RegionOfferKind.busy => 'Downloading',
     RegionOfferKind.onPhone => 'On this device · ${formatBytes(o.already)}',
   };

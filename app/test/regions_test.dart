@@ -6,6 +6,8 @@ import 'dart:typed_data';
 import 'package:cache/location/location_service.dart';
 import 'package:cache/maps/geo.dart';
 import 'package:cache/maps/layers/layer_def.dart';
+import 'package:cache/maps/layers/core_layer_engine.dart';
+import 'package:cache/maps/maps_state.dart';
 import 'package:cache/maps/ui/format.dart';
 import 'package:cache/maps/ui/layer_sheet.dart';
 import 'package:cache/nav/nav_state.dart';
@@ -43,6 +45,7 @@ import 'location_service_test.dart' show FakeSource;
 import 'nav_fakes.dart';
 import 'navigation_camera_test.dart' show NoSurface;
 import 'support/regions_fake.dart';
+import 'support/layers_native_fake.dart';
 import 'support/settings_rig.dart';
 import 'voice_fakes.dart' show FakeEspeakAssets, FakeFetcher, TestVoice;
 
@@ -71,6 +74,7 @@ class _Rig {
     bool Function()? synced,
     bool appFsShare = false,
     Future<List<int>> Function(Uri u, Future<List<int>> Function(Uri u) inner)? wrapFetch,
+    MapsState Function(SettingsRig)? makeMaps,
   }) async {
     final r = _Rig();
     r.s = await SettingsRig.create(tester, connection: connection);
@@ -80,13 +84,15 @@ class _Rig {
     Directory(r.core.tileDir).createSync(recursive: true);
     final web = regionWeb();
     r.catalogue = RegionCatalogue(dir: () async => Directory('${r.s.dir.path}/region-catalogue'), fetch: wrapFetch == null ? web.fetch : (u) => wrapFetch(u, web.fetch));
+    final maps = makeMaps?.call(r.s) ?? r.s.maps;
+    if (makeMaps != null) addTearDown(maps.dispose);
     r.regions = RegionsState(
       policy: r.s.policy,
       voice: makeVoice?.call(r.s),
       installedCheckInterval: installedCheckInterval,
       supportDir: () async => r.s.dir,
       catalogue: r.catalogue,
-      maps: r.s.maps,
+      maps: maps,
       opener: (config) async {
         r.config = config;
         return r.core;
@@ -98,6 +104,7 @@ class _Rig {
       clock: () => DateTime(2026, 11, 25, 12),
     );
     await tester.runAsync(() async {
+      if (makeMaps != null) await maps.init();
       await r.regions.init();
       await r.catalogue.index();
       r.us = await r.catalogue.shard('us');
@@ -1166,6 +1173,35 @@ void main() {
     }
   });
 
+  testWidgets('a basemap job that fails before writing its area cannot leave Map Ready', (tester) async {
+    late CoreLayerEngine engine;
+    final r = await _Rig.boot(tester, makeMaps: (s) {
+      engine = CoreLayerEngine(
+        openCore: () => SearchCore.open(const [], extra: {'test_fail_basemap_before_inventory': true}, native: makeLayersNative),
+        ownsCore: true, layersConfig: () => {'dir': s.dir.path}, connected: () async => true,
+        pollEvery: const Duration(milliseconds: 20),
+      );
+      return MapsState(engine: engine, settingsDirOverride: s.dir);
+    });
+    try {
+      await tester.runAsync(() => r.regions.download(r.county, routing: false, map: true));
+      await r.settleUntil(tester, () => engine.areasOf('basemap').isEmpty &&
+          (r.regions.regionOf(_county)?.areas.any((a) => a.tileRing && a.phase == AreaPhase.done) ?? false));
+      expect(engine.areasOf('basemap'), isEmpty);
+      final region = r.regions.regionOf(_county)!;
+      expect(region.areas.single.tileRing, isTrue);
+      expect(region.parts.single.state, PartState.stopped);
+      final terrainId = region.areas.single.id;
+      await tester.runAsync(() => r.regions.carryOn(_county));
+      await r.settleUntil(tester, () => r.regions.regionOf(_county)?.parts.single.ready == true);
+      final recovered = r.regions.regionOf(_county)!;
+      expect(recovered.parts.single.ready, isTrue);
+      expect(recovered.areas.singleWhere((a) => a.tileRing).id, terrainId);
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
   testWidgets('the normal region offer still starts Directions and Places when Map is unavailable', (tester) async {
     final r = await _Rig.boot(tester, places: true);
     try {
@@ -1182,6 +1218,40 @@ void main() {
         expect(offer.map, isFalse);
         expect(r.regions.regionOf(_county)!.hasMap, isFalse);
       });
+    } finally {
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('the region offer adds Map once the basemap returns and keeps installed Directions and Places', (tester) async {
+    final r = await _Rig.boot(tester, places: true);
+    final record = r.county;
+    try {
+      final base = r.s.engine.layer('basemap')!;
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.s.engine.saveDefinition(jsonEncode({...base.raw, 'fake_unavailable': true}));
+        await expectLater(r.regions.download(record, routing: true, map: true, places: true), throwsStateError);
+        expect(r.regions.regionOf(_county)!.hasMap, isFalse);
+        r.core.finish(_county);
+        await r.s.engine.saveDefinition(jsonEncode(base.raw));
+      });
+      await r.refreshUntil(tester, () => r.regions.regionOf(_county)?.phase == RegionPhase.ready);
+      final offer = r.regions.offer(record);
+      expect(offer.kind, RegionOfferKind.addParts);
+      expect(offer.map, isTrue);
+      expect(offer.routing || offer.places, isFalse);
+      final saved = await tester.runAsync(() => File('${r.s.dir.path}/$kRegionsAppFile').readAsString());
+      expect((jsonDecode(saved!) as Map)['regions'][_county]['mapDeferred'], isTrue);
+      await r.s.show(tester, Scaffold(body: Builder(builder: (context) => TextButton(
+          onPressed: () => openRegionOffer(context, r.regions, record), child: const Text('Open region')))));
+      await tester.tap(find.text('Open region'));
+      await r.settleUntil(tester, () => _shown(find.text('Add map to ${record.name}?')));
+      expect(find.text('Add map to ${record.name}?'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('confirm-download')));
+      await r.settleUntil(tester, () => r.regions.regionOf(_county)?.areas.any((a) => a.tileRing) == true);
+      expect(r.regions.regionOf(_county)!.areas.any((a) => a.tileRing), isTrue);
+      expect(r.core.added.single['parts'], ['places', 'routing']);
     } finally {
       await r.dispose(tester);
     }
