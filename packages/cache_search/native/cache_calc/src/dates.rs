@@ -113,6 +113,22 @@ fn today_of(now: &str) -> Option<(i64, String)> {
     Some((z, format!("{y:04}-{m:02}-{d:02}")))
 }
 
+pub(super) fn day(text: &str, now: &str) -> Option<i64> {
+    if text.eq_ignore_ascii_case("today") {
+        return today_of(now).map(|(d, _)| d);
+    }
+    let b: Vec<_> = text.chars().collect();
+    if b.len() != 10 {
+        return None;
+    }
+    let (year, month, day) = date_at(&b, 0)?;
+    days_of(year, month, day)
+}
+
+pub(super) fn day_name(day: i64) -> Option<String> {
+    format_day(day)
+}
+
 /// The expression as tokens, or None when it has no date in it at all.
 fn tokens(expression: &str, now: &str) -> Option<Vec<Tok>> {
     let b: Vec<char> = expression.chars().collect();

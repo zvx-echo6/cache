@@ -176,7 +176,7 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     let properties = o["function"]["parameters"]["properties"].as_object().unwrap();
     assert_eq!(
         properties.keys().map(String::as_str).collect::<Vec<_>>(),
-        ["place", "from", "from_height_m", "to_height_m", "frequency_mhz"],
+        ["place", "from", "from_height_m", "to_height_m", "frequency_mhz", "grid", "bearing_deg", "distance_m"],
     );
 
     // every tool answer, byte for byte (numbering included)

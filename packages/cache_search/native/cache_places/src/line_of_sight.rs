@@ -1,6 +1,6 @@
 //! Sample the installed elevation grid along a great-circle radio path.
 
-use crate::geo::{bearing_deg, haversine_km, round_to, valid_elevation_m, EARTH_KM};
+use crate::geo::{bearing_deg, haversine_km, round_to, valid_elevation_m, GreatCircle};
 use cache_tool::places::PointElevation;
 use cache_tool::rf::{fresnel_radius_m, EFFECTIVE_EARTH_RADIUS_M};
 use cache_tool::ToolError;
@@ -57,28 +57,6 @@ impl Clearance {
     }
 }
 
-/// Cache the starting point and bearing in radians for the forward great-circle calculation.
-struct Path {
-    lat_sin: f64,
-    lat_cos: f64,
-    lon: f64,
-    bearing: f64,
-}
-
-impl Path {
-    fn new(from: (f64, f64), to: (f64, f64)) -> Self {
-        let (lat_sin, lat_cos) = from.0.to_radians().sin_cos();
-        Self { lat_sin, lat_cos, lon: from.1, bearing: bearing_deg(from.0, from.1, to.0, to.1).to_radians() }
-    }
-
-    fn point(&self, distance_m: f64) -> (f64, f64) {
-        let (s, c) = (distance_m / (EARTH_KM * 1000.0)).sin_cos();
-        let lat = (self.lat_sin * c + self.lat_cos * s * self.bearing.cos()).clamp(-1.0, 1.0).asin();
-        let dlon = (self.bearing.sin() * s * self.lat_cos).atan2(c - self.lat_sin * lat.sin());
-        (lat.to_degrees(), (self.lon + dlon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0)
-    }
-}
-
 pub(super) fn check(
     terrain: Option<&dyn PointElevation>,
     from: (f64, f64),
@@ -109,7 +87,7 @@ pub(super) fn check(
     if length_m > 0.0 {
         direct.margin_m = f64::INFINITY;
         fresnel.margin_m = f64::INFINITY;
-        let path = Path::new(from, to);
+        let path = GreatCircle::new(from, bearing_deg(from.0, from.1, to.0, to.1));
         let steps = (length_m / SAMPLE_STEP_M).ceil().max(2.0) as usize;
         for step in 1..steps {
             let fraction = step as f64 / steps as f64;

@@ -317,7 +317,7 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     let (_d, ts, _) = setup("locate-origin");
     let tool = tool(&ts, "locate");
     let schema = tool.schema().unwrap();
-    assert_eq!(schema["function"]["description"], "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.");
+    assert_eq!(schema["function"]["description"], "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". Converts grids and estimates dead reckoning. It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.");
     let properties = &schema["function"]["parameters"]["properties"];
     assert!(properties.get("near").is_none());
     assert_eq!(properties["from"]["type"], "string");
@@ -343,6 +343,38 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     assert_eq!(v["line_of_sight"]["status"], "terrain_missing");
     assert_eq!(run(tool, Some(&fix), json!({"place": "Boise", "from": "Nowhereville"}))["error"]["type"], "geocode_empty");
     assert_eq!(run(tool, Some(&fix), json!({"from": "Boise"}))["error"]["type"], "bad_arguments");
+}
+
+#[test]
+fn locate_converts_grids_and_estimates_a_leg_without_installed_places() {
+    let ts = tools(&PlacesCfg { packs: vec![], merged_dir: None, elevation_pmtiles: None });
+    let tool = tool(&ts, "locate");
+    let point = "43.615, -116.202";
+    assert_eq!(run(tool, None, json!({"place": point, "grid": "maidenhead"}))["maidenhead"], "DN13vo");
+    let from_grid = run(tool, None, json!({"place": "DN13vo"}));
+    assert_eq!(from_grid["coordinate_input"]["format"], "maidenhead");
+    assert_eq!(from_grid["lat"], 43.60417);
+    assert_eq!(from_grid["lon"], -116.20833);
+
+    // Example from NGA's coordinate-systems reference.
+    let mgrs = "15SWC8081751205";
+    let utm = run(tool, None, json!({"place": mgrs, "grid": "utm"}));
+    let code = utm["utm"].as_str().unwrap();
+    assert!(code.starts_with("15S 58081"), "{utm}");
+    let roundtrip = run(tool, None, json!({"place": code, "grid": "mgrs"}));
+    assert!(roundtrip["mgrs"].as_str().unwrap().starts_with("15SWC"));
+    assert!((roundtrip["lat"].as_f64().unwrap() - utm["lat"].as_f64().unwrap()).abs() < 0.00002);
+
+    let fix = loc(0.0, 179.5);
+    let leg = run(tool, Some(&fix), json!({"bearing_deg": 90, "distance_m": 111195}));
+    assert_eq!(leg["lat"], 0.0);
+    assert_eq!(leg["lon"], -179.5);
+    assert_eq!(leg["dead_reckoning"]["bearing_deg"], 90.0);
+    assert!(leg.get("fixed_at").is_none());
+    let inverse = run(tool, None, json!({"from":"0, 0", "place":"0, 1"}));
+    assert_eq!(inverse["bearing_deg"], 90.0);
+    assert_eq!(inverse["distance_m"], 111195.1);
+    assert_eq!(run(tool, Some(&fix), json!({"bearing_deg": 90}))["error"]["type"], "bad_arguments");
 }
 
 #[test]

@@ -306,15 +306,18 @@ same files. Private layers are shown like the rest.
 ```json
 {"type": "function", "function": {
   "name": "locate",
-  "description": "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.",
+  "description": "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". Converts grids and estimates dead reckoning. It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.",
   "parameters": {"type": "object", "properties": {
     "place": {"type": "string", "minLength": 1, "maxLength": 300,
-              "description": "Place name, with its town or state when known, e.g. \"Borah Peak, Idaho\". Omit for the phone's current location."},
+              "description": "Place name or coordinates (lat/lon, UTM, MGRS, Maidenhead). Omit for the phone's current location."},
     "from": {"type": "string", "minLength": 1, "maxLength": 300,
              "description": "Starting place for distance, direction and terrain line of sight. Omit for distance from the phone."},
     "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna metres above ground (default 2)."},
     "to_height_m": {"type": "number", "minimum": 0, "description": "Destination antenna metres above ground (default 2)."},
-    "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."}},
+    "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."},
+    "grid": {"type": "string", "enum": ["utm", "mgrs", "maidenhead"], "description": "Requested output grid."},
+    "bearing_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360, "description": "True bearing for dead reckoning from place or phone."},
+    "distance_m": {"type": "number", "minimum": 0, "description": "Dead-reckoning distance in metres. Requires bearing_deg."}},
     "required": [], "additionalProperties": false}}}
 ```
 
@@ -328,11 +331,13 @@ The place's OSM `ele` takes precedence. The local elevation layer or the configu
 
 Without a sample, the result includes `"elevation_unavailable": "terrain data for this area is not on this phone"`.
 
-For a named destination, `distance_mi` (one decimal), `direction` (N, NE, E, SE, S, SW, W or NW) and `distance_note` describe the great-circle line from the phone's fix or the named `from` place. Named origins work without a fix. The phone-only result has no such distance. The retired `near` argument is ignored.
+For a destination, `distance_mi` (one decimal), `distance_m`, `bearing_deg` (true north), `direction` (N, NE, E, SE, S, SW, W or NW) and `distance_note` describe the great-circle line from the phone's fix or the `from` place. The retired `near` argument is ignored.
+
+Set `grid` to `utm`, `mgrs` or `maidenhead` to include that grid in the answer. The phone, a named point, and an input coordinate all work. Maidenhead input uses the centre of the four- or six-character grid cell. UTM and MGRS cover the UTM latitude bands. Give both `bearing_deg` and `distance_m` to estimate a destination from `place` or the phone's fix. Dead reckoning assumes one great-circle leg along the initial true bearing and cannot be combined with `from`.
 
 With `from`, `line_of_sight` samples installed terrain along the great-circle path at intervals of up to 10 m and corrects for curvature with a 4/3 effective Earth radius. It gives the path's `distance_m`, sampled ground elevations at both ends and antenna heights above them. Its `status` is `clear` or `blocked`, with `worst_at_m` measured from the start and `shortfall_m` giving the clearance deficit (zero when clear). A positive `frequency_mhz` adds a separate `fresnel_60` result with the same status and measurements for 60% of the first Fresnel zone. Both checks cover terrain as represented by the elevation grid. When the grid has a gap, the status is `terrain_missing`, with any available endpoint elevations and the distance of the missing sample. The optional heights and frequency require `from`.
 
-`place` and `from` resolve saved places first, then exact names of user layer points, then the places data. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
+`place` and `from` resolve saved places first, then exact names of user layer points, coordinates, and the places data. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
 
 ### live_data (one generic tool for every live source)
 
@@ -519,10 +524,10 @@ behaviour generalises to sources added later.
 ```json
 {"type": "function", "function": {
   "name": "calculate",
-  "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.",
+  "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date. Water: rain, tank, water, head, snow_water, ram_pump, boil, bleach, shock, iodine, latrine. Mixing: mix, dilute, percent. Food: canning, cure, cups, food_stock, calories, year_supply, cooked, game_yield, fridge. Growing: plant, garden, fertilizer, animal_weight, due, feed, livestock_water. Heat: firewood, cords, heatloss, insulation, burn_time, propane_left, snowload. Power: inverter, battery, solar, hydro, wind_power. Travel: tire, recovery, stopping, pace, offcourse, map_scale, optical, angle_height, slope, twelfths. Loads: rope, sling, pulley, concrete, boardfeet, rafter, sandbags, ice, material_weight. Weather: wind_chill, frostbite, heat_index, heat_water, dewpoint, lapse, sun, moon, utc, morse. Medical: dose, concentration, drip, burn_area, parkland, child_weight, maintenance, ors, oxygen, pregnancy_due, ascent. Radiation: fallout, fallout_dose, fallout_time, shelter_pf, radiation. Electrical: ohm, network, divider, led, rcode, smd, capcode, time_constant, reactance, resonance, coil, transformer, wire, fuse, pack, regulator, ac. Radio: fspl, fresnel, horizon, w_to_dbm, dbm_to_w, eirp, db, swr, link_margin, coax, stub, antenna, lora, offset.",
   "parameters": {"type": "object", "properties": {
     "expression": {"type": "string", "minLength": 1, "maxLength": 300,
-                   "description": "Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. RF: fspl(d, f), fresnel(d, f[, from_start]), horizon(h1, h2), w_to_dbm(W), dbm_to_w(dBm), eirp(power, gain, loss). Use units, e.g. fspl(1 km, 915 MHz)."}},
+                   "description": "Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. Use name(arguments) for named formulas, e.g. fspl(1 km, 915 MHz)."}},
     "required": ["expression"], "additionalProperties": false}}}
 ```
 
@@ -549,6 +554,25 @@ RF calls take fend expressions with units, such as `fspl(1 km, 915 MHz)`, and re
 | `horizon(height1, height2)` | Combined radio horizon in km using a 4/3 effective Earth radius |
 | `w_to_dbm(power)`, `dbm_to_w(power)` | Power in dBm from watts, or watts from dBm |
 | `eirp(power, gain, loss)` | EIRP in dBm from power in W or dBm, gain in dBi, and positive or zero loss in dB |
+
+Other named calculations use the same formal syntax. A recognized call with missing or invalid arguments returns a
+`Usage:` line in the error detail. The result includes the calculation or table in `formula`, and safety-critical
+calculations include a fixed `caution` to convey with the result. Percent arguments take values such as `85%` or `0.85`.
+Kinds such as `oak` and `dial` are arguments. For scalar results with a convertible unit, append `to <unit>` after the call.
+
+| Area | Examples |
+| --- | --- |
+| Water | `rain(100 m^2, 10 mm, 85%)`, `tank(cylinder, 6 ft, 4 ft)`, `boil(6500 ft)`, `water(group, 8, 2 days)` |
+| Food | `food_stock(4, 2000 kcal/day, 200 lb, white rice, 60 lb, pinto beans)`, `cups(all-purpose flour, 2 cups)`, `canning(5200 ft, dial)` |
+| Growing | `plant(tomato, indoors, 2026-05-20)`, `due(goat, 2026-11-03)`, `garden(60 lb, tomato)` |
+| Heat and power | `firewood(oak, 3 cords)`, `battery(runtime, 100 Ah, 12 V, 50%, 90%, 35 W)`, `burn_time(propane_mass, 20 lb, 18000 BTU/h)` |
+| Travel and weather | `pace(800, 64, 100 m)`, `wind_chill(20 degF, 20 mph)`, `sun(times, 43.615, -116.202, today)`, `moon(times, 43.615, -116.202, today)` |
+| Medical | `dose(20 kg, 10 mg/kg, 20 mg/mL, 100 mg)` uses supplied directions. `drip(100 mL, 30 min, 15)` uses the supplied tubing drop factor. |
+| Electrical and radio | `wire(20 A, 10 ft, 12 V)`, `rcode(yellow violet red gold)`, `antenna(dipole, 7.15 MHz)`, `coax(lmr-400, 50 ft, 915 MHz)` |
+
+Sun and Moon times are in UTC and assume an unobstructed horizon. Medical dose calculations use the supplied prescription and label concentration.
+Ordinary expressions still work. `12000 mAh / 0.8 A to hours` gives 15 hours, `8 Wh / 2 W` gives 4 hours, and
+`1 liter to fluid ounces` uses US fluid ounces.
 
 Dates. Before the expression goes to fend, a date layer answers these forms, and only these:
 

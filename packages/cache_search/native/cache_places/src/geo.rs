@@ -24,6 +24,28 @@ pub fn bearing_deg(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     (y.atan2(x).to_degrees() + 360.0) % 360.0
 }
 
+/// A spherical great circle evaluated at distances from its starting point.
+pub(crate) struct GreatCircle {
+    lat_sin: f64,
+    lat_cos: f64,
+    lon: f64,
+    bearing: f64,
+}
+
+impl GreatCircle {
+    pub(crate) fn new((lat, lon): (f64, f64), bearing: f64) -> Self {
+        let (lat_sin, lat_cos) = lat.to_radians().sin_cos();
+        Self { lat_sin, lat_cos, lon, bearing: bearing.to_radians() }
+    }
+
+    pub(crate) fn point(&self, distance_m: f64) -> (f64, f64) {
+        let (s, c) = (distance_m / (EARTH_KM * 1000.0)).sin_cos();
+        let lat = (self.lat_sin * c + self.lat_cos * s * self.bearing.cos()).clamp(-1.0, 1.0).asin();
+        let dlon = (self.bearing.sin() * s * self.lat_cos).atan2(c - self.lat_sin * lat.sin());
+        (lat.to_degrees(), (self.lon + dlon.to_degrees() + 180.0).rem_euclid(360.0) - 180.0)
+    }
+}
+
 /// The 8-point compass word for a bearing.
 pub fn compass8(deg: f64) -> &'static str {
     const NAMES: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];

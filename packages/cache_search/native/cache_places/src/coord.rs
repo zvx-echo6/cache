@@ -125,9 +125,47 @@ pub fn plus_code(lat: f64, lon: f64) -> Option<String> {
 pub struct Parsed {
     pub lat: f64,
     pub lon: f64,
-    /// "decimal", "dms", "ddm", "utm", "usng" or "plus_code".
+    /// "decimal", "dms", "ddm", "utm", "usng", "plus_code" or "maidenhead".
     pub format: &'static str,
     pub precision_m: f64,
+}
+
+/// Six-character Maidenhead locator, including the five-by-two-and-a-half arcminute subsquare.
+/// Grid dimensions and notation: https://www.arrl.org/grid-squares
+pub fn maidenhead(lat: f64, lon: f64) -> Option<String> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let axis = |value: f64, field_width: f64| {
+        let cells = (value / field_width * 240.0).floor().min(4319.0) as u32;
+        [b'A' + (cells / 240) as u8, b'0' + (cells / 24 % 10) as u8, b'a' + (cells % 24) as u8]
+    };
+    let x = axis(lon + 180.0, 20.0);
+    let y = axis(lat + 90.0, 10.0);
+    Some([x[0], y[0], x[1], y[1], x[2], y[2]].into_iter().map(char::from).collect())
+}
+
+/// Return the centre and approximate north-south precision of a square or subsquare.
+pub fn parse_maidenhead(text: &str) -> Option<Parsed> {
+    let upper = text.trim().to_ascii_uppercase();
+    let (x, y, a, b, sub_x, sub_y, width) = match upper.as_bytes() {
+        [x @ b'A'..=b'R', y @ b'A'..=b'R', a @ b'0'..=b'9', b @ b'0'..=b'9'] => {
+            (*x, *y, *a, *b, 0, 0, 1.0)
+        }
+        [x @ b'A'..=b'R', y @ b'A'..=b'R', a @ b'0'..=b'9', b @ b'0'..=b'9', s @ b'A'..=b'X', t @ b'A'..=b'X'] => {
+            (*x, *y, *a, *b, s - b'A', t - b'A', 1.0 / 24.0)
+        }
+        _ => return None,
+    };
+    let degrees = |field, square, sub| {
+        f64::from(field - b'A') * 10.0 + f64::from(square - b'0') + (f64::from(sub) + 0.5) * width
+    };
+    Some(Parsed {
+        lat: degrees(y, b, sub_y) - 90.0,
+        lon: 2.0 * degrees(x, a, sub_x) - 180.0,
+        format: "maidenhead",
+        precision_m: 111_195.0 * width,
+    })
 }
 
 /// Inverse of `to_utm` (Kruger series, order n^3): latitude and longitude of a UTM easting and northing.

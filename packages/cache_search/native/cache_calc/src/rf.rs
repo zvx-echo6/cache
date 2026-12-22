@@ -94,50 +94,69 @@ fn watts_to_dbm(watts: f64) -> f64 {
     10.0 * watts.log10() + 30.0
 }
 
-fn positive(value: f64, name: &str) -> Result<f64, String> {
+pub(super) fn positive(value: f64, name: &str) -> Result<f64, String> {
     if value > 0.0 { Ok(value) } else { Err(format!("{name} must be positive")) }
 }
 
-fn nonnegative(value: f64, name: &str) -> Result<f64, String> {
+pub(super) fn nonnegative(value: f64, name: &str) -> Result<f64, String> {
     if value >= 0.0 { Ok(value) } else { Err(format!("{name} must be non-negative")) }
 }
 
-struct Evaluator<'a> {
+pub(super) struct Evaluator<'a> {
     ctx: fend_core::Context,
     deadline: &'a Deadline,
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(deadline: &'a Deadline) -> Self {
+    pub(super) fn new(deadline: &'a Deadline) -> Self {
         let mut ctx = context();
         let none = fend_core::CustomUnitAttribute::None;
         let alias = fend_core::CustomUnitAttribute::Alias;
         ctx.define_custom_unit_v1("dBm", "dBm", "!", &none);
+        ctx.define_custom_unit_v1("dBd", "dBd", "!", &none);
         ctx.define_custom_unit_v1("dB", "dB", "!", &none);
         ctx.define_custom_unit_v1("dBi", "dBi", "dB", &alias);
         Self { ctx, deadline }
     }
 
-    fn eval(&mut self, expression: &str) -> Result<String, String> {
-        let result = fend_core::evaluate_with_interrupt(expression, &mut self.ctx, self.deadline);
+    pub(super) fn eval(&mut self, expression: &str) -> Result<String, String> {
+        let expression = crate::units::prepare(expression, self.deadline);
+        let result = fend_core::evaluate_with_interrupt(&expression, &mut self.ctx, self.deadline);
         if self.deadline.fired.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("took too long".into());
         }
         result.map(|r| r.get_main_result().to_owned()).map_err(|e| e.to_string())
     }
 
-    fn scalar(&mut self, expression: &str) -> Result<f64, String> {
-        real_number(&self.eval(&format!("({expression}) to 16 sf"))?)
+    pub(super) fn scalar(&mut self, expression: &str) -> Result<f64, String> {
+        let rendered = self.eval(&format!("({expression}) to 16 sf"))?;
+        if let Some(percent) = rendered.strip_suffix('%') {
+            return Ok(real_number(percent.trim_end())? / 100.0);
+        }
+        real_number(&rendered)
     }
 
-    fn quantity(&mut self, expression: &str, unit: &str) -> Result<f64, String> {
-        let rendered = self.eval(&format!("(({expression}) to {unit}) to 16 sf"))?;
-        let value = rendered.strip_suffix(&format!(" {unit}"))
+    pub(super) fn quantity(&mut self, expression: &str, unit: &str) -> Result<f64, String> {
+        // The explicit conversion checks dimensions. Fend may render the
+        // target in plural form, or with spaces around a compound unit's slash.
+        // Fend also treats "in" as a conversion operator. At the end of a
+        // quantity it unambiguously abbreviates inches.
+        let inches = expression.strip_suffix("in")
+            .filter(|prefix| prefix.ends_with(|c: char| c.is_ascii_digit() || c.is_whitespace()))
+            .map(|prefix| format!("{} inch", prefix.trim_end()));
+        let expression = inches.as_deref().unwrap_or(expression);
+        let rendered = self.eval(&format!("(({expression}) to ({unit})) to 16 sf"))?;
+        let value = rendered.strip_prefix("approx. ").unwrap_or(&rendered);
+        let end = value.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
             .ok_or_else(|| format!("expected a value in {unit}"))?;
-        real_number(value)
+        let suffix = value[end..].trim();
+        if suffix.is_empty() || suffix.starts_with(|c: char| matches!(c, '+' | '-')) {
+            return Err(format!("expected a real value in {unit}"));
+        }
+        real_number(&value[..end])
     }
 
-    fn level(&mut self, expression: &str, unit: &str) -> Result<f64, String> {
+    pub(super) fn level(&mut self, expression: &str, unit: &str) -> Result<f64, String> {
         self.quantity(expression, unit).or_else(|_| self.scalar(expression))
     }
 }
@@ -149,7 +168,7 @@ fn real_number(rendered: &str) -> Result<f64, String> {
 }
 
 /// Split the formal call at its top-level commas, leaving parenthesized fend expressions intact.
-fn arguments(body: &str) -> Option<(Vec<&str>, &str)> {
+pub(super) fn arguments(body: &str) -> Option<(Vec<&str>, &str)> {
     let mut args = Vec::new();
     let mut depth = 0;
     let mut start = 0;
@@ -193,5 +212,5 @@ pub(super) fn evaluate(expression: &str, deadline: &Deadline) -> Option<Result<V
             "ok": true, "expression": expression, "result": result, "exact": false,
             "assumptions": assumptions(expression), "formula": description,
         }))
-    })())
+    })().map_err(|detail| format!("{detail}\nUsage: {}", formula.usage())))
 }
