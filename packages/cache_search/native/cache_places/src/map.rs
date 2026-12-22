@@ -866,12 +866,27 @@ impl PlacesCore {
         // the same shop listed twice (an OSM and an Overture record) shows once
         keep.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut kept: Vec<(f64, Cand)> = Vec::new();
+        let mut outdoor: HashMap<(String, String), usize> = HashMap::new();
+        let distance = |c: &Cand| centre.map_or(0.0, |(lat, lon)| haversine_km(lat, lon, c.lat, c.lon));
         for (s, c) in keep {
+            if c.category.as_deref().is_some_and(crate::nearby::outdoor_category) && !c.unnamed {
+                let key = (c.kind_id.clone().unwrap_or_else(|| c.kind.clone()), norm(&c.name));
+                if let Some(&i) = outdoor.get(&key) {
+                    if distance(&c) < distance(&kept[i].1) {
+                        kept[i] = (s, c);
+                    }
+                } else {
+                    outdoor.insert(key, kept.len());
+                    kept.push((s, c));
+                }
+                continue;
+            }
             if kept.iter().any(|(_, k)| k.kind_t == c.kind_t && norm(&k.name) == norm(&c.name) && haversine_km(k.lat, k.lon, c.lat, c.lon) < 0.3) {
                 continue;
             }
             kept.push((s, c));
         }
+        kept.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut towns = Vec::new();
         let mut places = Vec::new();
         for (s, c) in kept {
@@ -1005,10 +1020,15 @@ impl PlacesCore {
 /// The nearest places of one kind across the packs, nearest first, the same place once.
 fn nearest_of_kind(packs: &[Arc<Pack>], kind: &str, lat: f64, lon: f64, limit: usize) -> Vec<(PlaceRow, f64)> {
     let ids = [kind.to_string()];
-    let mut found: Vec<(PlaceRow, f64)> = packs.iter().flat_map(|p| p.nearby_kind(&ids, lat, lon, crate::nearby::MAX_KM, limit).unwrap_or_default()).collect();
+    let outdoor = packs.iter().filter_map(|p| p.kind(kind)).filter_map(|k| k.category.as_deref()).any(crate::nearby::outdoor_category);
+    let candidates = limit * if outdoor { 12 } else { 1 };
+    let mut found: Vec<(PlaceRow, f64)> = packs.iter().flat_map(|p| p.nearby_kind(&ids, lat, lon, crate::nearby::MAX_KM, candidates).unwrap_or_default()).collect();
     found.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut seen: HashSet<String> = HashSet::new();
-    found.retain(|(r, _)| seen.insert(r.source_id.clone()));
+    found.retain(|(r, _)| {
+        let key = if outdoor { r.name.as_deref().map(norm).unwrap_or_else(|| r.source_id.clone()) } else { r.source_id.clone() };
+        seen.insert(key)
+    });
     found.truncate(limit);
     found
 }

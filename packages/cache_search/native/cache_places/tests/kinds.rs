@@ -107,6 +107,62 @@ fn drinking_water_never_returns_a_lake() {
 }
 
 #[test]
+fn outdoor_categories_show_a_feature_at_its_nearest_mapped_point() {
+    let d = Dir::new("outdoors");
+    write_fixture_pack(&d.pack());
+    let db = Connection::open(d.pack()).unwrap();
+    for (i, category, kind, name, lat, elevation) in [
+        (1001, "river_stream", "stream", "Cottonwood Creek", 43.68, None),
+        (1002, "river_stream", "stream", "Cottonwood Creek", 43.61, None),
+        (1003, "river_stream", "river", "Boise River", 43.55, None),
+        (1004, "lake", "reservoir", "Lucky Peak Lake", 43.52, None),
+        (1005, "peak", "peak", "Shafer Butte", 43.76, Some(2311.0)),
+        (1006, "trail", "trail", "Ridge Trail", 43.60, None),
+    ] {
+        db.execute("INSERT OR IGNORE INTO categories(id, title, description, place_count, rules, sort) VALUES (?1, ?2, ?2, 1, '[]', ?3)",
+            rusqlite::params![category, kind, i]).unwrap();
+        db.execute("INSERT OR IGNORE INTO kinds(id, label, description, category, place_count, sort) VALUES (?1, ?1, ?1, ?2, 1, ?3)",
+            rusqlite::params![kind, category, i]).unwrap();
+        db.execute("INSERT INTO places(id, name, category, kind, kind_id, lat, lon, source, source_id, hours, ele_m)
+            VALUES (?1, ?2, ?3, ?4, ?4, ?5, -116.202, 'osm', ?6, '24/7', ?7)",
+            rusqlite::params![i, name, category, kind, lat, format!("osm:w{i}"), elevation]).unwrap();
+        db.execute("INSERT INTO places_rt VALUES (?1, ?2, ?2, -116.202, -116.202)", rusqlite::params![i, lat]).unwrap();
+    }
+    drop(db);
+    let ts = tools(&d.cfg());
+    let enum_values = ts[0].schema().unwrap()["function"]["parameters"]["properties"]["category"]["enum"].clone();
+    for (category, name, kind) in [
+        ("river_stream", "Cottonwood Creek", "stream"),
+        ("lake", "Lucky Peak Lake", "reservoir"),
+        ("peak", "Shafer Butte", "peak"),
+        ("trail", "Ridge Trail", "trail"),
+    ] {
+        assert!(enum_values.as_array().unwrap().contains(&json!(category)));
+        let v = run(&ts, "nearby", json!({"category": category, "near": "Boise, Idaho"}));
+        let rows = places(&v);
+        assert_eq!(rows[0]["name"], name);
+        assert_eq!(rows[0]["kind"], kind);
+        for row in &rows {
+            assert!(row.get("open_status").is_none() && row.get("hours").is_none());
+        }
+        assert!(v.get("hours_note").is_none());
+        match category {
+            "river_stream" => {
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0]["address"], "place:osm:w1002");
+            }
+            "lake" => assert!(v.get("coverage_note").is_some()),
+            "peak" => {
+                assert_eq!(rows[0]["elevation_m"], 2311);
+                assert_eq!(v["elevation_source"], "map data (surveyed summit elevation)");
+            }
+            _ => {}
+        }
+    }
+    assert!(!enum_values.as_array().unwrap().contains(&json!("public_land")));
+}
+
+#[test]
 fn shelters_say_whether_they_are_emergency_or_picnic_shelters() {
     let d = Dir::new("shelter");
     write_fixture_pack(&d.pack());

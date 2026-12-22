@@ -71,7 +71,7 @@ fn nearby_pharmacy_around_burley() {
     assert_eq!(v["map_region_age"], "12 days old");
     // Field order is TOOLS.md's.
     let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-    assert_eq!(keys, ["category", "center", "ranked_by", "places", "hours_note", "map_region", "map_region_age"]);
+    assert_eq!(keys, ["category", "center", "ranked_by", "places", "distance_note", "hours_note", "map_region", "map_region_age"]);
     assert_eq!(v["hours_note"], "Opening hours come from the map data (12 days old) and can be wrong, especially on holidays.");
     let pk: Vec<&String> = p.as_object().unwrap().keys().collect();
     assert_eq!(pk, ["address", "name", "kind", "kind_label", "street", "locality", "state", "distance_mi", "direction", "phone", "hours", "open_status"]);
@@ -79,6 +79,19 @@ fn nearby_pharmacy_around_burley() {
     assert_eq!(p["open_status"], "Open now (closes 22:00)");
     assert_eq!(v["places"][1]["open_status"], "Hours not known");
     assert_eq!((p["kind"].as_str(), p["kind_label"].as_str()), (Some("pharmacy"), Some("Pharmacy")));
+}
+
+#[test]
+fn nearby_towns_have_population_and_no_hours() {
+    let (_d, ts, _) = setup("town");
+    let result = run(tool(&ts, "nearby"), Some(&loc(42.5357, -113.7928)), json!({"category": "town", "limit": 1}));
+    let town = &result["places"][0];
+    assert_eq!(town["name"], "Burley");
+    assert_eq!(town["kind_label"], "City");
+    assert_eq!(town["population"], 10345);
+    assert!(town["address"].as_str().unwrap().starts_with("town:"));
+    assert!(town.get("open_status").is_none());
+    assert!(result["distance_note"].as_str().unwrap().starts_with("Distances are straight-line"));
 }
 
 #[test]
@@ -153,7 +166,7 @@ fn schema_is_filled_from_the_pack_and_absent_without_one() {
     let sc = tool(&ts, "nearby").schema().unwrap();
     let cat = &sc["function"]["parameters"]["properties"]["category"];
     // Only categories with places in the pack; urgent_care has none.
-    assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter"]));
+    assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter", "town"]));
     let d = cat["description"].as_str().unwrap();
     assert!(d.contains("emergency_room = hospital emergency rooms; for a hospital in an emergency use emergency_room"), "{d}");
     assert!(!d.contains("urgent_care"));
@@ -548,6 +561,7 @@ fn nearby_rows_carry_website_hours_and_open_status() {
                  "locality": "Rupert", "state": "ID", "distance_mi": v["places"][2]["distance_mi"], "direction": v["places"][2]["direction"],
                  "hours": "Mo-Fr 08:00-17:00; PH off", "open_status": "Hours not understood"}
             ],
+            "distance_note": "Distances are straight-line to the nearest mapped point of each place, not travel distance.",
             "hours_note": "Opening hours come from the map data (16 days old) and can be wrong, especially on holidays.",
             "map_region": "Idaho", "map_region_age": "16 days old"
         }))

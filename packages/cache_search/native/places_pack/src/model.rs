@@ -24,6 +24,9 @@ pub fn source_name(s: &str) -> Option<&'static str> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Raw {
+    /// OSM elevation in metres, when tagged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ele_m: Option<f64>,
     /// "osm" or "overture". Not in the JSON form: `harvest.sqlite` has it as a column.
     #[serde(skip)]
     pub source: &'static str,

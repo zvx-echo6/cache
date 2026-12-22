@@ -38,6 +38,24 @@ const BURLEY: (f64, f64) = (42.5357, -113.7928);
 const STANLEY: (f64, f64) = (44.2210, -114.9360);
 
 #[test]
+fn outdoor_results_collapse_to_the_nearest_segment() {
+    let t = Tmp::new("outdoor-segments");
+    write_fixture_pack(&t.pack());
+    let db = Connection::open(t.pack()).unwrap();
+    for (id, lat) in [(1001, 43.79), (1002, 43.61)] {
+        db.execute("INSERT INTO places(id, name, category, kind_id, lat, lon, source, source_id)
+            VALUES (?1, 'Boise River', 'river_stream', 'river', ?2, -116.202, 'osm', ?3)",
+            params![id, lat, format!("osm:w{id}")]).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, 'Boise River')", [id]).unwrap();
+    }
+    drop(db);
+    let out = search(&core(&t), "Boise River", Some((43.615, -116.202)));
+    let matches: Vec<_> = out["results"].as_array().unwrap().iter().filter(|r| r["name"] == "Boise River").collect();
+    assert_eq!(matches.len(), 1, "{out}");
+    assert_eq!(matches[0]["id"], "place:osm:w1002");
+}
+
+#[test]
 fn map_ranking_protects_exact_towns_and_categories_and_promotes_at_most_three_name_starts() {
     let t = Tmp::new("personal-ranking");
     write_fixture_pack(&t.pack());

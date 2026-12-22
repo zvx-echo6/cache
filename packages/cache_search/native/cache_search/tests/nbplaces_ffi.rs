@@ -191,7 +191,9 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     // the rows in the recorded shape
     let rec_rows: Value = serde_json::from_str(g["nearby_layer"]["tool_message"].as_str().unwrap()).unwrap();
     let rows = b.content("nearby", json!({"category": "layer_magic_valley_meetup"}));
-    assert_eq!(keys(&rows), keys(&rec_rows).into_iter().filter(|k| keys(&rows).contains(k)).collect::<Vec<_>>());
+    let base_keys: Vec<String> = keys(&rows).into_iter().filter(|key| key != "distance_note").collect();
+    assert_eq!(base_keys, keys(&rec_rows).into_iter().filter(|key| base_keys.contains(key)).collect::<Vec<_>>());
+    assert!(rows["distance_note"].is_string());
     for r in rec_rows["places"].as_array().unwrap() {
         let o = rows["places"].as_array().unwrap().iter().find(|o| o["name"] == r["name"]).unwrap();
         assert_eq!(keys(o), keys(r), "{}", r["name"]);
@@ -536,7 +538,8 @@ fn repeater_rows_keep_their_recorded_key_order() {
     h.import(json!({"kind": "repeaters", "paths": [fixture("repeaters-fixture.kml"), fixture("repeaters-fixture.csv")]}));
     let r = h.content("nearby", json!({"category": "repeater", "limit": 10}));
     let strs = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let (top, row) = (strs(&g["nearby_repeater_keys"]["top"]), strs(&g["nearby_repeater_keys"]["row"]));
+    let (mut top, row) = (strs(&g["nearby_repeater_keys"]["top"]), strs(&g["nearby_repeater_keys"]["row"]));
+    top.insert(5, "distance_note".into());
     assert!(subsequence(&keys(&r), &top), "{:?}", keys(&r));
     for p in r["places"].as_array().unwrap() {
         assert!(subsequence(&keys(p), &row), "{:?}", keys(p));

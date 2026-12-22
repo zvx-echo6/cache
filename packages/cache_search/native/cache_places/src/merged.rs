@@ -188,10 +188,13 @@ pub(crate) fn has_column(c: &Connection, schema: &str, table: &str, column: &str
     Ok(false)
 }
 
-/// Gives a database made before the places' arrival points their columns (empty), so a newer tile's points merge in.
-fn add_arrival_columns(c: &Connection) -> Result<()> {
+/// Adds optional place fields to older merged databases before inserting newer tiles.
+fn add_optional_place_columns(c: &Connection) -> Result<()> {
     if !has_column(c, "main", "places", "arrival_lat")? {
         c.execute_batch("ALTER TABLE main.places ADD COLUMN arrival_lat REAL; ALTER TABLE main.places ADD COLUMN arrival_lon REAL;")?;
+    }
+    if !has_column(c, "main", "places", "ele_m")? {
+        c.execute_batch("ALTER TABLE main.places ADD COLUMN ele_m REAL;")?;
     }
     // Spec S14: a database made before the places' `about` gets the column (empty), so a newer tile's text merges in.
     for table in ["places", "localities"] {
@@ -221,14 +224,15 @@ fn insert_rows(tx: &Transaction, tile: u32, rep: &mut MergeReport) -> Result<()>
     let arrival = if has_column(tx, "t", "places", "arrival_lat")? { "arrival_lat, arrival_lon" } else { "NULL, NULL" };
     // A tile cut before the `about` step has none (S14).
     let about = if has_column(tx, "t", "places", "about")? { "about" } else { "NULL" };
+    let ele = if has_column(tx, "t", "places", "ele_m")? { "ele_m" } else { "NULL" };
     let loc_about = if has_column(tx, "t", "localities", "about")? { "about" } else { "NULL" };
     tx.execute_batch(&format!(
         "INSERT INTO main.places(id, name, category, kind, kind_id, lat, lon, street, locality, county, state, country, phone, hours, website,
                                  wikidata_id, wikipedia_title, wikivoyage_title, summary, brand_wikidata, matched_source_id, source, source_id, confidence,
-                                 arrival_lat, arrival_lon, about)
+                                 arrival_lat, arrival_lon, about, ele_m)
            SELECT {p}, name, category, kind, kind_id, lat, lon, street, locality, county, state, country, phone, hours, website,
                   wikidata_id, wikipedia_title, wikivoyage_title, summary, brand_wikidata, matched_source_id, source, source_id, confidence,
-                  {arrival}, {about} FROM t.places;
+                  {arrival}, {about}, {ele} FROM t.places;
          INSERT INTO main.places_rt(id, min_lat, max_lat, min_lon, max_lon) SELECT {p}, lat, lat, lon, lon FROM t.places;
          INSERT INTO main.places_fts(rowid, name, alt_names) SELECT {p}, name, alt_names FROM t.places WHERE name IS NOT NULL AND name <> '';
          INSERT INTO main.localities(id, name, kind, lat, lon, population, county, state, country, wikidata_id, wikipedia_title, wikivoyage_title, summary, source_id, about)
@@ -295,7 +299,7 @@ pub fn merge_tile(c: &mut Connection, tile: u32, shard: &Path, sha256: &str, byt
         let mut rep = MergeReport { tile, ..Default::default() };
         rep.replaced = tx.query_row("SELECT 1 FROM main.tiles WHERE tile = ?1", params![tile], |_| Ok(())).optional()?.is_some();
         delete_rows(&tx, tile)?;
-        add_arrival_columns(&tx)?;
+        add_optional_place_columns(&tx)?;
         ensure_indexes(&tx)?;
         insert_rows(&tx, tile, &mut rep)?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);

@@ -51,6 +51,7 @@ fn write_admins(p: &Path) {
 #[allow(clippy::too_many_arguments)]
 fn place(source: &'static str, id: &str, name: &str, cat: Option<&str>, kind: &str, kind_id: &str, lat: f64, lon: f64) -> Raw {
     Raw {
+        ele_m: None,
         source,
         source_id: id.into(),
         name: Some(name.into()),
@@ -361,6 +362,7 @@ fn arrival_points_survive_the_tiled_build() {
     // side of the edge, and a cafe with none.
     let mut field = place("osm", "osm:w20", "Edge Field", None, "aeroway=aerodrome", "aerodrome", 40.60, -111.98);
     field.extent = Some([40.58, -112.01, 40.62, -111.95]);
+    field.ele_m = Some(1331.0);
     let cafe = place("osm", "osm:n21", "Edge Cafe", None, "amenity=cafe", "cafe", 40.61, -111.97);
     let door = |lon: f64| Anchor { kind: AnchorKind::Entrance, lat: 40.5901, lon, extent: [40.5901, lon, 40.5901, lon] };
     let anchors = vec![Anchor { kind: AnchorKind::Terminal, lat: 40.5905, lon: -112.0, extent: [40.5900, -112.0020, 40.5910, -111.9980] }, door(-112.0010), door(-112.0003), door(-111.9995)];
@@ -375,15 +377,29 @@ fn arrival_points_survive_the_tiled_build() {
     let r = blocks(&BlocksCfg { harvest, admins, out: blocks_dir.clone(), bbox: None, halo: 0.25, jobs: 1, country: "US".into() }, &rules, RULES).unwrap();
     assert_eq!(r.iter().map(|b| b.arrivals).sum::<usize>(), 1, "anchors alone make no block of their own");
     let out = dir.join("out");
-    cut(&CutCfg { blocks: blocks_dir, addresses: None, out: out.clone(), build: "na-places-2026-10-29".into(), bbox: None, jobs: 1 }).unwrap();
+    cut(&CutCfg { blocks: blocks_dir.clone(), addresses: None, out: out.clone(), build: "na-places-2026-10-29".into(), bbox: None, jobs: 1 }).unwrap();
     let tile = tile_id_l1(40.60, -111.98);
     let p = dir.join("t.sqlite");
     std::fs::write(&p, gunzip(&out.join(format!("na-places-2026-10-29/{}.sqlite.gz", tile_path_l1(tile))))).unwrap();
     let c = Connection::open(p).unwrap();
-    let got: (Option<f64>, Option<f64>) = c.query_row("SELECT arrival_lat, arrival_lon FROM places WHERE name = 'Edge Field'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!(got, (Some(40.5901), Some(-112.0003)), "the terminal's middle door, though it is across the block edge");
+    let got: (Option<f64>, Option<f64>, Option<f64>) = c.query_row("SELECT arrival_lat, arrival_lon, ele_m FROM places WHERE name = 'Edge Field'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+    assert_eq!(got, (Some(40.5901), Some(-112.0003), Some(1331.0)), "the terminal's middle door, though it is across the block edge");
     let none: Option<f64> = c.query_row("SELECT arrival_lat FROM places WHERE name = 'Edge Cafe'", [], |r| r.get(0)).unwrap();
     assert_eq!(none, None);
+    drop(c);
+    for entry in std::fs::read_dir(&blocks_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "sqlite") {
+            Connection::open(path).unwrap().execute_batch("ALTER TABLE places DROP COLUMN ele_m;").unwrap();
+        }
+    }
+    let out = dir.join("out-from-old-blocks");
+    cut(&CutCfg { blocks: blocks_dir, addresses: None, out: out.clone(), build: "na-places-2026-10-29".into(), bbox: None, jobs: 1 }).unwrap();
+    let old = dir.join("old.sqlite");
+    std::fs::write(&old, gunzip(&out.join(format!("na-places-2026-10-29/{}.sqlite.gz", tile_path_l1(tile))))).unwrap();
+    let c = Connection::open(old).unwrap();
+    let missing: Option<f64> = c.query_row("SELECT ele_m FROM places WHERE name = 'Edge Field'", [], |r| r.get(0)).unwrap();
+    assert_eq!(missing, None);
     drop(c);
     let _ = std::fs::remove_dir_all(&dir);
 }

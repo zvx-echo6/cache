@@ -8,7 +8,7 @@ use crate::rules::{generic_kind_id, Rules};
 use cache_places::geo::haversine_km;
 use cache_places::schema::{FORMAT_VERSION, SCHEMA};
 use rusqlite::{params, Connection};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 pub struct BuildCfg {
@@ -83,6 +83,7 @@ fn absorb(into: &mut Raw, other: &Raw) {
             *a = b.clone();
         }
     }
+    into.ele_m = into.ele_m.or(other.ele_m);
     if into.confidence.is_none() {
         into.confidence = other.confidence;
     }
@@ -341,6 +342,19 @@ impl Processed {
     }
 }
 
+/// Keep the first point per named outdoor kind in each roughly 2 km cell.
+fn thin_outdoor(rows: &mut Vec<Raw>) {
+    let mut seen = HashSet::new();
+    rows.retain(|row| {
+        if !matches!(row.category.as_deref(), Some("river_stream" | "lake" | "trail")) {
+            return true;
+        }
+        let Some(name) = row.name.as_deref() else { return true };
+        let cell = ((row.lat / 0.02).floor() as i32, (row.lon / 0.02).floor() as i32);
+        seen.insert((row.kind_id.clone(), cache_places::poi::norm_name(name), cell))
+    });
+}
+
 /// Merge, enrich and dedupe the places, give them their arrival points from `anchors`, dedupe the towns, and give every
 /// row its state, country and (places) town. `country` fills the country of a row inside a state when the boundaries carry
 /// no polygon for the country.
@@ -356,6 +370,9 @@ pub fn process(mut rows: Vec<Raw>, locs: Vec<RawLocality>, anchors: &[Anchor], r
     say(format!("{enriched} emergency rooms confirmed by a hospital; dropped {er_dropped} emergency-department records with no hospital"));
     let deduped = dedupe(&mut rows, rules);
     say(format!("dropped {deduped} duplicates"));
+    let before_thinning = rows.len();
+    thin_outdoor(&mut rows);
+    say(format!("thinned {} outdoor points", before_thinning - rows.len()));
     let a: ArrivalReport = arrival::assign(&mut rows, anchors, &rules.arrival);
     say(format!(
         "{} arrival points: {} hospitals at an emergency entrance, {} airports at a terminal, {} places at a main door, {} large areas at their parking",
@@ -477,9 +494,9 @@ pub fn write_pack(out_path: &Path, p: &Processed, rules: &Rules, rules_json: &st
         let id = k as i64 + 1;
         let g = &p.geo[i];
         tx.execute(
-            "INSERT INTO places(id, name, category, kind, lat, lon, street, locality, county, state, country, phone, hours, website, source, source_id, confidence, wikidata_id, wikipedia_title, wikivoyage_title, brand_wikidata, matched_source_id, kind_id, arrival_lat, arrival_lon) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-            params![id, r.name, r.category, r.kind, r.lat, r.lon, r.street, g.locality, g.state, g.country, r.phone, r.hours, r.website, r.source, r.source_id, r.confidence, r.wiki.wikidata, r.wiki.wikipedia, r.wiki.wikivoyage, r.brand_wikidata, r.matched, kind_id, r.arrival.map(|a| a.0), r.arrival.map(|a| a.1)],
+            "INSERT INTO places(id, name, category, kind, lat, lon, street, locality, county, state, country, phone, hours, website, source, source_id, confidence, wikidata_id, wikipedia_title, wikivoyage_title, brand_wikidata, matched_source_id, kind_id, arrival_lat, arrival_lon, ele_m) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            params![id, r.name, r.category, r.kind, r.lat, r.lon, r.street, g.locality, g.state, g.country, r.phone, r.hours, r.website, r.source, r.source_id, r.confidence, r.wiki.wikidata, r.wiki.wikipedia, r.wiki.wikivoyage, r.brand_wikidata, r.matched, kind_id, r.arrival.map(|a| a.0), r.arrival.map(|a| a.1), r.ele_m],
         )
         .map_err(|e| e.to_string())?;
         tx.execute("INSERT INTO places_rt(id, min_lat, max_lat, min_lon, max_lon) VALUES (?1, ?2, ?2, ?3, ?3)", params![id, r.lat, r.lon]).map_err(|e| e.to_string())?;
@@ -623,6 +640,7 @@ mod tests {
 
     fn raw(source: &'static str, id: &str, name: &str, cat: Option<&str>, lat: f64, lon: f64) -> Raw {
         Raw {
+            ele_m: None,
             source,
             source_id: id.into(),
             name: Some(name.into()),
@@ -649,6 +667,25 @@ mod tests {
 
     fn rules() -> Rules {
         Rules::parse(include_str!("../categories.json")).unwrap()
+    }
+
+    #[test]
+    fn outdoor_thinning_keeps_distinct_cells_kinds_and_names() {
+        let row = |id: &str, name: &str, kind: &str, lat: f64| {
+            let mut p = raw("osm", id, name, Some("river_stream"), lat, -114.01);
+            p.kind_id = Some(kind.into());
+            p
+        };
+        let mut rows = vec![
+            row("first", "Boise River", "river", 44.001),
+            row("duplicate", "Boise River", "river", 44.002),
+            row("other-kind", "Boise River", "stream", 44.003),
+            row("other-name", "Payette River", "river", 44.004),
+            row("other-cell", "Boise River", "river", 44.029),
+        ];
+        thin_outdoor(&mut rows);
+        assert_eq!(rows.iter().map(|r| r.source_id.as_str()).collect::<Vec<_>>(),
+            ["first", "other-kind", "other-name", "other-cell"]);
     }
 
     #[test]

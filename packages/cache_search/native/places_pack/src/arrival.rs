@@ -222,6 +222,7 @@ mod tests {
 
     fn place(kind: &str, lat: f64, lon: f64, extent: Option<[f64; 4]>) -> Raw {
         Raw {
+            ele_m: None,
             source: "osm",
             source_id: "osm:w1".into(),
             name: Some("Test".into()),

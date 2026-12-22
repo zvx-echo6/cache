@@ -101,6 +101,7 @@ fn nearby_repeaters_golden() {
             r#"{"address":"repeater:l1/1","name":"TEST1","kind":"repeater","kind_label":"Repeater","locality":"Burley","distance_mi":0.5,"direction":"NW","frequency":"927.1625 MHz","offset":"-25 MHz","tone":"151.4 Hz to transmit","mode":"FM","on_air":"yes","list":"repeaters-fixture.kml","details":"full page on RepeaterBook (opens in the browser; needs a connection)"},"#,
             r#"{"address":"repeater:l1/3","name":"TEST3","kind":"repeater","kind_label":"Repeater","locality":"Burley","distance_mi":1.6,"direction":"SE","frequency":"147.360 MHz","offset":"+600 kHz","tone":"100.0 Hz to transmit and receive","mode":"FM","on_air":"no","list":"repeaters-fixture.kml"},"#,
             r#"{"address":"repeater:l1/4","name":"TEST4","kind":"repeater","kind_label":"Repeater","locality":"Heyburn","distance_mi":2.4,"direction":"NE","frequency":"146.450 MHz","offset":"split: transmit 147.45 MHz","tone":"none","on_air":"yes","list":"repeaters-fixture.kml","details":"full page on RepeaterBook (opens in the browser; needs a connection)"}],"#,
+            r#""distance_note":"Distances are straight-line to the nearest mapped point of each place, not travel distance.","#,
             r#""map_region":"Idaho","map_region_age":"12 days old","#,
             r#""repeater_note":"From the user's imported repeater list; check the settings before transmitting."}"#
         )
@@ -118,6 +119,7 @@ fn nearby_repeater_kml_only_and_dcs_golden() {
         concat!(
             r#"{"category":"repeater","center":"current location","ranked_by":"distance","places":["#,
             r#"{"address":"repeater:l1/5","name":"TEST5","kind":"repeater","kind_label":"Repeater","locality":"Twin Falls","distance_mi":0.2,"direction":"S","frequency":"145.230 MHz","offset":"- (amount not in the imported list)","tone":"88.5 Hz (use not stated in the imported list)","on_air":"yes","list":"repeaters-fixture.kml"}],"#,
+            r#""distance_note":"Distances are straight-line to the nearest mapped point of each place, not travel distance.","#,
             r#""map_region":"Idaho","map_region_age":"12 days old","repeater_note":"From the user's imported repeater list; check the settings before transmitting."}"#
         )
     );
@@ -137,6 +139,7 @@ fn nearby_layer_points_golden_private_included() {
             r#"{"category":"layer_rally_points","center":"current location","ranked_by":"distance","places":["#,
             r#"{"address":"layer:y1/2","name":"Canal bridge","kind":"layer_point","kind_label":"Rally Points","locality":"Burley","distance_mi":1.0,"direction":"SW"},"#,
             r#"{"address":"layer:y1/1","name":"North gate","kind":"layer_point","kind_label":"Rally Points","locality":"Burley","distance_mi":1.0,"direction":"N","notes":"Meet here at dawn. Bring water and the radio."}],"#,
+            r#""distance_note":"Distances are straight-line to the nearest mapped point of each place, not travel distance.","#,
             r#""map_region":"Idaho","map_region_age":"12 days old"}"#
         )
     );
@@ -170,7 +173,7 @@ fn nearby_user_errors() {
 fn nearby_without_a_pack_has_no_map_region() {
     let (_d, ts, _) = setup("nopack", false, &[repeaters()]);
     let v: Value = serde_json::from_str(&run(tool(&ts, "nearby"), Some(&burley()), json!({"category": "repeater", "limit": 1}))).unwrap();
-    assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["category", "center", "ranked_by", "places", "repeater_note"]);
+    assert_eq!(v.as_object().unwrap().keys().collect::<Vec<_>>(), ["category", "center", "ranked_by", "places", "distance_note", "repeater_note"]);
     assert_eq!(v["places"][0]["locality"], "Burley", "the town from the list itself");
     let e = run(tool(&ts, "nearby"), None, json!({"category": "repeater", "near": "Burley, Idaho"}));
     assert!(e.contains("not_set_up"), "{e}");
