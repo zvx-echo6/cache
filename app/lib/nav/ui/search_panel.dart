@@ -17,7 +17,7 @@ import '../units.dart';
 /// The Maps tab's one search bar. It takes a place name, a kind of place, coordinates in any format, or a few words about what
 /// is needed, and lists answers as you type. When the phone has no places for the search, it says so and offers the region.
 class NavSearchBar extends StatefulWidget {
-  const NavSearchBar({super.key, required this.nav, required this.fmt, this.regions, this.localArea});
+  const NavSearchBar({super.key, required this.nav, required this.fmt, this.regions, this.localArea, this.onResult, this.resultIcon});
 
   final NavState nav;
   final Fmt fmt;
@@ -25,6 +25,8 @@ class NavSearchBar extends StatefulWidget {
   /// Regions and downloads, for "Get a region"; null hides the buttons (tests that do not need them).
   final RegionsState? regions;
   final Widget? localArea;
+  final ValueChanged<MapPlace>? onResult;
+  final Widget? Function(MapPlace)? resultIcon;
 
   @override
   State<NavSearchBar> createState() => _NavSearchBarState();
@@ -115,7 +117,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
                   style: TextStyle(fontSize: 18, color: k.text),
                   cursorColor: k.accent,
                   decoration: InputDecoration(
-                    hintText: nav.coreStatus ?? (widget.regions == null ? 'Search places or coordinates' : 'Search places, regions or coordinates'),
+                    hintText: nav.coreStatus ?? 'Search places and pins',
                     hintStyle: TextStyle(fontSize: 18, color: k.secondary),
                     border: InputBorder.none,
                     enabledBorder: InputBorder.none,
@@ -205,7 +207,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
       if (nav.searching) LinearProgressIndicator(minHeight: 2, color: k.accent, backgroundColor: Colors.transparent),
       if (nav.searchError != null)
         Padding(padding: const EdgeInsets.all(16), child: Text(nav.searchError!, style: TextStyle(fontSize: 16, color: k.emergency))),
-      for (final p in rows.take(3)) _ResultRow(place: p, nav: nav, fmt: widget.fmt),
+      for (final p in rows.take(3)) _resultRow(p),
       if (regions != null)
         FutureBuilder<List<RegionHit>>(
           future: _findRegions(regions, query),
@@ -250,7 +252,7 @@ class _NavSearchBarState extends State<NavSearchBar> {
           padding: const EdgeInsets.all(16),
           child: Text('Nothing found for "${nav.query.trim()}"', style: TextStyle(fontSize: 16, color: k.secondary)),
         ),
-      for (final p in rows.skip(3)) _ResultRow(place: p, nav: nav, fmt: widget.fmt),
+      for (final p in rows.skip(3)) _resultRow(p),
       if (rows.isNotEmpty && places == PlacesState.none)
         _placesLine(context, 'No places on this device.', 'Get a region', _getRegion, const ValueKey('get-region')),
       if (places == PlacesState.notHere)
@@ -277,6 +279,13 @@ class _NavSearchBarState extends State<NavSearchBar> {
     ];
     return ListView(shrinkWrap: true, padding: EdgeInsets.zero, children: children);
   }
+
+  Widget _resultRow(MapPlace p) => _ResultRow(
+    key: ValueKey('map-result-${p.id}'),
+    place: p, nav: nav, fmt: widget.fmt,
+    onTap: () => (widget.onResult ?? nav.select)(p),
+    leading: widget.resultIcon?.call(p),
+  );
 
   /// One 15 px line under the results about the places data, with its button when the regions are at hand.
   Widget _placesLine(BuildContext context, String text, String action, VoidCallback onPressed, Key key) {
@@ -341,28 +350,40 @@ double bearingBetween(double lat1, double lon1, double lat2, double lon2) {
 String compass8(double deg) => const ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][(((deg % 360) + 22.5) ~/ 45) % 8];
 
 class _ResultRow extends StatelessWidget {
-  const _ResultRow({required this.place, required this.nav, required this.fmt});
+  const _ResultRow({super.key, required this.place, required this.nav, required this.fmt, required this.onTap, this.leading});
 
   final MapPlace place;
   final NavState nav;
   final Fmt fmt;
+  final VoidCallback onTap;
+  final Widget? leading;
 
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final dist = place.isCategory ? null : resultDistanceLine(nav, fmt, place);
-    final sub = place.isCategory
-        ? 'All nearby'
-        : [place.kind, if (place.address.isNotEmpty) place.address].join(' · ');
+    final sub = switch (place.source) {
+      'member' => ['Group', if (place.hidden) 'hidden', ?place.detail].join(' · '),
+      'mine' => [?place.detail, if (place.hidden) 'hidden'].join(' · '),
+      _ => place.isCategory ? 'All nearby' : [place.kind, if (place.address.isNotEmpty) place.address].join(' · '),
+    };
+    final icon = switch (place.type) {
+      'entry' => Icons.push_pin_outlined,
+      'repeater' => Icons.cell_tower,
+      'line' || 'area' || 'layer_pin' => Icons.layers_outlined,
+      'street' => Icons.route_outlined,
+      'member' => Icons.person_outline,
+      _ => iconForPlace(place),
+    };
     return InkWell(
-      onTap: () => nav.select(place),
+      onTap: onTap,
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 60),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           child: Row(
             children: [
-              Icon(iconForPlace(place), color: k.accent, size: 26),
+              leading ?? Icon(icon, color: k.accent, size: 26),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(
@@ -370,7 +391,7 @@ class _ResultRow extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     Text(place.name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: k.text)),
-                    if (sub.isNotEmpty) Text(sub, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: k.secondary)),
+                    if (sub.isNotEmpty) Text(sub, maxLines: place.isMember ? 2 : 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 14, color: k.secondary)),
                   ],
                 ),
               ),
@@ -378,7 +399,7 @@ class _ResultRow extends StatelessWidget {
                 const SizedBox(width: 10),
                 Text(dist, style: TextStyle(fontSize: 14, color: k.secondary)),
               ],
-              if (nav.available && !place.isCategory)
+              if (nav.available && !place.isCategory && !(place.isMember && place.approximate))
                 IconButton(
                   tooltip: 'Directions to ${place.name}',
                   icon: const Icon(Icons.directions),

@@ -1,0 +1,10 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.happylittlellc.cache",
+      "sha256_cert_fingerprints": ["B7:4A:A4:FF:EB:CA:4D:28:E6:EE:A8:E0:E0:20:CF:9E:A4:88:AA:72:E9:77:05:6B:B2:2D:3F:40:2A:EB:11:37", "9F:DD:D1:F8:30:A3:64:34:57:1D:B9:C7:5D:BF:08:70:8B:E5:D5:BE:4E:CC:FE:5B:6B:EE:23:A7:A8:DB:31:91"]
+    }
+  }
+]

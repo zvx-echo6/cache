@@ -3,7 +3,7 @@
 
 use crate::bundle::{MemberTag, Record, Table, MAX_AGE_S};
 use std::collections::{BTreeSet, HashMap};
-use crate::position::{own_record, rel_time, Fix, LastSent, Position, SenderState};
+use crate::position::{approx_floor_class, own_record, rel_time, unix_time, Fix, LastSent, Position, SenderState, HEARTBEAT_S};
 use crate::roster::GroupId;
 use crate::store::{Precision, ShareState};
 use cache_store::keys::PublicKey;
@@ -100,8 +100,8 @@ pub fn pick_targets_n(others: &[MemberTag], one_hop: &[MemberTag], pick: u64, cu
 #[derive(Debug, Clone, Copy)]
 pub struct Inputs<'a> {
     pub share: ShareState,
-    /// The latest fix, if any.
-    pub fix: Option<Fix>,
+    /// The latest fix and its reading time (Unix seconds), if any.
+    pub fix: Option<(Fix, u64)>,
     pub precision: Precision,
     /// Members reachable one hop away.
     pub one_hop: &'a [MemberTag],
@@ -109,12 +109,15 @@ pub struct Inputs<'a> {
     pub pick: u64,
     /// Unix seconds.
     pub now: u64,
+    /// An Android wakeup can precede the normal heartbeat because that clock starts at the last send.
+    pub early_heartbeat: bool,
 }
 
 /// One group's sender side: what was last sent of the own position and where the round-robin stands.
 #[derive(Debug, Clone)]
 pub struct Beat {
     pub last: Option<LastSent>,
+    min_order: u64,
     cursor: usize,
     /// Targets per beat at most (3; tests force fewer).
     pub max_fanout: usize,
@@ -122,15 +125,21 @@ pub struct Beat {
     beats: u32,
     /// Per peer with an open link: the beat of the last swap, and the Unix time of the last question about it.
     swaps: HashMap<MemberTag, (u32, u64)>,
-    /// Members owed this device's own record as it is now: every other member when sharing goes off (the Off notice is given to all of
-    /// them, a fan-out a beat, not to one fan-out only), and a member that comes back after a long silence or is new ([`Beat::owe`]).
+    /// Members owed this device's current record. Off notices eventually go to everyone, one fan-out per beat. A downgrade
+    /// goes to everyone at once. A new or returning member is also owed a record ([`Beat::owe`]).
     owed: BTreeSet<MemberTag>,
 }
 
 impl Beat {
     /// `seed` starts the round-robin somewhere different on each device (for example from the slot hash).
     pub fn new(seed: u64) -> Self {
-        Self { last: None, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new(), owed: BTreeSet::new() }
+        Self { last: None, min_order: 0, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new(), owed: BTreeSet::new() }
+    }
+
+    /// A previously signed sharing record can still be in a peer's table after this engine restarts.
+    pub fn restored(seed: u64, now: u64) -> Self {
+        // Reserve the preceding whole second for the compatible legacy notice.
+        Self { min_order: now.saturating_add(2).saturating_mul(1000).saturating_add(1), ..Self::new(seed) }
     }
 
     /// Whether to swap whole position tables with `peer` now, over a link that is open: yes on the first ask after the link opens,
@@ -176,7 +185,7 @@ impl Beat {
     /// - Own record due (see [`own_record`]): it goes first in every bundle.
     /// - Otherwise a bundle is sent only if the table holds news.
     pub fn run(&mut self, table: &mut Table, i: &Inputs) -> Vec<(MemberTag, Vec<Record>)> {
-        let Inputs { share, fix, precision, one_hop, pick, now } = *i;
+        let Inputs { share, fix, precision, one_hop, pick, now, early_heartbeat } = *i;
         table.next_beat();
         self.beats = self.beats.wrapping_add(1);
         let others = table.others();
@@ -189,14 +198,15 @@ impl Beat {
                 _ => None,
             };
             let off = match fresh {
-                Some(p) if self.last.is_none_or(|l| now > l.at) => {
+                Some(mut p) => {
+                    self.order_change(&mut p, now);
                     self.last = Some(LastSent::of(&p, now));
                     self.owed = others.iter().copied().collect();
                     p
                 }
                 // The notice made before, given to the members still owed it (the same record: its time is when it was made).
-                _ => match self.last.as_ref().filter(|l| l.state == SenderState::Off).and_then(|l| rel_time(l.at)) {
-                    Some(t) if !self.owed.is_empty() => Position::off(t),
+                None => match self.last.filter(|l| l.state == SenderState::Off) {
+                    Some(l) if !self.owed.is_empty() => Position { order: l.order, ..Position::off(l.t) },
                     _ => return Vec::new(),
                 },
             };
@@ -208,11 +218,46 @@ impl Beat {
             return targets.into_iter().map(|t| (t, table.bundle_for(&t, Some(&off), now))).collect();
         }
         // A member owed the own record: it is made anew (as when nothing was sent yet).
-        let last = if self.owed.is_empty() { self.last.as_ref() } else { None };
-        let own: Option<Position> = own_record(share, fix.as_ref(), precision, last, now);
-        // Never two own records in one second: a record's time is in whole seconds and an equal time does not replace one already held,
-        // so a change made just after a send (a pause right after a fix) waits for the next beat instead of being lost.
-        let own = own.filter(|_| self.last.is_none_or(|l| now > l.at));
+        let near_heartbeat = early_heartbeat && share == ShareState::Sharing
+            && self.last.is_some_and(|last| now.saturating_sub(last.at) >= HEARTBEAT_S - 60);
+        let last = if self.owed.is_empty() && !near_heartbeat { self.last.as_ref() } else { None };
+        let downgrade = share == ShareState::Sharing && precision == Precision::Approx
+            && self.last.is_some_and(|l| l.state == SenderState::Sharing && l.precision == Precision::Exact);
+        // A downgrade can coarsen a fix already shared even if the local provider has stopped supplying it.
+        let fix = fix.or_else(|| {
+            let l = self.last.filter(|_| downgrade)?;
+            let taken = unix_time(l.t);
+            (now.saturating_sub(taken) <= MAX_AGE_S)
+                .then_some((Fix { lat: l.lat, lon: l.lon, accuracy: approx_floor_class() }, taken))
+        });
+        let replay = self.last.filter(|l| {
+            !self.owed.is_empty() && share == ShareState::Sharing && precision == Precision::Approx
+                && l.precision == precision && l.legacy_hides_exact
+                && fix.is_none_or(|(_, taken)| taken <= unix_time(l.t))
+        }).map(LastSent::record);
+        let mut own = replay.or_else(|| own_record(share, fix, precision, last, now));
+        if own.is_none() && downgrade {
+            // Withdraw the old exact pin even when its reading has expired. Wait for a usable fix to share again.
+            own = rel_time(now).map(Position::off);
+        }
+        let mut changed = false;
+        if let (Some(p), Some(l)) = (&mut own, self.last) {
+            changed = p.state != l.state || p.precision != l.precision
+                || (p.state == SenderState::Paused && p.lat != l.lat);
+            if changed {
+                self.order_change(p, now);
+                if downgrade {
+                    // A legacy peer that is not in this beat's fan-out otherwise could keep an exact pin.
+                    self.owed.extend(others.iter().copied());
+                }
+            } else if p.t < l.t || (p.t == l.t && self.owed.is_empty()) {
+                own = None;
+            } else if p.ordering_time() <= l.order {
+                p.order = l.order;
+            }
+        } else if let Some(p) = &mut own {
+            self.order_change(p, now);
+        }
         if own.is_none() && !table.has_news() {
             return Vec::new();
         }
@@ -221,7 +266,12 @@ impl Beat {
         }
         let mut targets = pick_targets_n(&others, one_hop, pick, &mut self.cursor, self.max_fanout);
         if let Some(p) = &own {
-            self.last = Some(LastSent::of(p, now));
+            // Replaying a cached record to a returning member does not put off the next fresh heartbeat.
+            if changed || self.last.is_none_or(|last| p.t > last.t) {
+                let legacy_hides_exact = downgrade || (p.order != 0 && p.state == SenderState::Sharing && p.precision == Precision::Approx
+                    && self.last.is_some_and(|l| l.legacy_hides_exact));
+                self.last = Some(LastSent { legacy_hides_exact, ..LastSent::of(p, now) });
+            }
             // The members owed it get it too.
             for t in std::mem::take(&mut self.owed) {
                 if !targets.contains(&t) {
@@ -236,6 +286,14 @@ impl Beat {
                 (!b.is_empty()).then_some((t, b))
             })
             .collect()
+    }
+
+    fn order_change(&self, p: &mut Position, now: u64) {
+        let previous = self.last.map_or(0, |last| (unix_time(last.t) * 1000).max(last.order));
+        if p.ordering_time() <= previous || p.ordering_time() < self.min_order {
+            // Reserve the preceding whole-second value for the older peer's coordinate-free notice.
+            p.order = (now.saturating_add(1) * 1000 + 1).max(previous + 1).max(self.min_order);
+        }
     }
 }
 
@@ -349,7 +407,7 @@ mod tests {
 
     const NOW: u64 = EPOCH_2026 + 100_000;
     fn inp(share: ShareState, fix: Option<Fix>, now: u64) -> Inputs<'static> {
-        Inputs { share, fix, precision: Precision::Exact, one_hop: &[], pick: 0, now }
+        Inputs { share, fix: fix.map(|f| (f, now)), precision: Precision::Exact, one_hop: &[], pick: 0, now, early_heartbeat: false }
     }
     fn tg(n: u32) -> MemberTag {
         (n + 1).to_be_bytes()
@@ -423,17 +481,114 @@ mod tests {
     }
 
     #[test]
-    fn the_own_record_is_never_sent_twice_in_one_second() {
-        let mut t = Table::new(tg(0), (0..5).map(tg));
+    fn same_second_changes_keep_the_cached_fix_time_and_cannot_be_undone_by_old_records() {
+        let mut t = Table::new(tg(0), [tg(0), tg(1)]);
+        let mut reader = Table::new(tg(1), [tg(0), tg(1)]);
         let mut b = Beat::new(0);
         let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
-        assert_eq!(b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW)).len(), 3);
-        // Paused in the same second: not now, but at the next beat.
-        let until = NOW + 3600;
-        assert!(b.run(&mut t, &inp(ShareState::Paused { until }, Some(fix), NOW)).is_empty());
-        let out = b.run(&mut t, &inp(ShareState::Paused { until }, Some(fix), NOW + 1));
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[0].1[0].pos.state, SenderState::Paused);
+        let exact = inp(ShareState::Sharing, Some(fix), NOW);
+        let original = b.run(&mut t, &exact)[0].1[0];
+        assert_eq!(reader.ingest(&[original], NOW), 1);
+        assert!(b.run(&mut t, &exact).is_empty());
+        let approximate = Inputs { precision: Precision::Approx, ..exact };
+        let coarsened = b.run(&mut t, &approximate)[0].1[0];
+        assert_eq!(coarsened.pos.t, original.pos.t);
+        assert_ne!(coarsened.pos.fix(), original.pos.fix());
+        assert_eq!(reader.ingest(&[coarsened], NOW), 1);
+        assert_eq!(reader.ingest(&[original], NOW), 0);
+        for state in [ShareState::Paused { until: NOW + 3600 }, ShareState::Off] {
+            let notice = b.run(&mut t, &Inputs { share: state, ..approximate })[0].1[0];
+            assert!(notice.pos.fix().is_none());
+            assert_eq!(reader.ingest(&[notice], NOW), 1);
+            assert_eq!(reader.ingest(&[coarsened, original], NOW), 0);
+            let resumed = b.run(&mut t, &approximate)[0].1[0];
+            assert_eq!(resumed.pos.t, original.pos.t);
+            assert_eq!(resumed.pos.fix(), coarsened.pos.fix());
+            assert_eq!(reader.ingest(&[resumed], NOW), 1);
+            assert_eq!(reader.ingest(&[notice], NOW), 0);
+        }
+        b.owe(tg(1));
+        let replay = b.run(&mut t, &approximate)[0].1[0].pos;
+        assert_eq!(Position { hops: 1, ..replay }, *reader.get(&tg(0)).unwrap());
+    }
+
+    #[test]
+    fn a_downgrade_with_an_expired_exact_fix_withdraws_the_pin() {
+        let mut t = Table::new(tg(0), [tg(0), tg(1)]);
+        let mut b = Beat::new(0);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW));
+        let out = b.run(&mut t, &Inputs {
+            precision: Precision::Approx,
+            ..inp(ShareState::Sharing, None, NOW + MAX_AGE_S + 1)
+        });
+        assert_eq!(out[0].1[0].pos.state, SenderState::Off);
+        assert!(out[0].1[0].pos.fix().is_none());
+    }
+
+    #[test]
+    fn a_pause_after_restart_supersedes_a_pre_restart_order() {
+        let mut sender = Table::new(tg(0), [tg(0), tg(1)]);
+        let mut reader = Table::new(tg(1), [tg(0), tg(1)]);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        let mut before = Beat::restored(0, NOW);
+        let live = before.run(&mut sender, &inp(ShareState::Sharing, Some(fix), NOW))[0].1[0];
+        assert_eq!(reader.ingest(&[live], NOW), 1);
+        let mut restarted = Beat::restored(0, NOW + 1);
+        let notice = restarted.run(&mut sender, &inp(ShareState::Paused { until: NOW + 300 }, None, NOW + 1))[0].1[0];
+        assert!(notice.pos.order >= (NOW + 3) * 1000);
+        assert_eq!(reader.ingest(&[notice], NOW + 1), 1);
+        assert_eq!(reader.ingest(&[live], NOW + 1), 0);
+        assert_eq!(reader.get(&tg(0)).unwrap().state, SenderState::Paused);
+    }
+
+    #[test]
+    fn a_peer_owed_a_downgrade_gets_the_identical_record_without_a_new_fix() {
+        for expiry in [1, MAX_AGE_S + 1] {
+            let mut table = Table::new(tg(0), [tg(0), tg(1)]);
+            let mut beat = Beat::new(0);
+            let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 12 };
+            beat.run(&mut table, &inp(ShareState::Sharing, Some(fix), NOW));
+            let now = NOW + expiry;
+            let approximate = Inputs {
+                precision: Precision::Approx,
+                fix: (expiry == 1).then_some((fix, NOW)),
+                ..inp(ShareState::Sharing, None, now)
+            };
+            let sent = beat.run(&mut table, &approximate)[0].1[0];
+            let last = beat.last;
+            beat.owe(tg(1));
+            let replay = beat.run(&mut table, &Inputs { fix: None, now: now + 1, ..approximate });
+            assert_eq!(replay[0].1[0], sent);
+            assert_eq!(beat.last, last);
+            assert!(beat.owed().next().is_none());
+            if expiry == 1 {
+                beat.owe(tg(1));
+                let same_reading = Some((Fix { accuracy: 15, ..fix }, NOW));
+                let replay = beat.run(&mut table, &Inputs { fix: same_reading, now: now + 2, ..approximate });
+                assert_eq!(replay[0].1[0], sent);
+            }
+        }
+    }
+
+    #[test]
+    fn replaying_a_reading_to_a_returning_member_does_not_delay_a_fresh_heartbeat() {
+        let mut table = Table::new(tg(0), (0..3).map(tg));
+        let mut beat = Beat::new(0);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        let share = ShareState::Sharing;
+        assert!(!beat.run(&mut table, &inp(share, Some(fix), NOW)).is_empty());
+
+        beat.owe(tg(1));
+        let now = NOW + HEARTBEAT_S + 60;
+        let cached = Inputs { fix: Some((fix, NOW)), ..inp(share, None, now) };
+        let replay = beat.run(&mut table, &cached);
+        assert_eq!(replay[0].1[0].pos.t, rel_time(NOW).unwrap());
+        assert_eq!(beat.last.unwrap().at, NOW);
+
+        let fresh = Inputs { fix: Some((fix, now)), ..inp(share, None, now + 1) };
+        let out = beat.run(&mut table, &fresh);
+        assert_eq!(out[0].1[0].pos.t, rel_time(now).unwrap());
     }
 
     #[test]
@@ -555,7 +710,7 @@ mod tests {
             for (i, &fix_in) in fixes.iter().enumerate().take(self.n) {
                 let pick = self.rng.next();
                 let hop = self.hop[i].clone();
-                let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in, precision: Precision::Exact, one_hop: &hop, pick, now: self.now });
+                let out = self.beats[i].run(&mut self.tables[i], &Inputs { share: ShareState::Sharing, fix: fix_in.map(|f| (f, self.now)), precision: Precision::Exact, one_hop: &hop, pick, now: self.now, early_heartbeat: false });
                 for (target, recs) in out {
                     let h = Header { flags: 0, group: [0; 8], roster_version: 1, epoch: 0 };
                     let (_, back) = decode(&encode(&h, &recs).unwrap()).unwrap();

@@ -35,6 +35,7 @@ pub use nearby::NearbyTool;
 pub use pack::{Pack, PackSet};
 pub use source::PackPlaceSource;
 
+use cache_tool::places::PointElevationSlot;
 use cache_tool::user::UserPointsSlot;
 use cache_tool::{Tool, ToolCtx, ToolError};
 use chrono::DateTime;
@@ -49,6 +50,9 @@ pub struct PlacesCfg {
     /// The folder of the phone's merged database (`regions/places`, which holds `CURRENT`); None for none.
     #[serde(default)]
     pub merged_dir: Option<String>,
+    /// Local z12 Terrarium PMTiles for desktop profiles.
+    #[serde(default)]
+    pub elevation_pmtiles: Option<String>,
 }
 
 /// `nearby` and `locate`, sharing one set of packs and one geocoder.
@@ -56,7 +60,7 @@ pub fn tools(cfg: &PlacesCfg) -> Vec<Box<dyn Tool>> {
     tools_and_source(cfg).0
 }
 
-/// The same tools plus the `PlaceSource` the navigate tool resolves names and `to_type` through, over the same packs.
+/// The same tools plus the `PlaceSource` used by the place resolver, over the same packs.
 pub fn tools_and_source(cfg: &PlacesCfg) -> (Vec<Box<dyn Tool>>, Arc<dyn cache_tool::places::PlaceSource>) {
     let (_, tools, source) = core_tools_and_source(cfg);
     (tools, source)
@@ -72,11 +76,16 @@ pub fn core_tools_and_source(cfg: &PlacesCfg) -> CoreToolsAndSource {
 
 /// `core_tools_and_source` with the user's own points (imported repeaters, map layers) plugged into `nearby` and `locate`.
 pub fn core_tools_and_source_with(cfg: &PlacesCfg, user: UserPointsSlot) -> CoreToolsAndSource {
+    core_tools_and_source_with_elevation(cfg, user, PointElevationSlot::default())
+}
+
+/// Supply the elevation slot configured by the host.
+pub fn core_tools_and_source_with_elevation(cfg: &PlacesCfg, user: UserPointsSlot, elevation: PointElevationSlot) -> CoreToolsAndSource {
     let core = Arc::new(PlacesCore::new(cfg));
     let (packs, geo, feed) = (core.packs.clone(), core.geo.clone(), core.feed.clone());
     let tools: Vec<Box<dyn Tool>> = vec![
         Box::new(NearbyTool::new(packs.clone(), geo.clone()).with_feed(feed.clone()).with_user(user.clone())),
-        Box::new(LocateTool::new(packs.clone(), geo.clone()).with_user(user)),
+        Box::new(LocateTool::new(packs.clone(), geo.clone()).with_user(user).with_elevation(elevation)),
     ];
     (core, tools, Arc::new(PackPlaceSource::new(packs, geo).with_feed(feed)))
 }
@@ -102,33 +111,38 @@ pub(crate) struct Center {
     pub lon: f64,
     /// "current location", the saved place's name, or the geocoder's label.
     pub label: String,
+    pub origin_town: Option<String>,
 }
 
 pub(crate) fn resolve_center(ctx: &ToolCtx, packs: &PackSet, geo: &dyn Geocoder, near: Option<&str>) -> Result<Center, ToolError> {
     match near {
         Some(name) => {
             if let Some(p) = ctx.places.resolve(name) {
-                return Ok(Center { lat: p.lat, lon: p.lon, label: p.name });
+                return Ok(Center { lat: p.lat, lon: p.lon, label: p.name, origin_town: None });
             }
             if packs.current().is_empty() {
                 return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
             }
             let bias = ctx.location.map(|l| (l.lat, l.lon));
             // Only a hit the geocoder itself rates as the place the query named; an any-word match is not one.
-            match geo.forward(name, bias, 1).into_iter().next().filter(|h| h.name_match >= geocoder::GOOD_NAME_MATCH) {
-                Some(h) => Ok(Center { lat: h.lat, lon: h.lon, label: h.label }),
+            match geocoder::named_hit(geo, name, bias) {
+                Some(h) => Ok(Center {
+                    lat: h.lat, lon: h.lon, label: h.label,
+                    origin_town: h.address.strip_prefix("town:").map(str::to_owned),
+                }),
                 None => match ctx.location {
                     Some(l) => Ok(Center {
                         lat: l.lat,
                         lon: l.lon,
                         label: format!("current location (nothing found named \"{}\")", name.trim()),
+                        origin_town: None,
                     }),
                     None => Err(ToolError::new("geocode_empty", format!("no place matches {:?}", name.trim())).with("query", name.trim())),
                 },
             }
         }
         None => match ctx.location {
-            Some(l) => Ok(Center { lat: l.lat, lon: l.lon, label: "current location".into() }),
+            Some(l) => Ok(Center { lat: l.lat, lon: l.lon, label: "current location".into(), origin_town: None }),
             None => Err(ToolError::new(ToolError::NO_LOCATION, "no place was given and the phone's location is not known")),
         },
     }

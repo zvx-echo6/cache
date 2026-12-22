@@ -115,8 +115,9 @@ void main() {
     await tester.enterText(find.byKey(const ValueKey('your-name')), 'Sam');
     await tester.pump();
     await tapKey(tester, g, 'join-go');
-    expect(g.fake.argsOf['set_name']!.last, {'name': 'Sam'});
-    expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
+    expect(g.fake.argsOf['group_join_code']!.single, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD', 'name': 'Sam'});
+    expect(g.fake.argsOf['set_name']!.single, {'name': 'Sam'});
+    expect(g.fake.calls.indexOf('group_join_code'), lessThan(g.fake.calls.indexOf('set_name')));
     await g.dispose(tester);
   });
 
@@ -268,7 +269,7 @@ void main() {
     await g.dispose(tester);
   });
 
-  testWidgets('Send a link sends the link with the code and until when it works', (tester) async {
+  testWidgets('the legacy share includes the code, expiry and a path available with Groups off', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.add('g1', 'Family', who: family());
     final sent = <String>[];
@@ -276,7 +277,7 @@ void main() {
     await show(tester, g, InviteCodePage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-link');
     expect(sent.single, startsWith('Join my group "Family" in Cache: '));
-    expect(sent.single, contains('Enter code and type CACHE-AAAA-BBBB-CCCC-DDDD'));
+    expect(sent.single, contains('Modules → Join a group and type CACHE-AAAA-BBBB-CCCC-DDDD'));
     expect(sent.single, contains('Works until '));
     await g.dispose(tester);
   });
@@ -360,6 +361,7 @@ void main() {
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: false));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
+    await tapKey(tester, g, 'explainer-while-open');
     await g.settle(tester, ms: 120);
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('on', true));

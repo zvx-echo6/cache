@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; connect-src 'none'; form-action 'none'; img-src data:; object-src 'none'; script-src 'sha256-qVY279+p1fCChOpwCfabgMd84Z+LpEKlxLBmkCdBe50='; style-src 'sha256-zXtnYtHefBWGaCzSBNWE6yQoJ3vGKPNL4XG8S8ocxlE='">
+  <link rel="icon" href="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7">
+  <meta name="description" content="Install Cache to open a group invite.">
+  <meta property="og:title" content="Join a group in Cache">
+  <meta property="og:description" content="Install Cache to open a group invite.">
+  <title>Join a group in Cache</title>
+  <style>
+    :root { color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; }
+    body { margin: 0; }
+    main { max-width: 34rem; margin: 0 auto; padding: clamp(1.25rem, 6vw, 3rem); }
+    h1 { line-height: 1.14; overflow-wrap: anywhere; }
+    h2 { margin-top: 1.75rem; }
+    a { color: LinkText; }
+    li { margin-block: .55rem; }
+    code { display: block; padding: .7rem; border: 1px solid GrayText; border-radius: .5rem; user-select: all; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 id="heading">Join a group in Cache</h1>
+    <section id="invite" hidden aria-label="Invite code">
+      <p>Invite code</p>
+      <code id="code"></code>
+    </section>
+    <p id="missing">If the code is missing, ask for a fresh invite.</p>
+    <h2>Get Cache</h2>
+    <ul>
+      <li><a rel="noreferrer" href="https://play.google.com/apps/testing/com.happylittlellc.cache">Join the Android open test</a></li>
+      <li><a rel="noreferrer" href="https://play.google.com/store/apps/details?id=com.happylittlellc.cache">Install from Google Play</a></li>
+      <li><a rel="noreferrer" href="https://testflight.apple.com/join/EcC7T8wx">Get Cache for iPhone on TestFlight</a></li>
+    </ul>
+    <p>Install Cache, then tap the invite in your message again. If this page opens again, open Cache → Modules → Join a group and paste the original invite link or enter the code.</p>
+  </main>
+  <script>
+    (() => {
+      'use strict';
+      const prefix = 'https://cached.info/join#';
+      const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      const nameControls = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu;
+      const heading = document.getElementById('heading');
+      const code = document.getElementById('code');
+      const invite = document.getElementById('invite');
+      const missing = document.getElementById('missing');
+
+      function decode(url) {
+        if (!url.startsWith(prefix) || url.length > prefix.length + 167) return null;
+        const fragment = url.slice(prefix.length);
+        if (!/^[A-Za-z0-9_-]{82,167}$/.test(fragment)) return null;
+        try {
+          const binary = atob(fragment.replace(/-/g, '+').replace(/_/g, '/'));
+          if (binary.length < 61 || binary.length > 125 ||
+              btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') !== fragment) return null;
+          const bytes = Uint8Array.from(binary, character => character.charCodeAt(0));
+          if (bytes[0] >> 4 !== 1) return null;
+          let accumulator = 0;
+          let bits = 0;
+          let body = '';
+          for (const byte of bytes.subarray(3, 13)) {
+            accumulator = (accumulator << 8) | byte;
+            bits += 8;
+            while (bits >= 5) {
+              bits -= 5;
+              body += alphabet[(accumulator >> bits) & 31];
+            }
+            accumulator &= (1 << bits) - 1;
+          }
+          const tag = ((bytes[0] & 15) << 16) | (bytes[1] << 8) | bytes[2];
+          for (let shift = 15; shift >= 0; shift -= 5) body += alphabet[(tag >> shift) & 31];
+          const name = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(61)).replace(nameControls, ' ').trim();
+          return { code: 'CACHE-' + body.match(/.{4}/g).join('-'), name, anchor: bytes.slice(13, 61) };
+        } catch (_) {
+          return null;
+        }
+      }
+
+      function refresh() {
+        const url = location.href;
+        if (url.includes('#')) history.replaceState(history.state, '', location.pathname + location.search);
+        const result = decode(url);
+        heading.textContent = result?.name ? 'Join ' + result.name + ' in Cache' : 'Join a group in Cache';
+        code.textContent = result?.code ?? '';
+        invite.hidden = !result;
+        missing.hidden = !!result;
+      }
+
+      addEventListener('hashchange', refresh);
+      refresh();
+    })();
+  </script>
+</body>
+</html>

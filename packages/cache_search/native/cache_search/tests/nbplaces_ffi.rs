@@ -105,7 +105,7 @@ impl H {
     }
     fn schemas(&self) -> Vec<Value> {
         let all: Value = serde_json::from_str(&take(unsafe { cs_tool_schemas(self.h) }).unwrap()).unwrap();
-        all.as_array().unwrap().iter().filter(|s| ["navigate", "nearby", "locate"].contains(&s["function"]["name"].as_str().unwrap())).cloned().collect()
+        all.as_array().unwrap().iter().filter(|s| ["nearby", "locate"].contains(&s["function"]["name"].as_str().unwrap())).cloned().collect()
     }
     fn nearby(&self) -> Value {
         self.schemas().into_iter().find(|s| s["function"]["name"] == "nearby").unwrap()
@@ -172,10 +172,9 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     assert_eq!(tail(&ours), [json!("layer_ham_club"), json!("layer_magic_valley_meetup")]);
     let layer_words = |e: &Value| e["description"].as_str().unwrap().split_once("; layer_").map(|(_, t)| t.to_string()).unwrap();
     assert_eq!(layer_words(&ours), layer_words(&recorded));
-    // locate's declaration as recorded (navigate needs routing, which this handle has not)
-    let r = g["declarations_with_layers"].as_array().unwrap().iter().find(|s| s["function"]["name"] == "locate").unwrap();
     let o = b.schemas().into_iter().find(|s| s["function"]["name"] == "locate").unwrap();
-    assert_eq!(o["function"], r["function"]);
+    let properties = o["function"]["parameters"]["properties"].as_object().unwrap();
+    assert_eq!(properties.keys().map(String::as_str).collect::<Vec<_>>(), ["place", "from"]);
 
     // every tool answer, byte for byte (numbering included)
     for (tool, args) in [
@@ -192,7 +191,9 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     // the rows in the recorded shape
     let rec_rows: Value = serde_json::from_str(g["nearby_layer"]["tool_message"].as_str().unwrap()).unwrap();
     let rows = b.content("nearby", json!({"category": "layer_magic_valley_meetup"}));
-    assert_eq!(keys(&rows), keys(&rec_rows).into_iter().filter(|k| keys(&rows).contains(k)).collect::<Vec<_>>());
+    let base_keys: Vec<String> = keys(&rows).into_iter().filter(|key| key != "distance_note").collect();
+    assert_eq!(base_keys, keys(&rec_rows).into_iter().filter(|key| base_keys.contains(key)).collect::<Vec<_>>());
+    assert!(rows["distance_note"].is_string());
     for r in rec_rows["places"].as_array().unwrap() {
         let o = rows["places"].as_array().unwrap().iter().find(|o| o["name"] == r["name"]).unwrap();
         assert_eq!(keys(o), keys(r), "{}", r["name"]);
@@ -202,7 +203,11 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     }
     let loc = b.content("locate", json!({"place": "Rally Point"}));
     let rec_loc: Value = serde_json::from_str(g["locate_layer_point"]["tool_message"].as_str().unwrap()).unwrap();
-    assert!(subsequence(&keys(&loc), &keys(&rec_loc)), "{:?}", keys(&loc));
+    assert!(subsequence(&keys(&rec_loc), &keys(&loc)), "{:?}", keys(&loc));
+    assert_eq!(loc["elevation_unavailable"], "terrain data for this area is not on this phone");
+    assert_eq!(loc["distance_note"], "straight-line from the phone's location");
+    assert_eq!(loc, b.content("locate", json!({"place": "Rally Point", "near": "ignored"})));
+    assert_eq!(b.content("locate", json!({"place": "Rally Point", "other": 0}))["error"]["type"], "bad_arguments");
     assert_eq!((loc["kind"].clone(), loc["kind_label"].clone()), (json!("layer_point"), json!("Ham Club")));
 
     // navigate's matching by exact name: the most recently used layer's point first, the other as a candidate (as recorded)
@@ -314,6 +319,52 @@ fn a_file_imported_into_a_notebook_is_its_places_and_layer() {
     assert_eq!(b.nb("import", json!({"path": fixture("missing.kml")})).unwrap_err()["code"], "io");
     let journal = b.nb_ok("notebooks", json!({}))["notebooks"].as_array().unwrap().iter().find(|n| n["template"] == "journal").unwrap()["id"].clone();
     assert_eq!(b.nb("import", json!({"path": fixture("trip.gpx"), "notebook_id": journal})).unwrap_err()["code"], "bad_json");
+}
+
+#[test]
+fn gpx_import_keeps_tracks_private_and_routes_existing_waypoints_and_lines() {
+    let h = H::open("gpx-track-import");
+    let path = h.t.0.join("mixed-tracks.gpx");
+    std::fs::write(&path, include_bytes!("../../cache_user/src/mapdata/gpx/fixtures/mixed-tracks.gpx")).unwrap();
+    let saved_places = h.nb_ok("saved_places", json!({}));
+    let args = json!({"path":path, "notebook_id":saved_places["id"], "now":NOW});
+    let first = h.nb_ok("import", args.clone());
+    assert_eq!(first["places"], 1);
+    assert_eq!(first["lines"], 1);
+    assert_eq!(first["tracks"], 2);
+    assert_eq!(first["empty_tracks"], 1);
+    let tracks = h.nb_ok("notebook", json!({"id":first["tracks_notebook_id"]}));
+    assert_eq!(tracks["def"]["name"], "Tracks");
+    assert_eq!(tracks["template"], "places");
+    assert_eq!(tracks["private"], true);
+    assert_eq!(tracks["tracks_book"], true);
+    let timed = h.nb_ok("entry", json!({"id":first["track_ids"][0]}));
+    assert_eq!(timed["place"], Value::Null);
+    assert_eq!(timed["track"]["count"], 5);
+    assert_eq!(timed["track"]["lines"], 2);
+    assert_eq!(timed["track"]["active_ms"], 101000, "pause and singleton contribute no active time");
+    assert_eq!(timed["track"]["timing"], "estimated");
+    let gpx = h.nb_ok("track_export", json!({"id":timed["id"]}));
+    assert_eq!(gpx["all_points_timed"], true);
+    let path2 = h.t.0.join("activity.gpx");
+    std::fs::write(&path2, gpx["gpx"].as_str().unwrap()).unwrap();
+    let replay = h.nb_ok("import", json!({"path": path2, "now":NOW}));
+    assert_eq!(replay["tracks"], 1);
+    assert_eq!(replay["lines"], 0);
+    assert_eq!(replay["notebook"], Value::Null);
+    let roundtrip = h.nb_ok("entry", json!({"id":replay["track_ids"][0]}));
+    assert_eq!(roundtrip["track"]["active_ms"], timed["track"]["active_ms"]);
+    let delta = roundtrip["track"]["metres"].as_f64().unwrap() - timed["track"]["metres"].as_f64().unwrap();
+    assert!(delta.abs() < 0.02);
+    let second = h.nb_ok("import", args);
+    assert_eq!(second["updated"], 1);
+    assert_ne!(first["track_ids"], second["track_ids"]);
+    assert_eq!(first["tracks_notebook_id"], second["tracks_notebook_id"]);
+    let layers = h.ok(unsafe { cs_userlayers_list(h.h) });
+    assert!(layers["layers"].as_array().unwrap().iter().all(|layer| layer["lines"] == 1));
+    let unclocked = h.nb_ok("track_export", json!({"id":first["track_ids"][1]}));
+    assert_eq!(unclocked["all_points_timed"], false);
+    assert!(!unclocked["gpx"].as_str().unwrap().contains("<time>"));
 }
 
 #[test]
@@ -533,7 +584,8 @@ fn repeater_rows_keep_their_recorded_key_order() {
     h.import(json!({"kind": "repeaters", "paths": [fixture("repeaters-fixture.kml"), fixture("repeaters-fixture.csv")]}));
     let r = h.content("nearby", json!({"category": "repeater", "limit": 10}));
     let strs = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let (top, row) = (strs(&g["nearby_repeater_keys"]["top"]), strs(&g["nearby_repeater_keys"]["row"]));
+    let (mut top, row) = (strs(&g["nearby_repeater_keys"]["top"]), strs(&g["nearby_repeater_keys"]["row"]));
+    top.insert(5, "distance_note".into());
     assert!(subsequence(&keys(&r), &top), "{:?}", keys(&r));
     for p in r["places"].as_array().unwrap() {
         assert!(subsequence(&keys(p), &row), "{:?}", keys(p));

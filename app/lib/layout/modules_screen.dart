@@ -5,6 +5,7 @@ import '../groups/groups_env.dart';
 import '../groups/groups_pages.dart' show JoinGroupPage;
 import '../models/model_downloads.dart';
 import '../screens/ask_off.dart' show askOffDetail;
+import '../sharing/link_url.dart' show GroupInviteLink;
 import '../theme.dart';
 import 'layout_state.dart';
 import 'modules.dart';
@@ -21,14 +22,14 @@ void addToHome(BuildContext context, LayoutState layout, Shortcut s) {
   _say(context, layout.addShortcut(s) ? 'Added to Home' : 'Already on Home');
 }
 
-Future<void> openGroupJoin(BuildContext context, GroupsEnv env, LayoutState layout) =>
+Future<void> openGroupJoin(BuildContext context, GroupsEnv env, LayoutState layout, {GroupInviteLink? invite}) =>
     Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => JoinGroupPage(env: env, beforeJoin: () async {
-        final sharing = env.groups.sharing;
-        if (layout.optionalOn(OptionalModule.groups) && sharing.running && sharing.groupsOff != true) return;
-        await env.groups.setUpModule();
-        layout.setOptionalOn(OptionalModule.groups, true);
-      }),
+      builder: (_) => JoinGroupPage(
+        env: env,
+        invite: invite,
+        turnsOnGroups: () => !layout.modulesSeeded || !layout.optionalOn(OptionalModule.groups) || env.groups.sharing.groupsOff == true,
+        beforeJoin: () => env.groups.prepareInviteJoin(layout),
+      ),
     ));
 
 /// The Modules screen: a grid of app icons, each the module's line icon (the one the bottom bar shows) on a rounded square.

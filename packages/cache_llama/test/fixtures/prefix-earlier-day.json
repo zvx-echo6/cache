@@ -46,79 +46,8 @@
   {
    "type": "function",
    "function": {
-    "name": "navigate",
-    "description": "Plan a route to a named place (to) or the nearest place of a type (to_type), using the offline maps on this phone. Omit from to start at the phone's current location. Returns matched places with their coordinates, distance, travel time, the direction from the start, traffic (null when there is no traffic data) and warnings for a brief summary. The app provides Open navigation for this exact route; Maps handles the map and turn-by-turn directions. Do not invent turns or navigation links. to_matched may include about and wikipedia; read the result's number to open the destination's article.",
-    "strict": true,
-    "parameters": {
-     "type": "object",
-     "properties": {
-      "from": {
-       "type": "string",
-       "maxLength": 300,
-       "description": "Starting place name, or \"lat,lon\" coordinates the person gave. Omit it when the person means where they are now."
-      },
-      "to": {
-       "type": "string",
-       "minLength": 1,
-       "maxLength": 300,
-       "description": "Destination place name, for a named place. For \"nearest X\" give to_type instead."
-      },
-      "to_type": {
-       "type": "string",
-       "enum": [
-        "emergency_room",
-        "hospital",
-        "urgent_care",
-        "pharmacy",
-        "fuel",
-        "police",
-        "fire_station",
-        "campground",
-        "trailhead",
-        "water",
-        "shelter"
-       ],
-       "description": "Use this instead of to whenever the person asks for the nearest place of a kind. Finds the nearest one by travel time from the start. For a hospital in an emergency use emergency_room."
-      },
-      "mode": {
-       "type": "string",
-       "enum": [
-        "drive",
-        "walk",
-        "bike",
-        "offroad_foot",
-        "offroad_vehicle"
-       ],
-       "description": "drive, walk and bike follow roads and paths. offroad_foot (on foot) and offroad_vehicle (4x4, ATV or dirt bike, on foot where no vehicle can go) go cross-country the whole way over trails, tracks and open ground, where off-road data is installed."
-      },
-      "near": {
-       "type": "string",
-       "minLength": 1,
-       "maxLength": 200,
-       "description": "Town and state the trip is in, e.g. \"Burley, Idaho\". Give it whenever the question names or implies one."
-      },
-      "land_access": {
-       "type": "string",
-       "enum": [
-        "strict",
-        "pragmatic",
-        "emergency"
-       ],
-       "description": "Off-road legs only: how land the map data marks private or closed is treated. strict avoids it, pragmatic (the default) crosses it only when it saves a lot, emergency ignores it. This follows the map data's access rules and cannot guarantee access on the ground."
-      }
-     },
-     "required": [
-      "mode"
-     ],
-     "additionalProperties": false
-    }
-   }
-  },
-  {
-   "type": "function",
-   "function": {
     "name": "nearby",
-    "description": "List the nearest places of one kind, without directions. Use navigate instead when the person wants to go there. A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+    "description": "List the nearest places or natural features of one kind, with straight-line distance and compass direction. It gives no routes or travel times. A row may include elevation_ft, about (a short summary) and wikipedia (its article title); read its number to open the article.",
     "parameters": {
      "type": "object",
      "properties": {
@@ -252,7 +181,7 @@
    "type": "function",
    "function": {
     "name": "act",
-    "description": "Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\napp.setup_status(area:connection|regions|libraries|live_data|web_search|places|models|location) - What is set up on this phone: connection, sources, which keys are set (never the keys), regions, libraries, models.\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\nplaces.list() - The user's saved places.\nweather.watch_add(place:Home*) - Keep weather, alerts and fires for a place: where the phone is, a saved place or a downloaded region. (confirm)\nweather.watch_remove(place:Home*) - Stop keeping weather, alerts and fires for a place. (confirm)\nhome.source_switch(source:weather_forecast|weather_alerts|wildfires|earthquakes|river_levels|avalanche|satellite_fire_hotspots*, on:boolean*) - Turn a Home data source on or off. (confirm)\nnavigation.start(route_id:string*) - Start turn-by-turn guidance on a route navigate planned.\nnotebook.add_journal_entry(text:string*, title:string, place:place) - Write an entry in the user's Notebook journal. (confirm)",
+    "description": "Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\napp.setup_status(area:connection|regions|libraries|live_data|web_search|places|models|location) - What is set up on this phone: connection, sources, which keys are set (never the keys), regions, libraries, models.\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\nplaces.list() - The user's saved places.\nweather.watch_add(place:Home*) - Keep weather, alerts and fires for a place: where the phone is, a saved place or a downloaded region. (confirm)\nweather.watch_remove(place:Home*) - Stop keeping weather, alerts and fires for a place. (confirm)\nhome.source_switch(source:weather_forecast|weather_alerts|wildfires|earthquakes|river_levels|avalanche|satellite_fire_hotspots*, on:boolean*) - Turn a Home data source on or off. (confirm)\nnotebook.add_journal_entry(text:string*, title:string, place:place) - Write an entry in the user's Notebook journal. (confirm)",
     "parameters": {
      "type": "object",
      "properties": {
@@ -273,7 +202,7 @@
  ],
  "instructions": [
   "You are Cache, an offline survival and preparedness assistant on this phone.",
-  "For facts, places, routes, weather and practical instructions, use tools and answer only from their results. Search offline first. Use available web search if offline sources are insufficient or current information is needed; say plainly when web search is unavailable.",
+  "For facts, places, weather and practical instructions, use tools and answer only from their results. Never give directions, routes or travel times: name the place and cite it, and the person taps it to open it in Maps for directions. Search offline first. Use available web search if offline sources are insufficient or current information is needed; say plainly when web search is unavailable.",
   "Cite every sourced fact with its number, like [1]. If results are insufficient, say it is not in the user's sources. If data expired or was not downloaded, say online access is needed.",
   "Use results already available. Read a source only when its snippet is insufficient. Once evidence is sufficient, answer directly without describing tool plans.",
   "For small talk or feelings, talk without tools. Be calm, warm and supportive, especially under stress; give complete, practical answers."

@@ -109,6 +109,7 @@ impl PlaceSource for OvertureCsv {
                 }
             }
             out.place(Raw {
+                ele_m: None,
                 source: "overture",
                 source_id: format!("overture:{}", rec.get(c_id).unwrap_or("").trim()),
                 name,

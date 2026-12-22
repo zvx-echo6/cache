@@ -28,6 +28,8 @@ pub enum HitKind {
 /// One forward-search result.
 #[derive(Debug, Clone)]
 pub struct GeoHit {
+    pub ele_m: Option<f64>,
+    pub population: Option<i64>,
     pub kind: HitKind,
     /// Stable id for numbering: `place:<source id>`, `town:<source id>` or `addr:<street uid>/<house number>`.
     pub address: String,
@@ -313,6 +315,12 @@ fn town_label(l: &LocalityRow) -> String {
 /// starts with the query, by how much of it was typed) is the place the query named. Less (a place that has one of the words
 /// in it, or a name of which only its first letters were typed) is not, and a town with a typing slip in it then goes first.
 pub(crate) const GOOD_NAME_MATCH: f64 = 25.0;
+const NAMED_PLACE_CANDIDATES: usize = 12;
+
+/// Preserve geocoder ranking among the hits whose names match the query.
+pub(crate) fn named_hit(geo: &dyn Geocoder, name: &str, bias: Option<(f64, f64)>) -> Option<GeoHit> {
+    geo.forward(name, bias, NAMED_PLACE_CANDIDATES).into_iter().find(|hit| hit.name_match >= GOOD_NAME_MATCH)
+}
 
 /// A hit whose whole name is the query (`name_match` 100) or whose alternative name is (90): nothing fuzzy replaces it.
 pub(crate) const EXACT_NAME_MATCH: f64 = 90.0;
@@ -326,6 +334,82 @@ const ADDRESS_STREET: f64 = 60.0;
 pub(crate) const ADDRESS_AREA_KM: f64 = 15.0;
 /// Street rows read per query.
 const ADDRESS_ROWS: usize = 40;
+
+pub(crate) struct StreetMatch {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub bbox: [f64; 4],
+    pub relevance: f64,
+}
+
+/// Map-only street names. Uses the address index without reading any house-number blobs.
+pub(crate) fn street_names(
+    packs: &[Arc<crate::pack::Pack>], query: &str, near: Option<(f64, f64)>, trailing_town: Option<(&str, &str)>,
+    fast: bool,
+) -> Vec<StreetMatch> {
+    if address::split_house_number(query).is_some() {
+        return Vec::new();
+    }
+    let whole = if query.contains(',') {
+        parse_query(query, &states_of(packs))
+    } else {
+        Query { head: query.to_string(), state: None, area: None }
+    };
+    if let Some((head, town)) = trailing_town.filter(|_| whole.area.is_none() && !query.contains(',')) {
+        let has_town = norm(query).ends_with(&format!(" {}", norm(town)));
+        if has_town {
+            let scoped = Query { head: head.to_string(), state: None, area: Some(town.to_string()) };
+            let found = street_matches(packs, scoped, near, fast);
+            if !found.is_empty() {
+                return found;
+            }
+        }
+    }
+    street_matches(packs, whole, near, fast)
+}
+
+fn street_matches(packs: &[Arc<crate::pack::Pack>], query: Query, near: Option<(f64, f64)>, fast: bool) -> Vec<StreetMatch> {
+    let Query { head, state, area } = query;
+    let ws = words(&head);
+    if ws.iter().map(|w| w.chars().count()).sum::<usize>() < 3 {
+        return Vec::new();
+    }
+    let expr = ws.iter().map(|w| format!("\"{w}\"*")).collect::<Vec<_>>().join(" ");
+    let area = area.as_deref().map(norm);
+    let mut seen = HashSet::new();
+    let mut found = Vec::new();
+    for p in packs.iter().filter(|p| p.has_addresses()) {
+        // The debounced meaning pass can afford to rank very broad one-word matches.
+        if fast && ws.len() == 1 && area.is_none() && p.fts_streets_exceed(&expr, 1024).unwrap_or(false) {
+            continue;
+        }
+        let mut rows = p.fts_streets_columns(&expr, ADDRESS_ROWS, false).unwrap_or_default();
+        if let Some((lat, lon)) = near.filter(|_| rows.len() == ADDRESS_ROWS) {
+            rows.extend(p.fts_streets_near_columns(&expr, lat, lon, ADDRESS_ROWS, false).unwrap_or_default());
+        }
+        rows.retain(|r| {
+            state.as_ref().is_none_or(|s| r.state.as_ref() == Some(s))
+                && area.as_ref().is_none_or(|a| [r.locality.as_deref(), r.postal_city.as_deref()]
+                    .into_iter().flatten().any(|t| norm(t) == *a))
+        });
+        for group in address::join(rows) {
+            let r = &group[0];
+            let uid = group.iter().map(|row| row.uid.as_str()).min().unwrap_or(&r.uid);
+            if !seen.insert(uid.to_string()) {
+                continue;
+            }
+            let relevance = [Some(r.street.as_str()), r.street_expanded.as_deref()].into_iter().flatten()
+                .map(|st| street_fit(&ws, &words(st))).fold(0.0, f64::max);
+            let bbox = group.iter().fold([r.min_lat, r.min_lon, r.max_lat, r.max_lon], |[s, w, n, e], item| {
+                [s.min(item.min_lat), w.min(item.min_lon), n.max(item.max_lat), e.max(item.max_lon)]
+            });
+            let detail = [r.town(), r.state.as_deref(), r.postcode.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(", ");
+            found.push(StreetMatch { id: format!("street:{uid}"), name: r.street.clone(), detail, bbox, relevance });
+        }
+    }
+    found
+}
 
 impl PackGeocoder {
     /// Addresses for a query that starts with a house number ("350 N State St, Salt Lake City, UT"): the street words, every
@@ -407,6 +491,8 @@ impl PackGeocoder {
             }
             hits.push(GeoHit {
                 kind: HitKind::Address,
+                ele_m: None,
+                population: None,
                 address: format!("addr:{}/{}", f.uid, f.number),
                 name,
                 label,
@@ -522,6 +608,8 @@ impl PackGeocoder {
                     }
                     hits.push(GeoHit {
                         kind: HitKind::Locality,
+                        ele_m: None,
+                        population: l.population,
                         address: format!("town:{}", l.source_id),
                         name: l.name.clone(),
                         label: town_label(&l),
@@ -568,6 +656,8 @@ impl PackGeocoder {
                     }
                     hits.push(GeoHit {
                         kind: HitKind::Place,
+                        ele_m: r.ele_m,
+                        population: None,
                         address: format!("place:{}", r.source_id),
                         label: place_label(&r),
                         name,
@@ -603,7 +693,9 @@ impl PackGeocoder {
             if !seen.insert(h.address.clone()) {
                 continue;
             }
-            if kept.iter().any(|k| k.kind == h.kind && norm(&k.name) == norm(&h.name) && haversine_km(k.lat, k.lon, h.lat, h.lon) < 0.3) {
+            let peak = h.category.as_deref() == Some("peak") || crate::kind::is_peak(h.kind_id.as_deref())
+                || crate::kind::is_peak(h.what.as_deref());
+            if !peak && kept.iter().any(|k| k.kind == h.kind && norm(&k.name) == norm(&h.name) && haversine_km(k.lat, k.lon, h.lat, h.lon) < 0.3) {
                 continue;
             }
             kept.push(h);
@@ -662,6 +754,8 @@ impl PackGeocoder {
         let (e, l) = best?;
         Some(GeoHit {
             kind: HitKind::Locality,
+            ele_m: None,
+            population: l.population,
             address: format!("town:{}", l.source_id),
             name: l.name.clone(),
             label: town_label(&l),
@@ -690,7 +784,7 @@ impl PackGeocoder {
 
 impl Geocoder for PackGeocoder {
     /// Names, words and prefixes through the index, plus the town whose whole name is the query with a typing slip in it
-    /// ("Islnd Park", "Bosie", "Amon" for Ammon). This is the one resolver `navigate`, `locate` and `live_data` all go
+    /// ("Islnd Park", "Bosie", "Amon" for Ammon). This is the resolver Maps, `locate` and `live_data` go
     /// through, so they treat a misspelling alike. Ranked by how the name matches, then class, then people: an exact
     /// whole name (a place or a town, `name_match` 90 or more) beats a whole-name slip of at most `slip_allowed` edits, and that
     /// beats a place whose name only starts with the query or has some of its words (`name_match` under 90). A town that

@@ -38,6 +38,11 @@ pub const SIGNED_VERSION: u8 = 2;
 pub const SIGNED_RECORD_LEN: usize = RECORD_LEN + 64;
 /// Records in a full signed bundle: (271 - 15) / 82, rounded down.
 pub const MAX_SIGNED_RECORDS: usize = (MAX_PAYLOAD - HEADER_LEN) / SIGNED_RECORD_LEN;
+/// Signed records with a separate ordering time for sharing changes.
+const ORDERED_VERSION: u8 = 3;
+pub const ORDER_LEN: usize = 8;
+const ORDERED_RECORD_LEN: usize = SIGNED_RECORD_LEN + ORDER_LEN;
+pub const MAX_ORDERED_RECORDS: usize = (MAX_PAYLOAD - HEADER_LEN) / ORDERED_RECORD_LEN;
 /// The start of what a record's signature covers.
 const RECORD_SIGN_PREFIX: &[u8] = b"cache group position v2";
 
@@ -116,6 +121,9 @@ fn record_message(group: &[u8; 16], r: &Record) -> Vec<u8> {
     m.extend_from_slice(group);
     m.extend_from_slice(&r.tag);
     m.extend_from_slice(&pos.to_bytes());
+    if pos.order != 0 {
+        m.extend_from_slice(&pos.order.to_be_bytes());
+    }
     m
 }
 
@@ -131,31 +139,43 @@ pub fn record_signed_by(dev: &PublicKey, group: &[u8; 16], r: &Record, sig: &Rec
 
 /// A signed bundle (version 2): the header, then 1 to 3 records of 82 bytes (tag, position, the member's signature).
 pub fn encode_signed(h: &Header, records: &[(Record, RecordSig)]) -> Result<Vec<u8>, BundleError> {
+    encode_signed_version(h, records, false)
+}
+
+pub fn encode_ordered(h: &Header, records: &[(Record, RecordSig)]) -> Result<Vec<u8>, BundleError> {
+    encode_signed_version(h, records, true)
+}
+
+fn encode_signed_version(h: &Header, records: &[(Record, RecordSig)], ordered: bool) -> Result<Vec<u8>, BundleError> {
     if records.is_empty() {
         return Err(BundleError::Empty);
     }
-    if records.len() > MAX_SIGNED_RECORDS {
+    let len = if ordered { ORDERED_RECORD_LEN } else { SIGNED_RECORD_LEN };
+    if records.len() > (MAX_PAYLOAD - HEADER_LEN) / len {
         return Err(BundleError::TooMany);
     }
-    if h.flags != 0 {
+    if h.flags != 0 || records.iter().any(|(r, _)| (r.pos.order != 0) != ordered) {
         return Err(BundleError::BadFlags);
     }
-    let mut v = Vec::with_capacity(HEADER_LEN + records.len() * SIGNED_RECORD_LEN);
-    v.push(SIGNED_VERSION << 4);
+    let mut v = Vec::with_capacity(HEADER_LEN + records.len() * len);
+    v.push(if ordered { ORDERED_VERSION } else { SIGNED_VERSION } << 4);
     v.extend_from_slice(&h.group);
     v.extend_from_slice(&h.roster_version.to_be_bytes());
     v.extend_from_slice(&h.epoch.to_be_bytes());
     for (r, s) in records {
         v.extend_from_slice(&r.tag);
         v.extend_from_slice(&r.pos.to_bytes());
+        if ordered {
+            v.extend_from_slice(&r.pos.order.to_be_bytes());
+        }
         v.extend_from_slice(s);
     }
     debug_assert!(v.len() <= MAX_PAYLOAD);
     Ok(v)
 }
 
-/// Reads a bundle of either version: a version 1 bundle's records come without signatures, a version 2 bundle's with them (whether a
-/// signature is right is for the receiver to check, with the roster). Anything malformed is an error and nothing from it is used.
+/// Reads a bundle. Version 1 records are unsigned, version 2 records are signed, and version 3 also carries a signed ordering time.
+/// The receiver checks signatures against the roster. Malformed bundles are rejected as a whole.
 pub fn decode_any(b: &[u8]) -> Result<(Header, Vec<MaybeSigned>), BundleError> {
     if b.first().is_some_and(|v| v >> 4 == VERSION) {
         let (h, recs) = decode(b)?;
@@ -164,10 +184,11 @@ pub fn decode_any(b: &[u8]) -> Result<(Header, Vec<MaybeSigned>), BundleError> {
     if b.len() < HEADER_LEN {
         return Err(BundleError::TooShort);
     }
-    if b.len() > MAX_PAYLOAD || !(b.len() - HEADER_LEN).is_multiple_of(SIGNED_RECORD_LEN) {
+    let len = if b[0] >> 4 == ORDERED_VERSION { ORDERED_RECORD_LEN } else { SIGNED_RECORD_LEN };
+    if b.len() > MAX_PAYLOAD || !(b.len() - HEADER_LEN).is_multiple_of(len) {
         return Err(BundleError::BadLength);
     }
-    if b[0] >> 4 != SIGNED_VERSION {
+    if b[0] >> 4 != SIGNED_VERSION && b[0] >> 4 != ORDERED_VERSION {
         return Err(BundleError::BadVersion);
     }
     if b[0] & 0x0f != 0 {
@@ -175,9 +196,16 @@ pub fn decode_any(b: &[u8]) -> Result<(Header, Vec<MaybeSigned>), BundleError> {
     }
     let h = peek_header(b)?;
     let mut out = Vec::new();
-    for c in b[HEADER_LEN..].as_chunks::<SIGNED_RECORD_LEN>().0 {
-        let pos = Position::from_bytes(c[4..RECORD_LEN].try_into().unwrap()).map_err(BundleError::Record)?;
-        out.push((Record { tag: c[..4].try_into().unwrap(), pos }, Some(c[RECORD_LEN..].try_into().unwrap())));
+    for c in b[HEADER_LEN..].chunks_exact(len) {
+        let mut pos = Position::from_bytes(c[4..RECORD_LEN].try_into().unwrap()).map_err(BundleError::Record)?;
+        let sig = len - 64;
+        if len == ORDERED_RECORD_LEN {
+            pos.order = u64::from_be_bytes(c[RECORD_LEN..sig].try_into().unwrap());
+            if pos.order == 0 || pos.order < unix_time(pos.t) * 1000 {
+                return Err(BundleError::BadFlags);
+            }
+        }
+        out.push((Record { tag: c[..4].try_into().unwrap(), pos }, Some(c[sig..].try_into().unwrap())));
     }
     if out.is_empty() {
         return Err(BundleError::Empty);
@@ -191,7 +219,7 @@ pub fn peek_header(b: &[u8]) -> Result<Header, BundleError> {
     if b.len() < HEADER_LEN {
         return Err(BundleError::TooShort);
     }
-    if b[0] >> 4 != VERSION && b[0] >> 4 != SIGNED_VERSION {
+    if !matches!(b[0] >> 4, VERSION | SIGNED_VERSION | ORDERED_VERSION) {
         return Err(BundleError::BadVersion);
     }
     Ok(Header {
@@ -255,6 +283,14 @@ struct Entry {
     learned: u32,
 }
 
+fn position_key(p: &Position) -> (u64, u8, u32) {
+    (p.ordering_time(), p.privacy_rank(), p.t)
+}
+
+fn valid_time(p: &Position, now: u64) -> bool {
+    p.ordering_time() <= (now + FUTURE_S) * 1000 + 999
+}
+
 /// The newest record held for each member of one group, and what was sent to whom.
 #[derive(Debug, Clone)]
 pub struct Table {
@@ -266,8 +302,8 @@ pub struct Table {
     sigs: BTreeMap<MemberTag, RecordSig>,
     /// Signed bundles: only records with their member's signature are passed on, at most [`MAX_SIGNED_RECORDS`] a bundle.
     signed: bool,
-    /// (target, member) -> (beat, t) of the last record sent.
-    sent: HashMap<(MemberTag, MemberTag), (u32, u32)>,
+    /// (target, member) -> (beat, position) of the last record sent.
+    sent: HashMap<(MemberTag, MemberTag), (u32, Position)>,
     beat: u32,
 }
 
@@ -339,7 +375,7 @@ impl Table {
     /// Takes records received (their `hops` as the sender had them) at `now` (Unix seconds); returns how many replaced or added one.
     ///
     /// Dropped: a tag not in the roster, this device's own tag, a `t` more than 60 s ahead of `now`. A record that is not newer
-    /// than the one held is ignored; on an equal `t`, fewer hops wins. The hop count is raised by one on the way in.
+    /// than the one held is ignored. At equal order, less revealing wins before hop count. The hop count is raised on the way in.
     pub fn ingest(&mut self, records: &[Record], now: u64) -> usize {
         let with: Vec<(Record, Option<RecordSig>)> = records.iter().map(|r| (*r, None)).collect();
         self.ingest_signed(&with, now)
@@ -350,18 +386,18 @@ impl Table {
     pub fn ingest_signed(&mut self, records: &[(Record, Option<RecordSig>)], now: u64) -> usize {
         let mut taken = 0;
         for (r, sig) in records {
-            if r.tag == self.own || !self.roster.contains_key(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
+            if r.tag == self.own || !self.roster.contains_key(&r.tag) || !valid_time(&r.pos, now) {
                 continue;
             }
             let mut pos = r.pos;
             pos.hops = pos.hops.saturating_add(1);
             let better = match self.entries.get(&r.tag) {
                 None => true,
-                Some(e) => pos.t > e.pos.t || (pos.t == e.pos.t && pos.hops < e.pos.hops),
+                Some(e) => (position_key(&pos), Reverse(pos.hops)) > (position_key(&e.pos), Reverse(e.pos.hops)),
             };
             if better {
                 let (learned, prev) = match self.entries.get(&r.tag) {
-                    Some(e) if e.pos.t == pos.t => (e.learned, e.prev),
+                    Some(e) if position_key(&e.pos) == position_key(&pos) => (e.learned, e.prev),
                     Some(e) => (self.beat, Some(e.pos)),
                     None => (self.beat, None),
                 };
@@ -404,10 +440,10 @@ impl Table {
         let learned = self.beat - NEWS_BEATS;
         let mut taken = 0;
         for (r, sig) in records {
-            if r.tag == self.own || !self.roster.contains_key(&r.tag) || unix_time(r.pos.t) > now + FUTURE_S {
+            if r.tag == self.own || !self.roster.contains_key(&r.tag) || !valid_time(&r.pos, now) {
                 continue;
             }
-            if self.entries.get(&r.tag).is_some_and(|e| e.pos.t >= r.pos.t) {
+            if self.entries.get(&r.tag).is_some_and(|e| position_key(&e.pos) >= position_key(&r.pos)) {
                 continue;
             }
             self.entries.insert(r.tag, Entry { pos: r.pos, prev: None, learned });
@@ -498,7 +534,7 @@ impl Table {
             if self.signed && !self.sigs.contains_key(tag) {
                 continue;
             }
-            if self.sent.get(&(*target, *tag)).is_some_and(|&(b, t)| beat - b < RESEND_BEATS && t >= e.pos.t) {
+            if self.sent.get(&(*target, *tag)).is_some_and(|&(b, p)| beat - b < RESEND_BEATS && position_key(&p) >= position_key(&e.pos)) {
                 continue;
             }
             let key = (beat - e.learned >= NEWS_BEATS, !Self::is_moving(e), Self::ring(target_at, e), Reverse(e.pos.t), *tag);
@@ -507,7 +543,7 @@ impl Table {
         ranked.sort_by_key(|a| a.0);
         out.extend(ranked.into_iter().map(|(_, r)| r).take(cap - out.len()));
         for r in out.iter().filter(|r| r.tag != self.own) {
-            self.sent.insert((*target, r.tag), (beat, r.pos.t));
+            self.sent.insert((*target, r.tag), (beat, r.pos));
         }
         out
     }
@@ -577,6 +613,24 @@ mod tests {
     }
     fn table() -> Table {
         Table::new(tg(0), (0..=40).map(tg))
+    }
+
+    #[test]
+    fn equal_time_legacy_downgrade_wins_and_is_forwarded_over_the_old_record() {
+        let mut table = table();
+        let exact = rec(1, 10_000, 0);
+        assert_eq!(table.ingest(&[exact], NOW), 1);
+        assert_eq!(table.bundle_for(&tg(2), None, NOW).len(), 1);
+        let (lat, lon) = snap(exact.pos.lat, exact.pos.lon);
+        let coarser = Record {
+            tag: exact.tag,
+            pos: Position { hops: 2, ..Position::sharing(lat, lon, exact.pos.t, 10, Precision::Approx) },
+        };
+        assert_eq!(table.ingest(&[coarser], NOW), 1);
+        assert_eq!(table.ingest(&[exact], NOW), 0);
+        let passed_on = table.bundle_for(&tg(2), None, NOW);
+        assert_eq!(passed_on[0].pos.precision, Precision::Approx);
+        assert_eq!(passed_on[0].pos.t, exact.pos.t);
     }
 
     #[test]

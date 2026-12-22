@@ -345,7 +345,7 @@ fn an_identity_that_does_not_match_the_stored_address_is_refused() {
 
 // ---- G6: invites ----
 
-const MIN15: u64 = 15 * 60 * 1000;
+const DAY: u64 = 24 * 60 * 60 * 1000;
 
 /// A device uses an invite code. The device that made the code (`host`) asks the group's members; `host` says yes and the device is in:
 /// gives what a plain join once did (`group`).
@@ -415,10 +415,10 @@ fn a_joiner_that_hears_the_admin_only_through_a_hub_resolves_the_code() {
     let groups: Vec<&str> = code.strip_prefix("CACHE-").unwrap().split('-').collect();
     assert_eq!(groups.iter().map(|g| g.len()).collect::<Vec<_>>(), vec![4, 4, 4, 4, 4], "{code}");
     assert!(groups.concat().chars().all(|c| c.is_ascii_uppercase() || ('2'..='7').contains(&c)), "{code}");
-    assert_eq!(shown["valid_secs"], 900);
-    println!("RESULT group_code {code} len={}", code.len());
+    assert_eq!(shown["valid_secs"], 24 * 60 * 60);
     // Case, spaces and dashes do not matter.
     let loose = format!("  {}\n", code.to_lowercase().replace('-', " "));
+    call(&a, "test_skew_code_clock", json!({"ms": DAY - 60_000}));
     let joined = join_by(&d, &a, &loose);
     assert_eq!(joined["group"], g.as_str());
     assert_eq!(group_of(&d, &g).unwrap()["members"], 2);
@@ -458,7 +458,7 @@ fn a_code_joins_a_device_linked_to_no_one_and_a_second_device_uses_the_same_code
     // D is a member to the others now: B (not linked to D) asks it for the roster and is answered.
     assert_eq!(call(&b, "test_group_fetch", json!({"group": g, "from": id_of(&d)}))["ok"], true);
     assert_eq!(call(&d, "test_group_fetch", json!({"group": g, "from": b_id}))["ok"], true);
-    // A second device uses the same code inside its 15 minutes.
+    // A second device uses the same code inside its lifetime.
     join_by(&e, &a, &code);
     for (x, who) in [(&a, "A"), (&b, "B"), (&c, "C"), (&d, "D"), (&e, "E")] {
         wait(&format!("{who} holds five members"), 60, || group_of(x, &g).is_some_and(|y| y["members"] == 5 && y["version"] == 5));
@@ -491,11 +491,11 @@ fn a_joined_device_cannot_read_the_admins_folders_or_index() {
 }
 
 #[test]
-fn a_code_is_refused_after_fifteen_minutes() {
+fn a_code_is_refused_at_the_day_boundary() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, d, g, _hub) = admin_and_stranger(tmp.path());
     let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
-    call(&a, "test_skew_code_clock", json!({"ms": MIN15 + 1_000}));
+    call(&a, "test_skew_code_clock", json!({"ms": DAY}));
     let e = d.call("group_join_code", &json!({"code": code})).expect_err("an old code is refused");
     assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
     assert!(group_of(&d, &g).is_none());
@@ -536,6 +536,219 @@ fn two_wrong_secrets_do_not_end_a_code() {
     assert_eq!(group_of(&d, &g).unwrap()["members"], 2);
     a.close();
     d.close();
+}
+
+#[test]
+fn a_name_in_the_join_request_does_not_rename_the_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, joiner, group, _hub) = admin_and_stranger(tmp.path());
+    let invite = call(&host, "group_invite_code", json!({"group": group}));
+    let bad = wrong_code(invite["code"].as_str().unwrap());
+    let args = json!({"code": bad, "anchor": invite["anchor"], "name": "Edited Name"});
+    assert!(joiner.call("group_join_code", &args).is_err());
+    assert_eq!(call(&joiner, "status", json!({}))["name"], "Dancer");
+
+    let r = call(&joiner, "group_join_code", json!({"code": invite["code"], "anchor": invite["anchor"], "name": "  Edited Name  "}));
+    assert_eq!(r["pending"], true);
+    let id = r["request"].as_str().unwrap();
+    wait("the selected name is visible in the host's request", 30, || {
+        request_in(&host, id).is_some_and(|r| r["name"] == "Edited Name")
+    });
+    assert_eq!(call(&joiner, "status", json!({}))["name"], "Dancer");
+    host.close();
+    joiner.close();
+}
+
+#[test]
+fn live_codes_restart_and_replacing_one_group_keeps_the_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let host = at("Host");
+    let family = create(&host, "Family");
+    let club = create(&host, "Club");
+    let old = call(&host, "group_invite_code", json!({"group": family}));
+    let club_code = call(&host, "group_invite_code", json!({"group": club}));
+    let family_code = call(&host, "group_invite_code", json!({"group": family}));
+    assert_ne!(old["code"], family_code["code"]);
+    assert_eq!(family_code["per_group"], true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = tmp.path().join("Host/group-codes.json");
+        assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    host.close();
+
+    // Restart the inviter, then bring up devices that never heard the original announcements.
+    let host = at("Host");
+    let joiner = at("Joiner");
+    let other = at("Other");
+    let err = joiner.call("group_join_code", &json!({"code": old["code"], "anchor": old["anchor"]})).unwrap_err();
+    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    assert_eq!(join_by(&joiner, &host, family_code["code"].as_str().unwrap())["group"], family);
+    assert_eq!(join_by(&other, &host, club_code["code"].as_str().unwrap())["group"], club);
+    host.close();
+    joiner.close();
+    other.close();
+}
+
+#[test]
+fn strikes_survive_restart_and_retire_only_the_invite_they_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (host, joiner) = (at("Host"), at("Joiner"));
+    let family = create(&host, "Family");
+    let club = create(&host, "Club");
+    let family_code = call(&host, "group_invite_code", json!({"group": family}));
+    let club_code = call(&host, "group_invite_code", json!({"group": club}));
+    let bad = wrong_code(family_code["code"].as_str().unwrap());
+    let wrong = json!({"code": bad, "anchor": family_code["anchor"]});
+    for _ in 0..2 {
+        let err = joiner.call("group_join_code", &wrong).unwrap_err();
+        assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    }
+    host.close();
+    let host = at("Host");
+    let err = joiner.call("group_join_code", &wrong).unwrap_err();
+    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    let err = joiner.call("group_join_code", &json!({"code": family_code["code"], "anchor": family_code["anchor"]})).unwrap_err();
+    assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
+    assert_eq!(join_by(&joiner, &host, club_code["code"].as_str().unwrap())["group"], club);
+    host.close();
+    joiner.close();
+}
+
+fn code_announcement_count(e: &SyncEngine) -> usize {
+    call(e, "status", json!({}))["log"].as_array().unwrap().iter()
+        .filter(|row| row["text"].as_str().is_some_and(|text| text.starts_with("Announced for a group code")))
+        .count()
+}
+
+#[test]
+fn deferred_open_resumes_live_invite_announcements_only_after_admission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let open = |deferred: bool| {
+        let cfg: Config = serde_json::from_value(json!({
+            "dir": tmp.path(), "reticulum": true, "rns_interfaces": {},
+            "network": !deferred, "defer_network_start": deferred, "group_exchange": false,
+        })).unwrap();
+        SyncEngine::open(cfg).unwrap()
+    };
+    let host = open(false);
+    let group = create(&host, "Family");
+    call(&host, "group_invite_code", json!({"group": group}));
+    host.close();
+
+    let host = open(true);
+    assert!(group_of(&host, &group).is_some());
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(code_announcement_count(&host), 0);
+    call(&host, "set_policy", json!({"network": true}));
+    wait("the saved invite announces once admitted", 5, || code_announcement_count(&host) > 0);
+    host.close();
+}
+
+#[test]
+fn groups_off_retires_codes_and_restart_cannot_restore_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (host, joiner) = (at("Host"), at("Joiner"));
+    let group = create(&host, "Family");
+    let invite = call(&host, "group_invite_code", json!({"group": group}));
+    let file = tmp.path().join("Host/group-codes.json");
+    let stale = std::fs::read(&file).unwrap();
+    let wrong = wrong_code(invite["code"].as_str().unwrap());
+    let error = joiner.call("group_join_code", &json!({"code": wrong, "wait_secs": 15})).unwrap_err();
+    assert!(format!("{error:#}").contains("not right"), "{error:#}");
+    call(&host, "groups_set_enabled", json!({"on": false}));
+    let announcements = code_announcement_count(&host);
+    assert!(announcements > 0);
+    let ask = json!({"code": invite["code"], "anchor": invite["anchor"], "wait_secs": 4});
+    let error = joiner.call("group_join_code", &ask).unwrap_err();
+    assert!(format!("{error:#}").contains("not being shown any more"), "{error:#}");
+    assert_eq!(code_announcement_count(&host), announcements);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    host.close();
+
+    // Simulate upgrading a device that had stored codes while Groups was already off.
+    std::fs::write(&file, stale).unwrap();
+    let host = at("Host");
+    assert_eq!(call(&host, "status", json!({}))["groups_off"], true);
+    assert!(joiner.call("group_join_code", &ask).is_err());
+    assert_eq!(code_announcement_count(&host), 0);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    call(&host, "groups_set_enabled", json!({"on": true}));
+    assert!(joiner.call("group_join_code", &ask).is_err());
+    assert_eq!(code_announcement_count(&host), 0);
+    assert!(requests_of(&host).is_empty());
+    host.close();
+    joiner.close();
+}
+
+#[test]
+fn a_new_roster_without_inviter_admin_retires_its_saved_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (host, joiner) = (at("Host"), at("Joiner"));
+    let group = create(&host, "Family");
+    let invite = call(&host, "group_invite_code", json!({"group": group}));
+    let wrong = wrong_code(invite["code"].as_str().unwrap());
+    let error = joiner.call("group_join_code", &json!({"code": wrong, "wait_secs": 15})).unwrap_err();
+    assert!(format!("{error:#}").contains("not right"), "{error:#}");
+    host.close();
+
+    // Install a signed successor roster, as if another branch had won. There is no demotion button.
+    let dir = tmp.path().join("Host");
+    let (signer, _) = cache_sync::identity::load_or_create(&dir).unwrap();
+    let other = cache_store::keys::SecretKey::generate();
+    let file = dir.join("groups.json");
+    let mut saved = cache_groups::Saved::load(&file).unwrap();
+    let state = &mut saved.groups[0];
+    let head = state.chain.head();
+    let mut members = head.members.clone();
+    members[0].admin = false;
+    members.push(cache_groups::Member::new(&other, cache_rns::rid_for(&other), true, head.t + 1, 1));
+    let next = head.next(&head.name, head.epoch, members, &signer, head.t + 1);
+    state.push_roster(next).unwrap();
+    saved.save(&file).unwrap();
+
+    let host = at("Host");
+    assert!(group_of(&host, &group).is_some());
+    assert!(host.call("group_invite_code", &json!({"group": group})).is_err());
+    let ask = json!({"code": invite["code"], "anchor": invite["anchor"], "wait_secs": 4});
+    assert!(joiner.call("group_join_code", &ask).is_err());
+    assert!(requests_of(&host).is_empty());
+    assert_eq!(code_announcement_count(&host), 0);
+    assert_eq!(std::fs::read_to_string(dir.join("group-codes.json")).unwrap(), "[]");
+    host.close();
+    joiner.close();
+}
+
+#[test]
+fn an_unanchored_code_cannot_spend_the_budget_of_multiple_invites() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, joiner, family, _hub) = admin_and_stranger(tmp.path());
+    let club = create(&host, "Club");
+    let first = call(&host, "group_invite_code", json!({"group": family}));
+    let second = call(&host, "group_invite_code", json!({"group": club}));
+    let old = wrong_code(first["code"].as_str().unwrap());
+    let (old, _) = old.rsplit_once('-').unwrap();
+    for _ in 0..3 {
+        let error = joiner.call("group_join_code", &json!({"code":old,"wait_secs": 4})).unwrap_err();
+        assert!(format!("{error:#}").contains("use the full invite link"), "{error:#}");
+    }
+    assert_eq!(join_by(&joiner, &host, first["code"].as_str().unwrap())["group"], family);
+    assert_eq!(join_by(&joiner, &host, second["code"].as_str().unwrap())["group"], club);
+    host.close();
+    joiner.close();
 }
 
 #[test]
@@ -621,6 +834,7 @@ fn a_nearby_invite_shows_the_same_words_and_joins_after_the_inviters_tap() {
     let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
     let phone = nearby_id(&a, "Phone");
     let sent = call(&a, "group_invite_nearby", json!({"group": g, "nearby_id": phone}));
+    assert_eq!(sent["valid_secs"], 15 * 60);
     let words: Vec<String> = sent["words"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect();
     assert_eq!(words.len(), 3);
     let invite = sent["invite"].as_str().unwrap().to_string();
@@ -1025,6 +1239,59 @@ fn close_all(es: Vec<SyncEngine>) {
     for e in es {
         e.close();
     }
+}
+
+#[test]
+fn stationary_heartbeat_keeps_the_location_reading_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    share_all(&es[..1], &g, "exact");
+    let sender = &es[0];
+    let reader = &es[1];
+    let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 20;
+    for e in &es {
+        skew(e, 20_000);
+    }
+    let report_at = |t: u64| {
+        call(sender, "group_report_position", json!({"lat": 43.6, "lon": -116.2, "acc": 8.0, "t": t * 1000}));
+    };
+    report_at(sec - 5);
+    wait("first fix on the receiver", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["t"] == sec - 5));
+
+    for e in &es {
+        skew(e, (20 + 16 * 60) * 1000);
+    }
+    report_at(sec - 5);
+    let beats = stats(sender)["beats"].as_u64().unwrap();
+    wait("a beat with only the cached fix", 30, || stats(sender)["beats"].as_u64().unwrap() > beats + 1);
+    assert_eq!(row_of(reader, &g, &ids[0]).unwrap()["t"], sec - 5);
+
+    // The one-shot request can return a fix taken before the beat and after the previous fix.
+    let taken = sec + 16 * 60 - 5;
+    report_at(taken);
+    wait("stationary heartbeat on the receiver", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["state"] == "live" && r["t"] == taken));
+    close_all(es);
+}
+
+#[test]
+fn a_background_wake_sends_without_waiting_for_the_next_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    let sender = &es[0];
+    let reader = &es[1];
+    call(sender, "group_set_location", json!({"group": g, "on": true, "precision": "exact", "background": true}));
+    let (lat, lon) = place(0, 0.0);
+    report(sender, lat, lon);
+    wait("initial stationary position", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    let first = row_of(reader, &g, &ids[0]).unwrap()["t"].as_u64().unwrap();
+    // The alarm was armed before the first location reached the transport.
+    skew(sender, (14 * 60 + 30) * 1000);
+    skew(reader, (14 * 60 + 30) * 1000);
+    call(sender, "test_group_beat", json!({"ms": 900_000, "fanout": 4}));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    call(sender, "group_report_position", json!({"lat": lat, "lon": lon, "background": true, "send_now": true}));
+    wait("new position in the short wake window", 5, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["t"].as_u64().is_some_and(|t| t > first)));
+    close_all(es);
 }
 
 #[test]
@@ -2748,6 +3015,10 @@ fn a_fix_taken_while_cache_is_closed_reaches_only_a_group_given_sharing_in_the_b
     report(&a, open.0, open.1);
     wait("B sees A where Cache was open", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && near(&r, open)));
     // Cache is closed: the background fix is not told to the group, and A's own row says what the group is shown.
+    // Use a later reading so the two locations have distinct timestamps on the seconds-resolution wire.
+    for e in [&a, &b, &c] {
+        skew(e, 40_000);
+    }
     call(&a, "group_report_position", json!({"lat": closed.0, "lon": closed.1, "acc": 6.0, "background": true}));
     std::thread::sleep(std::time::Duration::from_millis(5 * R_MS));
     assert!(row_of(&b, &g, &a_id).is_some_and(|r| near(&r, open)), "{:?}", row_of(&b, &g, &a_id));
@@ -2788,6 +3059,53 @@ fn turning_groups_off_stops_all_sharing_and_lasts_a_restart() {
     a.close();
     for x in [b, c] {
         x.close();
+    }
+}
+
+#[test]
+fn joining_enables_groups_with_previous_location_paused_atomically_and_across_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a");
+    let hub = private_hub();
+    let (a, b, c, g, [a_id, _, _]) = family_on(tmp.path(), hub.clone());
+    for e in [&a, &b] {
+        call(e, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    }
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact", "background": true}));
+    report(&a, 43.61, -116.20);
+    wait("B sees A live", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live"));
+    call(&a, "groups_set_enabled", json!({"on": false}));
+    wait("B sees A off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off"));
+    let global = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 3600;
+    call(&a, "group_pause_all", json!({"paused_until": global}));
+    call(&a, "groups_set_hold", json!({"hold": true}));
+    assert!(a.call("groups_enable_for_join", &json!({})).is_err());
+    call(&a, "groups_set_hold", json!({"hold": false}));
+    std::fs::create_dir(dir.join("groups.tmp")).unwrap();
+    assert!(a.call("groups_enable_for_join", &json!({})).is_err());
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], true);
+    std::fs::remove_dir(dir.join("groups.tmp")).unwrap();
+    assert_eq!(call(&a, "groups_enable_for_join", json!({})), json!({"ok": true, "off": false}));
+    let disk = cache_groups::store::Saved::load(&dir.join("groups.json")).unwrap();
+    assert_eq!(disk.paused_until, Some(global));
+    assert!(disk.groups[0].location.on && disk.groups[0].location.background);
+    assert_eq!(disk.groups[0].location.precision, cache_groups::store::Precision::Exact);
+    assert_eq!(disk.groups[0].location.paused_until, Some(u64::MAX));
+    assert!(!disk.off);
+    report(&a, 43.7, -116.3);
+    wait("B sees A paused without coordinates", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused" && r["lat"].is_null()));
+    a.close();
+    let a = engine_on(&dir, "Desk", hub);
+    call(&a, "test_group_beat", json!({"ms": R_MS, "fanout": 4}));
+    assert_eq!(call(&a, "status", json!({}))["groups_off"], false);
+    // Clearing only the global pause still cannot resume this feed after restart.
+    call(&a, "group_pause_all", json!({"paused_until": null}));
+    call(&a, "group_report_position", json!({"lat": 43.8, "lon": -116.4, "acc": 6.0, "background": true}));
+    assert_eq!(group_of(&a, &g).unwrap()["location"]["state"], "paused");
+    std::thread::sleep(std::time::Duration::from_millis(5 * R_MS));
+    assert!(row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused" && r["lat"].is_null()));
+    for e in [a, b, c] {
+        e.close();
     }
 }
 
@@ -3734,6 +4052,36 @@ fn cancelling_a_second_approved_request_keeps_the_group_held_through_the_first()
     }
 }
 
+#[test]
+fn cached_fix_follows_privacy_changes_without_a_new_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.6123, -116.207);
+    wait("B sees A exactly", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && r["precision"] == "exact"));
+    let original = row_of(&b, &g, &a_id).unwrap();
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    wait("B sees only A's approximate cell", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"] && r["lat"] != original["lat"]));
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    wait("B sees sharing is off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off" && r["lat"].is_null()));
+    call(&a, "group_set_location", json!({"group": g, "on": true}));
+    wait("B sees the original fix time after resuming", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"]));
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 90;
+    call(&a, "test_group_beat", json!({"ms": 900_000}));
+    call(&a, "group_set_location", json!({"group": g, "paused_until": until}));
+    wait("B sees A pause on a long beat", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused"));
+    for e in [&b, &c, &a] {
+        skew(e, 91_000);
+    }
+    wait("B sees the cached fix as soon as the pause expires", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"]));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
 /// A send already waiting (here for a slow route lookup) when A switches to Approximate goes as A shares now: B is never given the
 /// exact place the waiting beat was made with.
 #[test]
@@ -3754,7 +4102,7 @@ fn a_beat_waiting_when_precision_drops_sends_only_the_approximate_place() {
     wait("B sees A approximately", 60, || {
         let r = row_of(&b, &g, &a_id);
         assert!(!r.as_ref().is_some_and(exact_new), "B was given the exact place: {r:?}");
-        r.is_some_and(|r| r["precision"] == "approx")
+        r.is_some_and(|r| r["state"] == "live" && r["precision"] == "approx")
     });
     std::thread::sleep(std::time::Duration::from_secs(8));
     assert!(!row_of(&b, &g, &a_id).is_some_and(|r| exact_new(&r)));
@@ -3821,7 +4169,7 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     let e = at("Easel");
     std::thread::sleep(std::time::Duration::from_secs(3));
     let err = ask(&e, &work_code, &club_anchor).expect_err("another group than the link names");
-    assert!(format!("{err:#}").contains("not the group this device was invited to"), "{err:#}");
+    assert!(format!("{err:#}").contains("not right"), "{err:#}");
     assert!(group_of(&e, &work).is_none() && group_of(&e, &club).is_none());
 
     // The original anchor survives later changes. F also remembers it across a restart while A approves.

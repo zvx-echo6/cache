@@ -1,8 +1,6 @@
-# Cache assistant tools: draft v2 (2026-10-25)
+# Cache Ask tools
 
-Draft by ref-a5 for training and test examples. These are the tools the Cache assistant will have, as
-OpenAI-style function schemas, plus the exact result each one returns. 1.0 tools are pinned; 1.x tools are
-sketched so examples can be written, and may still change.
+Ask exposes these tools in order when their data and capabilities are available: `search`, `read`, `nearby`, `locate`, `live_data`, `calculate`, `act`, `web_search`.
 
 ## Conventions (all tools)
 
@@ -16,15 +14,12 @@ dropped by the app.
 - `search`, `read` and `web_search` return plain text (cheapest in tokens).
 - Every other tool returns one JSON object. Each citable item in it carries `"n"`.
 
-**Fixed and expandable tools.** Six fixed tools (search, read, navigate, nearby, locate, calculate) and one generic
-`live_data` tool whose sources come from what is installed on the phone, so new data sources never need new
-tool definitions or retraining. `calculate` needs no installed data, so it is always in the tool list. `act` is also a fixed tool, but its actions come from the
-modules the app has installed (see below); it is in the tool list only while at least one action is listed. `web_search` is a seventh fixed tool that exists only while a web-search key is
-configured and the phone is online; without them it is left out of the tool list.
+**Availability.** `nearby` lists categories from the installed places data and the user's point lists. `live_data` lists downloaded source definitions. `act` appears after the app publishes actions. `calculate` needs no installed data. `web_search` appears only when a key is configured and the phone is online.
+
+**Directions.** Ask finds a place with `locate` or `nearby` and cites it. The user taps the citation, then taps Directions in Maps. Ask gives no route, turns, road distance or travel time.
 
 **Errors (every tool).** `{"ok": false, "error": {"type": "<code>", "detail": "<short text>"}}`. Shared codes:
-`bad_arguments`, `no_location` (the tool needs a place and none was given or known; nearby and locate use it, navigate uses
-`origin_unknown` instead), `not_set_up` (the needed
+`bad_arguments`, `no_location` (the tool needs a place and none was given or known), `not_set_up` (the needed
 data, such as a map region or the alerts source, isn't on the phone), `internal`, and these, added with the
 tool framework:
 - `fetch_failed`: a download or network request failed (no connection, timeout, the server refused);
@@ -32,8 +27,7 @@ tool framework:
 - `key_missing`: an API key the tool needs is not set;
 - `bad_response`: the provider answered with something the tool cannot use.
 
-A tool may also put fields at the top level beside `error` (navigate adds `from_matched` and `to_matched`, live_data adds
-`not_refreshed`), and `detail` is left out when it is empty.
+A tool may also put fields at the top level beside `error`. For example, `live_data` adds `not_refreshed`. `detail` is left out when empty.
 
 **Dated data (live sources).** Every `live_data` result carries, once at its top level (not on each item):
 - `fetched_at`: local time it was downloaded, ISO 8601 with offset;
@@ -52,7 +46,7 @@ known, into the system prompt. When the location is known, tools that take a pla
 
 ---
 
-## 1.0 tools
+## Tool contracts
 
 ### search
 
@@ -115,14 +109,14 @@ Page: 112
 Unknown number:
 `{"ok": false, "error": {"type": "not_found", "detail": "no result [9] in this conversation"}}`.
 
-A number whose result is not text to open (a place, route, live-data item or location, shown in full by the tool that
+A number whose result is not text to open (a place, saved route, live-data item or location, shown in full by the tool that
 gave it) is `bad_arguments`:
 `{"ok": false, "error": {"type": "bad_arguments", "detail": "[4] is a place result; everything about it is already shown above"}}`.
-The kind comes from the result's address: `place`, `town`, `addr`, `layer` and `pack` say "a place", `nav` "a route",
+The kind comes from the result's address: `place`, `town`, `addr`, `layer` and `pack` say "a place", `nav` from older conversations says "a route",
 `live` "a live-data", `loc` "a location", `repeater` "a repeater", `app` "a setup"; any other result that is not a library, ZIM
 or web result (such as an `act` module's) says "an app".
 
-**A place's Wikipedia article (S14).** A nearby row, locate result or navigate result whose place shows `wikipedia` (see
+**A place's Wikipedia article (S14).** A nearby row or locate result that shows `wikipedia` (see
 **Place summary and article**, under nearby) is the exception: `read` of its number opens that article from the phone's
 Wikipedia ZIM, in exactly the format of reading a Wikipedia search result (`[n] <article title>`, the text, `[truncated]`).
 The phone's Wikipedia is every installed ZIM whose Kiwix name (`Name` metadata) starts with `wikipedia_en` (the full one or
@@ -135,284 +129,24 @@ followed, and the first ZIM that has it is used. The conversation keeps each num
   `{"ok": false, "error": {"type": "not_set_up", "detail": "Wikipedia is not installed on this phone; the place's summary above is all there is"}}`.
 - A place without `wikipedia` keeps the `bad_arguments` error above.
 
-### navigate (route summary for the assistant; navigation in Maps)
-
-```json
-{"type": "function", "function": {
-  "name": "navigate",
-  "description": "Plan a route to a named place (to) or the nearest place of a type (to_type), using the offline maps on this phone. Omit from to start at the phone's current location. Returns matched places with their coordinates, distance, travel time, the direction from the start, traffic (null when there is no traffic data) and warnings for a brief summary. The app provides Open navigation for this exact route; Maps handles the map and turn-by-turn directions. Do not invent turns or navigation links. to_matched may include about and wikipedia; read the result's number to open the destination's article.",
-  "strict": true,
-  "parameters": {"type": "object", "properties": {
-    "from": {"type": "string", "maxLength": 300,
-             "description": "Starting place name, or \"lat,lon\" coordinates the person gave. Omit it when the person means where they are now."},
-    "to": {"type": "string", "minLength": 1, "maxLength": 300,
-           "description": "Destination place name, for a named place. For \"nearest X\" give to_type instead."},
-    "to_type": {"type": "string",
-                "enum": ["emergency_room", "hospital", "urgent_care", "pharmacy", "fuel", "police", "fire_station", "campground", "trailhead", "water", "shelter"],
-                "description": "Use this instead of to whenever the person asks for the nearest place of a kind. Finds the nearest one by travel time from the start. For a hospital in an emergency use emergency_room."},
-    "mode": {"type": "string", "enum": ["drive", "walk", "bike", "offroad_foot", "offroad_vehicle"],
-             "description": "drive, walk and bike follow roads and paths. offroad_foot (on foot) and offroad_vehicle (4x4, ATV or dirt bike, on foot where no vehicle can go) go cross-country the whole way over trails, tracks and open ground, where off-road data is installed."},
-    "near": {"type": "string", "minLength": 1, "maxLength": 200,
-             "description": "Town and state the trip is in, e.g. \"Burley, Idaho\". Give it whenever the question names or implies one."},
-    "land_access": {"type": "string", "enum": ["strict", "pragmatic", "emergency"],
-                    "description": "Off-road legs only: how land the map data marks private or closed is treated. strict avoids it, pragmatic (the default) crosses it only when it saves a lot, emergency ignores it. This follows the map data's access rules and cannot guarantee access on the ground."}},
-    "required": ["mode"], "additionalProperties": false}}}
-```
-
-`to_type` lists the categories in the installed places pack; the 11 above are the default list while no pack says otherwise.
-Give exactly one of `to` and `to_type`. `mode` is `drive`, `walk` or `bike`, as in the reference assistant, or one of the two off-road
-modes, `offroad_foot` and `offroad_vehicle` (Cache's additions). `land_access` is the one argument added to the reference assistant's, and
-the last: it defaults to `pragmatic` and only matters for off-road legs.
-
-**Off-road legs in drive, walk and bike.** When the start or the destination is away from the road network and the
-off-road data (pack and elevation file) is installed, the off-road legs come back automatically inside the route:
-a drive uses the vehicle-class modes, a walk goes on foot, a bike uses a two-wheeler. The full Maps snapshot includes
-the off-road maneuvers; the assistant sees the off-road distance, explanation and warnings. Without the off-road data the road route is
-returned and the end that could not be reached gets a `warnings` entry.
-
-**Route ends.** Where a route starts and ends follows Apple Maps (project decision, 2026-10-29). A destination from the
-places data that has an arrival point is routed to it: an airport's passenger terminal, a hospital's or emergency room's
-emergency entrance (within 150 m of a point place) else its main door, a large area's nearest public parking, another
-building's main door. The arrival points come from the OSM data when the pack is built. `to_matched` keeps the place's own
-`lat` and `lon`. On a drive, an end whose nearest road is a service road (an airfield's or a campus's) is moved to the
-nearest public road within 600 m; that gap is not an off-road leg and gets no `offroad_unavailable` warning. Walks and bike
-rides keep the router's own snapping.
-
-**Off-road modes.** `offroad_foot` and `offroad_vehicle` route the whole trip with the off-road router, with no road
-route first: `offroad_foot` on foot over trails and open ground (the unified search with only foot), `offroad_vehicle`
-with the reference server's unified Auto search (4x4, ATV and two-wheeler, switching at parking lots, trailheads and road ends, on foot
-for the last part where no vehicle can go). Roads the router uses are part of the route. The result has the same fields
-as any route; `offroad_mi` is the off-road part. They need the off-road data covering both ends: without it the call is
-`not_set_up` with the detail "Off-road directions need off-road data for this area (the off-road pack and the elevation
-file), and none is installed for it" (both matched places beside it), never a road route in their place. A trip too large
-for the off-road grid is `route_too_long`. There are no alternatives.
-
-**Land access.** `strict` treats land the data marks private or closed, and MVUM roads and trails closed to the vehicle,
-as a wall; `pragmatic` crosses them at five times the cost; `emergency` ignores them. Wilderness rules (no vehicles)
-apply under all three. It changes which way the route goes (and so its distance,
-time and `offroad_mi`), and a land access other than `pragmatic` gives a different `route_id`, so the same trip under
-two land accesses is two sources. When no way exists under the chosen land access the result is `no_route`. No field
-is added to the result.
-
-**Assistant summary and navigation handoff.** The model receives matched places, distance, travel time,
-major roads, off-road distance and warnings, with the canonical `nav:<route_id>` citation address. Turn instructions,
-geometry and maneuver lists stay outside the model context. The app offers **Open navigation** from the structured
-successful tool result and opens that exact route in Maps; the model must not invent a navigation URL or turns.
-
-The app immediately calls `cs_map_route` with only `{"route_id":"<raw route id>"}` to obtain the retained full map
-snapshot (`ok:true`, geometry, all maneuvers, totals, endpoints and `alternatives:[]`). This performs no routing,
-GPS or place lookup, and registers the snapshot for `cs_map_progress`. The latest eight tool routes are retained
-per core; unknown/evicted IDs return `not_found`, malformed/mixed lookup requests return `bad_json`. Persist the
-snapshot as UI metadata outside model context for chat history/restart. Opening it previews the route and does
-not start guidance automatically.
-
-Differences from the reference assistant: no Meshtastic waypoint or `pins`/`bridge` fields; the start defaults to the phone's GPS
-position instead of the sender's node (`location_bias` is then `sender_node_position`, the reference assistant's value, for the phone's
-fix); `water` and `shelter` added to the categories (from the map pack's OSM data); `land_access` added; the result
-adds `map_region` and `map_region_age`.
-
-Result (JSON). The tool writes `"address": "nav:<route_id>"` as the first field; the framework replaces it with `"n"`
-and puts `"ok": true` in front (the example shows `ok`; the app's `n` follows it). The example below is the recorded
-The reference assistant result `offroad-v24-12-t1-h` (`packages/cache_search/cli/tests/fixtures/recorded_navigate/`, request: from "Kuna",
-to "Swan Falls Dam", near "Kuna, Idaho", mode drive), with its values as recorded, the fields written in the order the
-tool writes them, `pins` taken out (Cache has no pins), and `map_region` and `map_region_age` added as the tool emits
-them, plus `direction_from_start` and the `lat` and `lon` of both matched places (Cache's additions; the coordinates shown are illustrative, not recorded). The recording shows the reference assistant's geocoder values for `county`, `distance_km` and `near`; see the places-pack note below.
-
-```json
-{
-  "ok": true,
-  "mode": "drive",
-  "location_bias": "near:Kuna, Ada, Idaho, United States",
-  "route_id": "a7650ad16e34abd2",
-  "from_matched": {
-    "place_name": "Kuna High School",
-    "kind": "poi",
-    "street": "East Deer Flat Road",
-    "locality": "Kuna",
-    "county": "Ada",
-    "state": "ID",
-    "distance_km": 1.4,
-    "near": {
-      "county": "Ada",
-      "distance_m": 0,
-      "housenumber": "637",
-      "locality": "Kuna",
-      "name": "Kuna High School",
-      "state": "ID",
-      "street": "East Deer Flat Road"
-    },
-    "snap_distance_m": 10,
-    "lat": 43.49184,
-    "lon": -116.42033
-  },
-  "to_matched": {
-    "place_name": "Swan Falls Storage",
-    "kind": "poi",
-    "street": "South Swan Falls Road",
-    "locality": "Kuna",
-    "county": "Ada",
-    "state": "ID",
-    "phone": "+1 208 555 0100",
-    "website": null,
-    "hours": "Mo-Fr 08:00-18:00; Sa 09:00-12:00",
-    "open_status": "Open now (closes 18:00)",
-    "distance_km": 0.7,
-    "near": {
-      "county": "Ada",
-      "distance_m": 0,
-      "housenumber": "387",
-      "locality": "Kuna",
-      "name": "Swan Falls Storage",
-      "state": "ID",
-      "street": "South Swan Falls Road"
-    },
-    "snap_distance_m": 21,
-    "lat": 43.4629,
-    "lon": -116.418
-  },
-  "other_destination_candidates": [
-    {
-      "place_name": "Swan Falls Assisted Living",
-      "kind": "poi",
-      "street": "West White Way",
-      "locality": "Kuna",
-      "county": "Ada",
-      "state": "ID",
-      "distance_km": 1.2
-    },
-    {
-      "place_name": "Swan Falls Family Dentistry",
-      "kind": "poi",
-      "street": "North Linder Road",
-      "locality": "Kuna",
-      "county": "Ada",
-      "state": "ID",
-      "distance_km": 1.5
-    }
-  ],
-  "distance_mi": 1.99,
-  "distance_km": 3.21,
-  "duration_minutes": 6.0,
-  "direction_from_start": "south",
-  "major_roads": [
-    {
-      "name": "North Linder Road",
-      "distance_km": 1.38
-    },
-    {
-      "name": "East Deer Flat Road",
-      "distance_km": 0.54
-    },
-    {
-      "name": "South Swan Falls Road",
-      "distance_km": 0.39
-    }
-  ],
-  "traffic": null,
-  "offroad_mi": 0.11,
-  "offroad_note": "Off-road legs are straight lines between turn points over a ~15 m elevation grid with no path on the ground; follow legs run along the mapped road, track or trail they name.",
-  "map_region": "Idaho",
-  "map_region_age": "12 days old",
-  "hours_note": "Opening hours come from the map data (12 days old) and can be wrong, especially on holidays."
-}
-```
-
-Fields:
-- `location_bias` says where matches were preferred: `sender_node_position` (the phone's fix), `near:<town>` (the
-  place found for `near`), or `from_place` (the matched start); null when none applied.
-- `route_id` is the router's id for the route, the same value the tool's `n` address is built from (the ends, the mode,
-  and the land access when it is not `pragmatic`).
-- `from_matched` and `to_matched` carry `place_name`, `kind`, `street`, `locality`, `county`, `state`, `distance_km`
-  (km from the search's bias point), then `near` and `snap_distance_m` (how far the end was moved onto the road
-  network; null when not known). `er_tier` follows `distance_km` for an emergency room, when the places source gives one: an integer 1 to 3 (the reference server's tiers;
-  1 is a hospital with an emergency department listing, 3 a hospital without one; the installed places pack gives 1 or 3),
-  unlike nearby's string `er_tier`. It is followed by `emergency_department_confirmed` (true only for tier 1). An unconfirmed hospital fallback also has a `note` explaining that its emergency department is not confirmed in the installed data; neither the selected destination nor an alternative may be presented as a confirmed emergency room on that evidence. After `snap_distance_m` come `lat` and `lon`, the matched place's coordinates rounded to 5 decimals.
-- **The user's map layers.** `to` and `from` match a point of the user's own map layers by its exact name (ignoring case
-  and extra spaces) after `lat,lon` text and saved places and before the places search. The matched place then has
-  `"kind": "layer_point"` and `kind_label` right after `kind`: the layer's name (`kind_label` appears only on layer points),
-  and `locality` is the nearest town. When points of the same name are in several layers, the one in the most recently used
-  layer is matched and the others go first into `other_destination_candidates`. Hidden and private layers are matched too.
-  Only points: a layer's lines and areas are map-only.
-- `other_destination_candidates` has up to 2 other matches (the same place fields, no `near`); empty when none. On a
-  nearest-place search each entry also has `drive_min` (the travel time in minutes, for every mode; null when it could not be timed).
-- `nearest_search` (`{"to_type": ..., "ranked_by": ..., "warnings": []}`) is present only for a `to_type` search, after `other_destination_candidates`. `ranked_by` is `"drive"` when the candidates were ranked by drive time (whatever the travel `mode`: walk and bike searches also say `drive`) and `"distance"` when routing failed for every candidate and the straight-line order stood; it is never the mode name. `warnings` is always a list of strings: `[]` when there are none, and one entry saying that routing failed when `ranked_by` is `"distance"`. (the reference assistant passes the reference server's values through: `ref_places/nearby.py` `_rank`.)
-- `direction_from_start` is the compass direction of the straight-line (initial great-circle) bearing from the start to the destination, one lower-case word of eight: `north`, `northeast`, `east`, `southeast`, `south`, `southwest`, `west`, `northwest` (45 degree sectors centred on each point). It follows `duration_minutes`.
-- `major_roads` is a list of `{"name", "distance_km"}`.
-- `traffic` follows `major_roads` on every route: null when there is no traffic data (no traffic key, offline, or no
-  traffic source on the phone), which is every route for now; the source (TomTom flow data adjusting the road route) is
-  not wired yet. When there is data it is
-  `{"delay_min": 7.5, "as_of": "2026-10-29T08:10:00-06:00", "source": "TomTom", "slow_sections": [{"name": "I-84", "delay_min": 6.0}]}`:
-  the extra minutes traffic adds to the whole route (already in `duration_minutes`), when the traffic data was read (local
-  time, ISO 8601 with offset), where it came from, and the slowed roads with their own delays (empty when none). The
-  assistant mentions traffic only when it is not null. Project decision (2026-10-29).
-- `offroad_mi` and `offroad_note` appear only when the route has off-road legs. `offroad_note` is the reference assistant's text with the grid
-  size corrected to "~15 m" (the reference assistant says ~30 m; the router's grid is the global z12 pixel grid, 13-15 m across the
-  continental US); the example above shows Cache's text.
-- When the destination is a place from the places data (not a town, saved place, address or coordinates), `to_matched`
-  has `phone`, `website`, `hours` (null when unknown) and `open_status` after `state`, as in nearby (**Place details**,
-  under nearby). They are not on `from_matched` or `other_destination_candidates`. `hours_note` follows `map_region_age`
-  when the destination has `hours`.
-- A destination (a place or a town) with a summary or a Wikipedia title has `about` then `wikipedia` on `to_matched`, after
-  `open_status` when it has one, otherwise after `state`, and before `distance_km` (**Place summary and article**, under
-  nearby). Never on `from_matched` or `other_destination_candidates`; also on the `to_matched` beside an error.
-- `warnings` appears only when there is one. Each entry is `{"code": "offroad_unavailable", "end": "from" | "to",
-  "road_point": {"lat", "lon"}, "gap_m": N, "reason": R, "detail": D}`: that end is away from the road network
-  (an end moved to a public road, above, is not), the route stops at `road_point`, and `gap_m` is how many metres short of the requested end it stops. `reason` and
-  `detail` say why that end got no off-road leg:
-
-  | `reason` | when | `detail` |
-  |---|---|---|
-  | `not_downloaded` | no off-road data is installed, or the end is outside it | `Off-road data for this area isn't on the phone. Download a region that covers it in Maps › Layers › Download a region; if that region is already downloaded, open it there and tap Add.` |
-  | `no_way_found` | the off-road data covers the end, but the off-road router found no way to it (or the area was too large) | `Cache couldn't find an off-road way between the road and this point.` |
-  | `no_data` | no off-road data exists for the area (not produced yet: it needs the tiled off-road data, which knows its empty cells) | `There is no off-road data for this area.` |
-
-  ```json
-  {"code": "offroad_unavailable", "end": "to", "road_point": {"lat": 44.221, "lon": -114.9318}, "gap_m": 1234,
-   "reason": "not_downloaded", "detail": "Off-road data for this area isn't on the phone. Download a region that covers it in Maps › Layers › Download a region; if that region is already downloaded, open it there and tap Add."}
-  ```
-- `map_region` and `map_region_age` name the installed map region and how old it is ("12 days old"; "unknown" when
-  the age cannot be read).
-
-**Places pack.** `county`, `distance_km`, `near` and `er_tier` come from the places pack. Until the pack is installed
-they are `null` (`county`, `distance_km`, `near`; a place the user gave as coordinates or a saved place has them null
-too), and `er_tier` is left out. Cache has no reverse geocoder, so `near` is `null` on every result for now.
-
-**Errors.** `{"ok": false, "error": {"type": ..., "detail": ...}}` as in the Conventions, with two differences: the
-fields below sit at the top level beside `error`, and `detail` is left out when it is empty.
-- `geocode_empty`: nothing matched a name. `error` has `which` (`from` or `to`), `query` and `searched_within_km`
-  (null when unknown); no `detail`.
-- `origin_unknown`: no `from` was given and the phone's location is not known. (Navigate does not use `no_location`.)
-- `nearby_empty`: no place of that type was found. `error` has `to_type` and `warnings` (a list, `[]` when there are none, never null; the reference assistant `nav_runtime.py`); no `detail`.
-- `same_place`: the start and the destination are the same spot.
-- The router's own code is passed through as `error.type` when the route fails, with its message as `detail`:
-  `no_route`, `too_far`, `out_of_coverage`, `route_too_long`, `upstream_timeout`, `internal`.
-- `not_set_up`: no map region is installed (or the router could not start), or the places data is missing for a
-  `to_type` search.
-- `bad_arguments`: for example neither or both of `to` and `to_type`.
-
-`from_matched` and `to_matched` (the place fields above, without `near` and `snap_distance_m`) ride at the top
-level beside `error` on `same_place` and on the router's failures; `nearby_empty` carries `from_matched` only.
-`to_matched` there carries the place details under the same rule; errors have no `hours_note`. When
-the phone's location is known, `error` also has a `hint` on `geocode_empty` for `from` and on `same_place`, telling the
-model it can omit `from`.
-
 ### nearby
 
 ```json
 {"type": "function", "function": {
   "name": "nearby",
-  "description": "List the nearest places of one kind, without directions. Use navigate instead when the person wants to go there. A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+  "description": "List the nearest places or natural features of one kind, with straight-line distance and compass direction. It gives no routes or travel times. A row may include elevation_ft, about (a short summary) and wikipedia (its article title); read its number to open the article.",
   "parameters": {"type": "object", "properties": {
     "category": {"type": "string",
-                 "enum": ["emergency_room", "hospital", "urgent_care", "pharmacy", "fuel", "police", "fire_station", "campground", "trailhead", "water", "shelter"]},
+                 "enum": ["emergency_room", "hospital", "urgent_care", "pharmacy", "fuel", "police", "fire_station", "campground", "trailhead", "water", "shelter", "town", "peak", "river_stream", "lake", "trail"],
+                 "description": "Kind of place. <category ids and descriptions from the profile>."},
     "near": {"type": "string", "minLength": 1, "maxLength": 200,
-             "description": "Town and state, or a place name. Omit to search around the phone's current location."},
+             "description": "Town and state, or a place name, to search around. Omit to search around the phone's current location."},
     "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}},
     "required": ["category"], "additionalProperties": false}}}
 ```
 
 The `category` enum, and a one-line description of each category appended to the property's description, are
-filled at runtime from the category tables of the installed map packs; the values listed above are an example.
+filled at runtime from the category tables of the installed map packs and the user's points. The values above illustrate the updated places pack. `town` is available when a pack is installed and searches its cities, towns and villages. `peak`, `river_stream`, `lake` and `trail` appear when the installed data has rows for them.
 The pack's description of `emergency_room` is "for a hospital in an emergency use emergency_room".
 
 Result:
@@ -422,17 +156,16 @@ Result:
  "places": [
   {"n": 7, "name": "Walgreens", "kind": "pharmacy", "kind_label": "Pharmacy", "street": "1414 Overland Ave", "locality": "Burley", "state": "ID", "distance_mi": 0.8, "direction": "SE", "phone": "+1 208 ...", "website": "https://www.walgreens.com", "hours": "Mo-Fr 08:00-18:00; Sa 09:00-12:00", "open_status": "Open now (closes 18:00)"},
   {"n": 8, "name": "Smith's Pharmacy", "kind": "pharmacy", "kind_label": "Pharmacy", "locality": "Burley", "state": "ID", "distance_mi": 1.6, "direction": "S", "open_status": "Hours not known"}],
+ "distance_note": "Distances are straight-line to the nearest mapped point of each place, not travel distance.",
  "hours_note": "Opening hours come from the map data (12 days old) and can be wrong, especially on holidays.",
  "map_region": "Idaho", "map_region_age": "12 days old"}
 ```
 
-`phone`, `website` and `hours` only when the map data has them; `open_status` on every row (see **Place details**
-below). `hours_note` follows `places` only when at least one row has `hours`.
+Outdoor search groups same-name, same-kind mapped points linked by gaps of up to 5 km for rivers, streams and trails, or up to 1 km for lakes. River and stream segments can link to each other. Results show the closest mapped point of each connected group. Separate groups with the same name and individual peaks each keep their own row. `distance_note` follows `places` in successful results.
 
-On `emergency_room` rows `er_tier` follows `open_status`, as a string: `"confirmed"` (a hospital with an emergency
-department listing) or `"likely"` (a hospital without one); a `"likely"` row then has the pack's `note` ("hospital,
-likely has an emergency room"). Navigate's `er_tier` is an integer instead (see navigate); both are
-as built.
+A row with a valid OSM elevation includes `elevation_ft` and `elevation_m`, rounded to whole units. Its `elevation_source` identifies mapped elevation or, for a summit, surveyed summit elevation. Lake results include `"coverage_note": "Very large lakes and reservoirs can be missing from this list."`
+
+`town`, `peak`, `river_stream`, `lake` and `trail` omit opening hours and `open_status`. On `emergency_room` rows, `er_tier` is `"confirmed"` for a recorded emergency department or `"likely"` for a hospital with a pack note indicating a likely emergency room.
 
 **Place summary and article (S14).** A place from the places data with an entry in the wiki place index has two more keys,
 each left out entirely when it has none (never `null` or `""`), as the last two keys of its row (after `open_status`, and
@@ -445,12 +178,11 @@ after `er_tier` / `note`): `about` then `wikipedia`. Layer points and repeaters 
 - `wikipedia`: the English Wikipedia article title, exactly as the pack's `wikipedia_title` column has it
   (`"Shoshone Falls"`). `read` of the row's number opens the article (see read).
 
-Packs, tiles and the phone's merged database carry `about TEXT` as the last column of `places` and `localities`
+Packs, tiles and the phone's merged database carry `about TEXT` in `places` and `localities`
 (`cache_places/src/schema.rs`). It was added after the first layout without a `tile_schema` change: a reader checks for it,
 and a pack or tile built before it shows no `about` (its `wikipedia` still shows).
 
-**Place details.** A place's phone, website and opening hours are shown in `nearby` rows and on navigate's `to_matched`
-(there is no separate read of a place):
+**Place details.** Nearby rows show phone, website and, where applicable, opening hours from the installed places data.
 - `phone`, `website`: as the map data has them. `hours`: the raw OSM `opening_hours` string.
 - `open_status`, worked out from `hours` at the tool's `now` (the phone's local time; the place is taken to be in the
   phone's time zone). Times are 24-hour; a day other than today (tomorrow included) is named `Mon`..`Sun`:
@@ -490,7 +222,7 @@ Errors: `nearby_empty` (with `category` and `searched_within_km`), `no_location`
 matches `near`; `error` has `query`), and `bad_arguments` (no `category`, a category with no places of that kind
 installed, a `layer_...` category no longer on the phone, an empty `near`, or a `limit` outside 1 to 10).
 
-A `near` counts only when the places data finds a place the query actually names (the geocoder's own name-match bar); a weaker match, such as one shared word, is not used. When the phone's location is known, `nearby` then centres on it and `center` reads `current location (nothing found named "<near>")`; when it is not, the answer is `geocode_empty`. `locate` uses `near` only as a bias and falls back the same way.
+A `near` counts only when the places data finds a place the query actually names (the geocoder's own name-match bar); a weaker match, such as one shared word, is not used. When the phone's location is known, `nearby` then centres on it and `center` reads `current location (nothing found named "<near>")`; when it is not, the answer is `geocode_empty`.
 
 **The user's own points.** After the pack's categories the enum has `repeater` (described "repeater = amateur radio repeaters
 from the user's imported lists") while at least one imported repeater has a position, then one category per map layer with
@@ -533,6 +265,7 @@ in a missing offset or tone from band conventions; it says the list does not sta
   {"n": 4, "name": "TEST3", "kind": "repeater", "kind_label": "Repeater", "locality": "Burley", "distance_mi": 1.6, "direction": "SE",
    "frequency": "147.360 MHz", "offset": "+600 kHz", "tone": "100.0 Hz to transmit and receive", "mode": "FM", "on_air": "no",
    "list": "repeaters-fixture.kml"}],
+ "distance_note": "Distances are straight-line to the nearest mapped point of each place, not travel distance.",
  "map_region": "Idaho", "map_region_age": "12 days old",
  "repeater_note": "From the user's imported repeater list; check the settings before transmitting."}
 ```
@@ -553,6 +286,7 @@ empty). The address is `layer:<layer id>/<point id>` (`layer:y2/1`). Only points
   {"n": 5, "name": "Canal bridge", "kind": "layer_point", "kind_label": "Rally Points", "locality": "Burley", "distance_mi": 1.0, "direction": "SW"},
   {"n": 6, "name": "North gate", "kind": "layer_point", "kind_label": "Rally Points", "locality": "Burley", "distance_mi": 1.0, "direction": "N",
    "notes": "Meet here at dawn. Bring water and the radio."}],
+ "distance_note": "Distances are straight-line to the nearest mapped point of each place, not travel distance.",
  "map_region": "Idaho", "map_region_age": "12 days old"}
 ```
 
@@ -572,35 +306,28 @@ same files. Private layers are shown like the rest.
 ```json
 {"type": "function", "function": {
   "name": "locate",
-  "description": "Where a place is (or where the phone is now): coordinates and the nearest town. Use for \"where am I\" or \"what are the coordinates of X\". A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+  "description": "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.",
   "parameters": {"type": "object", "properties": {
     "place": {"type": "string", "minLength": 1, "maxLength": 300,
-              "description": "Place name. Omit for the phone's current location."},
-    "near": {"type": "string", "minLength": 1, "maxLength": 200}},
+              "description": "Place name, with its town or state when known, e.g. \"Borah Peak, Idaho\". Omit for the phone's current location."},
+    "from": {"type": "string", "minLength": 1, "maxLength": 300,
+             "description": "Optional starting place name for straight-line distance and direction to the named place. Omit to use the phone's location."}},
     "required": [], "additionalProperties": false}}}
 ```
 
-Result (1.0 gives latitude/longitude; 1.x adds the other formats shown):
+A result has a numbered citation, `place_name`, `lat`, `lon`, `lat_lon_dms`, and coordinate codes where available. The current-position result includes the fix time and its accuracy when known. A named place may have `kind` and `kind_label`. A town includes `population` when known. The closest town and its straight-line distance appear when the installed pack can identify one.
 
-```json
-{"ok": true, "n": 9, "place_name": "current location", "lat": 42.53612, "lon": -113.79245,
- "lat_lon_dms": "42°32'10\"N 113°47'33\"W", "nearest_town": "Burley, ID", "distance_to_town_mi": 0.9,
- "accuracy_m": 12, "fixed_at": "2026-10-25T14:20:05-06:00",
- "usng": "12T VN 64780 10230", "plus_code": "85GF+...", "what3words": "///filled.count.soap"}
-```
+The place's OSM `ele` takes precedence. The local elevation layer or the configured desktop PMTiles supplies terrain elevation when no OSM value exists. `elevation_ft` and `elevation_m` are whole numbers. The source is one of:
 
-`what3words` only when it was fetched online or cached for a saved place. For a named place the result also has `kind` and `kind_label`
-right after `place_name` (`"kind": "pharmacy", "kind_label": "Pharmacy"`; a town is `town` / "Town"); the phone's own position has none. Errors: `geocode_empty`, `no_location`.
+- `map data (surveyed summit elevation)` for an OSM summit value and `map data (mapped elevation)` for other OSM elevations.
+- `terrain data (about 15 m grid)` for the terrain layer.
+- `terrain data (about 15 m grid); a summit can read low` for a peak, volcano or saddle sampled from terrain.
 
-A place or town from the places data with a summary or a Wikipedia title has `about` then `wikipedia` after `plus_code`
-(**Place summary and article**, under nearby; each left out when it has none):
-`{..., "plus_code": "85GVH2W2+...", "about": "Shoshone Falls is a waterfall on the Snake River in southern Idaho...", "wikipedia": "Shoshone Falls"}`.
-A saved place, a layer point and the phone's own position have neither.
+Without a sample, the result includes `"elevation_unavailable": "terrain data for this area is not on this phone"`.
 
-`place` also matches a point of the user's own map layers by its exact name (ignoring case and extra spaces), after saved
-places and before the places search, the most recently used layer first (hidden and private layers too). The result then
-has `"kind": "layer_point"`, `"kind_label": "<layer name>"` and the point's address (`layer:<layer id>/<point id>`):
-`{"ok": true, "n": 9, "place_name": "Canal bridge", "kind": "layer_point", "kind_label": "Rally Points", "lat": 42.53, "lon": -113.81, ...}`.
+For a named destination, `distance_mi` (one decimal), `direction` (N, NE, E, SE, S, SW, W or NW) and `distance_note` describe the great-circle line from the phone's fix or the named `from` place. Named origins work without a fix. The phone-only result has no such distance. The retired `near` argument is ignored.
+
+`place` and `from` resolve saved places first, then exact names of user layer points, then the places data. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
 
 ### live_data (one generic tool for every live source)
 
@@ -615,7 +342,7 @@ Schema as the app builds it (example with three installed sources):
 ```json
 {"type": "function", "function": {
   "name": "live_data",
-  "description": "Downloaded live data for a place. Data is downloaded while online and expires. Sources on this phone: weather = weather forecast, current conditions, hourly and daily; alerts = active emergency alerts and evacuation levels; fuel_prices = fuel prices by area and station. Set when to read one period: today, tonight, tomorrow, a weekday name, a date YYYY-MM-DD, or next_days (with days).",
+  "description": "Current conditions that change with time, downloaded for a place: weather, alerts and the other sources listed here. Not for general facts or how-to questions, and only when a listed source covers the subject. Data is downloaded while online and expires. Sources on this phone: weather = weather forecast, current conditions, hourly and daily; alerts = active emergency alerts and evacuation levels; fuel_prices = fuel prices by area and station. Set when to read one period: today, tonight, tomorrow, a weekday name, a date YYYY-MM-DD, or next_days (with days).",
   "parameters": {"type": "object", "properties": {
     "source": {"type": "string", "enum": ["weather", "alerts", "fuel_prices"],
                "description": "Which source to read."},
@@ -857,7 +584,7 @@ tool definition or retraining. The contract with the app (definitions, the confi
 ```json
 {"type": "function", "function": {
   "name": "act",
-  "description": "Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\nplaces.list() - The user's saved places.",
+  "description": "Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:\nplaces.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)\nplaces.list() - The user's saved places.",
   "parameters": {"type": "object", "properties": {
     "action": {"type": "string"},
     "fields": {"type": "object"}},
@@ -886,7 +613,7 @@ objects in `result` with an `address` carry `n` like any other tool result.
 
 Errors: `unknown_action`; `bad_arguments` with `field` and `reason` (`missing`, `unknown_field`, `wrong_type`, `not_allowed`,
 `too_long`, `out_of_range`, `bad_format`); `place_not_found` with `field` and `query`; `not_set_up` (the module is switched off).
-A `place` field takes a saved place name, a place name or address, or `lat,lon`, resolved as `navigate` resolves `to`.
+A `place` field takes a saved place name, a place name or address, or `lat,lon`, resolved by the place resolver.
 
 How the core and the app run the exchange (not seen by the model):
 
@@ -959,12 +686,6 @@ not in the tool list, so the model cannot call it.
 
 Web results are never stored as library content: they exist only in this conversation, with the time they were
 fetched.
-
-## 1.x additions
-
-None at present. Off-road navigate (the `offroad_foot` and `offroad_vehicle` modes and `land_access`) is part of navigate in 1.0, above.
-
----
 
 ## Not tools
 

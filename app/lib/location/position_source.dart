@@ -45,6 +45,12 @@ abstract class PositionSource {
 /// geolocator is the package the Flutter community uses for this (a Flutter Favorite, by Baseflow): it covers
 /// Android and iOS, handles the permission prompt itself, and its position stream needs no background service.
 class GeolocatorSource implements PositionSource {
+  GeolocatorSource({Stream<Position> Function(LocationSettings)? positions, LocationSettings? currentSettings})
+      : _positions = positions ?? ((s) => Geolocator.getPositionStream(locationSettings: s)),
+        _currentSettings = currentSettings ?? const LocationSettings(accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 30));
+
+  final Stream<Position> Function(LocationSettings) _positions;
+  final LocationSettings _currentSettings;
   static LocationPermissionState _state(LocationPermission p) => switch (p) {
         LocationPermission.denied => LocationPermissionState.notAsked,
         LocationPermission.deniedForever => LocationPermissionState.deniedForever,
@@ -78,12 +84,10 @@ class GeolocatorSource implements PositionSource {
   Future<bool> serviceEnabled() => Geolocator.isLocationServiceEnabled();
 
   @override
-  Future<Fix> current() async => _fix(await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(accuracy: LocationAccuracy.best, timeLimit: Duration(seconds: 30)),
-      ));
+  Future<Fix> current() async => _fix(await Geolocator.getCurrentPosition(locationSettings: _currentSettings));
 
   @override
-  Stream<Fix> stream() => Geolocator.getPositionStream(locationSettings: _settings).map(_fix);
+  Stream<Fix> stream() => _positions(_settings).map(_fix);
 
   @override
   Future<void> openAppSettings() => Geolocator.openAppSettings();

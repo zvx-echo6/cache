@@ -36,8 +36,8 @@ pub struct StreetRow {
     pub numbers: Vec<u8>,
 }
 
-const STREET_COLS: &str = "s.id, s.uid, s.street, s.street_expanded, s.locality, s.postal_city, s.postcode, s.state, s.country, s.lat, s.lon, \
-                           s.min_lat, s.max_lat, s.min_lon, s.max_lon, s.numbers";
+const STREET_BOUNDS_COLS: &str = "s.id, s.uid, s.street, s.street_expanded, s.locality, s.postal_city, s.postcode, s.state, s.country, s.lat, s.lon, \
+                                  s.min_lat, s.max_lat, s.min_lon, s.max_lon";
 
 fn street_row(r: &rusqlite::Row) -> rusqlite::Result<StreetRow> {
     Ok(StreetRow {
@@ -101,9 +101,21 @@ impl Pack {
 
     /// Street rows whose street (source or expanded form) matches the FTS5 expression, best `limit` first.
     pub fn fts_streets(&self, fts: &str, limit: usize) -> Result<Vec<StreetRow>> {
+        self.fts_streets_columns(fts, limit, true)
+    }
+
+    /// Test whether the match runs past a budget without scoring or sorting any streets.
+    pub(crate) fn fts_streets_exceed(&self, fts: &str, limit: usize) -> Result<bool> {
         let conn = self.conn();
-        let mut st = conn.prepare(&format!(
-            "SELECT {STREET_COLS} FROM (SELECT rowid AS id, bm25(addr_fts) AS b FROM addr_fts WHERE addr_fts MATCH ?1 ORDER BY b LIMIT ?2) f \
+        let mut st = conn.prepare_cached("SELECT 1 FROM addr_fts WHERE addr_fts MATCH ?1 LIMIT 1 OFFSET ?2")?;
+        Ok(st.exists(params![fts, limit as i64])?)
+    }
+
+    pub(crate) fn fts_streets_columns(&self, fts: &str, limit: usize, numbers: bool) -> Result<Vec<StreetRow>> {
+        let conn = self.conn();
+        let numbers = if numbers { "s.numbers" } else { "X''" };
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT {STREET_BOUNDS_COLS}, {numbers} FROM (SELECT rowid AS id, bm25(addr_fts) AS b FROM addr_fts WHERE addr_fts MATCH ?1 ORDER BY b LIMIT ?2) f \
              JOIN addr_streets s ON s.id = f.id ORDER BY f.b"
         ))?;
         let rows = st.query_map(params![fts, limit as i64], street_row)?;
@@ -114,9 +126,14 @@ impl Pack {
     /// be cut by text score alone, before the town or the distance is looked at. Ordered by the centre of the row's box in the
     /// R-tree; only the rows kept are read.
     pub fn fts_streets_near(&self, fts: &str, lat: f64, lon: f64, limit: usize) -> Result<Vec<StreetRow>> {
+        self.fts_streets_near_columns(fts, lat, lon, limit, true)
+    }
+
+    pub(crate) fn fts_streets_near_columns(&self, fts: &str, lat: f64, lon: f64, limit: usize, numbers: bool) -> Result<Vec<StreetRow>> {
         let conn = self.conn();
-        let mut st = conn.prepare(&format!(
-            "SELECT {STREET_COLS} FROM (SELECT f.rowid AS id, (r.min_lat + r.max_lat) / 2 AS la, (r.min_lon + r.max_lon) / 2 AS lo \
+        let numbers = if numbers { "s.numbers" } else { "X''" };
+        let mut st = conn.prepare_cached(&format!(
+            "SELECT {STREET_BOUNDS_COLS}, {numbers} FROM (SELECT f.rowid AS id, (r.min_lat + r.max_lat) / 2 AS la, (r.min_lon + r.max_lon) / 2 AS lo \
              FROM addr_fts f JOIN addr_rt r ON r.id = f.rowid WHERE addr_fts MATCH ?1 \
              ORDER BY (la - ?2) * (la - ?2) + (lo - ?3) * (lo - ?3) * ?4 LIMIT ?5) n JOIN addr_streets s ON s.id = n.id"
         ))?;
@@ -126,7 +143,7 @@ impl Pack {
 
     pub fn street_by_uid(&self, uid: &str) -> Result<Option<StreetRow>> {
         let conn = self.conn();
-        Ok(conn.query_row(&format!("SELECT {STREET_COLS} FROM addr_streets s WHERE s.uid = ?1 LIMIT 1"), params![uid], street_row).optional()?)
+        Ok(conn.query_row(&format!("SELECT {STREET_BOUNDS_COLS}, s.numbers FROM addr_streets s WHERE s.uid = ?1 LIMIT 1"), params![uid], street_row).optional()?)
     }
 
     /// The rows joined to `row`: the same street, town and postcode, within [`JOIN_KM`] of it (and of each other); `row`
@@ -175,7 +192,7 @@ impl Pack {
         let (a, b, c, d) = crate::geo::bbox_around(lat, lon, radius_km);
         let conn = self.conn();
         let mut st = conn.prepare(&format!(
-            "SELECT {STREET_COLS} FROM addr_rt r JOIN addr_streets s ON s.id = r.id \
+            "SELECT {STREET_BOUNDS_COLS}, s.numbers FROM addr_rt r JOIN addr_streets s ON s.id = r.id \
              WHERE r.max_lat >= ?1 AND r.min_lat <= ?2 AND r.max_lon >= ?3 AND r.min_lon <= ?4 LIMIT ?5"
         ))?;
         let rows = st.query_map(params![a, b, c, d, limit as i64], street_row)?;

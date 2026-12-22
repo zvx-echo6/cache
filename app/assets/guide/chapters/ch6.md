@@ -44,7 +44,7 @@ If one keeps coming back, note the exact words for whoever supports your copy.
 - "No answer was produced." or "The model stopped without an answer": ask again in other words, or tap "New chat". Try another model if it repeats.
 - "Not from your sources": the answer isn't from your device or a search. Check it.
 - "Searched your sources, but cites none of them": Cache searched, but the answer doesn't name a source. Check it.
-- "Navigation unavailable: this route snapshot is no longer available.": ask for directions again.
+- "Navigation unavailable: this route snapshot is no longer available.": open the destination in Maps and tap "Directions".
 - "Report saved on this device. Find it in the Ask settings." Open "Reported answers" in the Ask settings to read your report.
 - "Ask needs a model on this device.": you have no model. Tap "Choose a model". See Use Cache with no model in chapter 2.
 - "A model is downloading. Ask turns on when it is ready.": wait, or tap "See download".
@@ -241,11 +241,12 @@ In the layer definition editor (["Maps" > "Maps settings" > "Advanced"](cache://
 
 ## Map search messages
 
-Under "Search places or coordinates":
+Under "Search places and pins":
 - `Nothing found for "[words]"`: try other words, a nearby town or coordinates.
 - "No places on this device.": tap "Get a region".
 - "No places downloaded here.": tap "Get this area".
 - "Getting places for this area…": wait. Results appear by themselves.
+- "No longer available": the selected item is no longer in the search source.
 
 ## Directions messages
 

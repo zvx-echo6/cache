@@ -422,7 +422,7 @@ const String kStillHeldByAll = 'Still paused: all your groups are paused. Resume
 String yourLocationLine(GroupSharing s, String group, DateTime now) {
   if (s.isSharing) return 'Only people in $group see it.';
   if (s.isPaused) {
-    final when = s.pausedUntil == null ? 'Paused' : 'Paused until ${untilText(s.pausedUntil!, now)}';
+    final when = s.pausedUntil == null ? 'Paused. Tap “Share again now” to resume' : 'Paused until ${untilText(s.pausedUntil!, now)}';
     return '$when. Nothing new goes to $group; members may still see your last shared location.';
   }
   return "Off. You're not sending your location to $group.";
@@ -457,17 +457,18 @@ String linkedAddedText({required int asked, required int already}) {
 }
 
 /// Under an invite code: until when it works, and that a member says yes to each request.
-/// One code at a time: a new code made on this phone (for any group) ends the one before. [alone]: this device is the only member, so it
-/// is the one that says yes.
-String inviteCodeNote(DateTime until, DateTime now, {bool alone = false}) =>
-    'Anyone with this code can ask to join until ${untilText(until, now)}, or until you make another code on this phone. ${approverText(alone)}';
+/// Older engines only keep one code for the whole device.
+String inviteCodeNote(DateTime until, DateTime now, {bool alone = false, bool perGroup = false}) {
+  final replacement = perGroup ? 'for this group on this phone' : 'on this phone';
+  return 'Anyone with this code can ask to join until ${untilText(until, now)}, or until you make another code $replacement. ${approverText(alone)}';
+}
 
 /// Who says yes to someone new: another member, or this device when it is the only one.
 String approverText(bool alone) => alone ? 'You say yes to each one, as you are the only member.' : 'Someone in the group says yes to each one.';
 
-/// What "Send a link" sends: the link, and the code with where to type it for someone whose app does not open links.
+/// The text-only legacy invite for an engine that cannot supply a full anchor and tag.
 String inviteMessage({required String group, required String link, required String code, required DateTime until, required DateTime now}) =>
-    'Join my group "$group" in Cache: $link\nNo link? Open Cache > Groups > Join a group > Enter code and type $code. Works until ${untilText(until, now)}, unless I make a new code before then.';
+    'Join my group "$group" in Cache: $link\nNo link? Open Cache → Modules → Join a group and type $code. Works until ${untilText(until, now)}, unless I make a new code before then.';
 
 /// The card of a request this device made, while it waits: who to ask, that the page need not stay open, and when it ends.
 String waitingText(String group, DateTime? expires, DateTime now) {
@@ -559,6 +560,12 @@ String freshInviteAsk(String group) =>
   final m = engineMessage.trim().toLowerCase();
   if (m.contains(kEngineStaleInvite)) return (text: kStaleInvite, askFresh: true);
   if (m.contains(kEngineWrongGroup)) return (text: kWrongGroupInvite, askFresh: true);
+  if (m.contains('not being shown any more') || m.contains('that code is not right')) {
+    return (text: 'This code has expired or been replaced. Ask the person who invited you for a fresh invite.', askFresh: true);
+  }
+  if (m.contains('no device announcing that code was heard')) {
+    return (text: 'Cache could not reach the device that sent this invite. Ask the sender to come online, then try again.', askFresh: false);
+  }
   return (text: engineMessage, askFresh: false);
 }
 

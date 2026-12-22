@@ -101,6 +101,8 @@ jni = "=0.21.1"
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+# Encode the stored Terrarium WebP witness for the phone's local elevation path.
+image-webp = "0.2"
 # Loopback hooks for the guard tests; a dev-dependency only, so a release build never has them.
 cache_netguard = { path = "../cache_netguard", features = ["test-hooks"] }
 # Test-only: builds a real partial snapshot locally with Qdrant's own segment snapshot code (same rev, already in

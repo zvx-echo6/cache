@@ -43,7 +43,7 @@ String? cleanAnchor(String? anchor) {
 
 /// [name] cut to at most [kLinkNameMaxBytes] bytes of UTF-8 on a character boundary, trimmed.
 String clipLinkName(String? name) {
-  final t = (name ?? '').trim();
+  final t = (name ?? '').replaceAll(_displayControls, ' ').trim();
   if (utf8.encode(t).length <= kLinkNameMaxBytes) return t;
   final out = StringBuffer();
   var bytes = 0;
@@ -104,11 +104,7 @@ String? shortLinkDestination(String code) {
 /// Whether [code] is a group invite code rather than a device link code. Both start `CACHE-`; the body tells them apart: a group
 /// invite is 16 base32 characters (a 10 byte destination prefix and secret), or 20 with the fifth group the engine adds to check the
 /// group (CACHE-XXXX-XXXX-XXXX-XXXX-YYYY); a device link code is 34 (cache_sync, `SHORT_LEN`).
-bool isGroupInviteCode(String code) {
-  final c = code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
-  final body = c.length - 'CACHE'.length;
-  return isShortLinkCode(code) && (body == 16 || body == 20);
-}
+bool isGroupInviteCode(String code) => _groupBody(code) != null;
 
 /// The link to show in a QR and to share, for [code] (a short `CACHE-…` or a long `CACHE1-…` link code), with a group invite's name
 /// and anchor when given.
@@ -234,5 +230,155 @@ LinkCodeInfo decodeLinkCode(String code) {
     throw const BadLinkCode(kDamagedCode);
   } on TypeError {
     throw const BadLinkCode(kDamagedCode);
+  }
+}
+
+const _groupInvitePath = 'https://cached.info/join';
+const groupInvitePrefix = '$_groupInvitePath#';
+const _inviteHeaderBytes = 3;
+const _inviteCodeBytes = 10;
+const _inviteAnchorBytes = 48;
+const _inviteRequiredBytes = _inviteHeaderBytes + _inviteCodeBytes + _inviteAnchorBytes;
+final _inviteFragment = RegExp(r'^[A-Za-z0-9_-]{82,167}$');
+final _webScheme = RegExp(r'^https?:', caseSensitive: false);
+final _groupCode = RegExp(r'^CACHE([A-Z2-7]{16}(?:[A-Z2-7]{4})?)$');
+final _displayControls = RegExp(r'[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+', unicode: true);
+
+/// An untrusted invite. Keep the code and anchor together through submission.
+class GroupInviteLink {
+  const GroupInviteLink({required this.code, this.anchor, this.name});
+
+  final String code;
+  final String? anchor;
+  final String? name;
+}
+
+String _groupCodeFromBody(String body) =>
+    'CACHE-${[for (var i = 0; i < body.length; i += 4) body.substring(i, i + 4)].join('-')}';
+
+String? _groupBody(String code) {
+  if (code.length > kLinkMaxPayload) return null;
+  return _groupCode.firstMatch(code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase())?.group(1);
+}
+
+String? _inviteName(String? hint) {
+  final name = clipLinkName(hint);
+  return name.isEmpty ? null : name;
+}
+
+String _inviteBase64(List<int> bytes) => base64UrlEncode(bytes).replaceAll('=', '');
+
+/// The v1 wire form includes all 20 tag bits and the entire roster anchor.
+String? buildGroupInviteUrl(String code, {required String? anchor, String? groupName}) {
+  final body = _groupBody(code);
+  final fullAnchor = cleanAnchor(anchor);
+  if (body == null || body.length != 20 || fullAnchor == null) return null;
+  var header = 1;
+  for (final char in body.substring(16).split('')) {
+    header = (header << 5) | _b32.indexOf(char);
+  }
+  final bytes = [
+    header >> 16,
+    (header >> 8) & 255,
+    header & 255,
+    ..._base32(body.substring(0, 16))!,
+    for (var i = 0; i < fullAnchor.length; i += 2) int.parse(fullAnchor.substring(i, i + 2), radix: 16),
+    ...utf8.encode(_inviteName(groupName) ?? ''),
+  ];
+  return '$groupInvitePrefix${_inviteBase64(bytes)}';
+}
+
+GroupInviteLink _decodeGroupInviteUrl(String text) {
+  const bad = BadLinkCode('This group invite link is damaged. Ask for a fresh invite.');
+  if (text == _groupInvitePath || text.length > groupInvitePrefix.length + 167) throw bad;
+  final fragment = text.substring(groupInvitePrefix.length);
+  if (!_inviteFragment.hasMatch(fragment)) throw bad;
+  try {
+    final bytes = base64Url.decode(base64Url.normalize(fragment));
+    if (bytes.length < _inviteRequiredBytes ||
+        bytes.length > _inviteRequiredBytes + kLinkNameMaxBytes ||
+        _inviteBase64(bytes) != fragment ||
+        bytes[0] >> 4 != 1) {
+      throw bad;
+    }
+    final body = StringBuffer();
+    var accumulator = 0;
+    var bits = 0;
+    for (final byte in bytes.getRange(_inviteHeaderBytes, _inviteHeaderBytes + _inviteCodeBytes)) {
+      accumulator = (accumulator << 8) | byte;
+      bits += 8;
+      while (bits >= 5) {
+        bits -= 5;
+        body.write(_b32[(accumulator >> bits) & 31]);
+      }
+      accumulator &= (1 << bits) - 1;
+    }
+    final tag = ((bytes[0] & 15) << 16) | (bytes[1] << 8) | bytes[2];
+    for (var shift = 15; shift >= 0; shift -= 5) {
+      body.write(_b32[(tag >> shift) & 31]);
+    }
+    return GroupInviteLink(
+      code: _groupCodeFromBody(body.toString()),
+      anchor: bytes.getRange(_inviteHeaderBytes + _inviteCodeBytes, _inviteRequiredBytes)
+          .map((byte) => byte.toRadixString(16).padLeft(2, '0')).join(),
+      name: _inviteName(utf8.decode(bytes.sublist(_inviteRequiredBytes))),
+    );
+  } on FormatException {
+    throw bad;
+  }
+}
+
+/// Null for device links and ordinary text. A damaged, recognized group invite throws.
+GroupInviteLink? groupInviteFrom(String text) {
+  final input = text.trim();
+  // Match the spelling before a URI parser can normalize the authority or path.
+  if (input == _groupInvitePath || input.startsWith(groupInvitePrefix)) return _decodeGroupInviteUrl(input);
+  final legacy = isLinkUrl(text);
+  if (_webScheme.hasMatch(input)) throw const BadLinkCode(kNotACode);
+  if (text.length > kLinkMaxPayload + kLinkPrefix.length) return null;
+
+  final String code;
+  try {
+    code = legacy ? linkCodeFrom(text) : text;
+  } on BadLinkCode {
+    // An unreadable legacy payload cannot be classified as a group code. Sharing still says why it cannot be read.
+    return null;
+  }
+  final body = _groupBody(code);
+  if (body == null) {
+    final compact = code.replaceAll(RegExp(r'[\s-]'), '').toUpperCase();
+    if (isShortLinkCode(code) && (compact.length == 21 || compact.length == 25)) {
+      throw const BadLinkCode('This group invite code is damaged. Ask for a fresh invite.');
+    }
+    return null;
+  }
+
+  String? anchor;
+  if (legacy) {
+    final query = text.split('#').first;
+    final start = query.indexOf('?');
+    if (start >= 0) {
+      for (final field in query.substring(start + 1).split('&')) {
+        final equal = field.indexOf('=');
+        final key = equal < 0 ? field : field.substring(0, equal);
+        if (_decodeLegacyQueryPart(key) != kLinkAnchorKey) continue;
+        final raw = equal < 0 ? null : _decodeLegacyQueryPart(field.substring(equal + 1));
+        if (anchor != null || raw == null || !_anchor.hasMatch(raw)) {
+          throw const BadLinkCode('This group invite has a damaged roster anchor. Ask for a fresh invite.');
+        }
+        anchor = raw.toLowerCase();
+      }
+    }
+  }
+  return GroupInviteLink(code: _groupCodeFromBody(body), anchor: anchor, name: legacy ? _inviteName(linkGroupNameFrom(text)) : null);
+}
+
+String? _decodeLegacyQueryPart(String text) {
+  try {
+    return Uri.decodeQueryComponent(text);
+  } on FormatException {
+    return null;
+  } on ArgumentError {
+    return null;
   }
 }

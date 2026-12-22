@@ -2,7 +2,7 @@
 
 Runs in a container (python:3.12-slim with duckdb==1.1.3, pip-installed inside the container only):
 
-    python overture_extract.py --release 2026-10-21.0 --bbox=W,S,E,N --out DIR [--threads 12] [--memory 10GB]
+    python overture_extract.py --release 2026-10-21.0 --bbox=W,S,E,N --out DIR [--threads 12] [--memory 10GB] [--places-only]
 
 Writes to DIR:
 - overture_places.csv: the 14 columns `places_pack` has always read (id, geometry as hex WKB, name, basic_category,
@@ -16,6 +16,8 @@ Writes to DIR:
 - overture_taxonomy.tsv: every category of the release's taxonomy that any place has as its primary (worldwide, not only
   the box), with its path (`taxonomy.hierarchy`, " > "-joined; the most common one when places disagree). The kind
   descriptions fall back to it.
+
+With --places-only, writes only overture_places.csv with the 14 columns used by the single-region recipe.
 """
 
 import argparse
@@ -32,6 +34,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--memory", default="8GB")
+    ap.add_argument("--places-only", action="store_true", help="Export the 14 columns used by places_pack build")
     a = ap.parse_args()
     w, s, e, n = (float(x) for x in a.bbox.split(","))
     os.makedirs(a.out, exist_ok=True)
@@ -45,6 +48,17 @@ def main():
     # one street at a time.)
     # Valhalla level 1 (cache_places::schema::tile_id_l1): row * 360 + column, a point on an edge goes north-east.
     tile = "CAST(floor(ST_Y(geometry) + 90) * 360 + floor(ST_X(geometry) + 180) AS INTEGER)"
+    tile_columns = ""
+    order_by = "id"
+    if not a.places_only:
+        tile_columns = f""",
+                 taxonomy."primary" AS taxonomy_primary,
+                 regexp_replace(addresses[1].freeform, '\\s+', ' ', 'g') AS street,
+                 addresses[1].locality AS locality,
+                 addresses[1].postcode AS postcode,
+                 addresses[1].region AS region,
+                 {tile} AS tile"""
+        order_by = "tile, id"
 
     t = time.time()
     c.execute(f"""
@@ -62,19 +76,16 @@ def main():
                  list_filter(sources, x -> x.dataset = 'OpenStreetMap')[1].record_id[1:1] AS osm_type,
                  regexp_extract(list_filter(sources, x -> x.dataset = 'OpenStreetMap')[1].record_id, '^[nwr]?([0-9]+)', 1) AS osm_id,
                  sources[1].record_id AS source_record_id,
-                 array_to_string(list_transform(sources, x -> x.dataset), ';') AS raw_sources,
-                 taxonomy."primary" AS taxonomy_primary,
-                 regexp_replace(addresses[1].freeform, '\\s+', ' ', 'g') AS street,
-                 addresses[1].locality AS locality,
-                 addresses[1].postcode AS postcode,
-                 addresses[1].region AS region,
-                 {tile} AS tile
+                 array_to_string(list_transform(sources, x -> x.dataset), ';') AS raw_sources{tile_columns}
           FROM read_parquet('{root}/theme=places/type=place/*')
           WHERE {box} AND coalesce(operating_status, '') <> 'permanently_closed'
-          ORDER BY tile, id
+          ORDER BY {order_by}
         ) TO '{os.path.join(a.out, 'overture_places.csv')}' (HEADER, DELIMITER ',')
     """)
     print(f"places {c.execute(f"SELECT count(*) FROM read_csv('{os.path.join(a.out, 'overture_places.csv')}')").fetchone()[0]} in {time.time() - t:.0f} s", flush=True)
+
+    if a.places_only:
+        return
 
     t = time.time()
     c.execute(f"""

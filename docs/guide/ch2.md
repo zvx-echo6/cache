@@ -239,17 +239,11 @@ To turn it off for your questions:
 
 - If the device blocks location, the switch is grayed out. It says "Blocked in the device's settings" or "The device's location is switched off".
 
-## Open a route from Ask
+## Open a place from Ask
 
-When the assistant works out a route, the answer has an "Open navigation" button.
+Tap the cited place in the answer to open its card in Maps. Tap "Directions" on the card to plan a route.
 
-![An answer with Open navigation](shot:ask-open-navigation)
-
-1. Tap "Open navigation". The route opens in "Maps".
-2. Tap "Start" to be guided.
-
-- If you see "Navigation unavailable: this route snapshot is no longer available.", ask for directions again.
-- If you're already guiding, Cache says "Finish or end the route first".
+An older answer can still show "Open navigation". If that route is no longer available, open the destination in Maps and tap "Directions".
 
 ## Switch or unload the model in Ask
 
@@ -365,15 +359,18 @@ To delete all chats, open ["Ask settings"](cache://settings/assistant), choose "
 
 ## Search the map
 
-Search finds places, towns, addresses, coordinates and offline regions.
+Search finds places, towns, streets, addresses, coordinates and offline regions. It also finds your notebook pins, imported layers and repeater lists, and group members shown on the map.
 
 1. Open "Maps".
-2. Tap "Search places, regions or coordinates" and type.
-3. Tap a place's name for its card. For a route, tap the directions arrow beside its name ("Directions to [place]"). The route preview opens straight away.
+2. Tap "Search places and pins" and type.
+3. Tap a name for its map card. For a route, tap the directions arrow beside its name ("Directions to [place]"). The route preview opens straight away.
+
+Exact towns and categories appear first, followed by up to three personal name matches and the three nearest exact place names. You can look up a street by name, add the town if you know it, or paste plain UTM such as `11T 563412 4812345`. A group result shows the age of its position and marks a last known position. Results for hidden layers and hidden members are marked "hidden". Tapping one shows the result and leaves it hidden on the map.
+For a map-margin pair such as `563412mE 4812345mN`, center Maps in the same UTM zone and hemisphere before searching, or include the zone and band.
 
 To download a different region, type its name in the same box. Tap the result marked "Offline region", check the area and size, then tap "Download". Region search needs a connection the first time.
 
-- If you see "No places on this device.", tap "Get a region".
+- If you see "No places on this device.", your own pins and layers still work. Tap "Get a region" for offline places and addresses.
 - If you see "No places downloaded here.", tap "Get this area".
 - If you see "Getting places for this area…", wait. The search runs again by itself.
 
@@ -439,7 +436,6 @@ Road directions work offline if the region is downloaded.
 - If you see "Your position is not known yet. Turn on location to get directions from where you are.", tap "Find me" and allow location.
 - If you see "No way found between these places" or "One of these places is outside the downloaded maps", try another way of travel or download the region.
 - If part of a route has no road, that part is dashed.
-- If Ask planned the route, "Open navigation" shows it with the choices that fit it. A route that goes by any vehicle, and on foot where none can go, shows nothing chosen in the first row and says "Ask's route: by any vehicle, on foot where none can go." A route that stays on open land shows neither "Standard" nor "Emergency" chosen and says "Ask's route stays on open land." Tap any choice to plan the route again with it.
 
 ## Leaving the road
 

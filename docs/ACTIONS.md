@@ -41,7 +41,7 @@ Field types:
 | `date` | `YYYY-MM-DD` | |
 | `time` | `HH:MM` (24-hour, local) | |
 | `duration` | ISO 8601 duration, e.g. `PT20M`, `P2D` | |
-| `place` | a saved place name, a place name or address, or `lat,lon` | resolved the way `navigate` resolves `to` |
+| `place` | a saved place name, a place name or address, or `lat,lon` | resolved by the place resolver |
 
 A field may also have `description` (at most 80 characters). Definitions that break these rules are rejected when the module is
 installed, with the reason, and the module's other actions still load.
@@ -51,7 +51,7 @@ installed, with the reason, and the module's other actions still load.
 One tool, `act`, whose description lists every installed action, one line each, in module order and then the module's own order:
 
 ```
-Do something in one of the app's modules. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:
+Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:
 places.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)
 places.list() - The user's saved places.
 home.source_switch(source:wildfires|alerts|weather*, on:boolean*) - Turn a Home data source on or off. (confirm)

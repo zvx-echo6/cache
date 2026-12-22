@@ -133,6 +133,8 @@ pub struct EnrichFrom {
 pub struct CatRule {
     pub source: String,
     #[serde(default)]
+    pub way_only: bool,
+    #[serde(default)]
     pub basic_category: Vec<String>,
     #[serde(default)]
     pub min_confidence: Option<f64>,
@@ -170,7 +172,7 @@ pub struct OsmRule {
 }
 
 fn pair_holds(tags: &[(&str, &str)], key: &str, want: &str) -> bool {
-    tags.iter().any(|(k, v)| *k == key && (want == "*" || want.split('|').any(|w| w == *v)))
+    tags.iter().any(|(k, v)| *k == key && (want == "*" && !v.trim().is_empty() || want.split('|').any(|w| w == *v)))
 }
 
 pub fn osm_matches(tags: &[(&str, &str)], rule_tags: &BTreeMap<String, String>, rule_not: &BTreeMap<String, String>) -> bool {
@@ -236,8 +238,8 @@ impl Rules {
     }
 
     /// The category an OSM element belongs to, from its tags.
-    pub fn osm_category(&self, tags: &[(&str, &str)]) -> Option<&CategoryDef> {
-        self.categories.iter().find(|c| c.rules.iter().any(|r| r.source == "osm" && osm_matches(tags, &r.tags, &r.not)))
+    pub fn osm_category(&self, tags: &[(&str, &str)], is_way: bool) -> Option<&CategoryDef> {
+        self.categories.iter().find(|c| c.rules.iter().any(|r| r.source == "osm" && (!r.way_only || is_way) && osm_matches(tags, &r.tags, &r.not)))
     }
 
     pub fn osm_general(&self, tags: &[(&str, &str)]) -> bool {
@@ -288,6 +290,9 @@ impl Rules {
             .map(|r| {
                 let mut m = serde_json::Map::new();
                 m.insert("source".into(), r.source.clone().into());
+                if r.way_only {
+                    m.insert("way_only".into(), true.into());
+                }
                 if !r.basic_category.is_empty() {
                     m.insert("basic_category".into(), r.basic_category.clone().into());
                 }
@@ -348,22 +353,22 @@ mod tests {
         let ids: Vec<&str> = r.categories.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
-            ["emergency_room", "hospital", "urgent_care", "pharmacy", "fuel", "police", "fire_station", "campground", "trailhead", "water", "shelter"]
+            ["emergency_room", "hospital", "urgent_care", "pharmacy", "fuel", "police", "fire_station", "campground", "trailhead", "water", "shelter", "peak", "river_stream", "lake", "trail"]
         );
     }
 
     #[test]
     fn osm_tag_rules() {
         let r = Rules::parse(DEFAULT).unwrap();
-        assert_eq!(r.osm_category(&[("amenity", "hospital"), ("name", "X")]).unwrap().id, "hospital");
-        assert_eq!(r.osm_category(&[("amenity", "clinic")]).unwrap().id, "urgent_care");
-        assert_eq!(r.osm_category(&[("natural", "spring")]).unwrap().id, "water");
-        assert!(r.osm_category(&[("natural", "spring"), ("drinking_water", "no")]).is_none());
-        assert_eq!(r.osm_category(&[("man_made", "water_well"), ("drinking_water", "yes")]).unwrap().id, "water");
-        assert!(r.osm_category(&[("man_made", "water_well")]).is_none());
-        assert_eq!(r.osm_category(&[("amenity", "shelter"), ("shelter_type", "basic_hut")]).unwrap().id, "shelter");
-        assert!(r.osm_category(&[("amenity", "shelter"), ("shelter_type", "public_transport")]).is_none());
-        assert!(r.osm_category(&[("amenity", "school")]).is_none());
+        assert_eq!(r.osm_category(&[("amenity", "hospital"), ("name", "X")], false).unwrap().id, "hospital");
+        assert_eq!(r.osm_category(&[("amenity", "clinic")], false).unwrap().id, "urgent_care");
+        assert_eq!(r.osm_category(&[("natural", "spring")], false).unwrap().id, "water");
+        assert!(r.osm_category(&[("natural", "spring"), ("drinking_water", "no")], false).is_none());
+        assert_eq!(r.osm_category(&[("man_made", "water_well"), ("drinking_water", "yes")], false).unwrap().id, "water");
+        assert!(r.osm_category(&[("man_made", "water_well")], false).is_none());
+        assert_eq!(r.osm_category(&[("amenity", "shelter"), ("shelter_type", "basic_hut")], false).unwrap().id, "shelter");
+        assert!(r.osm_category(&[("amenity", "shelter"), ("shelter_type", "public_transport")], false).is_none());
+        assert!(r.osm_category(&[("amenity", "school")], false).is_none());
         assert!(r.osm_general(&[("amenity", "school")]));
     }
 

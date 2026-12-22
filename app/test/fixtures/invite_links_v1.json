@@ -1,0 +1,110 @@
+{
+  "valid": [
+    {
+      "label": "zero and empty name",
+      "fragment": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "code": "CACHE-AAAA-AAAA-AAAA-AAAA-AAAA",
+      "anchor": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "name": ""
+    },
+    {
+      "label": "high bits with leading zero",
+      "fragment": "H___AP79_Pv6-fj39gD-_fz7-vn49_b19PPy8fDv7u3s6-rp6Ofm5eTj4uHg397d3Nva2djX1tXU09LR0ENhZsOpIPCfj5U",
+      "code": "CACHE-AD7P-37H3-7L47-R57W-7777",
+      "anchor": "00fefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0",
+      "name": "Café 🏕"
+    },
+    {
+      "label": "maximum UTF-8 length",
+      "fragment": "GONlAP79_Pv6-fj39gD-_fz7-vn49_b19PPy8fDv7u3s6-rp6Ofm5eTj4uHg397d3Nva2djX1tXU09LR0MOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6k",
+      "code": "CACHE-AD7P-37H3-7L47-R57W-RY3F",
+      "anchor": "00fefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0",
+      "name": "éééééééééééééééééééééééééééééééé"
+    },
+    {
+      "label": "injection stays text and controls become spaces",
+      "fragment": "EAEjAAAAAAAAAAAAAAD-_fz7-vn49_b19PPy8fDv7u3s6-rp6Ofm5eTj4uHg397d3Nva2djX1tXU09LR0DxpbWcgb25lcnJvcj14PgpIaeKAriHhoI5FbmQ",
+      "code": "CACHE-AAAA-AAAA-AAAA-AAAA-AAJD",
+      "anchor": "00fefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0dfdedddcdbdad9d8d7d6d5d4d3d2d1d0",
+      "name": "<img onerror=x> Hi ! End"
+    }
+  ],
+  "invalid": [
+    {
+      "label": "unsupported version",
+      "suffix": "IAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "truncated anchor",
+      "suffix": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "noncanonical last sextet",
+      "suffix": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"
+    },
+    {
+      "label": "padding",
+      "suffix": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    },
+    {
+      "label": "escaped alphabet",
+      "suffix": "%45AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "invalid alphabet",
+      "suffix": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA+"
+    },
+    {
+      "label": "oversized",
+      "suffix": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4eHh4"
+    },
+    {
+      "label": "invalid UTF-8",
+      "suffix": "EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMCv"
+    },
+    {
+      "label": "empty fragment",
+      "suffix": ""
+    },
+    {
+      "label": "http://cached.info/join#",
+      "url": "http://cached.info/join#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info.example/join#",
+      "url": "https://cached.info.example/join#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info./join#",
+      "url": "https://cached.info./join#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info:443/join#",
+      "url": "https://cached.info:443/join#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info@cached.info/join#",
+      "url": "https://cached.info@cached.info/join#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info/%6aoin#",
+      "url": "https://cached.info/%6aoin#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info/else/../join#",
+      "url": "https://cached.info/else/../join#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info/join?#",
+      "url": "https://cached.info/join?#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info/join?test=1#",
+      "url": "https://cached.info/join?test=1#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "label": "https://cached.info/join/#",
+      "url": "https://cached.info/join/#EAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    }
+  ]
+}

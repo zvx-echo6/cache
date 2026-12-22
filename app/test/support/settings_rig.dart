@@ -330,6 +330,7 @@ class SettingsRig {
     storage.recentlyDeleted?.dispose();
     webSearch.dispose();
     weather.dispose();
+    location.dispose();
     sharing.dispose();
     maps.dispose();
     await tester.runAsync(() async {

@@ -7,7 +7,7 @@
 //! captures reproduce.
 //!
 //! The place asked about is a saved place, "lat,lon" text, a name the places pack's geocoder resolves (`ctx.geocoder`: the
-//! same resolver `navigate` and `locate` use, so "Island Park, Idaho", "island park" and a misspelling find one town), or the
+//! same place resolver that `locate` uses, so "Island Park, Idaho", "island park" and a misspelling find one town), or the
 //! phone's position when none is given. The data is that of the nearest place it was downloaded for within
 //! `live_radius_km`; the result says which place that was and how far it is from the one asked about.
 //!
@@ -315,7 +315,7 @@ impl Tool for LiveDataTool {
         Some(json!({"type": "function", "function": {
             "name": "live_data",
             "description": format!(
-                "Downloaded live data for a place. Data is downloaded while online and expires. Sources on this phone: {}. \
+                "Current conditions that change with time, downloaded for a place: weather, alerts and the other sources listed here. Not for general facts or how-to questions, and only when a listed source covers the subject. Data is downloaded while online and expires. Sources on this phone: {}. \
                  Set when to read one period: {WHEN_VALUES} (with days).",
                 list.join("; ")
             ),

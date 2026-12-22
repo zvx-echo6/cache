@@ -104,7 +104,7 @@ tries a failed region again).
 tiles it is likely to need that are not here: the level 0 and 1 tiles over the box around the points widened by 0.5
 degrees, and the level 2 tiles within 0.3 degrees of each point. `{"fetched": 6, "missing": 0, "ok": true}`. Never an
 error: offline, or with the network off, it returns at once with `"ok": false`, and the route uses the tiles there are.
-The navigate tool calls this itself (with the trip's start, end and via points) when the core's config has a `regions`
+Maps routing calls this with the trip's start, end and via points when the core's config has a `regions`
 section.
 
 **set_policy** `{"network": bool, "reserve_bytes": n, "hold": bool}` (any may be left out): `{"ok": true}`. `hold` is the person's Pause: while it is true no region tiles are fetched (the regions read `paused`, and `paused` says "Paused"); a `stream` still fetches. It is not kept: the app sets it again when it opens the engine.
@@ -118,6 +118,6 @@ background and the device switches when it is complete (status shows it).
 ## With the search core
 
 A `regions` section in the `cs_open` config (`{"dir", "base_url"}`) opens the same engine (one per folder in the process),
-so the app opens it once and the navigate tool shares it. Then `routing.valhalla.tiles` may be left out: the tool routes
+so the app opens it once and Maps routing shares it. Then `routing.valhalla.tiles` may be left out. Maps routes
 on the engine's `tile_dir`, names the region from `routing.valhalla.region` (for example "Southern Idaho, Utah"), and gives
 its age from the newest tile. A `tiles.tar` that exists is still used as before, and nothing is streamed for it.

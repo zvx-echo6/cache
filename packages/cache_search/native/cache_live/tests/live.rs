@@ -445,7 +445,7 @@ fn schema_is_built_from_the_installed_definitions() {
     assert_eq!(f["name"], "live_data");
     assert_eq!(f["parameters"]["properties"]["source"]["enum"], json!(["alerts", "weather"]));
     let d = f["description"].as_str().unwrap();
-    assert!(d.starts_with("Downloaded live data for a place. Data is downloaded while online and expires. Sources on this phone: alerts = active emergency alerts"), "{d}");
+    assert!(d.starts_with("Current conditions that change with time, downloaded for a place: weather, alerts and the other sources listed here. Not for general facts or how-to questions, and only when a listed source covers the subject. Data is downloaded while online and expires. Sources on this phone: alerts = active emergency alerts"), "{d}");
     assert!(d.contains("; weather = weather forecast"), "{d}");
     assert!(d.ends_with(". Set when to read one period: today, tonight, tomorrow, a weekday name, a date YYYY-MM-DD, or next_days (with days)."), "{d}");
     let p = &f["parameters"]["properties"];
@@ -655,12 +655,12 @@ impl Pack {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("places.sqlite");
         cache_places::fixture::write_fixture_pack(&path);
-        let (_, source) = cache_places::tools_and_source(&cache_places::PlacesCfg { packs: vec![path.to_string_lossy().into()], merged_dir: None });
+        let (_, source) = cache_places::tools_and_source(&cache_places::PlacesCfg { packs: vec![path.to_string_lossy().into()], merged_dir: None, elevation_pmtiles: None });
         Pack { source, _dir: Some(dir) }
     }
     /// A real pack, read only.
     fn real(path: &str) -> Pack {
-        let (_, source) = cache_places::tools_and_source(&cache_places::PlacesCfg { packs: vec![path.into()], merged_dir: None });
+        let (_, source) = cache_places::tools_and_source(&cache_places::PlacesCfg { packs: vec![path.into()], merged_dir: None, elevation_pmtiles: None });
         Pack { source, _dir: None }
     }
     fn geo(&self) -> &dyn Geocoder {

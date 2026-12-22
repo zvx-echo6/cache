@@ -916,6 +916,13 @@ class SharingState extends ChangeNotifier {
   /// Turns Groups off or on in the engine (durable; see [groupsOff]).
   Future<void> setGroupsEnabled(bool on) => _call('groups_set_enabled', {'on': on});
 
+  Future<void> enableGroupsForJoin() async {
+    final reply = await _call('groups_enable_for_join');
+    if (reply['ok'] != true || reply['off'] != false) {
+      throw const CacheSearchException('sync', 'Groups could not start with location sharing paused. Try again.');
+    }
+  }
+
   /// How often [positions] asks the engine whether the positions changed while someone listens.
   static const kPositionsEvery = Duration(seconds: 2);
 
@@ -1132,7 +1139,8 @@ class SharingState extends ChangeNotifier {
   /// Joins with a code someone showed; waits while the engine listens for the member that made it (up to about a minute). The members
   /// are asked then: the answer is a request that waits ([GroupJoin.pending], then [groupJoinStatus]), or the group when it is in.
   /// [anchor]: what the link or QR carried (see link_url.dart kLinkAnchorKey), so the engine takes only the group it names.
-  Future<GroupJoin> joinGroupWithCode(String code, {String? anchor}) async => GroupJoin.fromJson(await _call('group_join_code', {'code': code, 'anchor': ?anchor}));
+  Future<GroupJoin> joinGroupWithCode(String code, {String? anchor, String? name}) async =>
+      GroupJoin.fromJson(await _call('group_join_code', {'code': code, 'anchor': ?anchor, 'name': ?name}));
 
   /// The join requests this device holds: open ones, and answered ones for an hour.
   Future<List<JoinRequest>> groupJoinRequests() async => JoinRequest.listFrom(await _driver.callQuiet('group_join_requests'));
@@ -1204,8 +1212,9 @@ class SharingState extends ChangeNotifier {
   /// [accuracyM] in metres; [at] defaults to now on the engine's side.
   /// [background]: the fix came while Cache was closed or in the back; the engine gives it only to groups whose person chose "Yes, keep
   /// sharing".
-  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at, bool background = false}) => _driver.callQuiet('group_report_position', {
+  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at, bool background = false, bool sendNow = false}) => _driver.callQuiet('group_report_position', {
     if (background) 'background': true,
+    if (sendNow) 'send_now': true,
     'lat': lat,
     'lon': lon,
     'acc': accuracyM,

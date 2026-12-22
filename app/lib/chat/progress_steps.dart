@@ -80,8 +80,8 @@ final Map<String, StepTemplate> kStepTemplates = {
       value: (s) => _arg(s, 'category')?.replaceAll('_', ' ') ?? _arg(s, 'query')),
   'navigate': StepTemplate('Planning a route to {}…', 'Planned a route to {}',
       presentBare: 'Planning a route…', pastBare: 'Planned a route', value: (s) => _arg(s, 'to') ?? _arg(s, 'to_type')?.replaceAll('_', ' ')),
-  'locate': const StepTemplate('Finding where you are…', 'Found where you are',
-      presentBare: 'Finding where you are…', pastBare: 'Found where you are'),
+  'locate': StepTemplate('Looking up {}…', 'Looked up {}',
+      presentBare: 'Finding where you are…', pastBare: 'Found where you are', value: (s) => _arg(s, 'place')),
   'act': StepTemplate('Running {}…', 'Ran {}',
       presentBare: 'Running an action…', pastBare: 'Ran an action', value: (s) => _title(s) ?? _arg(s, 'action')),
 };

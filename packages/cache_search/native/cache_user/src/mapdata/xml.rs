@@ -3,11 +3,13 @@
 
 use super::{bad, decode_entities};
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::name::ResolveResult;
+use quick_xml::NsReader;
 
 #[derive(Debug, Default)]
 pub(crate) struct El {
     pub name: String,
+    pub namespace: Option<String>,
     pub attrs: Vec<(String, String)>,
     pub children: Vec<El>,
     /// The element's own text (its text and CDATA children joined).
@@ -25,8 +27,13 @@ fn local(name: &[u8]) -> String {
     }
 }
 
-fn start(e: &quick_xml::events::BytesStart) -> El {
-    let mut el = El { name: local(e.name().as_ref()), ..Default::default() };
+fn start(e: &quick_xml::events::BytesStart, ns: ResolveResult) -> El {
+    let namespace = match ns {
+        ResolveResult::Bound(n) => Some(String::from_utf8_lossy(n.as_ref()).into_owned()),
+        ResolveResult::Unknown(p) => Some(format!("unbound:{}", String::from_utf8_lossy(&p))),
+        ResolveResult::Unbound => None,
+    };
+    let mut el = El { name: local(e.name().as_ref()), namespace, ..Default::default() };
     for a in e.attributes().flatten() {
         el.attrs.push((local(a.key.as_ref()), decode_entities(&String::from_utf8_lossy(&a.value))));
     }
@@ -35,20 +42,29 @@ fn start(e: &quick_xml::events::BytesStart) -> El {
 
 /// The document's root element.
 pub(crate) fn parse(text: &str, what: &str) -> crate::Result<El> {
-    let mut r = Reader::from_str(text);
+    parse_limited(text, what, usize::MAX)
+}
+
+pub(crate) fn parse_limited(text: &str, what: &str, limit: usize) -> crate::Result<El> {
+    let mut r = NsReader::from_str(text);
+    let mut elements = 0usize;
     r.config_mut().check_end_names = true;
     let mut stack: Vec<El> = vec![El::default()];
     loop {
-        let ev = r.read_event().map_err(|e| bad(format!("{what}: not readable XML ({e})")))?;
+        let (ns, ev) = r.read_resolved_event().map_err(|e| bad(format!("{what}: not readable XML ({e})")))?;
+        if matches!(ev, Event::Start(_) | Event::Empty(_)) {
+            elements += 1;
+            if elements > limit { return Err(bad(format!("{what}: too many XML elements"))); }
+        }
         match ev {
             Event::Start(e) => {
                 if stack.len() > MAX_DEPTH {
                     return Err(bad(format!("{what}: nested too deeply")));
                 }
-                stack.push(start(&e));
+                stack.push(start(&e, ns));
             }
             Event::Empty(e) => {
-                let el = start(&e);
+                let el = start(&e, ns);
                 stack.last_mut().expect("root").children.push(el);
             }
             Event::End(_) => {
@@ -60,6 +76,7 @@ pub(crate) fn parse(text: &str, what: &str) -> crate::Result<El> {
             }
             Event::Text(t) => stack.last_mut().expect("root").text.push_str(&decode_entities(&String::from_utf8_lossy(&t))),
             Event::CData(t) => stack.last_mut().expect("root").text.push_str(&String::from_utf8_lossy(&t)),
+            Event::DocType(_) if limit != usize::MAX => return Err(bad(format!("{what}: document types are unsupported"))),
             Event::Eof => break,
             _ => {}
         }
@@ -68,6 +85,9 @@ pub(crate) fn parse(text: &str, what: &str) -> crate::Result<El> {
         return Err(bad(format!("{what}: not readable XML (unclosed tags)")));
     }
     let mut root = stack.pop().expect("one");
+    if limit != usize::MAX && (root.children.len() > 1 || !root.text.trim().is_empty()) {
+        return Err(bad(format!("{what}: expected one XML document")));
+    }
     let el = root.children.drain(..).next().ok_or_else(|| bad(format!("{what}: empty file")))?;
     Ok(el)
 }

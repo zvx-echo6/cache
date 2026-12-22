@@ -70,10 +70,12 @@ pub struct Ext {
     pub user: Option<UserStore>,
     /// The user's map layers and imported repeater lists, in the same user.sqlite (`cs_userlayer*`).
     pub map_data: Option<std::sync::Arc<cache_user::mapdata::MapStore>>,
-    /// The same store as the tools see it: `nearby` (repeater and layer categories), `navigate` and `locate` (layer points).
+    /// The store shared by Maps, `nearby` (repeater and layer categories) and `locate` (layer points).
     pub user_points: cache_tool::user::UserPointsSlot,
+    point_elevation: cache_tool::places::PointElevationSlot,
+    places_elevation_pmtiles: Option<String>,
     pub live: Option<Live>,
-    /// Where a places pack plugs into the navigate tool (see `Handle::set_place_source`).
+    /// Where a places pack plugs into the place resolver (see `Handle::set_place_source`).
     pub places: cache_navigate::PlaceSlot,
     pub video: Option<Video>,
     pub layers: Option<cache_layers::Layers>,
@@ -81,7 +83,7 @@ pub struct Ext {
     /// The places packs behind the map's search box (`cs_map_search`), from the `places` section.
     pub map_places: Option<std::sync::Arc<cache_places::PlacesCore>>,
     landmark_kinds: std::sync::Mutex<LandmarkKinds>,
-    /// The routing engine the `navigate` tool and the map's route call share, from the `routing` section.
+    /// The Maps routing engine, from the `routing` section.
     pub nav: Option<std::sync::Arc<cache_navigate::NavCore>>,
     /// The routes `cs_map_route` made, which `cs_map_progress` follows.
     pub routes: cache_navigate::map::RouteStore,
@@ -98,7 +100,7 @@ pub struct Ext {
     pub migrate_stop: std::sync::atomic::AtomicU8,
 }
 
-/// The regions engine as the navigate tool's tile stream: its folder is the one to route on, and a route's tiles are fetched
+/// The regions engine as the Maps tile stream: its folder is the one to route on, and a route's tiles are fetched
 /// before it is routed.
 struct RegionStream(std::sync::Arc<cache_regions::Regions>);
 
@@ -171,9 +173,8 @@ impl crate::handle::Handle {
     /// `live`: the `live_data` tool (cache_live) is registered; it leaves itself out of `cs_tool_schemas` while no source
     /// definition is installed in `sources_dir`.
     /// `places`: `{"packs": [...]}` registers `nearby` (cache_places; left out of `cs_tool_schemas` while no pack is installed)
-    /// and `locate` (always available: a GPS fix needs no pack), and plugs the same packs into the navigate tool as its
-    /// `PlaceSource` (names for `to`, `from` and `near`, and the `to_type` categories).
-    /// `routing`: the navigate tool (cache_navigate). `video`: the PeerTube connector and downloader (cache_video).
+    /// and `locate` (always available: a GPS fix needs no pack). The same packs serve the shared place resolver.
+    /// `routing`: the Maps route engine (cache_navigate). `video`: the PeerTube connector and downloader (cache_video).
     pub(crate) fn configure_ext(
         &mut self,
         user: Option<UserCfg>,
@@ -205,7 +206,10 @@ impl crate::handle::Handle {
             self.register_tool(Box::new(cache_live::LiveDataTool::new(l)));
         }
         if let Some(p) = places {
-            let (core, tools, source) = cache_places::core_tools_and_source_with(&p, self.ext.user_points.clone());
+            self.ext.places_elevation_pmtiles.clone_from(&p.elevation_pmtiles);
+            let (core, tools, source) = cache_places::core_tools_and_source_with_elevation(
+                &p, self.ext.user_points.clone(), self.ext.point_elevation.clone(),
+            );
             for t in tools {
                 self.register_tool(t);
             }
@@ -216,7 +220,6 @@ impl crate::handle::Handle {
         if let Some(r) = routing {
             let tool = cache_navigate::NavigateTool::new(r, self.ext.places.clone()).with_user(self.ext.user_points.clone());
             self.ext.nav = Some(tool.core());
-            self.register_tool(Box::new(tool));
         }
         if let Some(v) = video {
             self.ext.video = Some(Video::new(&v));
@@ -225,8 +228,7 @@ impl crate::handle::Handle {
 }
 
 impl crate::handle::Handle {
-    /// Plug the places pack into the navigate tool: it then looks up `to`, `from` and `near` names and finds the
-    /// nearest place of a `to_type`. Without one the tool resolves only saved places and "lat,lon" text.
+    /// Plug the places pack into the place resolver shared by Maps and Ask.
     pub fn set_place_source(&mut self, source: Option<std::sync::Arc<dyn cache_tool::places::PlaceSource>>) {
         *self.ext.places.write().unwrap_or_else(|e| e.into_inner()) = source;
     }
@@ -247,13 +249,15 @@ const ELEVATION_NET_PAUSE: std::time::Duration = std::time::Duration::from_secs(
 /// more are tried for `ELEVATION_NET_PAUSE`, so a dead connection costs one wait, not one per tile.
 struct LayerElevationTiles {
     inner: std::sync::Arc<cache_layers::core::Inner>,
+    /// Ask reads only the downloaded and cached tiles.
+    local_only: bool,
     /// No network fetch before this moment (set by a failed or timed-out fetch).
     paused_until: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl LayerElevationTiles {
     fn new(inner: std::sync::Arc<cache_layers::core::Inner>) -> Self {
-        Self { inner, paused_until: std::sync::Mutex::new(None) }
+        Self { inner, local_only: false, paused_until: std::sync::Mutex::new(None) }
     }
 
     fn net_paused(&self) -> bool {
@@ -281,7 +285,7 @@ impl cache_navigate::ElevationTiles for LayerElevationTiles {
             // not stored: stream it below, when online
             Ok(None) => {}
         }
-        if !self.inner.is_online() || self.net_paused() {
+        if self.local_only || !self.inner.is_online() || self.net_paused() {
             return Err(ElevError::Unavailable);
         }
         match self.inner.tile_upstream(ELEVATION_LAYER, 12, x, y) {
@@ -302,13 +306,41 @@ impl cache_navigate::ElevationTiles for LayerElevationTiles {
     }
 }
 
+struct PointElevation(Arc<dyn cache_navigate::ElevationSource>);
+
+impl cache_tool::places::PointElevation for PointElevation {
+    fn elevation_m(&self, lat: f64, lon: f64) -> Option<f64> {
+        let (row, col) = cache_navigate::global_pixel(lat, lon)?;
+        let cells = self.0.read_elevation(row, col, 1, 1).ok()?;
+        cells.first().copied().map(f64::from).filter(|v| cache_places::geo::valid_elevation_m(*v))
+    }
+}
+
 impl Ext {
-    /// The navigate tool's region packs read elevation from the map's elevation layer, when both are configured.
+    /// Maps routing can stream elevation. Ask samples a local file or an already stored map tile.
     pub fn plug_elevation(&self) {
         if let (Some(nav), Some(l)) = (&self.nav, &self.layers) {
             let source = cache_navigate::TileElevation::new(LayerElevationTiles::new(l.inner.clone()));
             nav.set_elevation(Some(std::sync::Arc::new(source)));
         }
+        if self.map_places.is_none() {
+            return;
+        }
+        let local: Option<Arc<dyn cache_navigate::ElevationSource>> = self.places_elevation_pmtiles.as_deref()
+            .and_then(|path| match cache_navigate::PmtilesElevation::open(std::path::Path::new(path)) {
+                Ok(source) => Some(Arc::new(source) as Arc<dyn cache_navigate::ElevationSource>),
+                Err(error) => {
+                    eprintln!("cache_search: could not open places elevation PMTiles: {error:?}");
+                    None
+                }
+            })
+            .or_else(|| self.layers.as_ref().map(|layers| {
+                let mut tiles = LayerElevationTiles::new(layers.inner.clone());
+                tiles.local_only = true;
+                Arc::new(cache_navigate::TileElevation::new(tiles)) as Arc<dyn cache_navigate::ElevationSource>
+            }));
+        *self.point_elevation.write().unwrap_or_else(|e| e.into_inner()) =
+            local.map(|source| Arc::new(PointElevation(source)) as Arc<dyn cache_tool::places::PointElevation>);
     }
 
     /// Apply the `regions` section; absent keeps what was set before. The engine is the process's one for that folder
@@ -320,8 +352,8 @@ impl Ext {
         Ok(())
     }
 
-    /// The navigate tool's tile stream is the regions engine, when both are configured. So is the places core's feed (map
-    /// search, `nearby` and the navigate tool's `to_type` fetch the places tiles around them first), and the places core
+    /// The Maps tile stream is the regions engine, when both are configured. So is the places core's feed (map
+    /// search and `nearby` fetch the places tiles around them first), and the places core
     /// reads the regions engine's merged database when the `places` section names no `merged_dir`.
     pub fn plug_regions(&self) {
         if let (Some(nav), Some(r)) = (&self.nav, &self.regions) {
@@ -650,12 +682,17 @@ impl crate::handle::Handle {
     /// query with the handle's query embedder, unless the request carries `query_vector`. With a places feed plugged in
     /// (the regions engine), the tiles around the centre are fetched first, waiting up to 3 seconds.
     pub fn map_search(&self, request_json: &str) -> Result<String> {
+        let request = parse_json(request_json, "request")?;
+        if request.as_object().is_some_and(|request| request.len() == 1 && request.get("release_map_items").and_then(|v| v.as_bool()) == Some(true)) {
+            let released = self.ext.map_data.as_ref().is_some_and(|store| store.release_map_search());
+            return Ok(serde_json::json!({"released": released}).to_string());
+        }
         let core = self
             .ext
             .map_places
             .as_ref()
             .ok_or_else(|| Error::new(ErrorCode::NotConfigured, "map search needs \"places\": {\"packs\": [...]} in the cs_open config"))?;
-        let (query, mut opts) = cache_places::map::parse_request(&parse_json(request_json, "request")?).map_err(map_err)?;
+        let (query, mut opts) = cache_places::map::parse_request(&request).map_err(map_err)?;
         if opts.near.is_none() {
             opts.near = self.location.as_ref().map(|l| (l.lat, l.lon));
         }
@@ -665,7 +702,9 @@ impl crate::handle::Handle {
             opts.prepared = core.feed.prepare(lat, lon, cache_places::feed::SEARCH_PREPARE_WAIT);
         }
         let embed: Option<&QueryEmbedder> = self.embedder.as_deref().map(|f| f as _);
-        let v = core.search(&query, &opts, embed).map_err(map_err)?;
+        let v = core.search_with_personal(&query, &opts, embed, |q, centre| {
+            if opts.map_items { self.ext.search_map_items(q, centre) } else { Vec::new() }
+        }).map_err(map_err)?;
         Ok(v.to_string())
     }
 
@@ -1055,6 +1094,11 @@ mod elevation_tests {
             online,
         })
         .unwrap();
+        save_elevation_def(&inner, port);
+        (Arc::new(inner), dir)
+    }
+
+    fn save_elevation_def(inner: &cache_layers::core::Inner, port: u16) {
         let def = serde_json::json!({
             "format": 1, "id": ELEVATION_LAYER, "title": "elevation", "kind": "elevation", "transform": "as_is",
             "source": {"type": "xyz", "url": format!("http://127.0.0.1:{port}/{{z}}/{{x}}/{{y}}"), "minzoom": 0, "maxzoom": 12,
@@ -1062,7 +1106,6 @@ mod elevation_tests {
             "attribution": "test", "license": "test", "update": {"version": "1"}
         });
         inner.save_user_def(&def.to_string()).unwrap();
-        (Arc::new(inner), dir)
     }
 
     fn tiles(inner: Arc<cache_layers::core::Inner>) -> LayerElevationTiles {
@@ -1102,6 +1145,52 @@ mod elevation_tests {
         assert!(v.iter().all(|x| x.is_nan()));
         assert_eq!(source.unavailable_rects(row0, col0, 4, 4), vec![(5 * 512, 7 * 512, 6 * 512, 8 * 512)]);
         assert!(source.unavailable_rects(row0 + 100 * 512, col0, 4, 4).is_empty(), "a window elsewhere sees no gap");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn point_elevation_rejects_nodata_and_out_of_range() {
+        use cache_tool::places::PointElevation as _;
+        struct Fixture(f32);
+        impl cache_navigate::ElevationSource for Fixture {
+            fn read_elevation(&self, row: i64, col: i64, rows: usize, cols: usize) -> std::result::Result<Vec<f32>, cache_navigate::ElevError> {
+                assert_eq!((row, col), (1_048_576, 1_048_576));
+                assert_eq!((rows, cols), (1, 1));
+                Ok(vec![self.0])
+            }
+        }
+        for (sample, expected) in [(824.25, Some(824.25)), (-32768.0, None), (-501.0, None), (9001.0, None), (f32::NAN, None)] {
+            let point = PointElevation(Arc::new(Fixture(sample)));
+            assert_eq!(point.elevation_m(0.0, 0.0), expected, "sample {sample}");
+        }
+    }
+
+    #[test]
+    fn phone_ask_elevation_reads_a_stored_tile_but_never_fetches_a_missing_one_online() {
+        use cache_layers::store::Table;
+        use image_webp::{ColorType, WebPEncoder};
+        let (port, hits) = host(200);
+        let dir = std::env::temp_dir().join(format!("ask-elev-{}-{port}", std::process::id()));
+        let h = crate::handle::Handle::open(&serde_json::json!({
+            "sources": [], "places": {"packs": []},
+            "layers": {"dir": dir, "catalogue_urls": [], "online": true}
+        }).to_string()).unwrap();
+        let inner = &h.ext.layers.as_ref().unwrap().inner;
+        assert!(inner.is_online());
+        save_elevation_def(inner, port);
+
+        let mut pixels = [131, 56, 64].repeat(512 * 512); // 824.25 m
+        pixels[3..6].fill(0); // nodata
+        let mut webp = Vec::new();
+        WebPEncoder::new(&mut webp).encode(&pixels, 512, 512, ColorType::Rgb8).unwrap();
+        inner.store_create(ELEVATION_LAYER).unwrap().put_batch(Table::Tiles, &[(12, 2048, 2048, webp)], "1").unwrap();
+        let point = h.ext.point_elevation.read().unwrap().clone().unwrap();
+        assert_eq!(point.elevation_m(0.0, 0.0), Some(824.25));
+        assert_eq!(point.elevation_m(0.0, 0.0002), None, "nodata pixel in the stored tile");
+        assert_eq!(point.elevation_m(0.0, 1.0), None, "the next tile was not stored");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        drop(point);
+        drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }
 

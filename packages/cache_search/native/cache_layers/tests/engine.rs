@@ -764,6 +764,9 @@ fn tile_server_over_http() {
     };
     let first_base = || serde_json::from_slice::<Value>(&get("/health").1).unwrap()["first_base_tile_age_us"].as_u64();
     assert_eq!(first_base(), None);
+    let requests_before = host.stats.hits.load(Ordering::SeqCst);
+    assert_eq!(get("/layers/base/6/10/20?local=1").0, 404);
+    assert_eq!(host.stats.hits.load(Ordering::SeqCst), requests_before);
     let (st, b, h) = get("/layers/base/6/10/20");
     assert_eq!((st, b, h.as_deref()), (200, tile_body(6, 10, 20), Some("network")));
     for _ in 0..10 {
@@ -773,7 +776,7 @@ fn tile_server_over_http() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(first_base().is_some());
-    assert_eq!(get("/layers/base/6/10/20.pbf").2.as_deref(), Some("cache"));
+    assert_eq!(get("/layers/base/6/10/20.pbf?local=1").2.as_deref(), Some("cache"));
     let (st, b, _) = get("/layers/base/tilejson.json");
     let tj: Value = serde_json::from_slice(&b).unwrap();
     assert_eq!(st, 200);

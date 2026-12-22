@@ -967,6 +967,7 @@ dependencies = [
 name = "cache_notebook"
 version = "0.1.0"
 dependencies = [
+ "cache_user",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1106,6 +1107,7 @@ dependencies = [
  "edge",
  "flate2",
  "html-escape",
+ "image-webp",
  "jni 0.21.1",
  "libc",
  "personal-rns",
@@ -1269,6 +1271,7 @@ name = "cache_user"
 version = "0.1.0"
 dependencies = [
  "cache_tool",
+ "chrono",
  "csv",
  "flate2",
  "quick-xml 0.37.5",

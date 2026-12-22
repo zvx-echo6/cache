@@ -1,5 +1,4 @@
-//! `cache_tool::places::PlaceSource` over the installed packs: what the navigate tool resolves `to`, `from` and `near`
-//! names through, and where its `to_type` categories and "nearest place of a type" come from.
+//! The shared place resolver over the installed packs, with forward lookup and nearest-place queries.
 
 use crate::geo::haversine_km;
 use crate::nearby::{installed_categories, ranked, MAX_KM};
@@ -47,7 +46,7 @@ fn from_row(packs: &[Arc<Pack>], r: &PlaceRow, title: &str, from: Option<(f64, f
 }
 
 impl Geocoder for PackPlaceSource {
-    /// The pack's best match for the text: the same `forward` that `navigate` and `locate` use, which also takes a town with a
+    /// The pack's best match for the text: the shared geocoder's `forward`, which also takes a town with a
     /// typing slip in it when nothing fits the name well.
     fn resolve(&self, text: &str, near: Option<(f64, f64)>) -> Option<(String, f64, f64)> {
         let text = text.trim();

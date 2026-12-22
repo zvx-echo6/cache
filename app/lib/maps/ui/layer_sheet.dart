@@ -9,6 +9,7 @@ import '../../location/location_service.dart';
 import '../../notebook/notebook_map.dart';
 import '../../notebook/media.dart';
 import '../../notebook/notebook_state.dart';
+import '../../notebook/notebook_model.dart';
 import '../../notebook/notebook_text.dart' show isoLocal;
 import '../../screens/notebooks/places_screen.dart' show importPlacesInto;
 import '../../regions/directions_elevation.dart';
@@ -24,7 +25,7 @@ import '../../layout/adaptive.dart' show isShort, showFittedSheet;
 
 /// The layer button's sheet: every layer on or off, opacity for overlays, and "Get more layers".
 Future<void> showLayerSheet(BuildContext context, MapsState maps, LocationService location,
-    {RegionsState? regions, NotebookState? notebooks, UserLayersState? userLayers, GroupsMapState? groupsMap, void Function(String notebookId)? onOpenNotebook, void Function(String listId)? onOpenList, String? focusLayer}) {
+    {ValueChanged<NbEntry>? onOpenTrack, RegionsState? regions, NotebookState? notebooks, UserLayersState? userLayers, GroupsMapState? groupsMap, void Function(String notebookId)? onOpenNotebook, void Function(String listId)? onOpenList, String? focusLayer}) {
   unawaited(maps.loadInventory());
   return showModalBottomSheet<void>(
     context: context,
@@ -33,12 +34,12 @@ Future<void> showLayerSheet(BuildContext context, MapsState maps, LocationServic
     useSafeArea: true,
     // 560 wide at most, as every sheet; most of the window's height (all of a short window's, a phone held sideways).
     constraints: BoxConstraints(maxWidth: 560, maxHeight: isShort(context) ? double.infinity : MediaQuery.sizeOf(context).height * 0.8),
-    builder: (ctx) => LayerSheet(maps: maps, location: location, regions: regions, notebooks: notebooks, userLayers: userLayers, groupsMap: groupsMap, onOpenNotebook: onOpenNotebook, onOpenList: onOpenList, focusLayer: focusLayer),
+    builder: (ctx) => LayerSheet(onOpenTrack: onOpenTrack, maps: maps, location: location, regions: regions, notebooks: notebooks, userLayers: userLayers, groupsMap: groupsMap, onOpenNotebook: onOpenNotebook, onOpenList: onOpenList, focusLayer: focusLayer),
   );
 }
 
 class LayerSheet extends StatelessWidget {
-  const LayerSheet({super.key, required this.maps, required this.location, this.regions, this.notebooks, this.userLayers, this.groupsMap, this.onOpenNotebook, this.onOpenList, this.pickRepeaters, this.focusLayer});
+  const LayerSheet({super.key, required this.maps, required this.location, this.regions, this.notebooks, this.userLayers, this.groupsMap, this.onOpenNotebook, this.onOpenList, this.pickRepeaters, this.focusLayer, this.onOpenTrack});
 
   final MapsState maps;
   final LocationService location;
@@ -58,6 +59,7 @@ class LayerSheet extends StatelessWidget {
   /// A notebook under "My layers" (a tap on its name; the switch still shows or hides it), and Show on "Added N repeaters" after
   /// Add from a file: that notebook. Null: the rows only switch.
   final void Function(String notebookId)? onOpenNotebook;
+  final ValueChanged<NbEntry>? onOpenTrack;
 
   /// A repeater list under "My layers" (a tap on its name): the list. Null: the rows only switch.
   final void Function(String listId)? onOpenList;
@@ -70,7 +72,7 @@ class LayerSheet extends StatelessWidget {
   final Future<RepeaterUpdate?> Function(Future<RepeaterUpdate> Function(List<String> paths) use)? pickRepeaters;
 
   /// Closes this sheet when it is still open, then opens what was asked for (a notebook or a list over the map).
-  static void _go(BuildContext context, void Function(String id) open, String id) {
+  static void _go<T>(BuildContext context, void Function(T id) open, T id) {
     if (context.mounted) {
       final route = ModalRoute.of(context);
       if (route is ModalBottomSheetRoute && route.isActive) Navigator.of(context).removeRoute(route);
@@ -180,6 +182,7 @@ class LayerSheet extends StatelessWidget {
                         (null, _, final open?) => (id) => _go(context, open, id),
                         _ => null,
                       },
+                      onOpenTrack: onOpenTrack == null ? null : (entry) => _go(context, onOpenTrack!, entry),
                       pickRepeaters: pickRepeaters,
                     ),
                     icon: const Icon(Icons.add),
@@ -327,6 +330,7 @@ Future<void> addMapFile(
   NotebookState? notebooks,
   UserLayersState? userLayers,
   void Function(String listId)? onShowList,
+  ValueChanged<NbEntry>? onOpenTrack,
   @visibleForTesting Future<RepeaterUpdate?> Function(Future<RepeaterUpdate> Function(List<String> paths) use)? pickRepeaters,
 }) async {
   final kind = await showFittedSheet<String>(
@@ -347,7 +351,7 @@ Future<void> addMapFile(
               minTileHeight: 56,
               leading: const Icon(Icons.place_outlined),
               title: const Text('Places'),
-              subtitle: const Text('KML, KMZ, GPX or GeoJSON. They go into your Places notebook.'),
+              subtitle: const Text('KML, KMZ, GPX or GeoJSON. GPX tracks go to Tracks and waypoints go to Places.'),
               onTap: () => Navigator.pop(ctx, 'places'),
             ),
           if (notebooks != null || userLayers != null)
@@ -368,7 +372,7 @@ Future<void> addMapFile(
   if (kind == 'places') {
     final nb = notebooks!;
     final mine = nb.notebooks.where((n) => n.savedPlaces).firstOrNull;
-    await importPlacesInto(context, nb, notebookId: mine?.id, now: DateTime.now, onOpen: onShowList);
+    await importPlacesInto(context, nb, notebookId: mine?.id, now: DateTime.now, onOpen: onShowList, onOpenTrack: onOpenTrack);
     return;
   }
   if (notebooks != null) {

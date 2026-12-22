@@ -167,13 +167,22 @@ impl Door for Direct {
     }
 }
 
-/// What differs between two states: when a download finished, how much disk happens to be free, source health.
+/// Normalize timestamps, disk telemetry and process-local source health for protocol parity.
 fn blank_times(s: &str) -> String {
     // source health lives in the memory of one process (the CLI starts a new one per call), so it differs by door
     let mut s = match serde_json::from_str::<Value>(s) {
         Ok(mut v) if v["layers"].is_array() => {
             for l in v["layers"].as_array_mut().unwrap() {
                 l.as_object_mut().unwrap().remove("health");
+            }
+            v.to_string()
+        }
+        Ok(mut v) if v.get("file_bytes_before").is_some() => {
+            // A persistent handle and a fresh CLI can checkpoint the same SQLite WAL at different times.
+            // Keep the logical deletion result identical and check that both measurements are integers.
+            for key in ["file_bytes_before", "file_bytes_after"] {
+                assert!(v[key].is_u64(), "{key}: {v}");
+                v[key] = json!(0);
             }
             v.to_string()
         }
@@ -266,7 +275,11 @@ fn layers_are_identical_through_cli_serve_and_the_c_abi() {
             13 => assert_eq!(v["code"], "not_found"),
             14 => assert_eq!(v["code"], "bad_json"),
             16 => assert_eq!(v["code"], "not_found"),
-            17 => assert!(v["freed_bytes"].as_u64().unwrap() > 0),
+            17 => {
+                assert!(v["freed_bytes"].as_u64().unwrap() > 0);
+                assert_eq!(v["file_bytes_before"], 0);
+                assert_eq!(v["file_bytes_after"], 0);
+            }
             18 => assert_eq!(layer(&v, "base")["installed"]["downloaded"], false),
             19 => assert_eq!(v, json!({"id": "mine", "removed": true})),
             20 => assert_eq!(v["code"], "not_found"),

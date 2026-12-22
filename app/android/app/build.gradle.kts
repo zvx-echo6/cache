@@ -121,6 +121,8 @@ tasks.configureEach {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    // The same fused provider version used by the pinned geolocator_android plugin.
+    implementation("com.google.android.gms:play-services-location:21.2.0")
     // The whole-route picture during guidance (RouteSnapshot.kt) uses MapLibre's offscreen map snapshotter. This is the same
     // artifact, at the same version, that the maplibre_gl plugin already brings in, so no new code ships; tools/check_maplibre_pin.py
     // (run by the Tests workflow) fails if the two ever differ. The plugin leaves out the Vulkan "android-sdk" for the same reason.

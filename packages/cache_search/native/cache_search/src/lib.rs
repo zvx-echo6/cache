@@ -29,6 +29,7 @@ pub mod library;
 pub mod libreg;
 pub mod libupdate;
 pub mod nbplaces;
+mod map_items;
 pub mod nbrepeaters;
 pub mod openpool;
 pub mod ownlib;

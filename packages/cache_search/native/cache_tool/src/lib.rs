@@ -88,7 +88,7 @@ pub struct ToolCtx<'a> {
     pub places: &'a dyn SavedPlaces,
     /// Local time now, ISO 8601 with offset, from the caller (the phone's clock; pinned in captures).
     pub now: &'a str,
-    /// Names to coordinates through the installed places pack (the one `navigate` and `locate` use); `None` while no pack is
+    /// Names to coordinates through the installed places pack; `None` while no pack is
     /// installed, and a tool then resolves saved places and "lat,lon" text only.
     pub geocoder: Option<&'a dyn places::Geocoder>,
     /// The host's live-fetch grant; `None` until the host has set a fetch policy (so captures and tests never fetch).
@@ -132,7 +132,7 @@ pub struct ToolError {
     pub detail: String,
     /// Boxed, like [top], so a `Result<_, ToolError>` stays small (clippy's result_large_err); the JSON is the same.
     pub extra: Box<Map<String, Value>>,
-    /// Fields beside `error` at the top level of the result (navigate attaches `from_matched` and `to_matched`).
+    /// Fields beside `error` at the top level of the result.
     pub top: Box<Map<String, Value>>,
 }
 

@@ -201,7 +201,7 @@ void main() {
   test('without a base map there is still a background, the route and pin layers and the position layers', () {
     final style = build(CacheThemeId.dark, [StyleLayerUse(defs.firstWhere((d) => d.id == 'hillshade'))]);
     final ids = [for (final l in style['layers'] as List) (l as Map)['id']];
-    expect(ids, ['background', 'hillshade-shade', kAreaFill, kAreaCasing, kAreaLine, kRoadEventCasing, kRoadEventClosure, kRoadEventWork, kRoadEventDetour, kRoadEventSelected, kRoadEventChips, kRouteAlt, kRouteCasing, kRouteRoad, kRouteFollow, kRouteOffroad, kRouteTime, kUserAreas, kUserLines, kUserRepeaters, kNotebookPins, kMeasureLine, kMeasurePoints, kPinResults, kPinSelected, kGroupAreaFill, kGroupAreaLine, kGroupDots, kGroupInitials, kGroupLabels, kPositionAccuracyFill, kPositionAccuracyLine, kPositionDot, kPositionHeading]);
+    expect(ids, ['background', 'hillshade-shade', kAreaFill, kAreaCasing, kAreaLine, kRoadEventCasing, kRoadEventClosure, kRoadEventWork, kRoadEventDetour, kRoadEventSelected, kRoadEventChips, '$kSavedTrackLine-casing', kSavedTrackLine, '$kLiveTrackLine-casing', kLiveTrackLine, kRouteAlt, kRouteCasing, kRouteRoad, kRouteFollow, kRouteOffroad, kRouteTime, kUserAreas, kUserLines, kUserRepeaters, kNotebookPins, kMeasureLine, kMeasurePoints, kPinResults, kPinSelected, kGroupAreaFill, kGroupAreaLine, kGroupDots, kGroupInitials, kGroupLabels, kPositionAccuracyFill, kPositionAccuracyLine, kPositionDot, kPositionHeading]);
   });
 
   test('a tapped area\'s outline is above the roads and buildings and under the labels (Protomaps layout)', () {

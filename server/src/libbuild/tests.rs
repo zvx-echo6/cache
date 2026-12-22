@@ -2572,8 +2572,8 @@ fn removed_files_are_listed_restored_deleted_and_purged_after_thirty_days() {
     assert_eq!(svc2.removed_view()["count"], json!(0));
 }
 
-#[test]
-fn stopping_the_service_on_purpose_does_not_count_as_a_crash() {
+#[tokio::test]
+async fn stopping_the_service_on_purpose_does_not_count_as_a_crash() {
     let d = TempDir::new("x8");
     let (id, lib);
     {
@@ -2581,7 +2581,7 @@ fn stopping_the_service_on_purpose_does_not_count_as_a_crash() {
         lib = new_lib(&svc, "L");
         id = add(&svc, &lib, "long.pdf", &book("flood", 2, None));
         die_on_first(&svc, 1); // mid-attempt when `systemctl stop` arrives
-        svc.shutdown();
+        svc.shutdown_until(Instant::now() + Duration::from_secs(15)).await.unwrap();
         assert!(matches!(svc.run_one(), Run::Idle), "a stopping service starts no new book");
     }
     // three clean stops in a row, each in the middle of the same book: nowhere near failed
@@ -2589,14 +2589,22 @@ fn stopping_the_service_on_purpose_does_not_count_as_a_crash() {
         let (svc, _) = rig(&d);
         assert_eq!((state(&svc, &id), item(&svc, &id).attempts), (S::Queued, 0));
         die_on_first(&svc, 1);
-        svc.shutdown();
-        svc.shutdown(); // a second call takes nothing more back
+        svc.shutdown_until(Instant::now() + Duration::from_secs(15)).await.unwrap();
     }
-    // two real crashes still do
+    // Preserve an earlier crash across an intentional stop in the next attempt, even with a repeated shutdown call.
     {
         let (svc, _) = rig(&d);
         die_on_first(&svc, 1);
     }
+    {
+        let (svc, _) = rig(&d);
+        assert_eq!((state(&svc, &id), item(&svc, &id).attempts), (S::Queued, 1));
+        die_on_first(&svc, 2);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        svc.shutdown_until(deadline).await.unwrap();
+        svc.shutdown_until(deadline).await.unwrap();
+    }
+    // Two real crashes still set the book aside.
     {
         let (svc, _) = rig(&d);
         assert_eq!((state(&svc, &id), item(&svc, &id).attempts), (S::Queued, 1));

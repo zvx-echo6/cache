@@ -4,6 +4,9 @@
 use super::xml::{esc, parse as parse_xml, El};
 use super::{bad, coord_ok, Feature, Geom, ParsedLayer};
 
+mod tracks;
+pub use tracks::{parse_tracks, utc_time, write_track, GpxTrack, GpxTrackFile, GpxTrackPoint, GpxTrackSegment, HeightSource, TRACK_POINT_LIMIT};
+
 fn point(e: &El) -> crate::Result<(f64, f64)> {
     let n = |k: &str| e.attr(k).and_then(|v| v.trim().parse::<f64>().ok());
     match (n("lat"), n("lon")) {
@@ -25,17 +28,7 @@ pub fn parse(text: &str) -> crate::Result<ParsedLayer> {
     if r.name != "gpx" {
         return Err(bad("GPX: the file is not GPX"));
     }
-    let mut features = Vec::new();
-    for w in r.kids("wpt") {
-        let (la, lo) = point(w)?;
-        features.push(Feature { name: name(w), notes: notes(w), geom: Geom::Point(la, lo) });
-    }
-    for rt in r.kids("rte") {
-        let pts = rt.kids("rtept").map(point).collect::<crate::Result<Vec<_>>>()?;
-        if pts.len() >= 2 {
-            features.push(Feature { name: name(rt), notes: notes(rt), geom: Geom::Line(pts) });
-        }
-    }
+    let mut features = waypoints_and_routes(&r, false)?;
     for t in r.kids("trk") {
         for seg in t.kids("trkseg") {
             let pts = seg.kids("trkpt").map(point).collect::<crate::Result<Vec<_>>>()?;
@@ -44,8 +37,26 @@ pub fn parse(text: &str) -> crate::Result<ParsedLayer> {
             }
         }
     }
-    let layer_name = r.child("metadata").and_then(|m| m.child_text("name")).map(|n| super::collapse(&n));
-    Ok(ParsedLayer { name: layer_name, private: None, features })
+    Ok(ParsedLayer { name: layer_name(&r), private: None, features })
+}
+
+fn layer_name(r: &El) -> Option<String> {
+    r.child("metadata").and_then(|m| m.child_text("name")).map(|n| super::collapse(&n))
+}
+
+fn waypoints_and_routes(r: &El, checked_ns: bool) -> crate::Result<Vec<Feature>> {
+    let mut features = Vec::new();
+    for w in r.kids("wpt").filter(|e| !checked_ns || e.namespace == r.namespace) {
+        let (la, lo) = point(w)?;
+        features.push(Feature { name: name(w), notes: notes(w), geom: Geom::Point(la, lo) });
+    }
+    for rt in r.kids("rte").filter(|e| !checked_ns || e.namespace == r.namespace) {
+        let pts = rt.kids("rtept").filter(|e| !checked_ns || e.namespace == rt.namespace).map(point).collect::<crate::Result<Vec<_>>>()?;
+        if pts.len() >= 2 {
+            features.push(Feature { name: name(rt), notes: notes(rt), geom: Geom::Line(pts) });
+        }
+    }
+    Ok(features)
 }
 
 pub fn write(layer_name: &str, features: &[Feature]) -> String {

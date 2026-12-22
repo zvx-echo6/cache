@@ -16,9 +16,9 @@ pub struct OsmPbf {
 }
 
 /// Keys that say what a feature is, in the order `kind` prefers them.
-const KIND_KEYS: [&str; 13] = [
+const KIND_KEYS: [&str; 15] = [
     "amenity", "healthcare", "tourism", "shop", "leisure", "historic", "natural", "highway", "man_made", "aeroway", "railway", "waterway",
-    "mountain_pass",
+    "mountain_pass", "boundary", "water",
 ];
 
 const LOCALITY_KINDS: [&str; 4] = ["city", "town", "village", "hamlet"];
@@ -58,6 +58,26 @@ fn alt_names(tags: &[(&str, &str)], name: Option<&str>) -> Vec<String> {
     out
 }
 
+fn elevation_m(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let feet = ["ft", "feet", "foot", "'", "′"].into_iter().find_map(|unit| value.strip_suffix(unit));
+    let number = feet.unwrap_or_else(|| value.strip_suffix('m').unwrap_or(value)).trim();
+    let parsed = if number.contains(',') {
+        let mut groups = number.split(',');
+        let first = groups.next()?.trim_start_matches(['-', '+']);
+        if first.is_empty() || first.len() > 3 || !first.bytes().all(|b| b.is_ascii_digit())
+            || !groups.all(|group| group.len() == 3 && group.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        number.replace(',', "").parse::<f64>().ok()?
+    } else {
+        number.parse::<f64>().ok()?
+    };
+    let metres = if feet.is_some() { parsed * 0.3048 } else { parsed };
+    cache_places::geo::valid_elevation_m(metres).then_some(metres)
+}
+
 /// Classify one element's tags. `lat`/`lon` are its position (a way's centre is filled in later; pass NaN).
 fn classify(rules: &Rules, tags: &[(&str, &str)], id: String, lat: f64, lon: f64) -> Found {
     let name = tag(tags, "name").map(|s| s.trim().to_string());
@@ -70,7 +90,7 @@ fn classify(rules: &Rules, tags: &[(&str, &str)], id: String, lat: f64, lon: f64
             };
         }
     }
-    let category = rules.osm_category(tags).map(|c| c.id.clone());
+    let category = rules.osm_category(tags, id.starts_with("osm:w")).map(|c| c.id.clone());
     if category.is_none() && !(name.is_some() && rules.osm_general(tags)) {
         return Found { place: None, locality: None };
     }
@@ -87,6 +107,7 @@ fn classify(rules: &Rules, tags: &[(&str, &str)], id: String, lat: f64, lon: f64
         locality: None,
         place: Some(Raw {
             source: "osm",
+            ele_m: tag(tags, "ele").and_then(elevation_m),
             source_id: id,
             alt: alt_names(tags, name.as_deref()),
             name,
@@ -212,6 +233,61 @@ mod tests {
 
     fn rules() -> Rules {
         Rules::parse(include_str!("../categories.json")).unwrap()
+    }
+
+    #[test]
+    fn named_outdoor_features_follow_the_rules() {
+        let rules = rules();
+        for (source, tags, category, kind) in [
+            ("osm:w1", vec![("name", "Cottonwood Creek"), ("waterway", "stream")], "river_stream", "stream"),
+            ("osm:w2", vec![("name", "Anderson Ranch Reservoir"), ("natural", "water"), ("water", "reservoir")], "lake", "reservoir"),
+            ("osm:n3", vec![("name", "Borah Peak"), ("natural", "peak"), ("ele", "3859 m")], "peak", "peak"),
+            ("osm:w4", vec![("name", "Ridge Trail"), ("highway", "footway")], "trail", "trail"),
+        ] {
+            let place = classify(&rules, &tags, source.into(), 44.0, -114.0).place.unwrap();
+            assert_eq!(place.category.as_deref(), Some(category));
+            assert_eq!(place.kind_id.as_deref(), Some(kind));
+            if kind == "peak" {
+                assert_eq!(place.ele_m, Some(3859.0));
+            }
+        }
+        for (source, tags) in [
+            ("osm:w1", vec![("waterway", "stream")]),
+            ("osm:w1", vec![("waterway", "stream"), ("name", " ")]),
+            ("osm:n2", vec![("name", "Fake stream node"), ("waterway", "stream")]),
+            ("osm:w3", vec![("name", "River polygon"), ("natural", "water"), ("water", "river")]),
+            ("osm:w4", vec![("name", "Sidewalk"), ("highway", "footway"), ("footway", "sidewalk")]),
+        ] {
+            let found = classify(&rules, &tags, source.into(), 44.0, -114.0);
+            assert!(found.place.and_then(|p| p.category).is_none(), "{source}");
+        }
+    }
+
+    #[test]
+    fn converts_feet_and_rejects_invalid_elevations() {
+        for tag in ["3859", "3859 m", "3,859"] {
+            assert_eq!(elevation_m(tag), Some(3859.0), "{tag}");
+        }
+        for tag in ["12500 ft", "12,500 feet", "12500'", "12500′"] {
+            assert_eq!(elevation_m(tag), Some(3810.0), "{tag}");
+        }
+        for tag in ["3,85", "12500", "-501", "9001", "1,2,3", "NaN", "inf", "unknown"] {
+            assert_eq!(elevation_m(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn outdoor_categories_exclude_wastewater_basins_and_indoor_paths() {
+        let rules = rules();
+        for tags in [
+            [("natural", "water"), ("name", "Treatment Pond"), ("water", "wastewater")],
+            [("natural", "water"), ("name", "Storm Basin"), ("water", "basin")],
+            [("natural", "water"), ("name", "Storm Basin"), ("landuse", "basin")],
+            [("highway", "footway"), ("name", "Central Corridor"), ("indoor", "corridor")],
+            [("highway", "path"), ("name", "Central Walk"), ("indoor", "yes")],
+        ] {
+            assert!(rules.osm_category(&tags, true).is_none(), "{tags:?}");
+        }
     }
 
     #[test]

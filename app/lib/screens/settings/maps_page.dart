@@ -14,6 +14,7 @@ import '../../notebook/place_style.dart';
 import '../../regions/regions_state.dart';
 import '../../regions/directions_elevation.dart';
 import '../../theme.dart';
+import '../../tracks/pace_controls.dart';
 import '../../regions/ui/region_page.dart';
 import '../../regions/ui/regions_screen.dart';
 import 'deps.dart';
@@ -80,6 +81,8 @@ class _MapsPageState extends State<MapsPage> {
         return SettingsPage(
           title: 'Maps settings',
           children: [
+            if (widget.deps.paces case final paces?)
+              SettingsGroup(label: 'Track recording', rows: [PaceControls(counter: paces, settings: true)]),
             SettingsGroup(
               label: 'Regions',
               rows: [

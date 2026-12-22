@@ -56,4 +56,4 @@ Map<String, dynamic> notebookPinsGeoJson(List<NbEntry> entries, {Map<String, Str
     };
 
 /// The notebooks Maps lists under "My layers": those whose entries have places, each switched on or off by its own map switch.
-List<Notebook> myLayers(List<Notebook> notebooks) => [for (final n in notebooks) if (n.placeCount > 0) n];
+List<Notebook> myLayers(List<Notebook> notebooks) => [for (final n in notebooks) if (n.placeCount > 0 || n.tracksBook) n];

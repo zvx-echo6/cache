@@ -111,6 +111,38 @@ bool turnUsedSources(Iterable<Map<String, dynamic>> turn) {
   return false;
 }
 
+/// Keep old routes in the stored conversation and filter their calls and replies from model history.
+Iterable<Map<String, dynamic>> _replayHistory(List<Map<String, dynamic>> history) sync* {
+  bool isNavigationCall(dynamic call) {
+    final function = call is Map ? call['function'] : null;
+    return function is Map && function['name'] == 'navigate';
+  }
+
+  final removedIds = <Object>{};
+  for (final message in history) {
+    final calls = message['tool_calls'];
+    if (calls is! List) continue;
+    for (final call in calls.where(isNavigationCall)) {
+      final id = (call as Map)['id'];
+      if (id != null) removedIds.add(id);
+    }
+  }
+  for (final message in history) {
+    if (message['role'] == 'tool' && removedIds.contains(message['tool_call_id'])) continue;
+    final calls = message['tool_calls'];
+    if (calls is! List || !calls.any(isNavigationCall)) {
+      yield message;
+      continue;
+    }
+    final remaining = calls.where((call) => !isNavigationCall(call)).toList();
+    if (remaining.isNotEmpty) {
+      yield {...message, 'tool_calls': remaining};
+    } else if (message['content'] case final String text when text.trim().isNotEmpty) {
+      yield {...message}..remove('tool_calls');
+    }
+  }
+}
+
 /// Runs one conversation: sends messages and tool schemas, runs the tools the model asks for (at most
 /// [kMaxToolRounds] rounds per answer), numbers every result conversation-wide and continues until the
 /// model answers.
@@ -129,7 +161,7 @@ class ToolLoop {
   })
       : _tools = {for (final t in tools) t.name: t} {
     // A conversation reopened from storage: its transcript and the results already numbered in it.
-    _messages.addAll(history);
+    _messages.addAll(_replayHistory(history));
     for (final r in knownResults) {
       _results[r.id] = r;
     }

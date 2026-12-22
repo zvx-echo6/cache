@@ -3,6 +3,11 @@
 pub const EARTH_KM: f64 = 6371.0088;
 pub const KM_PER_MI: f64 = 1.609344;
 
+/// Plausible land elevations, in metres. The range also excludes Terrarium's nodata value.
+pub fn valid_elevation_m(metres: f64) -> bool {
+    (-500.0..=9000.0).contains(&metres)
+}
+
 pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
     let dl = (lon2 - lon1).to_radians();

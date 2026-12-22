@@ -25,15 +25,15 @@
  },
  {
   "file": "act-definitions-gen-places-038.json",
-  "bytes": 2431,
-  "sha256": "b35a387f757f781f4d53528e531aa95723f84a6184ccf11969fbf623721e08cf",
-  "what": "act definitions as published for row gen-places-038 (app); sha256 equals the recording's"
+  "bytes": 2141,
+  "sha256": "fbb9c233d66d591730503aee1f4281337d3831a85bac94027fc330f1675ab1d1",
+  "what": "act definitions as published for row gen-places-038 (app) with the retired navigation action removed"
  },
  {
   "file": "act-definitions-nb-067.json",
-  "bytes": 3705,
-  "sha256": "a6dc9e598cfed6962c3aa3809370c126c83f92d30b92b54f0c92057d3e7b2d62",
-  "what": "act definitions as published for row nb-067 (notebook); sha256 equals the recording's"
+  "bytes": 3415,
+  "sha256": "d9b44e0d784425f1f9923afe81406fcac86de0d1c286bcdf09f46ddf88ecec51",
+  "what": "act definitions as published for row nb-067 (notebook) with the retired navigation action removed"
  },
  {
   "file": "notebook-logs-nb-067.json",

@@ -2,8 +2,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'link_inbox_browser_stub.dart' if (dart.library.js_interop) 'link_inbox_browser_web.dart' as browser;
+import 'link_url.dart';
 
-/// Where a `cachelink:` link from outside (a system camera, another app) waits until the Sharing page takes it.
+/// Where a device link or a group invite waits until the app is unlocked.
 ///
 /// The phone hands the link to the app natively (Android `MainActivity`, iPhone `SceneDelegate`) on the channel `co.cache/link`,
 /// not through Flutter's own deep-link routing (switched off in the manifest and Info.plist). Dart pulls with `take` once at
@@ -62,6 +63,18 @@ class LinkInbox extends ChangeNotifier {
       _lastAt = DateTime.now();
     }
     return p;
+  }
+
+  /// Sharing owns device links only. Group invites, including damaged ones, are handled by the shell.
+  String? takeDevice() {
+    final link = _pending;
+    if (link == null) return null;
+    try {
+      if (groupInviteFrom(link) != null) return null;
+    } on BadLinkCode {
+      return null;
+    }
+    return take();
   }
 
   @override

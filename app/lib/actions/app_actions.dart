@@ -35,25 +35,6 @@ class SourceDeps {
   final Future<void> Function(CuratedRow row, bool on) setOn;
 }
 
-class NavigationDeps {
-  const NavigationDeps({required this.route, required this.guiding, required this.preview, required this.start, required this.show,
-    this.supportsLiveNavigation = true});
-
-  /// The same capability the Maps UI uses; route planning remains available
-  /// when the host cannot offer live guidance.
-  final bool supportsLiveNavigation;
-
-  /// A route the navigate tool planned, by its route_id.
-  final Future<MapRoute> Function(String routeId) route;
-  final bool Function() guiding;
-
-  /// Shows the route on the map (NavState.previewSnapshot); false when it cannot be used.
-  final bool Function(MapRoute route) preview;
-  final Future<void> Function() start;
-
-  /// Opens the Maps module.
-  final void Function() show;
-}
 
 /// The value the model writes for a curated row, from its title ("Weather alerts" -> weather_alerts).
 String sourceValue(CuratedRow r) => r.title.toLowerCase().replaceAll(' ', '_');
@@ -61,24 +42,22 @@ String sourceValue(CuratedRow r) => r.title.toLowerCase().replaceAll(' ', '_');
 double _num(Map place, String key) => (place[key] as num).toDouble();
 
 /// Publishes the app's own actions into [registry]: the phone's setup (always, listed first), saved places, the places watched for
-/// weather, the Weather and alerts switches and starting guidance. The watch list's places are an enum, so [publishWatch] runs again
+/// weather, the Weather and alerts switches. The watch list's places are an enum, so [publishWatch] runs again
 /// when the places change.
 class AppActions {
-  AppActions({required this.registry, required this.setup, required this.places, required this.watch, required this.sources, required this.navigation});
+  AppActions({required this.registry, required this.setup, required this.places, required this.watch, required this.sources});
 
   final ActionRegistry registry;
   final SetupDeps setup;
   final PlacesDeps places;
   final WatchDeps watch;
   final SourceDeps sources;
-  final NavigationDeps navigation;
 
   Future<void> publishAll() async {
     publishSetup();
     publishPlaces();
     await publishWatch();
     publishSources();
-    publishNavigation();
   }
 
   /// `app.setup_status`, the first module so it is listed first.
@@ -210,36 +189,6 @@ class AppActions {
           if (on && sources.needsKey(row)) throw const ActionFailure('needs_key', "That source isn't available right now.");
           await sources.setOn(row, on);
           return {'source': row.title, 'on': on};
-        },
-      });
-
-  void publishNavigation() => registry.publish('navigation', [
-        if (navigation.supportsLiveNavigation)
-        {
-          'id': 'navigation.start',
-          'module': 'navigation',
-          'title': 'Start navigation',
-          'description': 'Start turn-by-turn guidance on a route navigate planned.',
-          'effect': 'open',
-          'fields': {
-            'route_id': {'type': 'string', 'maxLength': 64, 'description': 'The route_id navigate returned'},
-          },
-          'required': ['route_id'],
-        },
-      ], {
-        'navigation.start': (f) async {
-          if (navigation.guiding()) throw const ActionFailure('busy', 'Finish or end the route first.');
-          final MapRoute route;
-          try {
-            route = await navigation.route(f['route_id'] as String);
-          } catch (_) {
-            throw const ActionFailure('not_found', 'That route is no longer available. Plan it again.');
-          }
-          if (!navigation.preview(route)) throw const ActionFailure('not_found', 'That route cannot be used. Plan it again.');
-          navigation.show();
-          await navigation.start();
-          final name = route.destinationName;
-          return {'opened': name.isEmpty ? 'Guidance' : 'Guidance to $name'};
         },
       });
 }

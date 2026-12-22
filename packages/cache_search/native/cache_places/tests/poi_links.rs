@@ -43,7 +43,7 @@ fn a_tapped_chip_answers_with_its_linked_place_and_an_unlinked_chip_with_nothing
     let mut c = create(&db, &common).unwrap();
     merge_tile(&mut c, tile, &shard, "aa", 1).unwrap();
     drop(c);
-    let core = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let core = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
 
     // The chip, a few metres off its stored point and with the name spelled as the tile does.
     let v = core.search("Walgreens", &probe("pharmacy", "Walgreens", lat + 0.00002, lon + 0.00002), None).unwrap();
@@ -77,7 +77,7 @@ fn a_database_from_tiles_cut_before_the_links_says_it_has_none() {
     let mut c = create(&db, &common).unwrap();
     merge_tile(&mut c, tile, &shard, "aa", 1).unwrap();
     drop(c);
-    let core = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let core = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     let v = core.search("x", &probe("pharmacy", "Walgreens", BURLEY.0, BURLEY.1), None).unwrap();
     assert_eq!(v["poi_links"], false);
     assert!(v["results"].as_array().unwrap().is_empty());
@@ -97,7 +97,7 @@ fn the_real_twin_falls_tile_links_the_shoshone_chips() {
     let mut c = create(&db, &PathBuf::from(&common)).unwrap();
     merge_tile(&mut c, id, &shard, "aa", 1).unwrap();
     drop(c);
-    let core = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None });
+    let core = PlacesCore::new(&PlacesCfg { packs: vec![db.to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None });
     // The three chips as the tiles carry them (z12 to z15 points differ by metres): the attraction, the park, the other attraction.
     for (kind, lat, lon, want_id, want_kind) in [
         ("attraction", 42.59601, -114.40216, "place:osm:n1671534021", "Attraction"),

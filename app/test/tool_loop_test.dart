@@ -167,6 +167,33 @@ void main() {
   });
 
   group('tool loop', () {
+    test('replayed history omits navigate calls and replies while preserving stored routes', () async {
+      final navigate = ToolCall(id: 'call_9', name: 'navigate', arguments: '{"to":"Boise"}').toJson();
+      final search = ToolCall(id: 'call_8', name: 'search', arguments: '{"query":"Boise"}').toJson();
+      final routeReply = {'role': 'tool', 'tool_call_id': 'call_9', 'content': '{"route_id":"old-route"}'};
+      final searchReply = {'role': 'tool', 'tool_call_id': 'call_8', 'content': '{"results":[]}'};
+      final history = <Map<String, dynamic>>[
+        {'role': 'user', 'content': 'Boise?'},
+        {'role': 'assistant', 'content': null, 'tool_calls': [search, navigate]},
+        searchReply,
+        routeReply,
+        {'role': 'assistant', 'content': null, 'tool_calls': [
+          ToolCall(id: 'call_10', name: 'navigate', arguments: '{"to":"Stanley"}').toJson(),
+        ]},
+        {'role': 'tool', 'tool_call_id': 'call_10', 'content': '{"route_id":"second-route"}'},
+        {'role': 'assistant', 'content': 'The route card is ready.'},
+      ];
+      final original = jsonEncode(history);
+      final backend = FakeBackend([(_) => answer('Boise.')]);
+      final loop = ToolLoop(backend: backend, tools: [], history: history);
+      await loop.ask('What is the town called?').toList();
+      final messages = backend.requests.single['messages'] as List;
+      expect(messages.where((m) => m['tool_calls'] != null).single['tool_calls'], [search]);
+      expect(messages.where((m) => m['role'] == 'tool'), [searchReply]);
+      expect(messages.any((m) => m['content'] == 'The route card is ready.'), isTrue);
+      expect(jsonEncode(history), original);
+    });
+
     test('tool preambles become retained work without changing model messages', () async {
       const preamble = 'I will look that up.';
       final backend = FakeBackend([

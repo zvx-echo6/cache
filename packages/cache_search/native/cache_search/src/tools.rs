@@ -18,7 +18,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 pub type QueryEmbedder = Box<dyn Fn(&str) -> Option<(String, Vec<f32>)> + Send + Sync>;
 
 /// The order of `cs_tool_schemas`. Registered tools with other names follow, in registration order.
-pub const TOOL_ORDER: [&str; 9] = ["search", "read", "navigate", "nearby", "locate", "live_data", "calculate", "act", "web_search"];
+pub const TOOL_ORDER: [&str; 8] = ["search", "read", "nearby", "locate", "live_data", "calculate", "act", "web_search"];
 
 /// Results of the built-in search.
 const SEARCH_K: usize = 5;
@@ -382,7 +382,16 @@ impl Handle {
         };
         // a tool that checks its own arguments (act) reports them with field and reason, so the generic check is skipped
         if !index.is_some_and(|i| self.tools[i].checks_own_arguments()) {
-            validate_args(&schema, args).map_err(bad_arguments)?;
+            // Old locate calls may include the retired near argument.
+            let mut legacy_locate;
+            let checked = if name == "locate" && args.get("near").is_some() {
+                legacy_locate = args.clone();
+                legacy_locate.as_object_mut().expect("near is an object field").remove("near");
+                &legacy_locate
+            } else {
+                args
+            };
+            validate_args(&schema, checked).map_err(bad_arguments)?;
         }
         let run = catch_unwind(AssertUnwindSafe(|| match (builtin, index) {
             (Some(Builtin::Search), _) => self.run_search(args, host_vector),

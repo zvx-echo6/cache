@@ -1,6 +1,7 @@
 import AVFoundation
 import CarPlay
 import CoreBluetooth
+import CoreMotion
 import Flutter
 import LocalAuthentication
 import Darwin
@@ -12,6 +13,108 @@ import UniformTypeIdentifiers
 import UserNotifications
 import flutter_local_notifications
 import workmanager_apple
+
+/// Walking updates belong to the engine and cover only the current interval.
+private final class TrackMotion: NSObject, FlutterStreamHandler {
+  private let pedometer = CMPedometer()
+  private var sink: FlutterEventSink?
+  private var start: Date?
+  private var epoch: Int64?
+
+  func install(_ messenger: FlutterBinaryMessenger) {
+    FlutterEventChannel(name: "co.cache/track_motion_events", binaryMessenger: messenger).setStreamHandler(self)
+    FlutterMethodChannel(name: "co.cache/track_motion", binaryMessenger: messenger).setMethodCallHandler { call, result in
+      self.handle(call, result)
+    }
+  }
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    sink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    sink = nil
+    stop()
+    return nil
+  }
+
+  private func status() -> String {
+    guard CMPedometer.isStepCountingAvailable() else { return "unavailable" }
+    switch CMPedometer.authorizationStatus() {
+    case .authorized: return "allowed"
+    case .notDetermined: return "ask"
+    case .denied, .restricted: return "denied"
+    @unknown default: return "unavailable"
+    }
+  }
+
+  private func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    switch call.method {
+    case "status":
+      result(status())
+    case "authorize":
+      guard status() == "ask" else { result(status()); return }
+      let now = Date()
+      // Requests Motion & Fitness with a zero-travel interval at the prompt.
+      pedometer.queryPedometerData(from: now.addingTimeInterval(-0.01), to: now) { _, _ in
+        DispatchQueue.main.async { result(self.status()) }
+      }
+    case "start":
+      guard status() == "allowed", let id = (args?["epoch"] as? NSNumber)?.int64Value else {
+        result(FlutterError(code: "motion_unavailable", message: "Motion & Fitness access is unavailable", details: nil))
+        return
+      }
+      stop()
+      let from = Date()
+      start = from
+      epoch = id
+      sink?(reading(epoch: id, steps: 0, at: from))
+      pedometer.startUpdates(from: from) { data, error in
+        DispatchQueue.main.async {
+          guard self.epoch == id else { return }
+          if let data {
+            self.sink?(self.reading(epoch: id, steps: data.numberOfSteps.int64Value, at: data.endDate))
+          } else if error != nil {
+            self.sink?(["epoch": id, "error": "Step sensor unavailable"])
+          }
+        }
+      }
+      result(nil)
+    case "stop":
+      let from = start
+      let id = epoch
+      let untilMs = (args?["until_ms"] as? NSNumber)?.doubleValue
+      stop()
+      guard let from, let id, let untilMs else { result(nil); return }
+      let until = Date(timeIntervalSince1970: untilMs / 1000)
+      guard until >= from, status() == "allowed" else { result(nil); return }
+      // Replace the live cumulative count with this interval's total.
+      pedometer.queryPedometerData(from: from, to: until) { data, _ in
+        DispatchQueue.main.async {
+          if let data {
+            result(self.reading(epoch: id, steps: data.numberOfSteps.int64Value, at: until))
+          } else {
+            result(nil)
+          }
+        }
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func reading(epoch: Int64, steps: Int64, at: Date) -> [String: Any] {
+    ["epoch": epoch, "count": steps, "time_ms": Int64(at.timeIntervalSince1970 * 1000)]
+  }
+
+  private func stop() {
+    pedometer.stopUpdates()
+    start = nil
+    epoch = nil
+  }
+}
 
 /// Permission and power UI only. Prns owns the restoration-aware data managers and all BLE packet traffic.
 private final class BluetoothAccess: NSObject, CBCentralManagerDelegate {
@@ -306,6 +409,18 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
       }
     }
     // Whether this build has the car screen, for Dart (lib/car/car_support.dart), which makes its car bridge only then.
+    TrackMotion().install(messenger)
+    let trackClock = FlutterMethodChannel(name: "co.cache/track_clock", binaryMessenger: messenger)
+    trackClock.setMethodCallHandler { call, result in
+      guard call.method == "elapsed" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      var timebase = mach_timebase_info_data_t()
+      mach_timebase_info(&timebase)
+      let milliseconds = Double(mach_continuous_time()) * Double(timebase.numer) / Double(timebase.denom) / 1_000_000
+      result(Int64(milliseconds))
+    }
     let build = FlutterMethodChannel(name: "cache/build", binaryMessenger: messenger)
     build.setMethodCallHandler { call, result in
       guard call.method == "get" else {

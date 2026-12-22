@@ -59,12 +59,34 @@ fn merge(t: &Tmp, c: &mut Connection, tile: u32) {
     merged::merge_tile(c, tile, &shard, "0", 0).unwrap();
 }
 
+#[test]
+fn a_new_tile_adds_elevation_to_an_old_database_and_old_tiles_still_merge() {
+    let t = Tmp::new("tile-elevation");
+    let mut db = merged_db(&t, &[]);
+    let tile = tile_id_l1(42.5357, -113.7928);
+    let shard = t.0.join("elevation-tile.sqlite");
+    write_fixture_shard(&shard, tile, FIXTURE_BUILD);
+    db.execute_batch("ALTER TABLE places DROP COLUMN ele_m;").unwrap();
+    let tile_db = Connection::open(&shard).unwrap();
+    tile_db.execute_batch("UPDATE places SET ele_m = 1260 WHERE name = 'Walgreens';").unwrap();
+    drop(tile_db);
+    merged::merge_tile(&mut db, tile, &shard, "new", 0).unwrap();
+    let elevation = |db: &Connection| db.query_row("SELECT ele_m FROM places WHERE name = 'Walgreens'", [], |row| row.get::<_, Option<f64>>(0)).unwrap();
+    assert_eq!(elevation(&db), Some(1260.0));
+    write_fixture_shard(&shard, tile, FIXTURE_BUILD);
+    let tile_db = Connection::open(&shard).unwrap();
+    tile_db.execute_batch("ALTER TABLE places DROP COLUMN ele_m;").unwrap();
+    drop(tile_db);
+    merged::merge_tile(&mut db, tile, &shard, "old", 0).unwrap();
+    assert_eq!(elevation(&db), None);
+}
+
 fn pack_cfg(t: &Tmp) -> PlacesCfg {
-    PlacesCfg { packs: vec![t.pack().to_string_lossy().into_owned()], merged_dir: None }
+    PlacesCfg { packs: vec![t.pack().to_string_lossy().into_owned()], merged_dir: None, elevation_pmtiles: None }
 }
 
 fn merged_cfg(t: &Tmp) -> PlacesCfg {
-    PlacesCfg { packs: vec![], merged_dir: Some(t.merged_dir().to_string_lossy().into_owned()) }
+    PlacesCfg { packs: vec![], merged_dir: Some(t.merged_dir().to_string_lossy().into_owned()), elevation_pmtiles: None }
 }
 
 /// The two ways of having the same data: the single fixture pack, and the fixture's tiles merged.

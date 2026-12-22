@@ -108,7 +108,7 @@ void main() {
     g.fake
       ..add('g1', 'Family', state: 'sharing', precision: 'exact', who: family())
       ..positions['g1'] = [
-        position('iph', 'iPhone', at: DateTime.now().subtract(const Duration(minutes: 2))),
+        position('iph', 'iPhone', at: g.clock.subtract(const Duration(minutes: 2, seconds: 10))),
         position('kid', 'Kids\' tablet', state: 'last_known', at: DateTime(2026, 12, 9, 13, 5)),
       ];
     await g.start(tester);
@@ -325,7 +325,9 @@ void main() {
   testWidgets('Modules offers a focused invite, enables Groups on submit and leaves location off on admission', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
-    final layout = LayoutState(settingsDirOverride: g.r.dir)..seedModules({});
+    final layout = LayoutState(settingsDirOverride: g.r.dir);
+    await tester.runAsync(layout.init);
+    layout.seedModules({});
     await show(tester, g, ModulesScreen(layout: layout, groups: g.env, app: g.r.app, onOpen: (_) {}));
     await tapKey(tester, g, 'modules-join-group');
     expect(tester.testTextInput.isVisible, isTrue);
@@ -335,11 +337,15 @@ void main() {
     await tester.enterText(find.byKey(const ValueKey('join-code')), 'CACHE-AAAA-BBBB-CCCC-DDDD');
     await tester.pump();
     expect(find.text('Join this group?'), findsOneWidget);
-    expect(find.text('Your location stays off until you turn it on.'), findsOneWidget);
-    await tapKey(tester, g, 'join-go');
+    expect(find.text('Joining turns on Groups. Your location stays off for this group.'), findsOneWidget);
+    await tester.runAsync(() => tester.tap(find.byKey(const ValueKey('join-go'))));
+    await g.settle(tester, ms: 120);
     expect(find.byKey(const ValueKey('join-waiting')), findsOneWidget, reason: 'the members are asked first');
     expect(find.textContaining('Ask someone in Family to open Cache and tap Approve. You can close this page'), findsOneWidget);
     expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing, reason: 'not in yet');
+    // Deliver approval in the real I/O zone before the card's fake-clock poll.
+    g.fake.joinState = 'joined';
+    await tester.runAsync(() => g.groups.joinStatus('req1'));
     await letIn(tester, g);
     expect(g.fake.argsOf['group_join_code']!.last, {'code': 'CACHE-AAAA-BBBB-CCCC-DDDD'});
     expect(layout.optionalOn(OptionalModule.groups), isTrue);
@@ -353,14 +359,20 @@ void main() {
 
   testWidgets('Joining through an invite link leaves location off without a prompt', (tester) async {
     final g = await GroupsRig.create(tester);
-    await g.start(tester);
+    final source = RigPositionSource(permissionState: LocationPermissionState.notAsked);
+    final loc = LocationService(source: source, settingsDirOverride: g.r.dir);
+    final access = FakeAccess(LocationAccess.denied);
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access));
     await show(tester, g, JoinGroupPage(env: g.env, initialCode: 'CACHE-AAAA-BBBB-CCCC-DDDD'));
     await tapKey(tester, g, 'join-go');
     await letIn(tester, g);
-    expect(find.byKey(const ValueKey('share-prompt-title')), findsNothing);
+    expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
     expect(g.fake.calls, isNot(contains('group_set_location')));
+    expect(source.asked, 0);
+    expect(access.upgrades, 0);
     expect(find.text('Not sharing location'), findsOneWidget, reason: 'this device: off');
     expect(find.text('No location update received yet'), findsOneWidget, reason: 'the other member: nothing heard yet');
+    loc.dispose();
     await g.dispose(tester);
   });
 
@@ -529,7 +541,10 @@ void main() {
   testWidgets('the invited phone sees the words and answers: Join opens the group with location off', (tester) async {
     final g = await GroupsRig.create(tester);
     g.fake.invites.add({'invite': 'inv1', 'group': 'g9', 'name': 'Family', 'members': 4, 'from': 'Matt\'s Pixel', 'words': ['maple', 'river', 'lamp'], 'expires': DateTime.now().millisecondsSinceEpoch + 100000});
-    await g.start(tester);
+    final source = RigPositionSource(permissionState: LocationPermissionState.notAsked);
+    final loc = LocationService(source: source, settingsDirOverride: g.r.dir);
+    final access = FakeAccess(LocationAccess.denied);
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access));
     await show(tester, g, GroupInviteGate(env: g.env, child: SharingPage(sharing: g.sharing, groups: g.env)));
     await g.settle(tester);
     expect(find.text('Matt\'s Pixel invites you to Family'), findsOneWidget);
@@ -539,6 +554,11 @@ void main() {
     await g.settle(tester);
     expect(g.fake.argsOf['group_answer']!.last, {'invite': 'inv1', 'join': true});
     expect(find.byKey(const ValueKey('share-switch')), findsOneWidget);
+    expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
+    expect(g.fake.calls, isNot(contains('group_set_location')));
+    expect(source.asked, 0);
+    expect(access.upgrades, 0);
+    loc.dispose();
     await g.dispose(tester);
   });
 
@@ -647,10 +667,11 @@ void main() {
       await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: ios));
       await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
       await tapKey(tester, g, 'share-switch');
+      await tapKey(tester, g, 'explainer-while-open');
       await tapKey(tester, g, 'background-switch');
       expect(find.text('Keep sharing when Cache is closed?'), findsOneWidget);
       expect(find.textContaining(ios ? 'iPhone first asks "While Using"' : 'Android will open a settings page'), findsOneWidget);
-      expect(find.textContaining('uses little battery'), findsOneWidget);
+      expect(find.textContaining('Background sharing uses battery'), findsOneWidget);
       expect(find.text('You can turn sharing off for each group at any time.'), findsOneWidget);
       expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
       await tapKey(tester, g, 'explainer-while-open');
@@ -671,6 +692,7 @@ void main() {
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.denied), ios: false));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
+    await tapKey(tester, g, 'explainer-continue');
     await g.settle(tester, ms: 120);
     expect(g.fake.calls, isNot(contains('group_set_location')));
     expect(find.textContaining('Cache cannot see where you are yet'), findsOneWidget);
@@ -680,7 +702,7 @@ void main() {
 }
 
 void _extra() {
-  testWidgets('Scan a code reads the QR and fills the box', (tester) async {
+  testWidgets('Scan a code reads the QR and opens the confirmation card', (tester) async {
     final g = await GroupsRig.create(tester);
     await g.start(tester);
     final scanner = FakeLinkScanner('CACHE-AAAA-BBBB-CCCC-DDDD');
@@ -690,32 +712,67 @@ void _extra() {
     await tester.tap(find.byKey(const ValueKey('join-scan')));
     await g.settle(tester, ms: 600);
     expect(scanner.opened, isTrue);
-    expect(find.text('CACHE-AAAA-BBBB-CCCC-DDDD'), findsOneWidget);
+    expect(find.byKey(const ValueKey('join-code')), findsNothing);
     expect(find.byKey(const ValueKey('join-confirm')), findsOneWidget);
     await g.dispose(tester);
   });
 }
 
 void _always() {
-  testWidgets('Continue asks for "all the time" as a second step after "while using"; only-while-open does not', (tester) async {
-    for (final cont in [true, false]) {
+  testWidgets('starting sharing asks once and saves the choice, upgrading permission only when needed', (tester) async {
+    for (final (keepSharing, alreadyAlways, grantAlways) in [
+      (true, false, true),
+      (false, false, true),
+      (true, true, true),
+      (true, false, false),
+    ]) {
       final g = await GroupsRig.create(tester);
       g.fake.add('g1', 'Family', who: family());
-      final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
-      final access = FakeAccess(LocationAccess.whileUsing)..afterUpgrade = LocationAccess.always;
+      final access = FakeAccess(alreadyAlways ? LocationAccess.always : LocationAccess.denied)
+        ..afterUpgrade = grantAlways ? LocationAccess.always : LocationAccess.whileUsing;
+      final source = RigPositionSource(permissionState: alreadyAlways ? LocationPermissionState.granted : LocationPermissionState.notAsked)
+        ..onCurrent = () {
+          if (!alreadyAlways) access.value = LocationAccess.whileUsing;
+        };
+      final loc = LocationService(source: source, settingsDirOverride: g.r.dir);
       await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access, ios: false));
       await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
       await tapKey(tester, g, 'share-switch');
-      if (cont) {
-        await tapKey(tester, g, 'background-switch');
-        await tapKey(tester, g, 'explainer-continue');
-      }
+      expect(find.text('Keep sharing when Cache is closed?'), findsOneWidget);
+      expect(tester.widget(find.byKey(const ValueKey('explainer-continue'))), isA<FilledButton>());
+      expect(g.fake.calls, isNot(contains('group_set_location')));
+      expect(source.asked, 0);
+      await tapKey(tester, g, keepSharing ? 'explainer-continue' : 'explainer-while-open');
       await g.settle(tester, ms: 120);
-      expect(access.upgrades, cont ? 1 : 0);
-      expect(g.fake.argsOf['group_set_location']!.last['background'], cont);
+      expect(source.asked, alreadyAlways ? 0 : 1);
+      expect(access.upgrades, keepSharing && !alreadyAlways ? 1 : 0);
+      expect(g.fake.argsOf['group_set_location'], hasLength(1));
+      expect(g.fake.argsOf['group_set_location']!.single, containsPair('background', keepSharing && grantAlways));
+      expect(g.fake.argsOf['group_set_location']!.single, containsPair('on', true));
+      expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
       loc.dispose();
       await g.dispose(tester);
     }
+  });
+
+  testWidgets('dismissing the background question leaves sharing and location permissions alone', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    final source = RigPositionSource(permissionState: LocationPermissionState.notAsked);
+    final loc = LocationService(source: source, settingsDirOverride: g.r.dir);
+    final access = FakeAccess(LocationAccess.denied);
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access));
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'share-switch');
+    expect(find.text('Keep sharing when Cache is closed?'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await g.settle(tester);
+    expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
+    expect(g.fake.calls, isNot(contains('group_set_location')));
+    expect(source.asked, 0);
+    expect(access.upgrades, 0);
+    loc.dispose();
+    await g.dispose(tester);
   });
 
   testWidgets('a join that is said no to, and one nobody answered, say so on the joiner\'s screen', (tester) async {
