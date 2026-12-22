@@ -24,7 +24,8 @@
 use super::*;
 use cache_groups::beat::{self, congestion, Beat, Inputs, LinkClass};
 use cache_groups::bundle::{self, member_tag, Header, MemberTag, Table, MAX_AGE_S};
-use cache_groups::position::{accuracy_class, accuracy_m, approx_floor_class, unix_time, Fix, SenderState};
+use cache_groups::position::{accuracy_class, accuracy_m, approx_floor_class, rel_time, unix_time, Fix, Position, SenderState};
+use cache_store::keys::SecretKey;
 use std::sync::atomic::AtomicU64;
 
 /// Holds the prior fix across the app's fifteen-minute refresh and the next normal beat.
@@ -96,6 +97,8 @@ struct PosGroup {
     base_ms: u64,
     /// A background fix arrived during an Android wake window.
     expedite: bool,
+    /// The sharing policy observed by the scheduler, including time-limited pauses.
+    policy: (ShareState, Precision),
     /// The table changed since it was last saved to `positions.json`, and when that was (Unix ms).
     dirty: bool,
     saved_ms: u64,
@@ -139,6 +142,72 @@ fn precision_name(p: Precision) -> &'static str {
     match p {
         Precision::Exact => "exact",
         Precision::Approx => "approx",
+    }
+}
+
+/// Older peers still receive signed v2 records. They can hide a superseded fix using a coordinate-free
+/// notice when a coarsened reading has the same old fix time. They resume on the next genuinely newer fix.
+fn position_payloads(header: &Header, signed: Vec<(bundle::Record, bundle::RecordSig)>, own: MemberTag, key: &SecretKey, gid: &GroupId) -> Vec<Vec<u8>> {
+    let (mut legacy, ordered): (Vec<_>, Vec<_>) = signed.into_iter().partition(|(r, _)| r.pos.order == 0);
+    if let Some((r, _)) = ordered.iter().find(|(r, _)| r.tag == own) {
+        let mut r = *r;
+        let notice_time = rel_time(r.pos.order / 1000).expect("order is derived from a valid position time");
+        r.pos.order = 0;
+        match r.pos.state {
+            SenderState::Off | SenderState::Paused => r.pos.t = notice_time,
+            SenderState::Sharing if r.pos.precision == Precision::Approx => r.pos = Position::off(notice_time),
+            SenderState::Sharing => {}
+        }
+        legacy.insert(0, (r, bundle::sign_record(key, gid, &r)));
+    }
+    let mut payloads: Vec<_> = bundle::encode_signed(header, &legacy).into_iter().collect();
+    payloads.extend(ordered.chunks(bundle::MAX_ORDERED_RECORDS).filter_map(|records| bundle::encode_ordered(header, records).ok()));
+    payloads
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_legacy_receiver_can_hide_the_exact_pin_and_accept_the_next_fresh_fix() {
+        let key = SecretKey::generate();
+        let own = member_tag(&key.public());
+        let gid = [7; 16];
+        let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 1, epoch: 0 };
+        let t = 100;
+        let original = Position::sharing(436_123_000, -1_162_070_000, t, 3, Precision::Exact);
+        let mut approx = Position::sharing(436_087_500, -1_162_110_000, t, 10, Precision::Approx);
+        approx.order = unix_time(t + 1) * 1000 + 1;
+        let payloads = |p| {
+            let r = bundle::Record { tag: own, pos: p };
+            position_payloads(&header, vec![(r, bundle::sign_record(&key, &gid, &r))], own, &key, &gid)
+        };
+        let read_legacy = |bytes: &[u8]| {
+            assert_eq!(bytes[0] >> 4, bundle::SIGNED_VERSION);
+            let r = bundle::decode_any(bytes).unwrap().1[0];
+            assert!(bundle::record_signed_by(&key.public(), &gid, &r.0, &r.1.unwrap()));
+            r.0
+        };
+        let initial = read_legacy(&payloads(original)[0]);
+        let changed = payloads(approx);
+        let hide = read_legacy(&changed[0]);
+        assert!(hide.pos.t > initial.pos.t && hide.pos.fix().is_none());
+        let new = bundle::decode_any(&changed[1]).unwrap().1[0];
+        assert_eq!(new.0.pos, approx);
+        assert!(bundle::record_signed_by(&key.public(), &gid, &new.0, &new.1.unwrap()));
+        let mut tampered = new.0;
+        tampered.pos.order += 1;
+        assert!(!bundle::record_signed_by(&key.public(), &gid, &tampered, &new.1.unwrap()));
+        let mut reader = Table::new([0; 4], [own, [0; 4]]);
+        let now = unix_time(t + 2);
+        for r in [initial, hide, new.0] {
+            assert_eq!(reader.ingest(&[r], now), 1);
+        }
+        assert_eq!(reader.ingest(&[initial, hide], now), 0);
+        let fresh = read_legacy(&payloads(Position { order: 0, t: t + 2, ..approx })[0]);
+        assert!(fresh.pos.t > hide.pos.t && fresh.pos.fix().is_some());
+        assert_eq!(reader.ingest(&[fresh], now), 1);
     }
 }
 
@@ -190,7 +259,9 @@ impl Inner {
                     // What was last known before a restart comes back (as last known: the 30-minute rule is applied when it is read).
                     let back = self.positions_load(g, &mut table);
                     changed |= back > 0;
-                    pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, expedite: false, dirty: false, saved_ms: self.code_now() });
+                    let now = self.code_now();
+                    let policy = (s.share_state_for(g, now / 1000), g.location.precision);
+                    pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, expedite: false, policy, dirty: false, saved_ms: now });
                 }
             }
         }
@@ -222,10 +293,16 @@ impl Inner {
             .records
             .iter()
             .filter_map(|h| {
-                let raw = data_encoding::HEXLOWER.decode(h.as_bytes()).ok().filter(|r| r.len() == PLAIN + 64)?;
-                let pos = cache_groups::position::Position::from_bytes(raw[4..PLAIN].try_into().ok()?).ok()?;
+                let raw = data_encoding::HEXLOWER.decode(h.as_bytes()).ok()?;
+                let sig_at = raw.len().checked_sub(64)?;
+                let mut pos = Position::from_bytes(raw.get(4..PLAIN)?.try_into().ok()?).ok()?;
+                match sig_at {
+                    PLAIN => {}
+                    n if n == PLAIN + bundle::ORDER_LEN => pos.order = u64::from_be_bytes(raw[PLAIN..n].try_into().ok()?),
+                    _ => return None,
+                }
                 let r = bundle::Record { tag: raw[..4].try_into().ok()?, pos };
-                let sig: bundle::RecordSig = raw[PLAIN..].try_into().ok()?;
+                let sig: bundle::RecordSig = raw[sig_at..].try_into().ok()?;
                 bundle::record_signed_by(table.member_key(&r.tag)?, &gid, &r, &sig).then_some((r, Some(sig)))
             })
             .collect();
@@ -249,7 +326,10 @@ impl Inner {
                     .table
                     .records_signed()
                     .iter()
-                    .map(|(r, sig)| format!("{}{}{}", data_encoding::HEXLOWER.encode(&r.tag), data_encoding::HEXLOWER.encode(&r.pos.to_bytes()), sig.map(|s| data_encoding::HEXLOWER.encode(&s)).unwrap_or_default()))
+                    .map(|(r, sig)| {
+                        let order = if r.pos.order == 0 { String::new() } else { data_encoding::HEXLOWER.encode(&r.pos.order.to_be_bytes()) };
+                        format!("{}{}{}{}", data_encoding::HEXLOWER.encode(&r.tag), data_encoding::HEXLOWER.encode(&r.pos.to_bytes()), order, sig.map(|s| data_encoding::HEXLOWER.encode(&s)).unwrap_or_default())
+                    })
                     .collect();
                 todo.push((*id, SavedPositions { records }));
             }
@@ -327,7 +407,7 @@ impl Inner {
             }
         }
         let s = self.groups.saved.lock().unwrap();
-        n + ((s.groups.iter().filter(|g| matches!(s.share_state(&g.id(), now), ShareState::Paused { .. })).count() as u64) << 40)
+        n + ((s.groups.iter().filter(|g| matches!(s.share_state_for(g, now), ShareState::Paused { .. })).count() as u64) << 40)
     }
 
     /// The next beat of a group: the next slot after `base` (and after `now`), moved by a fresh jitter. Returns (slot, send time).
@@ -340,17 +420,24 @@ impl Inner {
 
     /// The groups whose beat is due at `now_ms`; groups with no time set get one.
     fn positions_due(&self, now_ms: u64) -> Vec<(GroupId, bool)> {
-        let sizes: HashMap<GroupId, usize> = self.groups.saved.lock().unwrap().groups.iter().map(|g| (g.id(), g.chain.head().members.len())).collect();
+        let saved = self.groups.saved.lock().unwrap();
+        let groups: HashMap<_, _> = saved.groups.iter().map(|g| {
+            let id = g.id();
+            (id, (g.chain.head().members.len(), (saved.share_state_for(g, now_ms / 1000), g.location.precision)))
+        }).collect();
+        drop(saved);
         let mut pg = self.groups.pos.groups.lock().unwrap();
         let mut due = Vec::new();
         for (id, p) in pg.iter_mut() {
+            let Some(&(members, policy)) = groups.get(id) else { continue };
             if p.next_ms == 0 {
                 // Worked out again (a new group, a changed roster, a test hook): from now, not from the slot last run.
-                let (base, next) = self.schedule(id, sizes.get(id).copied().unwrap_or(1), now_ms, 0);
+                let (base, next) = self.schedule(id, members, now_ms, 0);
                 (p.base_ms, p.next_ms) = (base, next);
             }
             let expedited = std::mem::take(&mut p.expedite);
-            if expedited || p.next_ms <= now_ms {
+            let changed = std::mem::replace(&mut p.policy, policy) != policy;
+            if expedited || changed || p.next_ms <= now_ms {
                 due.push((*id, expedited));
             }
         }
@@ -371,7 +458,7 @@ impl Inner {
         let head = g.chain.head();
         Some(BeatSnap {
             off_generation: self.groups.pos.off_generation.load(Ordering::Relaxed),
-            share: s.share_state(gid, now),
+            share: s.share_state_for(g, now),
             precision: g.location.precision,
             background: g.location.background,
             others: head.members.iter().filter(|m| m.dev != me).map(|m| (member_tag(&m.dev), m.rid)).collect(),
@@ -423,6 +510,7 @@ impl Inner {
             (f, t / 1000)
         });
         let before;
+        let attempted;
         let sigs: HashMap<MemberTag, bundle::RecordSig>;
         let out = {
             let mut pg = self.groups.pos.groups.lock().unwrap();
@@ -437,6 +525,7 @@ impl Inner {
             before = p.beat.last;
             let inputs = Inputs { share: snap.share, fix, precision: snap.precision, one_hop: &one_hop, pick: rand::random(), now, early_heartbeat: expedited && snap.background };
             let out = p.beat.run(&mut p.table, &inputs);
+            attempted = p.beat.last;
             sigs = out.iter().flat_map(|(_, rs)| rs.iter()).filter_map(|r| p.table.sig(&r.tag).map(|s| (r.tag, s))).collect();
             out
         };
@@ -464,14 +553,16 @@ impl Inner {
             if signed.is_empty() {
                 continue;
             }
-            let Ok(plain) = bundle::encode_signed(&header, &signed) else { continue };
+            let payloads = position_payloads(&header, signed, me_tag, &self.device, &gid);
             carried_own |= records.iter().any(|r| r.tag == me_tag);
-            self.groups.pos.sent.fetch_add(1, Ordering::Relaxed);
+            self.groups.pos.sent.fetch_add(payloads.len() as u64, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
             let (share, precision, background) = (snap.share, snap.precision, snap.background);
             let off_generation = snap.off_generation;
             // A notice that sharing is off or paused, for this member: it stays owed until the network takes it.
-            let notice = share != ShareState::Sharing && records.iter().any(|r| r.tag == me_tag);
+            let notice = records.iter().any(|r| r.tag == me_tag
+                && (r.pos.state != SenderState::Sharing || r.pos.order != 0
+                    || before.is_some_and(|l| l.state != r.pos.state || l.precision != r.pos.precision)));
             sends.push(self.runtime.spawn(async move {
                 // Checked just before it goes, and again at the moment each try goes out (one after a route was found too): the choice, the
                 // precision and the recipient are still those it was made for.
@@ -492,14 +583,20 @@ impl Inner {
                     let _ = std::fs::write(inner.dir.join("group-send-waiting"), "");
                     tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                 }
-                                let ok = still && inner.net.group_send_checked(rid, plain, check).await.is_ok();
+                let mut ok = still;
+                if still {
+                    for plain in payloads {
+                        let sent = inner.net.group_send_checked(rid, plain, check.clone()).await.is_ok();
+                        ok &= sent;
+                        if sent {
+                            inner.groups.pos.delivered.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
                 if !ok && notice {
                     if let Some(p) = inner.groups.pos.groups.lock().unwrap().get_mut(&gid) {
                         p.beat.owe(tag);
                     }
-                }
-                if ok {
-                    inner.groups.pos.delivered.fetch_add(1, Ordering::Relaxed);
                 }
                 ok
             }));
@@ -515,7 +612,7 @@ impl Inner {
                 }
                 if !any {
                     if let Some(p) = inner.groups.pos.groups.lock().unwrap().get_mut(&gid) {
-                        if p.beat.last.is_some_and(|l| l.at == now) {
+                        if p.beat.last == attempted {
                             p.beat.last = before;
                         }
                     }

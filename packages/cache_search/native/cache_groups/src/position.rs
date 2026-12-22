@@ -50,8 +50,11 @@ pub struct Position {
     pub lat: i32,
     /// Degrees x 1e7.
     pub lon: i32,
-    /// Seconds since 2026-01-01 UTC when the record was made.
+    /// Seconds since 2026-01-01 UTC when the fix was taken, or the notice was made.
     pub t: u32,
+    /// Ordering time in Unix milliseconds for a change that must supersede a record with a later or equal fix time.
+    /// Zero is the legacy format. This never determines the age of a fix.
+    pub order: u64,
     /// 0 to 15; 0 is unknown.
     pub accuracy: u8,
     pub precision: Precision,
@@ -71,7 +74,7 @@ pub enum PositionError {
 impl Position {
     /// The sender's own fix. `lat` and `lon` are as shared (already snapped when Approximate).
     pub fn sharing(lat: i32, lon: i32, t: u32, accuracy: u8, precision: Precision) -> Self {
-        Self { lat, lon, t, accuracy: accuracy.min(15), precision, state: SenderState::Sharing, hops: 0 }
+        Self { lat, lon, t, order: 0, accuracy: accuracy.min(15), precision, state: SenderState::Sharing, hops: 0 }
     }
 
     /// A "paused" record made at `t`. `until` is Unix seconds, or `u64::MAX` for until turned back on.
@@ -80,12 +83,12 @@ impl Position {
             u64::MAX => u32::MAX, // no end
             u => u.checked_sub(EPOCH_2026).map_or(0, |d| d.min(u32::MAX as u64 - 1) as u32),
         };
-        Self { lat: rel as i32, lon: 0, t, accuracy: 0, precision: Precision::Approx, state: SenderState::Paused, hops: 0 }
+        Self { lat: rel as i32, lon: 0, t, order: 0, accuracy: 0, precision: Precision::Approx, state: SenderState::Paused, hops: 0 }
     }
 
     /// A notice that sharing is off.
     pub fn off(t: u32) -> Self {
-        Self { lat: 0, lon: 0, t, accuracy: 0, precision: Precision::Approx, state: SenderState::Off, hops: 0 }
+        Self { lat: 0, lon: 0, t, order: 0, accuracy: 0, precision: Precision::Approx, state: SenderState::Off, hops: 0 }
     }
 
     /// For a paused record, when the pause ends (Unix seconds; `u64::MAX` is until turned back on).
@@ -99,6 +102,18 @@ impl Position {
     /// The location, for a record that has one.
     pub fn fix(&self) -> Option<(i32, i32)> {
         (self.state == SenderState::Sharing).then_some((self.lat, self.lon))
+    }
+
+    pub(crate) fn ordering_time(&self) -> u64 {
+        self.order.max(unix_time(self.t) * 1000)
+    }
+
+    pub(crate) fn privacy_rank(&self) -> u8 {
+        match self.state {
+            SenderState::Off => 3,
+            SenderState::Paused => 2,
+            SenderState::Sharing => u8::from(self.precision == Precision::Approx),
+        }
     }
 
     pub fn to_bytes(&self) -> [u8; POSITION_LEN] {
@@ -134,7 +149,7 @@ impl Position {
             return Err(PositionError::OutOfRange);
         }
         let precision = if f & 0x10 != 0 { Precision::Approx } else { Precision::Exact };
-        Ok(Self { lat, lon, t, accuracy: f & 0x0f, precision, state, hops: b[13] })
+        Ok(Self { lat, lon, t, order: 0, accuracy: f & 0x0f, precision, state, hops: b[13] })
     }
 }
 
@@ -209,6 +224,7 @@ pub struct LastSent {
     pub at: u64,
     /// The timestamp on the wire (fix time for a shared position).
     pub t: u32,
+    pub order: u64,
     /// As sent: snapped when Approximate.
     pub lat: i32,
     pub lon: i32,
@@ -222,18 +238,15 @@ pub struct LastSent {
 /// 15 min have passed with no send. Nothing sent yet, a change of precision, or a last send that was an Off notice is due at once.
 pub fn fix_due(last: Option<&LastSent>, fix: &Fix, precision: Precision, now: u64) -> bool {
     let Some(l) = last else { return true };
-    // Sharing turned on again after an Off notice: the 30 s rule is for a moving device, not for the person switching it on (the notice is
-    // sent at the first beat after sharing is switched off or the group is joined, so a quick switch-on would otherwise wait for it).
-    if l.state == SenderState::Off {
+    // A choice to resume sharing or change its precision takes effect without the movement interval.
+    if l.state != SenderState::Sharing || l.precision != precision {
         return true;
     }
     let age = now.saturating_sub(l.at);
     if age >= HEARTBEAT_S {
         return true;
     }
-    let moved = if l.state != SenderState::Sharing || l.precision != precision {
-        true
-    } else if precision == Precision::Approx {
+    let moved = if precision == Precision::Approx {
         cell(l.lat, l.lon) != cell(fix.lat, fix.lon)
     } else {
         distance_m((l.lat, l.lon), (fix.lat, fix.lon)) >= MOVE_M
@@ -252,11 +265,12 @@ pub fn own_record(share: ShareState, fix: Option<(Fix, u64)>, precision: Precisi
     match share {
         ShareState::Off => None,
         ShareState::Paused { until } => {
+            let paused = Position::paused(t, until);
             let due = match last {
                 None => true,
-                Some(l) => l.state != SenderState::Paused || now.saturating_sub(l.at) >= HEARTBEAT_S,
+                Some(l) => l.state != SenderState::Paused || l.lat != paused.lat || now.saturating_sub(l.at) >= HEARTBEAT_S,
             };
-            due.then(|| Position::paused(t, until))
+            due.then_some(paused)
         }
         ShareState::Sharing => {
             let (fix, taken) = fix?;
@@ -272,7 +286,7 @@ pub fn own_record(share: ShareState, fix: Option<(Fix, u64)>, precision: Precisi
 impl LastSent {
     /// Notes that `p` was sent at `now` (Unix seconds).
     pub fn of(p: &Position, now: u64) -> Self {
-        Self { at: now, t: p.t, lat: p.lat, lon: p.lon, precision: p.precision, state: p.state }
+        Self { at: now, t: p.t, order: p.order, lat: p.lat, lon: p.lon, precision: p.precision, state: p.state }
     }
 }
 
@@ -292,12 +306,12 @@ mod tests {
             (SenderState::Paused, Precision::Approx, 3, 200),
             (SenderState::Off, Precision::Exact, 9, 255),
         ] {
-            let p = Position { lat: -432_000_000, lon: 1_160_000_000, t: 12345, accuracy: acc, precision: prec, state, hops };
+            let p = Position { lat: -432_000_000, lon: 1_160_000_000, t: 12345, order: 0, accuracy: acc, precision: prec, state, hops };
             let b = p.to_bytes();
             assert_eq!(b.len(), 14);
             assert_eq!(Position::from_bytes(&b), Ok(p));
         }
-        let p = Position { lat: 1, lon: 2, t: 3, accuracy: 0b1010, precision: Precision::Approx, state: SenderState::Paused, hops: 4 };
+        let p = Position { lat: 1, lon: 2, t: 3, order: 0, accuracy: 0b1010, precision: Precision::Approx, state: SenderState::Paused, hops: 4 };
         assert_eq!(p.to_bytes()[12], 0b0011_1010);
         let mut b = p.to_bytes();
         b[12] |= 0x80;
@@ -382,7 +396,7 @@ mod tests {
     fn send_rule_exact() {
         let t0 = EPOCH_2026 + 1000;
         let a = fix(43.6, -116.2);
-        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), lat: a.lat, lon: a.lon, precision: Precision::Exact, state: SenderState::Sharing };
+        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), order: 0, lat: a.lat, lon: a.lon, precision: Precision::Exact, state: SenderState::Sharing };
         let m150 = fix(43.6 + 150.0 / 111_000.0, -116.2);
         let m50 = fix(43.6 + 50.0 / 111_000.0, -116.2);
         let ex = Precision::Exact;
@@ -416,7 +430,7 @@ mod tests {
         let c = snap(fix(43.6005, -116.2005).lat, fix(43.6005, -116.2005).lon);
         let a = Fix { lat: c.0, lon: c.1, accuracy: 5 };
         let (sl, so) = c;
-        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), lat: sl, lon: so, precision: ap, state: SenderState::Sharing };
+        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), order: 0, lat: sl, lon: so, precision: ap, state: SenderState::Sharing };
         // 300 m away but in the same cell: not due before the heartbeat.
         let near = Fix { lat: c.0 + 27_000, lon: c.1, accuracy: 5 };
         assert_eq!(cell(near.lat, near.lon), cell(a.lat, a.lon));
@@ -427,8 +441,7 @@ mod tests {
         assert_ne!(cell(far.lat, far.lon), cell(a.lat, a.lon));
         assert!(!fix_due(Some(&last), &far, ap, t0 + 10));
         assert!(fix_due(Some(&last), &far, ap, t0 + 30));
-        // A change of precision is due as soon as the gap allows.
-        assert!(fix_due(Some(&last), &near, Precision::Exact, t0 + 30));
+        assert!(fix_due(Some(&last), &near, Precision::Exact, t0));
     }
 
     #[test]

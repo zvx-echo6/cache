@@ -349,6 +349,11 @@ impl Saved {
     /// paused (the later end counts), sharing otherwise.
     pub fn share_state(&self, id: &GroupId, now: u64) -> ShareState {
         let Some(g) = self.get(id) else { return ShareState::Off };
+        self.share_state_for(g, now)
+    }
+
+    /// The combined sharing state when the group's settings are already available.
+    pub fn share_state_for(&self, g: &GroupState, now: u64) -> ShareState {
         if self.sharing_off() {
             return ShareState::Off;
         }

@@ -1222,9 +1222,6 @@ fn with_sharing_off_a_member_says_so_once_and_the_others_show_it_as_off() {
     }
     // A turns sharing on: B's row of A is replaced by the live one. Then off again: B is told it is off, once.
     call(&es[0], "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
-    // A fresh reading can supersede the Off notice without changing its real timestamp.
-    let (lat, lon) = place(0, 0.0);
-    report(&es[0], lat, lon);
     wait("B sees A live", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
     call(&es[0], "group_set_location", json!({"group": g, "on": false}));
     common::wait_dbg("B is told A is off", 30, || row_of(&es[1], &g, &ids[0]).is_some_and(|r| r["state"] == "off"), || diag(&es, &g));
@@ -3786,6 +3783,36 @@ fn cancelling_a_second_approved_request_keeps_the_group_held_through_the_first()
     }
 }
 
+#[test]
+fn cached_fix_follows_privacy_changes_without_a_new_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.6123, -116.207);
+    wait("B sees A exactly", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && r["precision"] == "exact"));
+    let original = row_of(&b, &g, &a_id).unwrap();
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    wait("B sees only A's approximate cell", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"] && r["lat"] != original["lat"]));
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    wait("B sees sharing is off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off" && r["lat"].is_null()));
+    call(&a, "group_set_location", json!({"group": g, "on": true}));
+    wait("B sees the original fix time after resuming", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"]));
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 90;
+    call(&a, "test_group_beat", json!({"ms": 900_000}));
+    call(&a, "group_set_location", json!({"group": g, "paused_until": until}));
+    wait("B sees A pause on a long beat", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused"));
+    for e in [&b, &c, &a] {
+        skew(e, 91_000);
+    }
+    wait("B sees the cached fix as soon as the pause expires", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"]));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
 /// A send already waiting (here for a slow route lookup) when A switches to Approximate goes as A shares now: B is never given the
 /// exact place the waiting beat was made with.
 #[test]
@@ -3793,18 +3820,12 @@ fn a_beat_waiting_when_precision_drops_sends_only_the_approximate_place() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
     call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
-    for e in [&a, &b, &c] {
-        skew(e, 2_000);
-    }
     report(&a, 43.61, -116.20);
     wait("B sees A exactly", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && r["precision"] == "exact"));
     let dir = tmp.path().join("a");
     std::fs::write(dir.join("group-beat-delay"), "6000").unwrap();
     let _ = std::fs::remove_file(dir.join("group-beat-waiting"));
     let lat = 43.7123;
-    for e in [&a, &b, &c] {
-        skew(e, 40_000);
-    }
     report(&a, lat, -116.20);
     wait("a beat of A waits", 30, || dir.join("group-beat-waiting").exists());
     call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
@@ -3812,7 +3833,7 @@ fn a_beat_waiting_when_precision_drops_sends_only_the_approximate_place() {
     wait("B sees A approximately", 60, || {
         let r = row_of(&b, &g, &a_id);
         assert!(!r.as_ref().is_some_and(exact_new), "B was given the exact place: {r:?}");
-        r.is_some_and(|r| r["precision"] == "approx")
+        r.is_some_and(|r| r["state"] == "live" && r["precision"] == "approx")
     });
     std::thread::sleep(std::time::Duration::from_secs(8));
     assert!(!row_of(&b, &g, &a_id).is_some_and(|r| exact_new(&r)));
