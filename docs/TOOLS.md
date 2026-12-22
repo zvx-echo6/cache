@@ -161,7 +161,7 @@ Result:
  "map_region": "Idaho", "map_region_age": "12 days old"}
 ```
 
-The outdoor search keeps the closest of nearby rows with the same kind and normalized name. River and stream segments of the same name can match within 5 km, as can same-name trail segments. Same-kind lake rows can match within 1 km. Each mapped peak keeps its own row. `distance_note` follows `places` in successful results.
+Outdoor search groups same-name, same-kind mapped points linked by gaps of up to 5 km for rivers, streams and trails, or up to 1 km for lakes. River and stream segments can link to each other. Results show the closest mapped point of each connected group. Separate groups with the same name and individual peaks each keep their own row. `distance_note` follows `places` in successful results.
 
 A row with a valid OSM elevation includes `elevation_ft` and `elevation_m`, rounded to whole units. Its `elevation_source` identifies mapped elevation or, for a summit, surveyed summit elevation. Lake results include `"coverage_note": "Very large lakes and reservoirs can be missing from this list."`
 

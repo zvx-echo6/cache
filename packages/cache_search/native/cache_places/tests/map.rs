@@ -42,7 +42,14 @@ fn outdoor_results_collapse_to_the_nearest_segment() {
     let t = Tmp::new("outdoor-segments");
     write_fixture_pack(&t.pack());
     let db = Connection::open(t.pack()).unwrap();
-    for (id, lat, kind) in [(1001, 43.64, "stream"), (1002, 43.61, "river"), (1003, 43.79, "river")] {
+    for (id, lat, kind) in [
+        (1001, 43.79, "river"),
+        (1002, 43.61, "river"),
+        (1003, 43.645, "stream"),
+        (1004, 43.68, "river"),
+        (1005, 43.715, "river"),
+        (1006, 43.75, "river"),
+    ] {
         db.execute("INSERT INTO places(id, name, category, kind_id, lat, lon, source, source_id)
             VALUES (?1, 'Boise River', 'river_stream', ?2, ?3, -116.202, 'osm', ?4)",
             params![id, kind, lat, format!("osm:w{id}")]).unwrap();
@@ -51,9 +58,8 @@ fn outdoor_results_collapse_to_the_nearest_segment() {
     drop(db);
     let out = search(&core(&t), "Boise River", Some((43.615, -116.202)));
     let matches: Vec<_> = out["results"].as_array().unwrap().iter().filter(|r| r["name"] == "Boise River").collect();
-    assert_eq!(matches.len(), 2, "{out}");
+    assert_eq!(matches.len(), 1, "{out}");
     assert_eq!(matches[0]["id"], "place:osm:w1002");
-    assert_eq!(matches[1]["id"], "place:osm:w1003");
 }
 
 #[test]

@@ -46,7 +46,7 @@
    "type": "function",
    "function": {
     "name": "nearby",
-    "description": "List the nearest places of one kind, without directions. Use navigate instead when the person wants to go there. A place may include about (a short summary from Wikipedia) and wikipedia (its article title); read its number to open the article.",
+    "description": "List the nearest places or natural features of one kind, with straight-line distance and compass direction. It gives no routes or travel times. A row may include elevation_ft, about (a short summary) and wikipedia (its article title); read its number to open the article.",
     "parameters": {
      "type": "object",
      "properties": {

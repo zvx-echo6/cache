@@ -15,7 +15,7 @@ use cache_tool::hours::{hours_note, open_status};
 use cache_tool::user::{UserCategory, UserPoints, UserPointsSlot};
 use cache_tool::{Tool, ToolCtx, ToolError, ToolOutput};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// How far a search reaches. The nearest hospital may be a long way off in the backcountry; a far answer beats none.
@@ -27,29 +27,94 @@ pub(crate) fn outdoor_category(category: &str) -> bool {
     matches!(category, "peak" | "river_stream" | "lake" | "trail" | "public_land")
 }
 
-/// Compare representative points of a named feature. Peaks are separate points even when they share a name.
-pub(crate) fn same_outdoor_feature(
-    category: &str,
-    (kind_a, name_a, (lat_a, lon_a)): (&str, &str, (f64, f64)),
-    (kind_b, name_b, (lat_b, lon_b)): (&str, &str, (f64, f64)),
-) -> bool {
-    let radius_km = match category {
-        "river_stream" | "trail" => 5.0,
-        "lake" => 1.0,
-        _ => return false,
-    };
-    let river_or_stream = |kind| matches!(kind, "river" | "stream" | "waterway=river" | "waterway=stream");
-    let same_kind = kind_a == kind_b || (category == "river_stream" && river_or_stream(kind_a) && river_or_stream(kind_b));
-    same_kind && !name_a.is_empty() && norm(name_a) == norm(name_b) && haversine_km(lat_a, lon_a, lat_b, lon_b) <= radius_km
+pub(crate) struct OutdoorPoint<'a> {
+    pub category: &'a str,
+    pub kind: &'a str,
+    pub name: &'a str,
+    pub lat: f64,
+    pub lon: f64,
 }
 
-pub(crate) fn same_outdoor_row(a: &PlaceRow, b: &PlaceRow) -> bool {
-    let Some(category) = a.category.as_deref().filter(|&category| Some(category) == b.category.as_deref()) else { return false };
-    same_outdoor_feature(
-        category,
-        (a.kind_id.as_deref().or(a.kind.as_deref()).unwrap_or(""), a.name.as_deref().unwrap_or(""), (a.lat, a.lon)),
-        (b.kind_id.as_deref().or(b.kind.as_deref()).unwrap_or(""), b.name.as_deref().unwrap_or(""), (b.lat, b.lon)),
-    )
+/// One representative per connected set. Every point remains available to connect later points, even when another
+/// point already represents it. The closest point represents a set, with the earlier row winning a distance tie.
+pub(crate) fn outdoor_representatives<'a, T>(
+    rows: &'a [T],
+    point: impl Fn(&'a T) -> Option<OutdoorPoint<'a>>,
+    distance: impl Fn(&T) -> f64,
+) -> Vec<bool> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while i != parent[i] {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+
+    let mut parent: Vec<usize> = (0..rows.len()).collect();
+    let distances: Vec<f64> = rows.iter().map(distance).collect();
+    let mut seen: HashMap<(&str, &str, String), Vec<(usize, f64, f64)>> = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(OutdoorPoint { category, mut kind, name, lat, lon }) = point(row) else { continue };
+        let radius_km = match category {
+            "river_stream" | "trail" => 5.0,
+            "lake" => 1.0,
+            _ => continue, // Peaks are single points, even when they share a name.
+        };
+        let name = norm(name);
+        if name.is_empty() {
+            continue;
+        }
+        if category == "river_stream" && matches!(kind, "river" | "stream" | "waterway=river" | "waterway=stream") {
+            kind = "river";
+        }
+        let same_name = seen.entry((category, kind, name)).or_default();
+        for &(j, other_lat, other_lon) in same_name.iter() {
+            if haversine_km(lat, lon, other_lat, other_lon) <= radius_km {
+                let a = root(&mut parent, i);
+                let b = root(&mut parent, j);
+                if distances[a].total_cmp(&distances[b]).then(a.cmp(&b)).is_le() {
+                    parent[b] = a;
+                } else {
+                    parent[a] = b;
+                }
+            }
+        }
+        same_name.push((i, lat, lon));
+    }
+    parent.into_iter().enumerate().map(|(i, representative)| i == representative).collect()
+}
+
+pub(crate) fn distinct_ranked_rows(mut rows: Vec<(PlaceRow, f64)>) -> Vec<(PlaceRow, f64)> {
+    let mut ids = HashSet::new();
+    rows.retain(|(row, _)| ids.insert(row.source_id.clone()));
+    let representatives = outdoor_representatives(&rows, |(row, _)| Some(OutdoorPoint {
+        category: row.category.as_deref()?,
+        kind: row.kind_id.as_deref().or(row.kind.as_deref()).unwrap_or(""),
+        name: row.name.as_deref()?,
+        lat: row.lat,
+        lon: row.lon,
+    }), |(_, km)| *km);
+    rows.into_iter().zip(representatives).filter_map(|(row, keep)| keep.then_some(row)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_bridge_joins_two_groups_and_the_nearest_point_wins() {
+        let rows = [
+            (0.0, "river", 2.0),
+            (0.08, "stream", 1.0),
+            (0.16, "river", 3.0), // no connection to the chain
+            (0.04, "river", 4.0), // connects the first two rows
+            (0.04, "canal", 4.0), // different kind
+        ];
+        let kept = outdoor_representatives(&rows, |&(lon, kind, _)| Some(OutdoorPoint {
+            category: "river_stream", kind, name: "Boise River", lat: 0.0, lon,
+        }), |row| row.2);
+        assert_eq!(kept, [false, true, true, false, true]);
+    }
 }
 
 fn tool_categories(packs: &[Arc<Pack>]) -> Vec<(String, String, String)> {
@@ -121,16 +186,14 @@ pub(crate) fn ranked(packs: &[Arc<Pack>], category: &str, lat: f64, lon: f64, li
             found.extend(p.nearby(cat, lat, lon, MAX_KM, want).map_err(|e| e.message)?);
         }
         found.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        if outdoor_category(cat) {
+            return Ok(distinct_ranked_rows(found));
+        }
         let mut kept: Vec<(PlaceRow, f64)> = Vec::new();
-        let outdoor = outdoor_category(cat);
         for (r, km) in found {
             let dup = kept.iter().any(|(k, _)| {
                 k.source_id == r.source_id
-                    || if outdoor {
-                        same_outdoor_row(k, &r)
-                    } else {
-                        k.name.as_deref().map(norm) == r.name.as_deref().map(norm) && haversine_km(k.lat, k.lon, r.lat, r.lon) < 0.15
-                    }
+                    || (k.name.as_deref().map(norm) == r.name.as_deref().map(norm) && haversine_km(k.lat, k.lon, r.lat, r.lon) < 0.15)
             });
             if !dup {
                 kept.push((r, km));
