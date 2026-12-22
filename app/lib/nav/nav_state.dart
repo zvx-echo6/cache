@@ -755,7 +755,7 @@ class NavState extends ChangeNotifier {
     final savedSpan = _navSpan(recorder, DiagnosticSuboperation.navSavedPlaces,
         search: true, parent: span?.context);
     try {
-      saved = [for (final s in await backend.savedPlaces()) savedAsPlace(s)];
+      saved = [for (final s in await backend.savedPlaces()) savedAsPlace(s, forMapSearch: true)];
       _navEnd(savedSpan, DiagnosticOutcome.succeeded);
     } catch (e) {
       _navFailure(savedSpan, e);

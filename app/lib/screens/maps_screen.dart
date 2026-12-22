@@ -2328,7 +2328,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   /// Both the result row and its map marker use this selection path.
   Future<void> _selectSearchResult(MapPlace place) async {
     final ref = place.ref;
-    if (!place.isMine && !place.isMember) {
+    final saved = ref?.startsWith('saved:') == true;
+    final book = saved ? widget.notebooks?.savedPlaces : null;
+    if (!place.isMine && !place.isMember && book == null) {
       nav.select(place);
       return;
     }
@@ -2354,21 +2356,28 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       return;
     }
     if (ref == null) return;
-    if (ref.startsWith('entry:')) {
+    if (ref.startsWith('entry:') || book != null) {
       NbEntry? entry;
       try {
-        entry = await widget.notebooks?.entry(ref.substring(6));
+        final notebooks = widget.notebooks;
+        if (notebooks != null) {
+          entry = book == null ? await notebooks.entry(ref.substring(6)) :
+            (await notebooks.pins(notebookId: book.id)).where((e) => e.place?.key == ref.substring(6)).firstOrNull;
+        }
       } catch (e) {
         logError('Map search notebook entry', error: e);
       }
-      final at = entry?.place;
-      if (entry == null || entry.draft || !entry.onMap || at == null || !current()) return;
+      final picked = entry;
+      final at = picked?.place;
+      if (picked == null || picked.draft || !picked.onMap || at == null || !current()) return;
       close();
-      if (place.hidden) _searchSheetPin = MapPlace.pin(at.lat, at.lon, name: place.name);
+      if (place.hidden || !_pins.any((e) => e.id == picked.id)) {
+        _searchSheetPin = MapPlace.pin(at.lat, at.lon, name: place.name);
+      }
       unawaited(_pushNav());
       unawaited(_showSpot(at.lat, at.lon));
       try {
-        await _notebookCard(entry);
+        await _notebookCard(picked);
       } finally {
         _searchSheetPin = null;
         if (mounted) unawaited(_pushNav());

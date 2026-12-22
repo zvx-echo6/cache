@@ -942,7 +942,7 @@ void _screenTests() {
       final notebooks = fakeNotebook(FakeNotebookBackend());
       final book = await notebooks.ensureSavedPlaces();
       final pin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
-        title: 'Quiet spring', place: const NbPlace(lat: 42.5, lon: -113.5));
+        title: 'Quiet spring', place: const NbPlace(lat: 42.5, lon: -113.5, key: 'k0'));
       final m = _Maps()
         ..groups = g.map
         ..notebooks = notebooks;
@@ -962,6 +962,19 @@ void _screenTests() {
         name: 'Quiet spring', kind: '', lat: 42.5, lon: -113.5, detail: book.name));
       expect(find.byType(NotebookPinSheet), findsOneWidget);
       expect(find.byKey(const ValueKey('pin-directions')), findsOneWidget);
+      Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
+      await g.settle(tester);
+      m.rig.backend.saved.addAll([('Quiet spring', 42.5, -113.5), ('Quiet camp', 42.5, -113.5)]);
+      m.rig.backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: const []);
+      m.nav.onQueryChanged('uiet');
+      await m.nav.submitSearch();
+      await tester.pump();
+      expect(find.byKey(const ValueKey('map-result-saved:k0')), findsOneWidget);
+      expect(find.byKey(const ValueKey('map-result-saved:k1')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('map-result-saved:k0')));
+      await g.settle(tester);
+      expect(tester.widget<NotebookPinSheet>(find.byType(NotebookPinSheet)).entry.id, pin.id);
       Navigator.of(tester.element(find.byType(NotebookPinSheet))).pop();
       await g.settle(tester);
       await pick(const MapPlace(id: 'member:sam', ref: 'sam', source: 'member', type: 'member',
