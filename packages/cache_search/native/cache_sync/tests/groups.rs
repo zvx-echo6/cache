@@ -1317,15 +1317,23 @@ fn a_bundle_from_a_stranger_or_for_another_group_or_malformed_is_dropped_without
     let (es, g, ids) = five(tmp.path());
     let sender: cache_store::keys::PublicKey = ids[0].parse().unwrap();
     let gid: [u8; 16] = data_encoding::HEXLOWER.decode(g.as_bytes()).unwrap().try_into().unwrap();
-    // Every device says once that it is not sharing (the off record); let those arrive first, so the counts below are what the test sends.
-    wait("B lists the others as off", 30, || ids[..1].iter().chain(&ids[2..]).all(|id| row_of(&es[1], &g, id).is_some_and(|r| r["state"] == "off")));
-    std::thread::sleep(std::time::Duration::from_millis(4 * R_MS));
-    let base = stats(&es[1]);
-    // The good record is made now, after the off records: a record is newer than the one it replaces.
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // Keep the real stored roster and Reticulum identity, with no interfaces
+    // for other peers' announcements to race the injected frames or counters.
+    close_all(es);
+    let b = SyncEngine::open(serde_json::from_value(json!({
+        "dir": tmp.path().join("b"), "reticulum": true, "rns_interfaces": {}, "group_exchange": false,
+    })).unwrap()).unwrap();
+    assert_eq!(group_of(&b, &g).unwrap()["members"], 5);
+    let take = |payload: &[u8], from: &str| call(&b, "test_group_take", json!({"from": from, "payload": data_encoding::HEXLOWER.encode(payload)}));
+    let header = Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 5, epoch: 0 };
+    skew(&b, 10_000);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 10;
+    let off = Record { tag: member_tag(&sender), pos: Position::off(rel_time(now - 1).unwrap()) };
+    take(&encode(&header, &[off]).unwrap(), &ids[0]);
+    assert_eq!(row_of(&b, &g, &ids[0]).unwrap()["state"], "off");
+    let base = stats(&b);
     let rec = Record { tag: member_tag(&sender), pos: Position::sharing(436_000_000, -1_162_000_000, rel_time(now).unwrap(), 3, cache_groups::Precision::Exact) };
-    let plain = encode(&Header { flags: 0, group: cache_groups::tag(&gid), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
-    let take = |payload: &[u8], from: &str| call(&es[1], "test_group_take", json!({"from": from, "payload": data_encoding::HEXLOWER.encode(payload)}));
+    let plain = encode(&header, &[rec]).unwrap();
     // A bundle with a stray byte, cut short, from a device that is no member, and for a group this device is not in.
     let mut long = plain.clone();
     long.push(0);
@@ -1335,15 +1343,15 @@ fn a_bundle_from_a_stranger_or_for_another_group_or_malformed_is_dropped_without
     take(&plain, &stranger);
     let elsewhere = encode(&Header { flags: 0, group: cache_groups::tag(&[7u8; 16]), roster_version: 5, epoch: 0 }, &[rec]).unwrap();
     take(&elsewhere, &ids[0]);
-    let s = stats(&es[1]);
+    let s = stats(&b);
     assert_eq!((s["dropped"].as_u64().unwrap() - base["dropped"].as_u64().unwrap(), s["received"].as_u64()), (4, base["received"].as_u64()), "{s}");
-    assert_ne!(row_of(&es[1], &g, &ids[0]).map(|r| r["state"].clone()), Some(json!("live")), "nothing of the bad bundles was merged");
+    assert_eq!(row_of(&b, &g, &ids[0]).unwrap()["state"], "off", "nothing of the bad bundles was merged");
     // The good bundle from a member merges (the control).
     take(&plain, &ids[0]);
-    assert_eq!(stats(&es[1])["received"].as_u64().unwrap(), base["received"].as_u64().unwrap() + 1);
-    let r = row_of(&es[1], &g, &ids[0]).unwrap();
+    assert_eq!(stats(&b)["received"].as_u64().unwrap(), base["received"].as_u64().unwrap() + 1);
+    let r = row_of(&b, &g, &ids[0]).unwrap();
     assert_eq!(r["state"], "live");
-    close_all(es);
+    b.close();
 }
 
 #[test]
