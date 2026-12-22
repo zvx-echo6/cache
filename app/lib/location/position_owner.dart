@@ -144,6 +144,14 @@ class PositionOwner with WidgetsBindingObserver {
         a.showBackgroundLocationIndicator == b.showBackgroundLocationIndicator;
   }
 
+  static int _accuracyRank(LocationAccuracy accuracy) =>
+      accuracy == LocationAccuracy.reduced ? -1 : accuracy.index;
+
+  static bool _covers(AppleSettings running, AppleSettings requested) =>
+      running.distanceFilter <= requested.distanceFilter &&
+      _accuracyRank(running.accuracy) >= _accuracyRank(requested.accuracy) &&
+      (!running.pauseLocationUpdatesAutomatically || requested.pauseLocationUpdatesAutomatically);
+
   Future<void> _apply() async {
     try {
       var next = _select();
@@ -156,9 +164,10 @@ class PositionOwner with WidgetsBindingObserver {
         if (_same(next, _applied)) return;
         final previous = _applied;
         // A While Using iPhone can keep an already running background
-        // request. Wait for the phone window before replacing it.
+        // request. Defer weaker settings until the phone window returns,
+        // but apply a stronger request from CarPlay or Siri immediately.
         if (!foreground && previous is AppleSettings && previous.allowBackgroundLocationUpdates &&
-            next is AppleSettings && next.allowBackgroundLocationUpdates) {
+            next is AppleSettings && next.allowBackgroundLocationUpdates && _covers(previous, next)) {
           return;
         }
         final update = updateInPlace;

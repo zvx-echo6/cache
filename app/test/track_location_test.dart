@@ -193,6 +193,45 @@ void main() {
     visible.dispose();
   });
 
+  for (final (use, accuracy, filter) in [
+    (PositionUse.groups, LocationAccuracy.high, 100),
+    (PositionUse.recording, LocationAccuracy.bestForNavigation, 15),
+    (PositionUse.recording, LocationAccuracy.reduced, 0),
+  ]) {
+    test('locked iPhone upgrades ${use.name} from ${accuracy.name}/$filter for CarPlay guidance', () async {
+      final settings = <AppleSettings>[];
+      final streams = <StreamController<Position>>[];
+      final owner = PositionOwner(source: (s) {
+        settings.add(s as AppleSettings);
+        final stream = StreamController<Position>();
+        streams.add(stream);
+        return stream.stream;
+      });
+      final remaining = owner.positions(use, AppleSettings(
+        accuracy: accuracy, distanceFilter: filter,
+      )).listen((_) {});
+      await Future<void>.delayed(Duration.zero);
+      expect(settings.single.distanceFilter, filter);
+      owner.setForeground(false);
+      final fixes = <Position>[];
+      final nav = owner.positions(PositionUse.guidance, AppleSettings(
+        accuracy: LocationAccuracy.bestForNavigation,
+      )).listen(fixes.add);
+      await Future<void>.delayed(Duration.zero);
+      expect(settings, hasLength(2));
+      expect(settings.last.accuracy, LocationAccuracy.bestForNavigation);
+      expect(settings.last.distanceFilter, 0);
+      expect(streams.first.hasListener, isFalse);
+      streams.last.add(fix(.001, 3));
+      await Future<void>.delayed(Duration.zero);
+      expect(fixes.single.longitude, .001);
+      await nav.cancel();
+      expect(settings, hasLength(2), reason: 'the weaker settings still wait for the phone');
+      await remaining.cancel();
+      await owner.close();
+    });
+  }
+
   test('upstream errors leave position demands live and a real end resubscribes', () async {
     final streams = <StreamController<Position>>[];
     final owner = PositionOwner(retryDelay: Duration.zero, source: (_) {
