@@ -113,6 +113,22 @@ void main() {
     expect(online.problem, contains('offline'));
   });
 
+  test('the Map terrain estimate and native job request the same full zoom range and tile ring', () async {
+    final estimate = await engine.estimate('elevation', home, tileRing: true);
+    final area = await engine.download('elevation', home, label: 'Terrain', tileRing: true);
+    final calls = ((await core.layers('test_calls'))['calls'] as List).cast<String>();
+    Map<String, dynamic> request(String prefix) =>
+        (jsonDecode(calls.singleWhere((c) => c.startsWith(prefix)).substring(prefix.length)) as Map).cast<String, dynamic>();
+    final plan = request('plan:');
+    final job = request('job:layer_download:');
+    for (final key in ['layer', 'bbox', 'minzoom', 'maxzoom', 'tile_ring']) {
+      expect(job[key], plan[key], reason: key);
+    }
+    expect((plan['minzoom'], plan['maxzoom'], plan['tile_ring']), (0, 12, true));
+    expect(area.totalTiles, estimate.tiles);
+    expect(area.tileRing, isTrue);
+  });
+
   test('estimates run on a core of their own, so the main core is never held up by them; the same one is asked once', () async {
     final opened = <Map<String, dynamic>>[];
     SearchCore? planner;

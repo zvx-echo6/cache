@@ -115,8 +115,9 @@ Future<({int onDevice, int download, List<String> notes})?> planSizeOf(RegionsSt
         download += p.mapBytes - (o.routing ? p.sharedMapTerrainBytes : 0);
       }
       if (o.offroad && p.offroadAllowed) {
-        onDevice += p.offroad!.downloadBytes + p.offroad!.bytesAlready - (o.routing ? p.sharedOffroadTerrainDiskBytes : 0);
-        download += p.offroad!.downloadBytes - (o.routing ? p.sharedOffroadTerrainBytes : 0);
+        final overlap = p.offroadTerrainOverlap(map: o.map, routing: o.routing);
+        onDevice += p.offroad!.downloadBytes + p.offroad!.bytesAlready - overlap.disk;
+        download += p.offroad!.downloadBytes - overlap.download;
       }
     } catch (_) {
       return null;
@@ -186,7 +187,7 @@ Future<int?> drawnSizeOf(BuildContext context, RegionsState regions, RegionRecor
     final p = await regions.plan(rec);
     m.hideCurrentSnackBar();
     return (p.routing?.downloadBytes ?? 0) + p.mapBytes - p.sharedMapTerrainBytes +
-        (p.offroadAllowed ? p.offroad!.downloadBytes - p.sharedOffroadTerrainBytes : 0);
+        (p.offroadAllowed ? p.offroad!.downloadBytes - p.offroadTerrainOverlap(map: true, routing: p.routing != null).download : 0);
   } catch (_) {
     m.hideCurrentSnackBar();
     return null;
@@ -306,7 +307,7 @@ Future<void> askDownloadRegions(BuildContext context, RegionsState regions, List
         planned != null ? regionSizeLine(onDevice: planned.onDevice, download: planned.download) : (bytes != null && sameParts ? regionSizeLine(download: bytes) : sizeWords(null)),
         planned?.notes ?? const [],
       ),
-      bytes: planned != null ? planned.onDevice : (sameParts ? bytes : null),
+      bytes: planned != null ? planned.download : (sameParts ? bytes : null),
     );
   }());
   final m = ScaffoldMessenger.of(context);

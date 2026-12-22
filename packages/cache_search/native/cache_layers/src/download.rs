@@ -8,7 +8,7 @@
 //! transaction when all are there.
 
 use crate::core::{now_secs, Inner};
-use crate::cover::{Outline, Polygon};
+use crate::cover::{Asker, Outline, Polygon};
 use crate::def::{LayerDef, Source, Transform};
 use crate::error::{available_bytes, Error, Result};
 use crate::pmtiles::{self, zxy_to_id, Reader};
@@ -16,10 +16,10 @@ use crate::store::{Held, Store, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -40,6 +40,12 @@ pub struct AreaReq {
     pub minzoom: Option<u8>,
     #[serde(default)]
     pub maxzoom: Option<u8>,
+    /// Include a one-tile ring around the cover at each zoom for terrain derivatives.
+    #[serde(default)]
+    pub tile_ring: bool,
+    /// Dry-run only. Count the tiles shared with this box after computing the cover and its ring.
+    #[serde(default)]
+    pub within: Option<[f64; 4]>,
     /// Re-download an existing area (same shape and zooms) at the layer's newest version.
     #[serde(default)]
     pub update: bool,
@@ -148,6 +154,14 @@ pub fn tile_range(b: [f64; 4], z: u8) -> (u64, u64, u64, u64) {
     (x0, x1, y0, y1)
 }
 
+/// Match the contour renderer: wrap across the date line and stop at the poles.
+fn tile_neighborhood(z: u8, x: u32, y: u32) -> impl Iterator<Item = (u32, u32)> {
+    let n = 1i64 << z;
+    let (x, y) = (i64::from(x), i64::from(y));
+    ((y - 1).max(0)..=(y + 1).min(n - 1))
+        .flat_map(move |row| (x - 1..=x + 1).map(move |col| (col.rem_euclid(n) as u32, row as u32)))
+}
+
 impl AreaReq {
     pub fn parse(json: &str) -> Result<AreaReq> {
         serde_json::from_str(json).map_err(|e| Error::bad_json(format!("download request: {e}")))
@@ -160,10 +174,7 @@ impl AreaReq {
             (None, Some(b)) => *b,
             _ => return Err(Error::bad_json("a download needs \"bbox\" [west, south, east, north] or \"polygon\" [[lon, lat], ...]")),
         };
-        if !(b.iter().all(|v| v.is_finite()) && b[0] >= -180.0 && b[2] <= 180.0 && b[1] >= -90.0 && b[3] <= 90.0 && b[0] < b[2] && b[1] < b[3]) {
-            return Err(Error::bad_json("the area is not valid: [west, south, east, north] in degrees, west < east, south < north"));
-        }
-        Ok(b)
+        checked_bbox(b)
     }
 
     /// Every tile of the area in the zoom range, in PMTiles tile id order: of the box, or of the box that the outline touches.
@@ -189,6 +200,22 @@ impl AreaReq {
                     }
                 }
             }
+        }
+        if self.tile_ring {
+            let mut covered: HashSet<_> = out.iter().map(|t| t.0).collect();
+            let mut ring = Vec::new();
+            for &(_, z, x, y) in &out {
+                for (x, y) in tile_neighborhood(z, x, y) {
+                    let id = zxy_to_id(z, x, y);
+                    if covered.insert(id) {
+                        if covered.len() as u64 > MAX_ENUMERATED {
+                            return Err(Error::limit("that area with its tile ring has too many tiles to list"));
+                        }
+                        ring.push((id, z, x, y));
+                    }
+                }
+            }
+            out.extend(ring);
         }
         out.sort_unstable();
         Ok(out)
@@ -223,8 +250,19 @@ impl AreaReq {
             None => {}
         }
         h.update(format!("z{}-{}", self.minzoom.unwrap_or(0), self.maxzoom.unwrap_or(0)));
+        if self.tile_ring {
+            h.update(b"+ring");
+        }
         let d = h.finalize();
         Ok(format!("a-{}", d[..5].iter().map(|b| format!("{b:02x}")).collect::<String>()))
+    }
+}
+
+fn checked_bbox(b: [f64; 4]) -> Result<[f64; 4]> {
+    if b.iter().all(|v| v.is_finite()) && b[0] >= -180.0 && b[2] <= 180.0 && b[1] >= -90.0 && b[3] <= 90.0 && b[0] < b[2] && b[1] < b[3] {
+        Ok(b)
+    } else {
+        Err(Error::bad_json("the area is not valid: [west, south, east, north] in degrees, west < east, south < north"))
     }
 }
 
@@ -245,6 +283,7 @@ pub struct Shape {
     pub polygon: Option<Polygon>,
     pub minzoom: u8,
     pub maxzoom: u8,
+    pub tile_ring: bool,
 }
 
 impl Shape {
@@ -259,6 +298,7 @@ impl Shape {
             polygon: serde_json::from_value(m["polygon"].clone()).ok().flatten(),
             minzoom: m["minzoom"].as_u64()? as u8,
             maxzoom: m["maxzoom"].as_u64()? as u8,
+            tile_ring: m["tile_ring"].as_bool().unwrap_or(false),
         })
     }
 
@@ -272,11 +312,17 @@ impl Shape {
     }
 
     pub fn covers(&self, z: u8, x: u32, y: u32) -> bool {
-        self.in_box(z, x, y) && self.polygon.as_ref().map(|p| Outline::new(p).asker().touches(z, x, y)).unwrap_or(true)
+        let outline = self.polygon.as_ref().map(Outline::new);
+        self.covers_with(z, x, y, &mut outline.as_ref().map(Outline::asker))
+    }
+
+    fn covers_with(&self, z: u8, x: u32, y: u32, asker: &mut Option<Asker<'_>>) -> bool {
+        let mut touches = |x, y| self.in_box(z, x, y) && asker.as_mut().is_none_or(|a| a.touches(z, x, y));
+        touches(x, y) || (self.tile_ring && tile_neighborhood(z, x, y).any(|(x, y)| touches(x, y)))
     }
 
     pub fn tiles(&self) -> Result<Vec<(u64, u8, u32, u32)>> {
-        AreaReq { layer: String::new(), name: None, area: None, bbox: Some(self.bbox), polygon: self.polygon.clone(), minzoom: None, maxzoom: None, update: false, near: None }.tiles(self.minzoom, self.maxzoom)
+        AreaReq { layer: String::new(), name: None, area: None, bbox: Some(self.bbox), polygon: self.polygon.clone(), minzoom: None, maxzoom: None, tile_ring: self.tile_ring, within: None, update: false, near: None }.tiles(self.minzoom, self.maxzoom)
     }
 }
 
@@ -376,6 +422,19 @@ impl Drop for StopOnDrop<'_> {
 type Tile = (u64, u8, u32, u32);
 type Commit<'a> = dyn FnMut(&[Tile], Vec<Option<Vec<u8>>>) -> Result<()> + 'a;
 
+fn terrain_writer(path: PathBuf) -> Result<Arc<Mutex<()>>> {
+    type Writers = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
+    static WRITERS: LazyLock<Writers> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut writers = WRITERS.lock().map_err(|_| Error::internal("terrain writer registry poisoned"))?;
+    writers.retain(|_, writer| writer.strong_count() > 0);
+    if let Some(writer) = writers.get(&path).and_then(Weak::upgrade) {
+        return Ok(writer);
+    }
+    let writer = Arc::new(Mutex::new(()));
+    writers.insert(path, Arc::downgrade(&writer));
+    Ok(writer)
+}
+
 impl Inner {
     /// An update or resume request (`"area"` and no shape) with the stored area's shape, zooms and name filled in; any other
     /// request as it is. A job checks the shape of what it is asked before it starts, so it takes the request through here.
@@ -399,6 +458,7 @@ impl Inner {
             }
             r.minzoom = r.minzoom.or(m["minzoom"].as_u64().map(|v| v as u8));
             r.maxzoom = r.maxzoom.or(m["maxzoom"].as_u64().map(|v| v as u8));
+            r.tile_ring = m["tile_ring"].as_bool().unwrap_or(false);
             r.name = r.name.or(m["name"].as_str().map(String::from));
         }
         Ok(r)
@@ -429,11 +489,19 @@ impl Inner {
         let dl = Self::download_def(&base)?;
         let src = dl.source.clone().unwrap();
         let (zmin, zmax) = self.zoom_span(&src, &req)?;
-        let cover = req.tiles(zmin, zmax)?;
+        let mut cover = req.tiles(zmin, zmax)?;
+        if let Some(bounds) = req.within {
+            let bounds = checked_bbox(bounds)?;
+            let ranges: Vec<_> = (zmin..=zmax).map(|z| tile_range(bounds, z)).collect();
+            cover.retain(|&(_, z, x, y)| {
+                let (x0, x1, y0, y1) = ranges[usize::from(z - zmin)];
+                (x0..=x1).contains(&u64::from(x)) && (y0..=y1).contains(&u64::from(y))
+            });
+        }
         let area = req.area_id()?;
         let store = self.store_read(&base.id);
         let existing = store.as_ref().and_then(|s| s.area(&area).ok().flatten());
-        let shape = Shape { bbox: req.bounds()?, polygon: req.polygon.clone(), minzoom: zmin, maxzoom: zmax };
+        let shape = Shape { bbox: req.bounds()?, polygon: req.polygon.clone(), minzoom: zmin, maxzoom: zmax, tile_ring: req.tile_ring };
         let mut mode = "new";
         if let Some((state, meta)) = &existing {
             if Shape::from_meta(meta).as_ref() != Some(&shape) {
@@ -634,6 +702,31 @@ impl Inner {
     /// Run a download, resume or update to the end (or cancellation). `progress(done, total, detail)` is called after
     /// each batch; `total` counts the tiles that had to be fetched, not the tiles already on the device.
     pub fn run_download(&self, req: &AreaReq, progress: &dyn Fn(u64, u64, Value), cancelled: &(dyn Fn() -> bool + Sync)) -> Result<Done> {
+        if req.within.is_some() {
+            return Err(Error::bad_json("within is for download estimates only"));
+        }
+        // Jobs open independent engines. Serialize terrain writes to the same store so
+        // overlapping jobs discover the tiles the previous job actually saved.
+        let base = self.base_of(&req.layer)?;
+        let lock = if base.kind == crate::def::Kind::Elevation {
+            Some(terrain_writer(self.store_path(&base.id))?)
+        } else {
+            None
+        };
+        let _terrain_write = if let Some(lock) = &lock {
+            loop {
+                if cancelled() {
+                    return Ok(Done::Cancelled);
+                }
+                match lock.try_lock() {
+                    Ok(guard) => break Some(guard),
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+                    Err(std::sync::TryLockError::Poisoned(_)) => return Err(Error::internal("terrain writer lock poisoned")),
+                }
+            }
+        } else {
+            None
+        };
         let (plan, p) = self.plan_inner(req)?;
         if let Some(pr) = plan["problems"].as_array().and_then(|a| a.first()) {
             return Err(match pr["code"].as_str() {
@@ -650,6 +743,9 @@ impl Inner {
             "version": p.existing.as_ref().and_then(|e| e.1["version"].as_str().map(String::from)).unwrap_or_else(|| ver.clone()),
             "tiles_requested": p.cover.len(), "source": p.src.url,
         });
+        if p.req.tile_ring {
+            meta["tile_ring"] = json!(true);
+        }
         if let Some((_, old)) = &p.existing {
             meta["created"] = old["created"].clone();
         }
@@ -720,7 +816,9 @@ impl Inner {
             let located = p.located.as_deref().unwrap_or(&[]);
             let need = &p.need;
             let at = |id: u64| need.binary_search_by_key(&id, |t| t.0).ok().and_then(|i| located.get(i).copied().flatten());
-            self.fetch_pmtiles(r, &todo, &at, p.base.pmtiles_download_parallel().clamp(1, 64), cancelled, &mut commit)?
+            // Do not read through gaps containing terrain another package already fetched.
+            let max_gap = if p.base.kind == crate::def::Kind::Elevation { 0 } else { pmtiles::MAX_GAP_BYTES };
+            self.fetch_pmtiles(r, &todo, &at, (p.base.pmtiles_download_parallel().clamp(1, 64), max_gap), cancelled, &mut commit)?
         } else {
             let workers = p.base.max_parallel().clamp(1, 8);
             let mut at = 0usize;
@@ -771,7 +869,7 @@ impl Inner {
     /// are kept in flight ([AHEAD_BATCHES], [AHEAD_BYTES]) while a batch waits for its last read, so one slow read no longer
     /// holds up the next batch: `workers` readers take the reads in order (nearest first) and the gate keeps the requests in
     /// flight to the layer's limit. `at(tile id)` is where the plan found the tile.
-    fn fetch_pmtiles(&self, r: &Reader, todo: &[Tile], at: &dyn Fn(u64) -> Option<(u64, u32)>, workers: usize, cancelled: &(dyn Fn() -> bool + Sync), commit: &mut Commit<'_>) -> Result<Done> {
+    fn fetch_pmtiles(&self, r: &Reader, todo: &[Tile], at: &dyn Fn(u64) -> Option<(u64, u32)>, (workers, max_gap): (usize, u64), cancelled: &(dyn Fn() -> bool + Sync), commit: &mut Commit<'_>) -> Result<Done> {
         if todo.is_empty() {
             return Ok(Done::Finished);
         }
@@ -801,7 +899,7 @@ impl Inner {
                 });
             }
             drop(got_tx);
-            Self::pipeline(todo, at, cancelled, commit, work_tx, got_rx, &stop)
+            Self::pipeline(todo, at, cancelled, commit, work_tx, got_rx, (&stop, max_gap))
         })
     }
 
@@ -814,7 +912,7 @@ impl Inner {
         commit: &mut Commit<'_>,
         work: mpsc::Sender<(usize, usize, u64, u64)>,
         got: mpsc::Receiver<(usize, usize, Result<Vec<u8>>)>,
-        stop: &AtomicBool,
+        (stop, max_gap): (&AtomicBool, u64),
     ) -> Result<Done> {
         let _stop = StopOnDrop(stop);
         let nbatches = todo.len().div_ceil(PMTILES_BATCH);
@@ -833,7 +931,7 @@ impl Inner {
                         want.len() - 1
                     }));
                 }
-                let groups = pmtiles::groups(&want);
+                let groups = pmtiles::groups_with_gap(&want, max_gap);
                 let bytes: u64 = groups.iter().map(|g| g.len).sum();
                 for (gi, g) in groups.iter().enumerate() {
                     work.send((queued, gi, g.offset, g.len)).map_err(|_| Error::internal("the download's readers stopped"))?;
@@ -974,7 +1072,7 @@ impl Inner {
                     if store.info(t.1, t.2, t.3)?.is_none() {
                         continue;
                     }
-                    if others.iter().zip(askers.iter_mut()).any(|(s, a)| s.in_box(t.1, t.2, t.3) && a.as_mut().map(|a| a.touches(t.1, t.2, t.3)).unwrap_or(true)) {
+                    if others.iter().zip(askers.iter_mut()).any(|(s, a)| s.covers_with(t.1, t.2, t.3, a)) {
                         kept += 1;
                     } else {
                         gone.push((t.1, t.2, t.3));

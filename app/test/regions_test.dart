@@ -971,20 +971,20 @@ void main() {
     await r.dispose(tester);
   });
 
-  testWidgets('a region whose known parts do not fit the phone is refused once, before any part starts', (tester) async {
+  testWidgets('a region whose selected parts do not fit the phone is refused before any part starts', (tester) async {
     final r = await _Rig.boot(tester);
     var space = const Space(free: 200 << 30, reserve: 20 << 30);
     final regions = RegionsState(policy: r.s.policy, supportDir: () async => r.s.dir, catalogue: r.catalogue, maps: r.s.maps, opener: (_) async => r.core, spaceOf: (_) => space);
     await tester.runAsync(regions.init);
     final county = r.county;
     final cost = regions.costOf(county);
-    final need = regions.knownDownloadBytes(county, routing: true, map: true);
-    expect(need, cost.routing! + cost.map!, reason: 'the catalogue sizes the pop-up shows');
+    final plan = (await tester.runAsync(() => regions.plan(county)))!;
+    final need = cost.routing! + plan.mapBytes;
     // One byte short for directions and the map together. Each alone fits, and each alone is all that was ever checked: the
     // parts check themselves as they start, so both started.
     const reserve = 5 << 30;
     space = Space(free: reserve + need - 1, reserve: reserve);
-    expect(space.shortBy(cost.routing!) + space.shortBy(cost.map!), 0);
+    expect(space.shortBy(cost.routing!) + space.shortBy(plan.mapBytes), 0);
     Object? refused;
     await tester.runAsync(() async {
       try {
@@ -1012,6 +1012,72 @@ void main() {
     expect(r.core.added.last['id'], drawn.id);
     regions.dispose();
     await r.dispose(tester);
+  });
+
+  testWidgets('a Map download with both terrain overlays off uses the same terrain plan for sizing and space', (tester) async {
+    final r = await _Rig.boot(tester);
+    var space = const Space(free: 10 << 30, reserve: 0);
+    final regions = RegionsState(policy: r.s.policy, supportDir: () async => r.s.dir, catalogue: r.catalogue,
+        maps: r.s.maps, opener: (_) async => r.core, spaceOf: (_) => space);
+    try {
+      await tester.runAsync(() async {
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        r.s.maps.setOn('contours', false);
+        r.s.maps.setOn('hillshade', false);
+        expect(r.s.maps.isOn('contours') || r.s.maps.isOn('hillshade'), isFalse);
+        await regions.init();
+        final drawn = RegionRecord.drawn(const GeoBounds(south: 42.52, west: -114.42, north: 42.54, east: -114.4));
+        final plan = await regions.plan(drawn);
+        final terrain = plan.map.singleWhere((p) => p.def.id == 'elevation');
+        expect(terrain.tileRing, isTrue);
+        expect(terrain.estimate.maxZoom, 12);
+        expect(plan.mapBytes, greaterThan(terrain.estimate.bytes));
+        final size = await planSizeOf(regions, [(drawn, const RegionOffer(RegionOfferKind.download, map: true))],
+            singlePlan: Future.value(plan));
+        expect(size!.download, plan.mapBytes);
+        space = Space(free: size.download - 1, reserve: 0);
+        await expectLater(regions.download(drawn, routing: false, map: true),
+            throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'no_space')));
+        expect(r.s.engine.allAreas, isEmpty);
+        space = Space(free: size.download, reserve: 0);
+        await regions.download(drawn, routing: false, map: true);
+        r.s.engine.finishAll();
+        final area = regions.regionOf(drawn.id)!.areas.singleWhere((a) => a.layerId == 'elevation');
+        expect(area.phase, AreaPhase.done);
+        expect((area.minZoom, area.maxZoom, area.tileRing, area.totalTiles), (0, 12, true, terrain.estimate.tiles));
+      });
+    } finally {
+      regions.dispose();
+      await r.dispose(tester);
+    }
+  });
+
+  testWidgets('installed Map terrain fills in on an eligible update and keeps existing Map areas', (tester) async {
+    final r = await _Rig.boot(tester);
+    try {
+      await tester.runAsync(() async {
+        await r.regions.download(r.county, routing: false, map: true);
+        r.s.engine.finishAll();
+        final original = r.regions.regionOf(_county)!.areas.single.id;
+        r.s.probe.change(ConnectionKind.mobile);
+        await r.regions.resumeInstalledChecks();
+        await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
+        await r.regions.resumeInstalledChecks();
+        expect(r.s.engine.areasOf('elevation'), isEmpty);
+        r.s.probe.change(ConnectionKind.wifi);
+        await r.regions.resumeInstalledChecks();
+        r.s.engine.finishAll();
+        await r.regions.resumeInstalledChecks();
+        final region = r.regions.regionOf(_county)!;
+        final terrain = region.areas.singleWhere((a) => a.tileRing);
+        expect(region.areas.map((a) => a.id), unorderedEquals([original, terrain.id]));
+        expect((terrain.minZoom, terrain.maxZoom, terrain.phase), (0, 12, AreaPhase.done));
+        expect(r.s.engine.updatedAreas, isEmpty);
+        expect(r.s.engine.areasOf('elevation'), hasLength(1));
+      });
+    } finally {
+      await r.dispose(tester);
+    }
   });
 
   testWidgets('a region\'s map downloads for its outline in every layer; an area drawn on the map for its box', (tester) async {
@@ -1243,17 +1309,15 @@ void main() {
     }
   });
 
-  testWidgets('installed directions acquire and retain their elevation tiles without refreshing existing maps', (tester) async {
+  testWidgets('installed directions acquire and retain their elevation tiles without a map package', (tester) async {
     final r = await _Rig.boot(tester);
     try {
       await tester.runAsync(() async {
-        await r.regions.download(r.county, routing: true, map: true);
+        await r.regions.download(r.county, routing: true, map: false);
         r.core.finish(_county);
         r.s.engine.finishAll();
         await r.regions.refresh();
         await r.regions.recheckPublished();
-        final maps = r.regions.regionOf(_county)!.areas.map((a) => a.id).toList();
-        expect(maps, isNotEmpty);
         await r.s.engine.saveDefinition(File('../packages/cache_search/layers/mapterhorn.json').readAsStringSync());
         await r.regions.recheckPublished();
         r.s.engine.finishAll();
@@ -1261,10 +1325,13 @@ void main() {
         final installed = r.regions.regionOf(_county)!;
         final height = installed.directionsTerrain.single;
         expect(height.layerId, 'elevation');
-        expect(installed.parts.map((p) => p.kind), [RegionPartKind.map, RegionPartKind.directions]);
+        expect(installed.parts.map((p) => p.kind), [RegionPartKind.directions]);
         expect(installed.parts.last.bytes, (120 << 20) + height.bytes);
-        expect(installed.areas.map((a) => a.id), maps);
+        expect(installed.areas, isEmpty);
         expect(r.s.engine.updatedAreas, isEmpty);
+        for (final overlay in ['contours', 'hillshade']) {
+          await r.s.engine.saveDefinition(File('../packages/cache_search/layers/$overlay.json').readAsStringSync());
+        }
 
         final restored = RegionsState(policy: r.s.policy, maps: r.s.maps, supportDir: () async => r.s.dir,
             catalogue: r.catalogue, opener: (_) async => r.core);
@@ -1279,6 +1346,12 @@ void main() {
           restored.dispose();
         }
       });
+      await r.s.show(tester, Scaffold(body: LayerSheet(maps: r.s.maps, location: r.s.location, regions: r.regions)));
+      for (final overlay in ['contours', 'hillshade']) {
+        final row = find.byKey(ValueKey('layer-row-$overlay'));
+        await tester.ensureVisible(row);
+        expect(find.descendant(of: row, matching: find.text('Downloaded for offline')), findsOneWidget);
+      }
     } finally {
       await r.dispose(tester);
     }

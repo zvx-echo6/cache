@@ -95,14 +95,16 @@ abstract class LayerEngine extends ChangeNotifier {
   /// The cost of downloading [area], before anything is downloaded. [zoom]: that zoom only (the off-road router's z12 elevation),
   /// never a lower one when the area is large; otherwise the layer's zooms, as deep as one download allows. [outline]: the area's outline
   /// inside [area] (as for [download]): the cost is of the tiles the outline touches, not of the whole box.
-  Future<AreaEstimate> estimate(String layerId, GeoBounds area, {int? zoom, List<List<List<double>>>? outline});
+  /// [tileRing] adds the neighboring tiles at each zoom and keeps the full zoom range. With a fixed [zoom],
+  /// [within] measures the subset shared with another download's box.
+  Future<AreaEstimate> estimate(String layerId, GeoBounds area, {int? zoom, bool tileRing = false, List<List<List<double>>>? outline, GeoBounds? within});
 
   /// Starts the download; progress shows in [areasOf]. [zoom] as for [estimate]. [near]: the tiles come from there outwards
   /// (each zoom from the coarsest), so what is near is on the phone first. [outline]: the area's outline inside [area], as rings
   /// of [lon, lat] (a region in parts, holes), read even-odd, so parts make their union; only the tiles it touches are downloaded.
   /// The zoom is still chosen by the estimate of [area], the box.
   /// Throws a MobileDataBlocked (lib/settings/data_policy.dart) when the phone is on mobile data and downloads on mobile data are off, unless [anyway].
-  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, ({double lat, double lon})? near, List<List<List<double>>>? outline});
+  Future<DownloadedArea> download(String layerId, GeoBounds area, {required String label, bool anyway = false, int? zoom, bool tileRing = false, ({double lat, double lon})? near, List<List<List<double>>>? outline});
 
   /// Downloaded and downloading areas of a layer.
   List<DownloadedArea> areasOf(String layerId);

@@ -298,6 +298,7 @@ class DownloadedArea {
     required this.minZoom,
     required this.maxZoom,
     required this.totalTiles,
+    this.tileRing = false,
     this.doneTiles = 0,
     this.bytes = 0,
     this.phase = AreaPhase.running,
@@ -311,6 +312,7 @@ class DownloadedArea {
   final String label;
   final int minZoom;
   final int maxZoom;
+  final bool tileRing;
   int totalTiles;
   int doneTiles;
   int bytes;
@@ -340,6 +342,7 @@ class DownloadedArea {
         'label': label,
         'min_zoom': minZoom,
         'max_zoom': maxZoom,
+        if (tileRing) 'tile_ring': true,
         'total_tiles': totalTiles,
         'done_tiles': doneTiles,
         'bytes': bytes,
@@ -355,6 +358,7 @@ class DownloadedArea {
         label: j['label'] as String,
         minZoom: j['min_zoom'] as int,
         maxZoom: j['max_zoom'] as int,
+        tileRing: j['tile_ring'] == true,
         totalTiles: j['total_tiles'] as int,
         doneTiles: (j['done_tiles'] as int?) ?? 0,
         bytes: (j['bytes'] as int?) ?? 0,

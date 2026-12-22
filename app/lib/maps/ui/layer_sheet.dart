@@ -12,7 +12,6 @@ import '../../notebook/notebook_state.dart';
 import '../../notebook/notebook_model.dart';
 import '../../notebook/notebook_text.dart' show isoLocal;
 import '../../screens/notebooks/places_screen.dart' show importPlacesInto;
-import '../../regions/directions_elevation.dart';
 import '../../regions/regions_state.dart';
 import '../../regions/ui/regions_list_sheet.dart';
 import '../../regions/ui/regions_screen.dart';
@@ -254,7 +253,7 @@ class LayerSheet extends StatelessWidget {
   Widget _row(BuildContext context, LayerDef l) {
     final k = context.t;
     final on = maps.isOn(l.id);
-    final held = maps.areasOfCard(l).any((a) => a.phase == AreaPhase.done && !DirectionsElevation.owns(a));
+    final held = maps.areasOfCard(l).any((a) => a.phase == AreaPhase.done);
     final status = l.onlineOnly ? 'Needs a connection' : (held ? 'Downloaded for offline' : 'Streams when online');
     final row = Column(
       key: ValueKey('layer-row-${l.id}'),
