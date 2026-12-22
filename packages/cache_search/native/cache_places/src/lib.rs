@@ -111,33 +111,38 @@ pub(crate) struct Center {
     pub lon: f64,
     /// "current location", the saved place's name, or the geocoder's label.
     pub label: String,
+    pub origin_town: Option<String>,
 }
 
 pub(crate) fn resolve_center(ctx: &ToolCtx, packs: &PackSet, geo: &dyn Geocoder, near: Option<&str>) -> Result<Center, ToolError> {
     match near {
         Some(name) => {
             if let Some(p) = ctx.places.resolve(name) {
-                return Ok(Center { lat: p.lat, lon: p.lon, label: p.name });
+                return Ok(Center { lat: p.lat, lon: p.lon, label: p.name, origin_town: None });
             }
             if packs.current().is_empty() {
                 return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
             }
             let bias = ctx.location.map(|l| (l.lat, l.lon));
             // Only a hit the geocoder itself rates as the place the query named; an any-word match is not one.
-            match geo.forward(name, bias, 1).into_iter().next().filter(|h| h.name_match >= geocoder::GOOD_NAME_MATCH) {
-                Some(h) => Ok(Center { lat: h.lat, lon: h.lon, label: h.label }),
+            match geocoder::named_hit(geo, name, bias) {
+                Some(h) => Ok(Center {
+                    lat: h.lat, lon: h.lon, label: h.label,
+                    origin_town: h.address.strip_prefix("town:").map(str::to_owned),
+                }),
                 None => match ctx.location {
                     Some(l) => Ok(Center {
                         lat: l.lat,
                         lon: l.lon,
                         label: format!("current location (nothing found named \"{}\")", name.trim()),
+                        origin_town: None,
                     }),
                     None => Err(ToolError::new("geocode_empty", format!("no place matches {:?}", name.trim())).with("query", name.trim())),
                 },
             }
         }
         None => match ctx.location {
-            Some(l) => Ok(Center { lat: l.lat, lon: l.lon, label: "current location".into() }),
+            Some(l) => Ok(Center { lat: l.lat, lon: l.lon, label: "current location".into(), origin_town: None }),
             None => Err(ToolError::new(ToolError::NO_LOCATION, "no place was given and the phone's location is not known")),
         },
     }

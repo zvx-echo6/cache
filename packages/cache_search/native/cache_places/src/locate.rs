@@ -1,8 +1,8 @@
 //! Facts about a named place or the phone's current position.
 
 use crate::coord::{plus_code, usng};
-use crate::geo::{bearing_deg, compass8, dms, haversine_km, km_to_mi, round_to};
-use crate::geocoder::GOOD_NAME_MATCH;
+use crate::geo::{bearing_deg, compass8, dms, haversine_km, km_to_mi, round_to, valid_elevation_m};
+use crate::geocoder::named_hit;
 use crate::{resolve_center, Geocoder, PackSet};
 use cache_tool::places::PointElevationSlot;
 use cache_tool::user::UserPointsSlot;
@@ -10,7 +10,13 @@ use cache_tool::{Tool, ToolCtx, ToolError, ToolOutput};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-pub(crate) const MAP_ELEVATION: &str = "map data (surveyed summit elevation)";
+pub(crate) fn mapped_elevation_source(kind: Option<&str>) -> &'static str {
+    if matches!(kind, Some("peak" | "volcano")) {
+        "map data (surveyed summit elevation)"
+    } else {
+        "map data (mapped elevation)"
+    }
+}
 
 pub(crate) fn insert_elevation(out: &mut Map<String, Value>, metres: f64) {
     out.insert("elevation_ft".into(), json!((metres / 0.3048).round() as i64));
@@ -68,7 +74,7 @@ impl LocateTool {
         if self.packs.current().is_empty() {
             return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
         }
-        let hit = self.geo.forward(name, bias, 1).into_iter().next().filter(|h| h.name_match >= GOOD_NAME_MATCH)
+        let hit = named_hit(&*self.geo, name, bias)
             .ok_or_else(|| ToolError::new("geocode_empty", format!("no place matches {:?}", name.trim())).with("query", name.trim()))?;
         Ok(LocatedPlace {
             lat: hit.lat, lon: hit.lon, name: hit.label, address: hit.address,
@@ -78,10 +84,10 @@ impl LocateTool {
     }
 
     fn add_elevation(&self, out: &mut Map<String, Value>, place: &LocatedPlace) {
+        let kind = place.kind.as_ref().map(|(id, _)| id.as_str());
         let sample = || {
             let reader = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone()?;
-            let metres = reader.elevation_m(place.lat, place.lon).filter(|m| m.is_finite())?;
-            let kind = place.kind.as_ref().map(|(id, _)| id.as_str());
+            let metres = reader.elevation_m(place.lat, place.lon).filter(|m| valid_elevation_m(*m))?;
             let source = if matches!(kind, Some("peak" | "volcano" | "saddle")) {
                 "terrain data (about 15 m grid); a summit can read low"
             } else {
@@ -89,7 +95,8 @@ impl LocateTool {
             };
             Some((metres, source))
         };
-        if let Some((metres, source)) = place.ele_m.filter(|m| m.is_finite()).map(|m| (m, MAP_ELEVATION)).or_else(sample) {
+        let mapped = place.ele_m.filter(|m| valid_elevation_m(*m)).map(|m| (m, mapped_elevation_source(kind)));
+        if let Some((metres, source)) = mapped.or_else(sample) {
             insert_elevation(out, metres);
             out.insert("elevation_source".into(), json!(source));
         } else {

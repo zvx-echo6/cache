@@ -37,8 +37,7 @@ pub(crate) fn has_data(p: &Pack) -> bool {
     p.conn().query_row("SELECT EXISTS (SELECT 1 FROM tiles)", [], |r| r.get::<_, bool>(0)).unwrap_or(false)
 }
 
-/// Where the places core, the `nearby` tool and the navigate tool's place source find the feed the host plugged in: one
-/// slot they share, so a feed plugged in after they were made reaches all of them.
+/// The shared feed for Maps and `nearby`, including when the host plugs it in after they open.
 #[derive(Clone, Default)]
 pub struct FeedSlot(Arc<RwLock<Option<Arc<dyn PlacesFeed>>>>);
 
@@ -57,8 +56,7 @@ impl FeedSlot {
     }
 }
 
-/// How long the `nearby` tool and the navigate tool's `to_type` wait for the places tiles around their centre (as long as
-/// routing waits for its tiles).
+/// How long `nearby` waits for places tiles around its centre.
 pub const TOOL_PREPARE_WAIT: Duration = Duration::from_secs(20);
 
 /// How long a map search waits for the places tiles around its centre.

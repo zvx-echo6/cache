@@ -5,9 +5,9 @@
 //! position, and one `layer_<slug>` per map layer with points (at most 10, most recently used first). `schema()` is None
 //! while there is none of these.
 
-use crate::geo::{bearing_deg, compass8, haversine_km, km_to_mi, round_to};
+use crate::geo::{bearing_deg, compass8, haversine_km, km_to_mi, round_to, valid_elevation_m};
 use crate::kind::{humanize, shown};
-use crate::locate::{insert_elevation, MAP_ELEVATION};
+use crate::locate::{insert_elevation, mapped_elevation_source};
 use crate::feed::{FeedSlot, TOOL_PREPARE_WAIT};
 use crate::pack::{Pack, PackSet, PlaceRow};
 use crate::{age_words, resolve_center, Geocoder};
@@ -25,6 +25,31 @@ const DISTANCE_NOTE: &str = "Distances are straight-line to the nearest mapped p
 
 pub(crate) fn outdoor_category(category: &str) -> bool {
     matches!(category, "peak" | "river_stream" | "lake" | "trail" | "public_land")
+}
+
+/// Compare representative points of a named feature. Peaks are separate points even when they share a name.
+pub(crate) fn same_outdoor_feature(
+    category: &str,
+    (kind_a, name_a, (lat_a, lon_a)): (&str, &str, (f64, f64)),
+    (kind_b, name_b, (lat_b, lon_b)): (&str, &str, (f64, f64)),
+) -> bool {
+    let radius_km = match category {
+        "river_stream" | "trail" => 5.0,
+        "lake" => 1.0,
+        _ => return false,
+    };
+    let river_or_stream = |kind| matches!(kind, "river" | "stream" | "waterway=river" | "waterway=stream");
+    let same_kind = kind_a == kind_b || (category == "river_stream" && river_or_stream(kind_a) && river_or_stream(kind_b));
+    same_kind && !name_a.is_empty() && norm(name_a) == norm(name_b) && haversine_km(lat_a, lon_a, lat_b, lon_b) <= radius_km
+}
+
+pub(crate) fn same_outdoor_row(a: &PlaceRow, b: &PlaceRow) -> bool {
+    let Some(category) = a.category.as_deref().filter(|&category| Some(category) == b.category.as_deref()) else { return false };
+    same_outdoor_feature(
+        category,
+        (a.kind_id.as_deref().or(a.kind.as_deref()).unwrap_or(""), a.name.as_deref().unwrap_or(""), (a.lat, a.lon)),
+        (b.kind_id.as_deref().or(b.kind.as_deref()).unwrap_or(""), b.name.as_deref().unwrap_or(""), (b.lat, b.lon)),
+    )
 }
 
 fn tool_categories(packs: &[Arc<Pack>]) -> Vec<(String, String, String)> {
@@ -102,7 +127,7 @@ pub(crate) fn ranked(packs: &[Arc<Pack>], category: &str, lat: f64, lon: f64, li
             let dup = kept.iter().any(|(k, _)| {
                 k.source_id == r.source_id
                     || if outdoor {
-                        k.kind_id == r.kind_id && k.name.as_deref().zip(r.name.as_deref()).is_some_and(|(a, b)| norm(a) == norm(b))
+                        same_outdoor_row(k, &r)
                     } else {
                         k.name.as_deref().map(norm) == r.name.as_deref().map(norm) && haversine_km(k.lat, k.lon, r.lat, r.lon) < 0.15
                     }
@@ -252,8 +277,9 @@ impl Tool for NearbyTool {
                     }
                     m.insert("distance_mi".into(), json!(round_to(km_to_mi(*km), 1)));
                     m.insert("direction".into(), json!(compass8(bearing_deg(center.lat, center.lon, r.lat, r.lon))));
-                    if let Some(ele) = r.ele_m.filter(|m| m.is_finite()) {
+                    if let Some(ele) = r.ele_m.filter(|m| valid_elevation_m(*m)) {
                         insert_elevation(&mut m, ele);
+                        m.insert("elevation_source".into(), json!(mapped_elevation_source(r.kind_id.as_deref())));
                     }
                     for (k, v) in [("phone", r.phone.as_ref()), ("website", r.website.as_ref()), ("hours", r.hours.as_ref().filter(|_| !natural))] {
                         if let Some(v) = v {
@@ -285,7 +311,10 @@ impl Tool for NearbyTool {
                 .with("searched_within_km", MAX_KM as u32));
         }
 
-        let has_elevation = places.iter().any(|row| row.get("elevation_m").is_some());
+        let mut elevation_sources = places.iter().filter_map(|row| row["elevation_source"].as_str());
+        let elevation_source = elevation_sources.next().map(|first| {
+            if elevation_sources.all(|source| source == first) { first } else { mapped_elevation_source(None) }
+        }).map(str::to_owned);
         let has_hours = places.iter().any(|row| row.get("hours").is_some());
         let age = age_words(ctx.now, &region.meta.built_at);
         let mut out = Map::new();
@@ -294,8 +323,8 @@ impl Tool for NearbyTool {
         out.insert("ranked_by".into(), json!("distance"));
         out.insert("places".into(), Value::Array(places));
         out.insert("distance_note".into(), json!(DISTANCE_NOTE));
-        if has_elevation {
-            out.insert("elevation_source".into(), json!(MAP_ELEVATION));
+        if let Some(source) = elevation_source {
+            out.insert("elevation_source".into(), json!(source));
         }
         if category == "lake" {
             out.insert("coverage_note".into(), json!("Very large lakes and reservoirs can be missing from this list."));
@@ -320,7 +349,9 @@ fn town_rows(packs: &[Arc<Pack>], center: &crate::Center, limit: usize) -> Resul
     }
     towns.sort_by(|a, b| a.1.total_cmp(&b.1));
     let mut seen = HashSet::new();
-    Ok(towns.into_iter().filter(|(town, _)| seen.insert(town.source_id.clone())).take(limit)
+    Ok(towns.into_iter().filter(|(town, _)| {
+        center.origin_town.as_deref() != Some(town.source_id.as_str()) && seen.insert(town.source_id.clone())
+    }).take(limit)
         .map(|(town, km)| {
             let mut row = Map::new();
             row.insert("address".into(), json!(format!("town:{}", town.source_id)));

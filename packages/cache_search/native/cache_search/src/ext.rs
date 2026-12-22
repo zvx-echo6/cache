@@ -70,7 +70,7 @@ pub struct Ext {
     pub user: Option<UserStore>,
     /// The user's map layers and imported repeater lists, in the same user.sqlite (`cs_userlayer*`).
     pub map_data: Option<std::sync::Arc<cache_user::mapdata::MapStore>>,
-    /// The same store as the tools see it: `nearby` (repeater and layer categories), `navigate` and `locate` (layer points).
+    /// The store shared by Maps, `nearby` (repeater and layer categories) and `locate` (layer points).
     pub user_points: cache_tool::user::UserPointsSlot,
     point_elevation: cache_tool::places::PointElevationSlot,
     places_elevation_pmtiles: Option<String>,
@@ -312,7 +312,7 @@ impl cache_tool::places::PointElevation for PointElevation {
     fn elevation_m(&self, lat: f64, lon: f64) -> Option<f64> {
         let (row, col) = cache_navigate::global_pixel(lat, lon)?;
         let cells = self.0.read_elevation(row, col, 1, 1).ok()?;
-        cells.first().copied().filter(|v| v.is_finite()).map(f64::from)
+        cells.first().copied().map(f64::from).filter(|v| cache_places::geo::valid_elevation_m(*v))
     }
 }
 
@@ -1094,6 +1094,11 @@ mod elevation_tests {
             online,
         })
         .unwrap();
+        save_elevation_def(&inner, port);
+        (Arc::new(inner), dir)
+    }
+
+    fn save_elevation_def(inner: &cache_layers::core::Inner, port: u16) {
         let def = serde_json::json!({
             "format": 1, "id": ELEVATION_LAYER, "title": "elevation", "kind": "elevation", "transform": "as_is",
             "source": {"type": "xyz", "url": format!("http://127.0.0.1:{port}/{{z}}/{{x}}/{{y}}"), "minzoom": 0, "maxzoom": 12,
@@ -1101,7 +1106,6 @@ mod elevation_tests {
             "attribution": "test", "license": "test", "update": {"version": "1"}
         });
         inner.save_user_def(&def.to_string()).unwrap();
-        (Arc::new(inner), dir)
     }
 
     fn tiles(inner: Arc<cache_layers::core::Inner>) -> LayerElevationTiles {
@@ -1145,23 +1149,48 @@ mod elevation_tests {
     }
 
     #[test]
-    fn point_elevation_reads_one_cell_and_reports_offline() {
+    fn point_elevation_rejects_nodata_and_out_of_range() {
         use cache_tool::places::PointElevation as _;
-        struct Fixture;
+        struct Fixture(f32);
         impl cache_navigate::ElevationSource for Fixture {
             fn read_elevation(&self, row: i64, col: i64, rows: usize, cols: usize) -> std::result::Result<Vec<f32>, cache_navigate::ElevError> {
                 assert_eq!((row, col), (1_048_576, 1_048_576));
                 assert_eq!((rows, cols), (1, 1));
-                Ok(vec![824.25])
+                Ok(vec![self.0])
             }
         }
-        let point = PointElevation(Arc::new(Fixture));
-        assert_eq!(point.elevation_m(0.0, 0.0), Some(824.25));
+        for (sample, expected) in [(824.25, Some(824.25)), (-32768.0, None), (-501.0, None), (9001.0, None), (f32::NAN, None)] {
+            let point = PointElevation(Arc::new(Fixture(sample)));
+            assert_eq!(point.elevation_m(0.0, 0.0), expected, "sample {sample}");
+        }
+    }
+
+    #[test]
+    fn phone_ask_elevation_reads_a_stored_tile_but_never_fetches_a_missing_one_online() {
+        use cache_layers::store::Table;
+        use image_webp::{ColorType, WebPEncoder};
         let (port, hits) = host(200);
-        let (inner, dir) = engine(port, false);
-        let offline = PointElevation(Arc::new(cache_navigate::TileElevation::new(tiles(inner))));
-        assert_eq!(offline.elevation_m(43.615, -116.202), None);
+        let dir = std::env::temp_dir().join(format!("ask-elev-{}-{port}", std::process::id()));
+        let h = crate::handle::Handle::open(&serde_json::json!({
+            "sources": [], "places": {"packs": []},
+            "layers": {"dir": dir, "catalogue_urls": [], "online": true}
+        }).to_string()).unwrap();
+        let inner = &h.ext.layers.as_ref().unwrap().inner;
+        assert!(inner.is_online());
+        save_elevation_def(inner, port);
+
+        let mut pixels = [131, 56, 64].repeat(512 * 512); // 824.25 m
+        pixels[3..6].fill(0); // nodata
+        let mut webp = Vec::new();
+        WebPEncoder::new(&mut webp).encode(&pixels, 512, 512, ColorType::Rgb8).unwrap();
+        inner.store_create(ELEVATION_LAYER).unwrap().put_batch(Table::Tiles, &[(12, 2048, 2048, webp)], "1").unwrap();
+        let point = h.ext.point_elevation.read().unwrap().clone().unwrap();
+        assert_eq!(point.elevation_m(0.0, 0.0), Some(824.25));
+        assert_eq!(point.elevation_m(0.0, 0.0002), None, "nodata pixel in the stored tile");
+        assert_eq!(point.elevation_m(0.0, 1.0), None, "the next tile was not stored");
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+        drop(point);
+        drop(h);
         let _ = std::fs::remove_dir_all(dir);
     }
 

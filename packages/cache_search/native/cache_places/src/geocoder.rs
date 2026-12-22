@@ -315,6 +315,12 @@ fn town_label(l: &LocalityRow) -> String {
 /// starts with the query, by how much of it was typed) is the place the query named. Less (a place that has one of the words
 /// in it, or a name of which only its first letters were typed) is not, and a town with a typing slip in it then goes first.
 pub(crate) const GOOD_NAME_MATCH: f64 = 25.0;
+const NAMED_PLACE_CANDIDATES: usize = 12;
+
+/// Preserve geocoder ranking among the hits whose names match the query.
+pub(crate) fn named_hit(geo: &dyn Geocoder, name: &str, bias: Option<(f64, f64)>) -> Option<GeoHit> {
+    geo.forward(name, bias, NAMED_PLACE_CANDIDATES).into_iter().find(|hit| hit.name_match >= GOOD_NAME_MATCH)
+}
 
 /// A hit whose whole name is the query (`name_match` 100) or whose alternative name is (90): nothing fuzzy replaces it.
 pub(crate) const EXACT_NAME_MATCH: f64 = 90.0;
@@ -687,7 +693,8 @@ impl PackGeocoder {
             if !seen.insert(h.address.clone()) {
                 continue;
             }
-            if kept.iter().any(|k| k.kind == h.kind && norm(&k.name) == norm(&h.name) && haversine_km(k.lat, k.lon, h.lat, h.lon) < 0.3) {
+            let peak = h.category.as_deref() == Some("peak") || matches!(h.kind_id.as_deref(), Some("peak" | "volcano"));
+            if !peak && kept.iter().any(|k| k.kind == h.kind && norm(&k.name) == norm(&h.name) && haversine_km(k.lat, k.lon, h.lat, h.lon) < 0.3) {
                 continue;
             }
             kept.push(h);
@@ -776,7 +783,7 @@ impl PackGeocoder {
 
 impl Geocoder for PackGeocoder {
     /// Names, words and prefixes through the index, plus the town whose whole name is the query with a typing slip in it
-    /// ("Islnd Park", "Bosie", "Amon" for Ammon). This is the one resolver `navigate`, `locate` and `live_data` all go
+    /// ("Islnd Park", "Bosie", "Amon" for Ammon). This is the resolver Maps, `locate` and `live_data` go
     /// through, so they treat a misspelling alike. Ranked by how the name matches, then class, then people: an exact
     /// whole name (a place or a town, `name_match` 90 or more) beats a whole-name slip of at most `slip_allowed` edits, and that
     /// beats a place whose name only starts with the query or has some of its words (`name_match` under 90). A town that

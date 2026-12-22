@@ -92,6 +92,50 @@ fn nearby_towns_have_population_and_no_hours() {
     assert!(town["address"].as_str().unwrap().starts_with("town:"));
     assert!(town.get("open_status").is_none());
     assert!(result["distance_note"].as_str().unwrap().starts_with("Distances are straight-line"));
+    let from_town = run(tool(&ts, "nearby"), None, json!({"category": "town", "near": "Burley, Idaho"}));
+    let rows = from_town["places"].as_array().unwrap();
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["name"] != "Burley" && row["distance_mi"] != 0.0), "{from_town}");
+}
+
+#[test]
+fn nearby_and_maps_keep_distinct_bald_mountains_and_fish_lakes() {
+    let (_d, ts, path) = setup("same-name-outdoor");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (category, title, count) in [("peak", "Peak", 2), ("lake", "Lake", 3), ("river_stream", "River or stream", 2)] {
+        db.execute("INSERT INTO categories(id, title, description, rules, place_count) VALUES (?1, ?2, ?2, '[]', ?3)",
+            rusqlite::params![category, title, count]).unwrap();
+    }
+    for (id, name, category, kind, lat, ele) in [
+        (1001, "Bald Mountain", "peak", "peak", 43.616, 2800),
+        (1002, "Bald Mountain", "peak", "peak", 43.617, 2802),
+        (1003, "Fish Lake", "lake", "lake", 43.620, 1800),
+        (1004, "Fish Lake", "lake", "lake", 43.640, 1801),
+        (1005, "Fish Lake", "lake", "lake", 43.622, 1800),
+        (1006, "Cottonwood Creek", "river_stream", "river", 43.620, 800),
+        (1007, "Cottonwood Creek", "river_stream", "stream", 43.640, 800),
+    ] {
+        db.execute("INSERT INTO places(id, name, category, kind_id, lat, lon, source, source_id, ele_m)
+            VALUES (?1, ?2, ?3, ?4, ?5, -116.202, 'osm', ?6, ?7)",
+            rusqlite::params![id, name, category, kind, lat, format!("osm:n{id}"), ele]).unwrap();
+        db.execute("INSERT INTO places_rt VALUES (?1, ?2, ?2, -116.202, -116.202)", rusqlite::params![id, lat]).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+    }
+    drop(db);
+    let fix = loc(43.615, -116.202);
+    let core = cache_places::PlacesCore::new(&PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None });
+    for (category, name, expected, source) in [
+        ("peak", "Bald Mountain", &["place:osm:n1001", "place:osm:n1002"][..], "map data (surveyed summit elevation)"),
+        ("lake", "Fish Lake", &["place:osm:n1003", "place:osm:n1004"][..], "map data (mapped elevation)"),
+        ("river_stream", "Cottonwood Creek", &["place:osm:n1006"][..], "map data (mapped elevation)"),
+    ] {
+        let nearby = run(tool(&ts, "nearby"), Some(&fix), json!({"category": category}));
+        assert_eq!(nearby["places"].as_array().unwrap().iter().filter_map(|p| p["address"].as_str()).collect::<Vec<_>>(), expected, "{nearby}");
+        assert_eq!(nearby["elevation_source"], source);
+        let maps = core.search(name, &cache_places::map::SearchOpts { near: Some((fix.lat, fix.lon)), ..Default::default() }, None).unwrap();
+        let matches = maps["results"].as_array().unwrap().iter().filter(|p| p["name"] == name).filter_map(|p| p["id"].as_str()).collect::<Vec<_>>();
+        assert_eq!(matches, expected, "{maps}");
+    }
 }
 
 #[test]
@@ -164,6 +208,7 @@ fn nearby_errors() {
 fn schema_is_filled_from_the_pack_and_absent_without_one() {
     let (_d, ts, _) = setup("n4");
     let sc = tool(&ts, "nearby").schema().unwrap();
+    assert_eq!(sc["function"]["description"], "List the nearest places or natural features of one kind, with straight-line distance and compass direction. It gives no routes or travel times. A row may include elevation_ft, about (a short summary) and wikipedia (its article title); read its number to open the article.");
     let cat = &sc["function"]["parameters"]["properties"]["category"];
     // Only categories with places in the pack; urgent_care has none.
     assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter", "town"]));
@@ -245,7 +290,15 @@ fn locate_reports_elevation_sources_and_reads_old_packs() {
     assert_eq!(v["elevation_ft"], 12661);
     assert_eq!(v["elevation_source"], "map data (surveyed summit elevation)");
 
+    db.execute_batch("UPDATE places SET kind_id = 'hospital' WHERE name = 'Cassia Regional Hospital';").unwrap();
+    let v = run(&make_tool(None), None, named.clone());
+    assert_eq!(v["elevation_source"], "map data (mapped elevation)");
+
     db.execute_batch("ALTER TABLE places DROP COLUMN ele_m;").unwrap();
+    let v = run(&make_tool(Some(824.2)), None, named.clone());
+    assert_eq!(v["elevation_source"], "terrain data (about 15 m grid)");
+    assert_eq!(v["elevation_m"], 824);
+    db.execute_batch("UPDATE places SET kind_id = 'peak' WHERE name = 'Cassia Regional Hospital';").unwrap();
     let l = make_tool(Some(824.2));
     let v = run(&l, None, named.clone());
     assert_eq!(v["elevation_m"], 824);
@@ -264,6 +317,7 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     let (_d, ts, _) = setup("locate-origin");
     let tool = tool(&ts, "locate");
     let schema = tool.schema().unwrap();
+    assert_eq!(schema["function"]["description"], "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.");
     let properties = &schema["function"]["parameters"]["properties"];
     assert!(properties.get("near").is_none());
     assert_eq!(properties["from"]["type"], "string");
@@ -281,7 +335,7 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     let v = run(tool, None, json!({"place": "Boise, Idaho", "from": "Burley, Idaho"}));
     assert_eq!(v["direction"], "NW");
     assert_eq!(v["distance_note"], "straight-line from Burley, ID");
-    assert!(v["distance_mi"].as_f64().unwrap() > 100.0);
+    assert_eq!(v["distance_mi"], 142.6);
     assert_eq!(run(tool, Some(&fix), json!({"place": "Boise", "from": "Nowhereville"}))["error"]["type"], "geocode_empty");
     assert_eq!(run(tool, Some(&fix), json!({"from": "Boise"}))["error"]["type"], "bad_arguments");
 }
@@ -649,6 +703,31 @@ fn locate_rejects_a_place_that_only_shares_one_word() {
     for args in [json!({"place": "Cassia Summit"}), json!({"place": "Boise", "from": "Cassia Summit"})] {
         assert_eq!(run(locate, None, args)["error"]["type"], "geocode_empty");
     }
+}
+
+#[test]
+fn locate_accepts_a_good_distant_name_when_a_weak_nearby_hit_ranks_first() {
+    let (_d, ts, path) = setup("locate-distant-name");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (id, name, category, lat, lon) in [
+        (1001, "Wilderness Sawtooth Outfitters", Some("shelter"), 43.615, -116.202),
+        (1002, "Sawtooth Wilderness Preserve", None, 45.4, -114.7),
+    ] {
+        db.execute("INSERT INTO places(id, name, category, lat, lon, source, source_id) VALUES (?1, ?2, ?3, ?4, ?5, 'osm', ?6)",
+            rusqlite::params![id, name, category, lat, lon, format!("osm:n{id}")]).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+    }
+    drop(db);
+    let geo = PackGeocoder::new(Arc::new(PackSet::new(vec![PathBuf::from(path)], None)));
+    let hits = geo.forward("Sawtooth Wilderness", Some((43.615, -116.202)), 2);
+    assert_eq!(hits[0].name, "Wilderness Sawtooth Outfitters");
+    assert_eq!(hits[1].name, "Sawtooth Wilderness Preserve");
+    let l = tool(&ts, "locate");
+    let fix = loc(43.615, -116.202);
+    let found = run(l, Some(&fix), json!({"place": "Sawtooth Wilderness"}));
+    assert_eq!(found["place_name"], "Sawtooth Wilderness Preserve");
+    let from = run(l, Some(&fix), json!({"place": "Boise", "from": "Sawtooth Wilderness"}));
+    assert_eq!(from["distance_note"], "straight-line from Sawtooth Wilderness Preserve");
 }
 
 #[test]

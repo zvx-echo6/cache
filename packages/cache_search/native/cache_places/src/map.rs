@@ -119,8 +119,7 @@ fn bad(m: impl Into<String>) -> MapError {
 pub struct PlacesCore {
     pub packs: Arc<PackSet>,
     pub geo: Arc<dyn Geocoder>,
-    /// Plugged in by the search host (the regions engine): fetches places tiles before a search. The `nearby` tool and the
-    /// navigate tool's place source made with this core share the slot.
+    /// Plugged in by the regions engine to fetch places tiles before a search. Shared with `nearby`.
     pub feed: FeedSlot,
 }
 
@@ -866,17 +865,20 @@ impl PlacesCore {
         // the same shop listed twice (an OSM and an Overture record) shows once
         keep.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut kept: Vec<(f64, Cand)> = Vec::new();
-        let mut outdoor: HashMap<(String, String), usize> = HashMap::new();
         let distance = |c: &Cand| centre.map_or(0.0, |(lat, lon)| haversine_km(lat, lon, c.lat, c.lon));
         for (s, c) in keep {
-            if c.category.as_deref().is_some_and(crate::nearby::outdoor_category) && !c.unnamed {
-                let key = (c.kind_id.clone().unwrap_or_else(|| c.kind.clone()), norm(&c.name));
-                if let Some(&i) = outdoor.get(&key) {
+            if let Some(category) = c.category.as_deref().filter(|category| crate::nearby::outdoor_category(category)) {
+                let same_feature = |k: &Cand| k.category.as_deref() == Some(category) && !c.unnamed && !k.unnamed
+                    && crate::nearby::same_outdoor_feature(
+                        category,
+                        (k.kind_id.as_deref().unwrap_or(&k.kind), &k.name, (k.lat, k.lon)),
+                        (c.kind_id.as_deref().unwrap_or(&c.kind), &c.name, (c.lat, c.lon)),
+                    );
+                if let Some(i) = kept.iter().position(|(_, k)| same_feature(k)) {
                     if distance(&c) < distance(&kept[i].1) {
                         kept[i] = (s, c);
                     }
                 } else {
-                    outdoor.insert(key, kept.len());
                     kept.push((s, c));
                 }
                 continue;
@@ -1024,13 +1026,17 @@ fn nearest_of_kind(packs: &[Arc<Pack>], kind: &str, lat: f64, lon: f64, limit: u
     let candidates = limit * if outdoor { 12 } else { 1 };
     let mut found: Vec<(PlaceRow, f64)> = packs.iter().flat_map(|p| p.nearby_kind(&ids, lat, lon, crate::nearby::MAX_KM, candidates).unwrap_or_default()).collect();
     found.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-    let mut seen: HashSet<String> = HashSet::new();
-    found.retain(|(r, _)| {
-        let key = if outdoor { r.name.as_deref().map(norm).unwrap_or_else(|| r.source_id.clone()) } else { r.source_id.clone() };
-        seen.insert(key)
-    });
-    found.truncate(limit);
-    found
+    let mut kept: Vec<(PlaceRow, f64)> = Vec::new();
+    for (row, km) in found {
+        if kept.iter().any(|(other, _)| other.source_id == row.source_id || crate::nearby::same_outdoor_row(other, &row)) {
+            continue;
+        }
+        kept.push((row, km));
+        if kept.len() == limit {
+            break;
+        }
+    }
+    kept
 }
 
 /// The request of `cs_map_search`: `{"query", "near"?: {"lat","lon"}, "limit"?, "meaning"?, "query_vector"?: {"model","vector"},

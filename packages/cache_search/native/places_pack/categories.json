@@ -151,7 +151,7 @@
       "title": "Lake",
       "description": "lakes, reservoirs and ponds; a result's kind says which",
       "rules": [
-        {"source": "osm", "tags": {"natural": "water", "name": "*"}, "not": {"water": "river|stream|canal|lock"}}
+        {"source": "osm", "tags": {"natural": "water", "name": "*"}, "not": {"water": "river|stream|canal|lock|wastewater|basin|reflecting_pool", "landuse": "basin"}}
       ]
     },
     {
@@ -159,7 +159,7 @@
       "title": "Trail",
       "description": "named hiking, horse and bike trails",
       "rules": [
-        {"source": "osm", "tags": {"highway": "path|footway|bridleway|cycleway", "name": "*"}, "not": {"footway": "sidewalk|crossing"}, "way_only": true}
+        {"source": "osm", "tags": {"highway": "path|footway|bridleway|cycleway", "name": "*"}, "not": {"footway": "sidewalk|crossing", "indoor": "yes|corridor|room|area"}, "way_only": true}
       ]
     }
   ],

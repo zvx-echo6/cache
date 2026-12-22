@@ -60,7 +60,8 @@ fn alt_names(tags: &[(&str, &str)], name: Option<&str>) -> Vec<String> {
 
 fn elevation_m(value: &str) -> Option<f64> {
     let value = value.trim();
-    let number = value.strip_suffix(" m").unwrap_or(value).trim();
+    let feet = ["ft", "feet", "foot", "'", "′"].into_iter().find_map(|unit| value.strip_suffix(unit));
+    let number = feet.unwrap_or_else(|| value.strip_suffix('m').unwrap_or(value)).trim();
     let parsed = if number.contains(',') {
         let mut groups = number.split(',');
         let first = groups.next()?.trim_start_matches(['-', '+']);
@@ -73,7 +74,8 @@ fn elevation_m(value: &str) -> Option<f64> {
     } else {
         number.parse::<f64>().ok()?
     };
-    parsed.is_finite().then_some(parsed)
+    let metres = if feet.is_some() { parsed * 0.3048 } else { parsed };
+    cache_places::geo::valid_elevation_m(metres).then_some(metres)
 }
 
 /// Classify one element's tags. `lat`/`lon` are its position (a way's centre is filled in later; pass NaN).
@@ -262,12 +264,29 @@ mod tests {
     }
 
     #[test]
-    fn accepts_metres_and_ignores_invalid_elevations() {
+    fn converts_feet_and_rejects_invalid_elevations() {
         for tag in ["3859", "3859 m", "3,859"] {
             assert_eq!(elevation_m(tag), Some(3859.0), "{tag}");
         }
-        for tag in ["3,85", "12500 ft", "1,2,3", "NaN", "inf", "unknown"] {
+        for tag in ["12500 ft", "12,500 feet", "12500'", "12500′"] {
+            assert_eq!(elevation_m(tag), Some(3810.0), "{tag}");
+        }
+        for tag in ["3,85", "12500", "-501", "9001", "1,2,3", "NaN", "inf", "unknown"] {
             assert_eq!(elevation_m(tag), None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn outdoor_categories_exclude_wastewater_basins_and_indoor_paths() {
+        let rules = rules();
+        for tags in [
+            [("natural", "water"), ("name", "Treatment Pond"), ("water", "wastewater")],
+            [("natural", "water"), ("name", "Storm Basin"), ("water", "basin")],
+            [("natural", "water"), ("name", "Storm Basin"), ("landuse", "basin")],
+            [("highway", "footway"), ("name", "Central Corridor"), ("indoor", "corridor")],
+            [("highway", "path"), ("name", "Central Walk"), ("indoor", "yes")],
+        ] {
+            assert!(rules.osm_category(&tags, true).is_none(), "{tags:?}");
         }
     }
 
