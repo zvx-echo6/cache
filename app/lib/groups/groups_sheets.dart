@@ -154,7 +154,7 @@ Future<ExplainerChoice?> showLocationExplainer(BuildContext context, {required S
               children: [
                 Icon(Icons.battery_charging_full, size: 20, color: c.t.secondary),
                 const SizedBox(width: 8),
-                Expanded(child: Text('Cache checks your location only when you\'ve moved, so it uses little battery.', style: TextStyle(color: c.t.secondary))),
+                Expanded(child: Text('Background sharing uses battery. Cache checks your location periodically even when you stay in one place.', style: TextStyle(color: c.t.secondary))),
               ],
             ),
             const SizedBox(height: 12),

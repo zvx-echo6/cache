@@ -37,6 +37,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <!-- Hearing other devices on the same Wi-Fi (Reticulum's local discovery) needs a multicast lock; see MainActivity "co.cache/multicast". -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <uses-permission android:name="android.permission.VIBRATE"/>
@@ -92,7 +93,7 @@
         <service
             android:name=".location.SharedLocationService"
             android:exported="false"
-            android:foregroundServiceType="location" />
+            android:foregroundServiceType="location|shortService" />
         <service
             android:name=".fgs.FgsAddService"
             android:exported="false"
@@ -101,6 +102,13 @@
             android:name=".connection.ConnectionKeepService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <receiver android:name=".groups.GroupLocationHeartbeatReceiver" android:exported="false" />
+        <receiver android:name=".groups.GroupLocationRestartReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
         <!-- Android Auto is declared in src/car/AndroidManifest.xml, merged into every build
              (build.gradle.kts): Android Auto is always on. -->
         <!-- Don't delete the meta-data below.

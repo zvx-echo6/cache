@@ -281,11 +281,21 @@ void main() {
     g.fake.add('g1', 'Family', who: family());
     final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
     var asked = 0;
-    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: true, askNotifications: () async => asked++));
+    await g.start(tester, makeEnv: (c) => GroupsEnv(
+      groups: c,
+      location: loc,
+      access: FakeAccess(LocationAccess.whileUsing),
+      ios: true,
+      askNotifications: () async {
+        expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
+        asked++;
+      },
+    ));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
-    expect(find.text('Keep sharing when Cache is closed?'), findsNothing);
     expect(asked, 1);
+    expect(find.text('Keep sharing when Cache is closed?'), findsOneWidget);
+    await tapKey(tester, g, 'explainer-while-open');
     await g.settle(tester, ms: 120);
     loc.dispose();
     await g.dispose(tester);

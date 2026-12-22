@@ -661,6 +661,53 @@ void main() {
     expect(sent, hasLength(3));
     feed.detach();
   });
+
+  test('a stationary heartbeat asks for a new reading and leaves cached timestamps alone', () async {
+    var now = DateTime.utc(2026, 12, 21);
+    final initial = fix(43.6, -116.2, now);
+    var cached = initial;
+    var canRead = true;
+    var requests = 0;
+    final sent = <Fix>[];
+    final changes = ChangeNotifier();
+    late _Tick timer;
+    final feed = GroupsLocationFeed(
+      fixes: changes,
+      currentFix: () => cached,
+      sharingOn: () => true,
+      send: (f) async => sent.add(f),
+      refreshFix: () async {
+        requests++;
+        if (!canRead) return null;
+        return cached = fix(initial.lat, initial.lon, now.subtract(const Duration(seconds: 3)));
+      },
+      clock: () => now,
+      every: (_, run) => timer = _Tick(run),
+    )..attach();
+    await Future<void>.delayed(Duration.zero);
+    now = now.add(const Duration(minutes: 14));
+    timer.fire();
+    expect(requests, 0);
+    now = now.add(const Duration(minutes: 2));
+    timer.fire();
+    await Future<void>.delayed(Duration.zero);
+    expect(requests, 1);
+    expect(sent.last.time, now.subtract(const Duration(seconds: 3)));
+
+    canRead = false;
+    now = now.add(const Duration(minutes: 15));
+    timer.fire();
+    await Future<void>.delayed(Duration.zero);
+    expect(requests, 2);
+    expect(sent, [initial, cached, cached]);
+    canRead = true;
+    now = now.add(const Duration(minutes: 5));
+    await feed.onBackgroundHeartbeat();
+    expect(requests, 3, reason: 'the native wakeup can drive the feed without its Dart timer');
+    expect(sent.last.time, now.subtract(const Duration(seconds: 3)));
+    feed.detach();
+    changes.dispose();
+  });
 }
 
 class _Tick implements Timer {

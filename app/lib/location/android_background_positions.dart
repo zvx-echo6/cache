@@ -7,7 +7,9 @@ import 'package:geolocator/geolocator.dart';
 /// phone is locked. Permission, service status and foreground-only fixes stay
 /// on geolocator.
 class AndroidBackgroundPositions {
-  const AndroidBackgroundPositions();
+  const AndroidBackgroundPositions({this.onGroupHeartbeat});
+
+  final Future<void> Function()? onGroupHeartbeat;
 
   static const _control = MethodChannel('co.cache/background_location');
   static const _events = EventChannel('co.cache/background_location_events');
@@ -19,7 +21,14 @@ class AndroidBackgroundPositions {
     }
     return _events.receiveBroadcastStream(settings.toJson()).transform(
       StreamTransformer.fromHandlers(
-        handleData: (raw, out) => out.add(decode(raw as Map)),
+        handleData: (raw, out) {
+          if (raw == 'groupHeartbeat') {
+            final beat = onGroupHeartbeat;
+            if (beat != null) unawaited(beat());
+          } else {
+            out.add(decode(raw as Map));
+          }
+        },
         handleError: (error, stack, out) => out.addError(
           switch (error) {
             PlatformException(code: 'PERMISSION_DENIED', :final message) => PermissionDeniedException(message),
@@ -44,4 +53,23 @@ class AndroidBackgroundPositions {
   }
 
   static String? heightReference(Position fix) => _references[fix];
+}
+
+/// Keeps the Groups demand separate from the merged notification text.
+class SharedAndroidSettings extends AndroidSettings {
+  SharedAndroidSettings({
+    required this.groupSharing,
+    super.accuracy,
+    super.distanceFilter,
+    super.intervalDuration,
+    super.forceLocationManager,
+    super.maxUpdateAge,
+    super.useMSLAltitude,
+    super.foregroundNotificationConfig,
+  });
+
+  final bool groupSharing;
+
+  @override
+  Map<String, dynamic> toJson() => {...super.toJson(), 'groupSharing': groupSharing};
 }

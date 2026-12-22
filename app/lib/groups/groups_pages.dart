@@ -649,10 +649,9 @@ class _GroupPageState extends State<GroupPage> {
     await _run(() async {
       await env.askNotifications?.call();
       if (!mounted) return;
-      final loc = env.location;
-      if (loc != null && !await _allowLocation()) return;
-      if (!mounted) return;
-      await _g.start(widget.groupId, GroupPrecision.approx, background: false);
+      final background = await _askBackground();
+      if (background == null || !mounted) return;
+      await _g.start(widget.groupId, GroupPrecision.approx, background: background);
       env.background?.apply();
     });
   }
@@ -677,13 +676,15 @@ class _GroupPageState extends State<GroupPage> {
     final level = await probe.read();
     if (!mounted) return null;
     final choice = await showLocationExplainer(context, groupName: name, ios: env.ios ?? plat.isIOS, needsPermission: level != LocationAccess.always);
-    if (choice == null) return null;
+    if (choice == null || !mounted) return null;
     final wantsAlways = choice == ExplainerChoice.continueOn;
     if (!await _allowLocation()) return null;
     // "All the time" is a second step, after "while using" (Android 11 and later and iPhone both work that way): Yes goes on to it.
-    if (wantsAlways && await probe.read() == LocationAccess.whileUsing) await probe.upgrade();
-    await _readAlways();
-    return wantsAlways;
+    if (!mounted) return null;
+    if (wantsAlways && await probe.read() == LocationAccess.whileUsing && mounted) await probe.upgrade();
+    final always = await probe.read() == LocationAccess.always;
+    if (mounted) setState(() => _always = always);
+    return wantsAlways && always;
   }
 
   /// "Keep sharing when Cache is closed" for this group alone.
@@ -1034,7 +1035,7 @@ class _YourLocation extends StatelessWidget {
     final s = group.sharing;
     final on = s.isSharing || s.isPaused;
     final sub = heldByAll ? allPausedLine(allUntil, now) : yourLocationLine(s, group.name, now);
-    final action = on ? 'Share my location' : fixedLocation ? 'Share approximate device location' : 'Share approximate location while Cache is open';
+    final action = on ? 'Share my location' : fixedLocation ? 'Share approximate device location' : 'Share approximate location';
     final small = TextStyle(fontSize: 13, color: k.secondary);
     // Large text: the three pause buttons stack instead of squeezing their words into thirds of the width.
     final stack = MediaQuery.textScalerOf(context).scale(14) > 14 * 1.3;

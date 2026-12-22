@@ -361,6 +361,7 @@ void main() {
     await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: FakeAccess(LocationAccess.whileUsing), ios: false));
     await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
     await tapKey(tester, g, 'share-switch');
+    await tapKey(tester, g, 'explainer-while-open');
     await g.settle(tester, ms: 120);
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
     expect(g.fake.argsOf['group_set_location']!.last, containsPair('on', true));

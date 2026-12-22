@@ -1218,6 +1218,59 @@ fn close_all(es: Vec<SyncEngine>) {
 }
 
 #[test]
+fn stationary_heartbeat_keeps_the_location_reading_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    share_all(&es[..1], &g, "exact");
+    let sender = &es[0];
+    let reader = &es[1];
+    let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 20;
+    for e in &es {
+        skew(e, 20_000);
+    }
+    let report_at = |t: u64| {
+        call(sender, "group_report_position", json!({"lat": 43.6, "lon": -116.2, "acc": 8.0, "t": t * 1000}));
+    };
+    report_at(sec - 5);
+    wait("first fix on the receiver", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["t"] == sec - 5));
+
+    for e in &es {
+        skew(e, (20 + 16 * 60) * 1000);
+    }
+    report_at(sec - 5);
+    let beats = stats(sender)["beats"].as_u64().unwrap();
+    wait("a beat with only the cached fix", 30, || stats(sender)["beats"].as_u64().unwrap() > beats + 1);
+    assert_eq!(row_of(reader, &g, &ids[0]).unwrap()["t"], sec - 5);
+
+    // The one-shot request can return a fix taken before the beat and after the previous fix.
+    let taken = sec + 16 * 60 - 5;
+    report_at(taken);
+    wait("stationary heartbeat on the receiver", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["state"] == "live" && r["t"] == taken));
+    close_all(es);
+}
+
+#[test]
+fn a_background_wake_sends_without_waiting_for_the_next_slot() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (es, g, ids) = five(tmp.path());
+    let sender = &es[0];
+    let reader = &es[1];
+    call(sender, "group_set_location", json!({"group": g, "on": true, "precision": "exact", "background": true}));
+    let (lat, lon) = place(0, 0.0);
+    report(sender, lat, lon);
+    wait("initial stationary position", 30, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["state"] == "live"));
+    let first = row_of(reader, &g, &ids[0]).unwrap()["t"].as_u64().unwrap();
+    // The alarm was armed before the first location reached the transport.
+    skew(sender, (14 * 60 + 30) * 1000);
+    skew(reader, (14 * 60 + 30) * 1000);
+    call(sender, "test_group_beat", json!({"ms": 900_000, "fanout": 4}));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    call(sender, "group_report_position", json!({"lat": lat, "lon": lon, "background": true, "send_now": true}));
+    wait("new position in the short wake window", 5, || row_of(reader, &g, &ids[0]).is_some_and(|r| r["t"].as_u64().is_some_and(|t| t > first)));
+    close_all(es);
+}
+
+#[test]
 fn five_engines_see_each_others_positions_within_two_beats() {
     let tmp = tempfile::tempdir().unwrap();
     let (es, g, ids) = five(tmp.path());
@@ -2930,6 +2983,10 @@ fn a_fix_taken_while_cache_is_closed_reaches_only_a_group_given_sharing_in_the_b
     report(&a, open.0, open.1);
     wait("B sees A where Cache was open", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && near(&r, open)));
     // Cache is closed: the background fix is not told to the group, and A's own row says what the group is shown.
+    // Use a later reading so the two locations have distinct timestamps on the seconds-resolution wire.
+    for e in [&a, &b, &c] {
+        skew(e, 40_000);
+    }
     call(&a, "group_report_position", json!({"lat": closed.0, "lon": closed.1, "acc": 6.0, "background": true}));
     std::thread::sleep(std::time::Duration::from_millis(5 * R_MS));
     assert!(row_of(&b, &g, &a_id).is_some_and(|r| near(&r, open)), "{:?}", row_of(&b, &g, &a_id));
@@ -3963,6 +4020,36 @@ fn cancelling_a_second_approved_request_keeps_the_group_held_through_the_first()
     }
 }
 
+#[test]
+fn cached_fix_follows_privacy_changes_without_a_new_report() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b, c, g, [a_id, _, _]) = beating_family(tmp.path());
+    call(&a, "group_set_location", json!({"group": g, "on": true, "precision": "exact"}));
+    report(&a, 43.6123, -116.207);
+    wait("B sees A exactly", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "live" && r["precision"] == "exact"));
+    let original = row_of(&b, &g, &a_id).unwrap();
+    call(&a, "group_set_location", json!({"group": g, "precision": "approx"}));
+    wait("B sees only A's approximate cell", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"] && r["lat"] != original["lat"]));
+    call(&a, "group_set_location", json!({"group": g, "on": false}));
+    wait("B sees sharing is off", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "off" && r["lat"].is_null()));
+    call(&a, "group_set_location", json!({"group": g, "on": true}));
+    wait("B sees the original fix time after resuming", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"]));
+    let until = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 90;
+    call(&a, "test_group_beat", json!({"ms": 900_000}));
+    call(&a, "group_set_location", json!({"group": g, "paused_until": until}));
+    wait("B sees A pause on a long beat", 30, || row_of(&b, &g, &a_id).is_some_and(|r| r["state"] == "paused"));
+    for e in [&b, &c, &a] {
+        skew(e, 91_000);
+    }
+    wait("B sees the cached fix as soon as the pause expires", 30, || row_of(&b, &g, &a_id).is_some_and(|r|
+        r["state"] == "live" && r["precision"] == "approx" && r["t"] == original["t"]));
+    for x in [a, b, c] {
+        x.close();
+    }
+}
+
 /// A send already waiting (here for a slow route lookup) when A switches to Approximate goes as A shares now: B is never given the
 /// exact place the waiting beat was made with.
 #[test]
@@ -3983,7 +4070,7 @@ fn a_beat_waiting_when_precision_drops_sends_only_the_approximate_place() {
     wait("B sees A approximately", 60, || {
         let r = row_of(&b, &g, &a_id);
         assert!(!r.as_ref().is_some_and(exact_new), "B was given the exact place: {r:?}");
-        r.is_some_and(|r| r["precision"] == "approx")
+        r.is_some_and(|r| r["state"] == "live" && r["precision"] == "approx")
     });
     std::thread::sleep(std::time::Duration::from_secs(8));
     assert!(!row_of(&b, &g, &a_id).is_some_and(|r| exact_new(&r)));

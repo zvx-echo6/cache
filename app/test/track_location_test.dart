@@ -124,6 +124,7 @@ void main() {
     expect(streams, hasLength(1));
     owner.setForeground(false);
     expect(applied.single.intervalDuration, const Duration(seconds: 1));
+    expect(applied.single.toJson()['groupSharing'], isTrue);
     expect(applied.single.foregroundNotificationConfig!.enableWakeLock, isTrue);
     await subscribed[PositionUse.guidance]!.cancel();
     expect(applied.last.intervalDuration, const Duration(seconds: 3));
@@ -142,6 +143,29 @@ void main() {
     expect(streams, hasLength(1));
     await subscribed[PositionUse.groups]!.cancel();
     expect(streams.single.hasListener, isFalse);
+    await owner.close();
+  });
+
+  test('Groups keeps the shared Apple request from automatically pausing during guidance', () async {
+    final settings = <AppleSettings>[];
+    final owner = PositionOwner(source: (s) {
+      settings.add(s as AppleSettings);
+      return StreamController<Position>().stream;
+    });
+    final guidance = owner.positions(PositionUse.guidance, AppleSettings(
+      accuracy: LocationAccuracy.bestForNavigation,
+      pauseLocationUpdatesAutomatically: true,
+    )).listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(settings.single.pauseLocationUpdatesAutomatically, isTrue);
+    final groups = owner.positions(PositionUse.groups, AppleSettings(
+      pauseLocationUpdatesAutomatically: false, allowBackgroundLocationUpdates: true,
+    )).listen((_) {});
+    await Future<void>.delayed(Duration.zero);
+    expect(settings.last.pauseLocationUpdatesAutomatically, isFalse);
+    expect(settings.last.accuracy, LocationAccuracy.bestForNavigation);
+    await groups.cancel();
+    await guidance.cancel();
     await owner.close();
   });
 

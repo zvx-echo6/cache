@@ -11,6 +11,9 @@ import com.happylittlellc.cache.BuildConfig
 import com.happylittlellc.cache.GuidanceSpeech
 import com.happylittlellc.cache.InstallMarker
 import com.happylittlellc.cache.MemoryAnswers
+import com.happylittlellc.cache.connection.ConnectionKeepChannel
+import com.happylittlellc.cache.connection.MulticastHold
+import com.happylittlellc.cache.reticulum.BlePlugin
 
 /**
  * The app's one Flutter engine, shared by the phone screen (MainActivity) and the car screen (CacheCarAppService) and kept for
@@ -34,6 +37,9 @@ object SharedEngine {
     /** The engine for a phone screen: made and started on first use. Main thread only. */
     fun obtain(context: Context): FlutterEngine = life.obtain(context)
 
+    /** The location service restores the same engine without creating any window. Main thread only. */
+    fun forBackgroundSharing(context: Context): FlutterEngine = life.forBackgroundSharing(context)
+
     /** A phone screen (activity) is being made on the engine. */
     fun activityStarted() = life.activityStarted()
 
@@ -48,7 +54,10 @@ object SharedEngine {
 
     private fun start(context: Context): FlutterEngine {
         val engine = FlutterEngine(context.applicationContext)
+        if (!engine.plugins.has(BlePlugin::class.java)) engine.plugins.add(BlePlugin())
         GuidanceSpeech(engine.dartExecutor.binaryMessenger, context.applicationContext)
+        ConnectionKeepChannel.attach(context, engine.dartExecutor.binaryMessenger)
+        MulticastHold.attach(context, engine.dartExecutor.binaryMessenger)
         engine.plugins.add(com.happylittlellc.cache.tracks.TrackMotionPlugin())
         engine.plugins.add(com.happylittlellc.cache.location.SharedLocationPlugin())
         MethodChannel(engine.dartExecutor.binaryMessenger, "co.cache/track_clock").setMethodCallHandler { call, result ->
@@ -108,6 +117,8 @@ internal class EngineLife<E : Any>(
     private var carSessions = 0
 
     fun obtain(context: Context): E = get(context, "the phone screen")
+
+    fun forBackgroundSharing(context: Context): E = get(context, "background group sharing")
 
     private fun get(context: Context, who: String): E {
         engine?.let { return it }

@@ -1213,8 +1213,9 @@ class SharingState extends ChangeNotifier {
   /// [accuracyM] in metres; [at] defaults to now on the engine's side.
   /// [background]: the fix came while Cache was closed or in the back; the engine gives it only to groups whose person chose "Yes, keep
   /// sharing".
-  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at, bool background = false}) => _driver.callQuiet('group_report_position', {
+  Future<void> reportGroupPosition(double lat, double lon, {double accuracyM = 0, DateTime? at, bool background = false, bool sendNow = false}) => _driver.callQuiet('group_report_position', {
     if (background) 'background': true,
+    if (sendNow) 'send_now': true,
     'lat': lat,
     'lon': lon,
     'acc': accuracyM,

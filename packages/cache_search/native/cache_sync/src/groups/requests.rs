@@ -1291,20 +1291,20 @@ pub(super) fn activity(inner: &Arc<Inner>, args: &Value) -> Result<Value> {
     };
     let since = args.get("since").and_then(|v| v.as_u64()).unwrap_or(0);
     let s = inner.groups.saved.lock().unwrap();
-    let mut rows: Vec<(u64, Value)> = Vec::new();
+    let mut rows: Vec<(u64, u64, Value)> = Vec::new();
     for g in s.groups.iter().filter(|g| only.is_none_or(|o| o == g.id())) {
         for a in g.activity.iter().filter(|a| a.t > since) {
-            rows.push((a.t, json!({"group": hex(&g.id()), "group_name": g.chain.head().name, "n": a.n, "t": a.t, "kind": a.kind, "data": a.data})));
+            rows.push((a.t, a.n, json!({"group": hex(&g.id()), "group_name": g.chain.head().name, "n": a.n, "t": a.t, "kind": a.kind, "data": a.data})));
         }
     }
     drop(s);
     // The groups this device was taken out of: the group and its log are gone, so these lines come from what was kept for them.
     for (gid, name, t, by) in inner.groups.gone.lock().unwrap().iter().filter(|(g, _, t, _)| *t > since && only.is_none_or(|o| o == *g)) {
         let by_name = inner.shown_name(by);
-        rows.push((*t, json!({"group": hex(gid), "group_name": name, "n": t, "t": t, "kind": "you_removed", "data": {"by": by, "by_name": by_name, "name": name}})));
+        rows.push((*t, *t, json!({"group": hex(gid), "group_name": name, "n": t, "t": t, "kind": "you_removed", "data": {"by": by, "by_name": by_name, "name": name}})));
     }
-    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
-    Ok(json!({"activity": rows.into_iter().map(|r| r.1).collect::<Vec<_>>()}))
+    rows.sort_by_key(|r| std::cmp::Reverse((r.0, r.1)));
+    Ok(json!({"activity": rows.into_iter().map(|r| r.2).collect::<Vec<_>>()}))
 }
 
 /// `group_joining`: the requests this device made and has not finished with: waiting, or answered (a yes whose group is not taken in

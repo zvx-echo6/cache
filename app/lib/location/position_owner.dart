@@ -2,9 +2,11 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 
 import '../notebook/places.dart' show distanceM;
+import 'android_background_positions.dart';
 
 enum PositionUse { screen, groups, recording, guidance }
 
@@ -28,6 +30,7 @@ class PositionOwner with WidgetsBindingObserver {
   final Duration retryDelay;
   Duration _nextRetryDelay;
   Timer? _retry;
+  bool _waitingForResume = false;
   final Set<_Demand> _demands = {};
   Future<void> _tail = Future.value();
   StreamSubscription<Position>? _upstream;
@@ -68,6 +71,7 @@ class PositionOwner with WidgetsBindingObserver {
 
   void setForeground(bool value) {
     _foreground = value;
+    if (value) _waitingForResume = false;
     _queue();
   }
 
@@ -92,7 +96,8 @@ class PositionOwner with WidgetsBindingObserver {
       }).reduce((a, b) => a < b ? a : b);
       final notice = provided.foregroundNotificationConfig;
       final purposes = [if (guiding) 'Guiding', if (recording) 'Recording track', if (groups) 'Sharing location'];
-      return AndroidSettings(
+      return SharedAndroidSettings(
+        groupSharing: groups,
         accuracy: best.use == PositionUse.groups && screen ? LocationAccuracy.best : provided.accuracy,
         distanceFilter: filter,
         intervalDuration: interval,
@@ -120,7 +125,7 @@ class PositionOwner with WidgetsBindingObserver {
         accuracy: best.use == PositionUse.groups && screen ? LocationAccuracy.best : provided.accuracy,
         distanceFilter: filter,
         activityType: provided.activityType,
-        pauseLocationUpdatesAutomatically: provided.pauseLocationUpdatesAutomatically,
+        pauseLocationUpdatesAutomatically: !groups && provided.pauseLocationUpdatesAutomatically,
         allowBackgroundLocationUpdates: provided.allowBackgroundLocationUpdates,
         showBackgroundLocationIndicator: provided.showBackgroundLocationIndicator,
       );
@@ -135,6 +140,7 @@ class PositionOwner with WidgetsBindingObserver {
     if (a is AndroidSettings && b is AndroidSettings) {
       final x = a.foregroundNotificationConfig, y = b.foregroundNotificationConfig;
       return a.intervalDuration == b.intervalDuration && x?.notificationTitle == y?.notificationTitle
+          && (a is SharedAndroidSettings && a.groupSharing) == (b is SharedAndroidSettings && b.groupSharing)
           && a.forceLocationManager == b.forceLocationManager && a.maxUpdateAge == b.maxUpdateAge
           && a.useMSLAltitude == b.useMSLAltitude
           && x?.notificationText == y?.notificationText && x?.enableWakeLock == y?.enableWakeLock;
@@ -157,7 +163,7 @@ class PositionOwner with WidgetsBindingObserver {
   Future<void> _apply() async {
     try {
       var next = _select();
-      if (next != null && _retry != null) return;
+      if (next != null && (_retry != null || _waitingForResume)) return;
       if (next == null) {
         _retry?.cancel();
         _retry = null;
@@ -198,6 +204,7 @@ class PositionOwner with WidgetsBindingObserver {
         onError: (Object e, StackTrace st) {
           if (generation != _generation) return;
           reportedError = true;
+          if (e is PlatformException && e.code == 'group_location_resume_needed') _waitingForResume = true;
           _notifyError(e, st);
         },
         onDone: () {
@@ -225,7 +232,10 @@ class PositionOwner with WidgetsBindingObserver {
   void _ended([Object? error, StackTrace? stack]) {
     if (_closed || _demands.isEmpty) return;
     if (error != null) _notifyError(error, stack ?? StackTrace.current);
-    if (_retry != null) return;
+    if (_retry != null || _waitingForResume) {
+      if (_waitingForResume) _tail = _tail.then((_) => _cancel());
+      return;
+    }
     _retry = Timer(_nextRetryDelay, () {
       _retry = null;
       _queue();

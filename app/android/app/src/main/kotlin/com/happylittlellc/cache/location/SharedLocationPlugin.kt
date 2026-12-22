@@ -1,8 +1,11 @@
 package com.happylittlellc.cache.location
 
 import android.annotation.SuppressLint
+import android.app.AlarmManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ComponentName
@@ -15,9 +18,12 @@ import android.location.Location
 import android.location.LocationManager
 import android.os.Binder
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -37,6 +43,10 @@ import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.happylittlellc.cache.OpenMaps
 import com.happylittlellc.cache.R
+import com.happylittlellc.cache.car.SharedEngine
+import com.happylittlellc.cache.groups.GroupLocationHeartbeatReceiver
+import com.happylittlellc.cache.groups.GroupLocationRestartReceiver
+import com.happylittlellc.cache.groups.GroupLocationRestore
 import io.flutter.embedding.engine.plugins.FlutterPlugin
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -85,15 +95,19 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
             setupFailed(ErrorCodes.errorWhileAcquiringPosition)
             return
         }
+        if (request?.groupSharing == true && GroupLocationRestore.waitingForResume) {
+            groupStartRefused()
+            return
+        }
         try {
             bound = context.bindService(
                 Intent(context, SharedLocationService::class.java), this, Context.BIND_AUTO_CREATE,
             )
             if (!bound) setupFailed(ErrorCodes.errorWhileAcquiringPosition)
         } catch (_: SecurityException) {
-            setupFailed(ErrorCodes.permissionDenied)
+            if (request?.groupSharing == true) groupStartRefused() else setupFailed(ErrorCodes.permissionDenied)
         } catch (_: IllegalStateException) {
-            setupFailed(ErrorCodes.errorWhileAcquiringPosition)
+            if (request?.groupSharing == true) groupStartRefused() else setupFailed(ErrorCodes.errorWhileAcquiringPosition)
         }
     }
 
@@ -128,7 +142,15 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
     private fun configure() {
         val activeSink = sink ?: return
         val activeRequest = request ?: return
-        service?.configure(activeRequest, activeSink::success, ::report, ::setupFailed)
+        service?.configure(activeRequest, activeSink::success, { activeSink.success("groupHeartbeat") }, ::report, ::setupFailed, ::groupStartRefused)
+    }
+
+    private fun groupStartRefused() {
+        GroupLocationRestore.deferStart(context)
+        val failed = sink
+        failed?.error("group_location_resume_needed", "Open Cache to resume location sharing", null)
+        onCancel(null)
+        failed?.endOfStream()
     }
 
     private fun report(error: ErrorCodes) {
@@ -153,6 +175,7 @@ internal data class SharedLocationRequest(
     val text: String,
     val ongoing: Boolean,
     val keepAwake: Boolean,
+    val groupSharing: Boolean = false,
 ) {
     companion object {
         @Suppress("UNCHECKED_CAST")
@@ -164,6 +187,7 @@ internal data class SharedLocationRequest(
                 notification["notificationTitle"] as String,
                 notification["notificationText"] as String,
                 notification["setOngoing"] == true, notification["enableWakeLock"] == true,
+                raw["groupSharing"] == true,
             )
         }
     }
@@ -180,6 +204,24 @@ class SharedLocationService : Service() {
     private var setupError: ((ErrorCodes) -> Unit)? = null
     private var generation = 0
     private val locationManager by lazy { getSystemService(LocationManager::class.java) }
+    private val alarms by lazy { getSystemService(AlarmManager::class.java) }
+    private val power by lazy { getSystemService(PowerManager::class.java) }
+    private val main = Handler(Looper.getMainLooper())
+    private var restorePending = false
+    private var startedForRestore = false
+    private var heartbeatArmed = false
+    private var onGroupHeartbeat: (() -> Unit)? = null
+    private var groupWakeLock: PowerManager.WakeLock? = null
+    private val heartbeat by lazy {
+        PendingIntent.getBroadcast(this, NOTIFICATION, Intent(this, GroupLocationHeartbeatReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)
+    }
+    private val restoreDeadline = Runnable {
+        if (restorePending) {
+            restorePending = false
+            if (GroupLocationRestartReceiver.wanted(this)) GroupLocationRestore.deferStart(this)
+            stopSelf()
+        }
+    }
     private val providers = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = replaceProvider()
     }
@@ -187,6 +229,38 @@ class SharedLocationService : Service() {
     internal class LocalBinder(val service: SharedLocationService) : Binder()
 
     override fun onBind(intent: Intent): IBinder = LocalBinder(this)
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action != GroupLocationRestartReceiver.RESTORE) return START_NOT_STICKY
+        if (!GroupLocationRestore.hasAlwaysPermission(this)) {
+            // Complete the launch handshake without accessing location if the grant changed after the broadcast.
+            if (!foreground) {
+                try {
+                    val type = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE else 0
+                    ServiceCompat.startForeground(this, NOTIFICATION, notification("Open Cache to resume location sharing", "", false), type)
+                } catch (e: RuntimeException) {
+                    Log.w(TAG, "Android declined the foreground handoff", e)
+                }
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        try {
+            if (!foreground) showNotification("Sharing your location", "Cache shares where you are with your groups.", true)
+            startedForRestore = true
+            if (current?.groupSharing != true) {
+                restorePending = true
+                main.removeCallbacks(restoreDeadline)
+                main.postDelayed(restoreDeadline, 30_000)
+            }
+            SharedEngine.forBackgroundSharing(this)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Android declined to restore group location", e)
+            GroupLocationRestore.deferStart(this)
+            stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -203,16 +277,35 @@ class SharedLocationService : Service() {
     internal fun configure(
         request: SharedLocationRequest,
         onFix: (Map<String, Any>) -> Unit,
+        onHeartbeat: () -> Unit,
         onError: (ErrorCodes) -> Unit,
         onSetupError: (ErrorCodes) -> Unit,
+        onStartRefused: () -> Unit,
     ) {
         try {
-            showNotification(request)
+            showNotification(request.title, request.text, request.ongoing)
+        } catch (_: SecurityException) {
+            if (request.groupSharing) onStartRefused() else onSetupError(ErrorCodes.permissionDenied)
+            return
+        } catch (_: IllegalStateException) {
+            if (request.groupSharing) onStartRefused() else onSetupError(ErrorCodes.errorWhileAcquiringPosition)
+            return
+        }
+        try {
             keepAwake(request.keepAwake)
             deliver = onFix
             error = onError
             setupError = onSetupError
             current = request
+            onGroupHeartbeat = onHeartbeat
+            if (request.groupSharing) {
+                restorePending = false
+                main.removeCallbacks(restoreDeadline)
+                GroupLocationRestore.clearNotice(this)
+                if (!heartbeatArmed) scheduleGroupHeartbeat()
+            } else {
+                cancelGroupHeartbeat()
+            }
             replaceProvider()
         } catch (_: SecurityException) {
             onSetupError(ErrorCodes.permissionDenied)
@@ -221,7 +314,7 @@ class SharedLocationService : Service() {
         }
     }
 
-    private fun showNotification(request: SharedLocationRequest) {
+    private fun notification(title: String, text: String, ongoing: Boolean): Notification {
         val manager = getSystemService(NotificationManager::class.java)
         // The pinned plugin used one ID for guidance and Groups. Reuse that
         // channel on upgrades so Android retains the person's preferences.
@@ -230,22 +323,56 @@ class SharedLocationService : Service() {
         if (existing == null) {
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "Background location", NotificationManager.IMPORTANCE_LOW))
         }
-        val notification = NotificationCompat.Builder(this, channel)
+        return NotificationCompat.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_stat_cache)
-            .setContentTitle(request.title)
-            .setContentText(request.text)
+            .setContentTitle(title)
+            .setContentText(text)
             .setContentIntent(OpenMaps.pending(this, NOTIFICATION))
-            .setOngoing(request.ongoing)
+            .setOngoing(ongoing)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
+    }
+
+    private fun showNotification(title: String, text: String, ongoing: Boolean) {
+        val notification = notification(title, text, ongoing)
         if (foreground) {
-            manager.notify(NOTIFICATION, notification)
+            getSystemService(NotificationManager::class.java).notify(NOTIFICATION, notification)
         } else {
             ServiceCompat.startForeground(this, NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             foreground = true
+            active = this
         }
+    }
+
+    private fun scheduleGroupHeartbeat() {
+        alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + 15 * 60_000L, heartbeat)
+        heartbeatArmed = true
+    }
+
+    private fun cancelGroupHeartbeat() {
+        if (heartbeatArmed) alarms.cancel(heartbeat)
+        heartbeatArmed = false
+        groupWakeLock?.let { if (it.isHeld) it.release() }
+        groupWakeLock = null
+    }
+
+    @SuppressLint("WakelockTimeout")
+    private fun keepAwakeForGroup() {
+        if (current?.groupSharing != true || power.isInteractive) return
+        val lock = groupWakeLock ?: power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:group-location-send").apply {
+            setReferenceCounted(false)
+            groupWakeLock = this
+        }
+        lock.acquire(8_000)
+    }
+
+    private fun groupHeartbeat() {
+        if (!heartbeatArmed || current?.groupSharing != true) return
+        scheduleGroupHeartbeat()
+        keepAwakeForGroup()
+        onGroupHeartbeat?.invoke()
     }
 
     @SuppressLint("WakelockTimeout")
@@ -271,7 +398,12 @@ class SharedLocationService : Service() {
             error?.invoke(ErrorCodes.locationServicesDisabled)
             return
         }
-        val onFix: (Location) -> Unit = { if (generation == requestGeneration) deliver?.invoke(position(it)) }
+        val onFix: (Location) -> Unit = {
+            if (generation == requestGeneration) {
+                keepAwakeForGroup()
+                deliver?.invoke(position(it))
+            }
+        }
         val onError: (ErrorCodes) -> Unit = { if (generation == requestGeneration) error?.invoke(it) }
         val onSetupError: (ErrorCodes) -> Unit = { if (generation == requestGeneration) setupError?.invoke(it) }
         try {
@@ -326,6 +458,10 @@ class SharedLocationService : Service() {
     internal fun release() {
         generation++
         current = null
+        onGroupHeartbeat = null
+        restorePending = false
+        main.removeCallbacks(restoreDeadline)
+        cancelGroupHeartbeat()
         deliver = null
         error = null
         setupError = null
@@ -335,6 +471,11 @@ class SharedLocationService : Service() {
         if (foreground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             foreground = false
+        }
+        if (active === this) active = null
+        if (startedForRestore) {
+            startedForRestore = false
+            stopSelf()
         }
     }
 
@@ -358,8 +499,15 @@ class SharedLocationService : Service() {
     }
 
     companion object {
+        private const val TAG = "CacheGroupLocation"
         private const val CHANNEL = "cache_background_location"
         private const val LEGACY_CHANNEL = "geolocator_channel_01"
         private const val NOTIFICATION = 6290
+        private var active: SharedLocationService? = null
+        internal val groupSharingRunning get() = active?.let { it.restorePending || it.current?.groupSharing == true } == true
+
+        internal fun dispatchGroupHeartbeat() {
+            active?.groupHeartbeat()
+        }
     }
 }

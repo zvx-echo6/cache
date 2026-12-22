@@ -100,6 +100,15 @@ class SharedEngineTest {
     private fun phoneCloses() = life.activityEnded()
 
     @Test
+    fun backgroundSharingStartsTheSameEngineThePhoneUses() {
+        val headless = life.forBackgroundSharing(app)
+        assertSame(headless, phoneOpens())
+        phoneCloses()
+        assertSame(headless, life.forBackgroundSharing(app))
+        assertEquals(1, life.made)
+    }
+
+    @Test
     fun theEngineItselfSaysWhetherTheBuildHasTheCarScreen() {
         val m = Messenger()
         SharedEngine.answerBuild(m)
