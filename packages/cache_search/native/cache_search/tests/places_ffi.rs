@@ -177,7 +177,7 @@ fn interactive_map_search_includes_mine_and_preserves_coordinate_and_home_querie
     let pin = save("Walgreens", json!({"private": true}));
     save("Walgreens draft", json!({"draft": true}));
     save("Walgreens off map", json!({"props": {"on_map": false}}));
-    save("Journal text", json!({"body": "Walgreens"}));
+    let journal = save("Journal text", json!({"body": "Walgreens"}));
     let path = t.0.join("fixtures.geojson");
     std::fs::write(&path, r#"{"type":"FeatureCollection","features":[
       {"type":"Feature","properties":{"name":"Walgreens road"},"geometry":{"type":"LineString","coordinates":[[-113.8,42.5],[-113.7,42.6]]}},
@@ -206,7 +206,8 @@ fn interactive_map_search_includes_mine_and_preserves_coordinate_and_home_querie
         assert_eq!(r["hidden"], true);
         assert_eq!(r["bbox"].is_array(), kind != "layer_pin", "{r}");
     }
-    assert_eq!(rows[4]["matched"], "text");
+    let journal_id = format!("entry:{}", journal["id"].as_str().unwrap());
+    assert_eq!(rows.iter().find(|r| r["id"] == journal_id).unwrap()["matched"], "text");
     assert!(h.search(near_burley("Walgreens"))["results"].as_array().unwrap().is_empty());
     let coords = h.search(map_items_request("42.5, -113.7"));
     assert_eq!(coords["results"].as_array().unwrap().len(), 1);
