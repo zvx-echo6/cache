@@ -120,7 +120,7 @@ void main() {
       for (final (type, key) in [('entry', 'entry:e1'), ('repeater', 'item:l1/1'),
         ('layer_pin', 'item:y2/1'), ('line', 'item:y2/2'), ('area', 'item:y2/3'), ('street', 'street:s1'), ('member', 'sam')])
         MapPlace(id: key, ref: key, name: type, type: type, kind: '', lat: 42.5, lon: -113.8,
-          hidden: type == 'line', source: type == 'street' ? 'places' : type == 'member' ? 'member' : 'mine',
+          hidden: type == 'line' || type == 'member', source: type == 'street' ? 'places' : type == 'member' ? 'member' : 'mine',
           detail: type == 'member' ? 'Family · 3 min ago · Approximate area' : 'Sample layer', approximate: type == 'member'),
     ];
     for (final row in rows) {
@@ -129,9 +129,9 @@ void main() {
       await tester.pumpWidget(host(CacheThemeId.dark, NavSearchBar(nav: nav, fmt: fmt, onResult: (p) => selected.add(p.ref))));
       await tester.enterText(find.byKey(const ValueKey('map-search-field')), row.name);
       await tester.pumpAndSettle();
-      if (row.hidden) expect(find.text('Sample layer · hidden'), findsOneWidget);
+      if (row.hidden && !row.isMember) expect(find.text('Sample layer · hidden'), findsOneWidget);
       if (row.isMember) {
-        expect(find.text('Group · Family · 3 min ago · Approximate area'), findsOneWidget);
+        expect(find.text('Group · hidden · Family · 3 min ago · Approximate area'), findsOneWidget);
         expect(find.byTooltip('Directions to member'), findsNothing);
       }
       expect(find.text('No places on this device.'), findsOneWidget);

@@ -670,7 +670,7 @@ class NavState extends ChangeNotifier {
     final groups = groupsMap;
     final members = groups == null ? const <MapPlace>[] : memberSearchResults(text, groups.searchMembers, mapCentre ?? here, groups.now);
     results = mapSearchResults(text, saved, places, members);
-    if (!searchOpen || !results.any((p) => p.isMember)) {
+    if (!searchOpen || members.isEmpty || !results.any((p) => p.isMember)) {
       _stopMemberAgeTimer();
     } else {
       _memberAgeTimer ??= Timer.periodic(const Duration(seconds: 15), (_) => _onSearchMembersChanged());
