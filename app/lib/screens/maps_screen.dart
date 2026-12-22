@@ -2331,7 +2331,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final ref = place.ref;
     final saved = ref?.startsWith('saved:') == true;
     final book = saved ? widget.notebooks?.savedPlaces : null;
-    if (!place.isMine && !place.isMember && book == null) {
+    if (!place.isMine && !place.isMember && !saved) {
       nav.select(place);
       return;
     }
@@ -2380,6 +2380,20 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       unavailable();
       return;
     }
+    if (saved && book == null) {
+      try {
+        final records = await nav.backend.savedPlaces();
+        if (!current()) return;
+        if (records.any((s) => s.key == ref.substring(6))) {
+          nav.select(place);
+          return;
+        }
+      } catch (e) {
+        logError('Map search saved place', error: e);
+      }
+      unavailable();
+      return;
+    }
     if (ref.startsWith('entry:') || book != null) {
       NbEntry? entry;
       try {
@@ -2418,8 +2432,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     }
     try {
       if (place.type == 'repeater') {
-        final r = layers.repeaterAt(parts.first, ord) ??
-            (await layers.repeaterSource(parts.first))?.rows.where((r) => r.item == ord).firstOrNull;
+        final r = (await layers.repeaterSource(parts.first))?.rows.where((r) => r.item == ord).firstOrNull;
         if (!current()) return;
         if (r == null || !r.located) {
           unavailable();

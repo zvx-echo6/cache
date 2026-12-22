@@ -976,6 +976,23 @@ void _screenTests() {
       notebooks.dispose();
     });
 
+    testWidgets('a saved search row removed before the tap reports that it is gone', (tester) async {
+      final m = _Maps();
+      await m.pump(tester);
+      m.rig.backend.saved.add(('Camp', 42.5, -113.5));
+      m.rig.backend.onSearch = (q, {near, meaning}) async =>
+          MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: const []);
+      m.nav.onQueryChanged('Camp');
+      await m.nav.submitSearch();
+      await tester.pump();
+      m.rig.backend.saved.clear();
+      await tester.tap(find.byKey(const ValueKey('map-result-saved:k0')));
+      await tester.pump();
+      expect(find.text('No longer available'), findsOneWidget);
+      expect(m.nav.selected, isNull);
+      await m.finish(tester);
+    });
+
     testWidgets('search opens the notebook pin and approximate member sheets', (tester) async {
       final g = await GroupsRig.create(tester);
       g.fake
