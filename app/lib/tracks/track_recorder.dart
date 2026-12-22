@@ -77,6 +77,9 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   bool get acquiring => _filter?.acquiring ?? false;
   bool get weakGps => _filter?.weak ?? false;
   DateTime? get lastReliableFix => _filter?.lastReliableFix;
+  void noteWalkingSteps(int steps, DateTime at) {
+    if (recording && (_filter?.noteSteps(steps, at) ?? false)) _tick();
+  }
   Duration active = Duration.zero;
   int get geometryRevision => summary?.count ?? 0;
 
@@ -330,6 +333,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
       try {
         if (!recording) return;
         await _readClock();
+        _checkSilence();
         await _write();
       } catch (_) {
         await _writeFailed();
@@ -337,6 +341,12 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
         _ticking = false;
       }
     }));
+  }
+
+  void _checkSilence() {
+    final wasWeak = weakGps;
+    _filter?.checkSilence(active, _now());
+    if (weakGps != wasWeak) _changed();
   }
 
   Future<void> _release() async {
@@ -439,6 +449,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     try {
       pauseCutoff ??= _now();
       await _readClock();
+      _checkSilence();
       await _release();
       _intervalStart = null;
       if (summary?.recording == true && !await _write(pause: reason)) return;

@@ -245,6 +245,7 @@ void main() {
         filter.add(fix(lon, seconds, speed: speed), start.add(Duration(seconds: seconds)), Duration(seconds: seconds));
       expect(add(0, 0).single.gap, isFalse);
       expect(add(.001, 12).single.gap, isFalse);
+      filter.checkSilence(const Duration(minutes: 3), start.add(const Duration(minutes: 3)));
       expect(filter.weak, isFalse);
       expect(filter.movingLossAt(const Duration(minutes: 3)), isFalse);
       final next = add(.0012, 181);
@@ -253,6 +254,21 @@ void main() {
       expect(filter.weak, isFalse);
     });
   }
+
+  test('Saver rejoins a vehicle that travels one sampling interval after a long stop', () {
+    final filter = TrackFixFilter(TrackSampling.saver, start, appleHeights: true);
+    expect(filter.add(fix(0, 0, speed: 0), start, Duration.zero), hasLength(1));
+    final at = start.add(const Duration(seconds: 75));
+    expect(filter.add(fix(.0011, 75, speed: 16), at, const Duration(seconds: 75)).single.gap, isFalse);
+  });
+
+  test('recent measured motion can identify a loss with no step data', () {
+    final filter = TrackFixFilter(TrackSampling.balanced, start, appleHeights: true);
+    filter.add(fix(0, 0, speed: 0), start, Duration.zero);
+    filter.add(fix(.001, 4, speed: 8, accuracy: 90), start.add(const Duration(seconds: 4)), const Duration(seconds: 4));
+    filter.checkSilence(const Duration(seconds: 35), start.add(const Duration(seconds: 35)));
+    expect(filter.movingLossAt(const Duration(seconds: 35)), isTrue);
+  });
 
   test('elevation keeps negative and zero heights and splits a reference change', () async {
     TrackPoint point(double lon, double? h, String? source) => TrackPoint(

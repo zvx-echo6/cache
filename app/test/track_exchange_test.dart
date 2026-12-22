@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:cache/location/android_background_positions.dart';
 import 'package:cache/location/position_source.dart';
 import 'package:cache/notebook/notebook_state.dart';
+import 'package:cache/tracks/pace_counter.dart';
+import 'package:cache/tracks/pace_model.dart';
 import 'package:cache/tracks/track_recorder.dart';
 import 'package:cache/tracks/track_model.dart';
 import 'package:cache_search/cache_search.dart';
@@ -37,7 +39,69 @@ class _Permission implements PositionSource {
   Future<void> openLocationSettings() async {}
 }
 
+class _StepSource implements StepSource {
+  final controller = StreamController<StepReading>.broadcast(sync: true);
+  late int epoch;
+  @override
+  Stream<StepReading> get readings => controller.stream;
+  @override
+  Future<StepAccess> status() async => StepAccess.allowed;
+  @override
+  Future<StepAccess> authorize() async => StepAccess.allowed;
+  @override
+  Future<void> start(int epoch) async => this.epoch = epoch;
+  @override
+  Future<StepReading?> stop(DateTime until) async => null;
+}
+
 void main() {
+  test('walking through complete GPS silence opens a step estimate and pauses partial', () async {
+    final storage = await Directory.systemTemp.createTemp('cache-track-silence-');
+    addTearDown(() => storage.delete(recursive: true));
+    final core = await SearchCore.open(const [], extra: {
+      'notebook': {'db_path': '${storage.path}/notebook.sqlite', 'media_dir': '${storage.path}/media'},
+    });
+    addTearDown(core.close);
+    final gps = StreamController<Position>.broadcast();
+    addTearDown(gps.close);
+    final origin = DateTime.utc(2026, 12, 21, 22);
+    var elapsed = 0;
+    DateTime now() => origin.add(Duration(seconds: elapsed));
+    final recorder = TrackRecorder(backend: CoreNotebookBackend(() async => core),
+      position: _Permission(), stream: (_) => gps.stream, serviceChanges: () => const Stream.empty(),
+      foreground: () => true, android: true, ios: false, now: now, elapsedMs: () async => elapsed * 1000);
+    addTearDown(recorder.dispose);
+    final steps = _StepSource();
+    addTearDown(steps.controller.close);
+    final paces = PaceCounter(recorder: recorder, source: steps, android: true, now: now)..attach();
+    addTearDown(paces.dispose);
+    final gap = Completer<void>();
+    paces.addListener(() {
+      if (paces.gap.open && !gap.isCompleted) gap.complete();
+    });
+    Future<void> fix(double lon, int seconds) async {
+      elapsed = seconds;
+      gps.add(Position(latitude: 0, longitude: lon, timestamp: now(), accuracy: 4,
+        altitude: 0, altitudeAccuracy: 4, heading: 0, headingAccuracy: 0, speed: 0, speedAccuracy: 1));
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await recorder.start();
+    await paces.enable(true);
+    await fix(0, 1);
+    elapsed = 2;
+    steps.controller.add(StepReading(epoch: steps.epoch, count: 1000, at: now(), bootMs: 2000));
+    await fix(.001, 7);
+    elapsed = 42;
+    steps.controller.add(StepReading(epoch: steps.epoch, count: 1040, at: now(), bootMs: 42000));
+    await gap.future.timeout(const Duration(seconds: 2));
+    expect(recorder.weakGps, isTrue);
+    expect(paces.gap.steps, 40);
+    await recorder.pause();
+    expect(recorder.summary?.partial, isTrue);
+    await paces.enable(false);
+  }, skip: Platform.environment['CACHE_CORE_LIB'] == null ? 'CACHE_CORE_LIB is not set' : null);
+
   test(
     'record, pause, resume and export the actual stored activity',
     () async {

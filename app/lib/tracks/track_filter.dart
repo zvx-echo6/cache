@@ -34,18 +34,36 @@ class TrackFixFilter {
 
   Position? _retained, _candidate;
   DateTime? _latest, _lastGood;
-  Duration? _lastGoodAt;
-  bool _weak = false, _moving = false;
+  DateTime? _lastStep, _reportedMotion;
+  Duration? _lastGoodAt, _lastDeliveryAt;
+  int _stepsSinceGood = 0;
+  bool _weak = false, _moving = false, _silentLoss = false;
   DateTime? get lastReliableFix => _lastGood;
   bool get acquiring => _retained == null;
   Duration get gapAfter => Duration(seconds: math.max(30, 3 * sampling.interval.inSeconds));
 
-  // A distance-filtered stream can be silent at rest. A warning requires
-  // bad fixes or an unconfirmed displacement, not the passage of time alone.
-  bool get weak => _weak;
+  bool get weak => _weak || _silentLoss;
 
-  bool movingLossAt(Duration elapsed) => _moving && _weak &&
-      elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter;
+  bool movingLossAt(Duration elapsed) => _silentLoss || (_moving && _weak &&
+      elapsed - (_lastGoodAt ?? elapsedAtStart) > gapAfter);
+
+  bool noteSteps(int steps, DateTime at) {
+    if (!at.isAfter(_lastGood ?? started)) return false;
+    _stepsSinceGood += steps;
+    _lastStep = at;
+    return !_silentLoss && _enoughSteps && at.difference(_latest ?? started) >= gapAfter;
+  }
+
+  bool get _enoughSteps => _stepsSinceGood >= math.max(4, (sampling.distanceFilter / .65).ceil());
+
+  void checkSilence(Duration elapsed, DateTime now) {
+    if (_silentLoss || elapsed - (_lastDeliveryAt ?? elapsedAtStart) < gapAfter) return;
+    final step = _lastStep, motion = _reportedMotion;
+    // An old speed or steps followed by a rest are insufficient evidence.
+    final recentSteps = step != null && _enoughSteps && now.difference(step) <= const Duration(seconds: 12);
+    final measuredMotion = motion != null && now.difference(motion) <= gapAfter * 2;
+    _silentLoss = recentSteps || measuredMotion;
+  }
 
   List<RetainedFix> add(Position fix, DateTime arrived, Duration elapsed) {
     final fixed = fix.timestamp;
@@ -56,11 +74,17 @@ class TrackFixFilter {
       return const [];
     }
     _latest = fixed;
+    _lastDeliveryAt = elapsed;
     if (fix.isMocked || !fix.latitude.isFinite || fix.latitude.abs() > 90 ||
         !fix.longitude.isFinite || fix.longitude.abs() > 180 ||
         !fix.accuracy.isFinite || fix.accuracy <= 0 || fix.accuracy > 30) {
       _weak = true;
       _candidate = null;
+      if (!fix.isMocked && fix.speed.isFinite && fix.speed <= 75 &&
+          fix.speedAccuracy.isFinite && fix.speedAccuracy > 0 && fix.speed > 2 * fix.speedAccuracy + 1) {
+        _reportedMotion = fixed;
+        _moving = true;
+      }
       return const [];
     }
     final warning = weak;
@@ -86,7 +110,9 @@ class TrackFixFilter {
     // The first filtered fix after a rest can arrive beyond the noise
     // radius. Rejoin nearby fixes; a larger displacement after silence
     // can hide intervening travel and needs confirmation.
-    final rejoinRadius = math.max(30.0, 2 * sampling.distanceFilter + noise);
+    final vehicleSpeed = !_silentLoss && fix.speed.isFinite && fix.speed > 4 && fix.speed <= 75 ? fix.speed : 0.0;
+    final rejoinRadius = math.max(30.0, 2 * sampling.distanceFilter + noise) +
+        vehicleSpeed * math.min(seconds, sampling.interval.inSeconds);
     final gap = hadGap && metres > rejoinRadius;
     if (jump || gap) {
       final first = _candidate;
@@ -122,6 +148,10 @@ class TrackFixFilter {
   void _good(Position fix, Duration elapsed) {
     _lastGood = fix.timestamp;
     _lastGoodAt = elapsed;
+    _silentLoss = false;
+    _stepsSinceGood = 0;
+    _lastStep = null;
+    _reportedMotion = null;
   }
 
   static double _between(Position a, Position b) =>
