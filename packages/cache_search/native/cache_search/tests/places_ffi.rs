@@ -266,13 +266,21 @@ fn map_items_timing_fixture() {
     }
     let pack = t.0.join("idaho.sqlite");
     write_fixture_pack_with_vectors(&pack);
+    let rss = || std::fs::read_to_string("/proc/self/status").ok().and_then(|status| {
+        status.lines().find_map(|line| line.strip_prefix("VmRSS:").map(|value| value.trim().to_owned()))
+    });
+    let before_rss = rss();
     let start = std::time::Instant::now();
     let cold = h.search(map_items_request("Northwest ridge"));
     let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
     assert!(cold["results"].as_array().unwrap().iter().any(|row| row["type"] == "layer_pin" && row["matched"] == "text"), "{cold}");
     eprintln!("First query with 10,000 long layer descriptions, no region: {cold_ms:.3} ms");
+    let warm_rss = rss();
     assert_eq!(h.search(json!({"release_map_items": true}))["released"], true);
     assert_eq!(h.search(json!({"release_map_items": true}))["released"], false);
+    if let (Some(before), Some(warm), Some(after)) = (before_rss, warm_rss, rss()) {
+        eprintln!("Fixture process RSS before search {before}, with index {warm}, after release {after}");
+    }
     let reopened_at = std::time::Instant::now();
     let reopened = h.search(map_items_request("Northwest ridge"));
     assert_eq!(reopened["results"], cold["results"]);
