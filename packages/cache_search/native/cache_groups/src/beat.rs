@@ -230,7 +230,12 @@ impl Beat {
             (now.saturating_sub(taken) <= MAX_AGE_S)
                 .then_some((Fix { lat: l.lat, lon: l.lon, accuracy: approx_floor_class() }, taken))
         });
-        let mut own = own_record(share, fix, precision, last, now);
+        let replay = self.last.filter(|l| {
+            !self.owed.is_empty() && share == ShareState::Sharing && precision == Precision::Approx
+                && l.precision == precision && l.legacy_hides_exact
+                && fix.is_none_or(|(_, taken)| taken <= unix_time(l.t))
+        }).map(LastSent::record);
+        let mut own = replay.or_else(|| own_record(share, fix, precision, last, now));
         if own.is_none() && downgrade {
             // Withdraw the old exact pin even when its reading has expired. Wait for a usable fix to share again.
             own = rel_time(now).map(Position::off);
@@ -263,8 +268,8 @@ impl Beat {
         if let Some(p) = &own {
             // Replaying a cached record to a returning member does not put off the next fresh heartbeat.
             if changed || self.last.is_none_or(|last| p.t > last.t) {
-                let legacy_hides_exact = p.order != 0 && p.state == SenderState::Sharing && p.precision == Precision::Approx
-                    && (downgrade || self.last.is_some_and(|l| l.legacy_hides_exact));
+                let legacy_hides_exact = downgrade || (p.order != 0 && p.state == SenderState::Sharing && p.precision == Precision::Approx
+                    && self.last.is_some_and(|l| l.legacy_hides_exact));
                 self.last = Some(LastSent { legacy_hides_exact, ..LastSent::of(p, now) });
             }
             // The members owed it get it too.
@@ -535,6 +540,35 @@ mod tests {
         assert_eq!(reader.ingest(&[notice], NOW + 1), 1);
         assert_eq!(reader.ingest(&[live], NOW + 1), 0);
         assert_eq!(reader.get(&tg(0)).unwrap().state, SenderState::Paused);
+    }
+
+    #[test]
+    fn a_peer_owed_a_downgrade_gets_the_identical_record_without_a_new_fix() {
+        for expiry in [1, MAX_AGE_S + 1] {
+            let mut table = Table::new(tg(0), [tg(0), tg(1)]);
+            let mut beat = Beat::new(0);
+            let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 12 };
+            beat.run(&mut table, &inp(ShareState::Sharing, Some(fix), NOW));
+            let now = NOW + expiry;
+            let approximate = Inputs {
+                precision: Precision::Approx,
+                fix: (expiry == 1).then_some((fix, NOW)),
+                ..inp(ShareState::Sharing, None, now)
+            };
+            let sent = beat.run(&mut table, &approximate)[0].1[0];
+            let last = beat.last;
+            beat.owe(tg(1));
+            let replay = beat.run(&mut table, &Inputs { fix: None, now: now + 1, ..approximate });
+            assert_eq!(replay[0].1[0], sent);
+            assert_eq!(beat.last, last);
+            assert!(beat.owed().next().is_none());
+            if expiry == 1 {
+                beat.owe(tg(1));
+                let same_reading = Some((Fix { accuracy: 15, ..fix }, NOW));
+                let replay = beat.run(&mut table, &Inputs { fix: same_reading, now: now + 2, ..approximate });
+                assert_eq!(replay[0].1[0], sent);
+            }
+        }
     }
 
     #[test]
