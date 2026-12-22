@@ -176,6 +176,26 @@ fn street_names_compete_on_a_full_page() {
 }
 
 #[test]
+fn street_search_understands_a_multiword_town_without_a_comma() {
+    let t = Tmp::new("street-town");
+    let db = merged(&t.0, None);
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO addr_streets(id, uid, street, street_expanded, locality, postcode, state, lat, lon,
+                                  min_lat, max_lat, min_lon, max_lon, n, numbers)
+         SELECT 99, 'kimberly-fixture', 'Kimberly Rd', 'Kimberly Road', 'Twin Falls', '83301', 'ID',
+                42.55, -114.45, 42.55, 42.55, -114.49, -114.41, n, numbers FROM addr_streets LIMIT 1;
+         INSERT INTO addr_fts(rowid, street, street_expanded) VALUES (99, 'Kimberly Rd', 'Kimberly Road');",
+    ).unwrap();
+    drop(conn);
+    let c = core(&db);
+    let v = search(&c, "Kimberly Rd Twin Falls", SearchOpts { map_items: true, meaning: false, ..near(BURLEY) });
+    let row = v["results"].as_array().unwrap().iter().find(|row| row["type"] == "street").unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(row["name"], "Kimberly Rd");
+    assert_eq!(row["address"], "Twin Falls, ID, 83301");
+}
+
+#[test]
 fn the_merged_fixture_opens_as_a_pack() {
     let t = Tmp::new("open");
     let db = merged(&t.0, None);
