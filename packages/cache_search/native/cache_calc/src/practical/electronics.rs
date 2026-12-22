@@ -30,7 +30,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("offset", "offset(band, plus|minus[, repeater output frequency])", offset),
 ];
 
-// https://www.cdc.gov/niosh/media/pdfs/2024/10/MaintenanceRepairAudit-ErgoMine2.0.pdf#page=52
+// https://www.osha.gov/laws-regs/regulations/standardnumber/1910/1910.333
 const MAINS: &str = "Disconnect mains and verify de-energization before work. Capacitors can hold charge after power-off. Use correctly rated protection and have mains equipment serviced by a qualified person.";
 const DC: &str = "Sizing estimate. Check conductor ampacity after derating, terminations, insulation, routing and manufacturer limits. Fuse at the source and use a DC-rated fuse and holder with adequate interrupt capacity.";
 
@@ -155,7 +155,7 @@ fn smd(a: &[&str], _: &mut Evaluator<'_>, _: &str) -> Calc {
     } else if mark.len()==3 {
         let (digits, multiplier) = mark.split_at(2);
         let index = digits.parse::<usize>().map_err(|_| ARGS)?.checked_sub(1).ok_or(ARGS)?;
-        let e = table(&[("Z",-3),("Y",-2),("X",-1),("A",0),("B",1),("C",2),("D",3),("E",4),("F",5)], multiplier)?;
+        let e = table(&[("Z",-3),("Y",-2),("X",-1),("A",0),("B",1),("C",2),("D",3),("E",4),("F",5),("G",6),("H",7)], multiplier)?;
         (*E96.get(index).ok_or(ARGS)? as f64 * 10_f64.powi(e), "Bourns EIA-96 index multiplied by letter factor")
     } else { return Err(ARGS.into()); };
     Answer::measure(nonnegative(value,"resistance")?,"ohm",formula)

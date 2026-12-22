@@ -12,7 +12,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("snowload", "snowload(snow depth, measured density or fresh|ice) or snowload(snow depth, water equivalent depth, area)", snowload),
     ("inverter", "inverter(running power, additional surge, battery voltage, efficiency)", inverter),
     ("battery", "battery(usable|runtime|charge, nameplate Ah, voltage or current, depth or efficiency[, efficiency, load])", battery),
-    ("solar", "solar(panel|controller|tilt, ...): solar(panel, daily Wh, sun hours, efficiency), solar(controller, array current, design multiplier), solar(tilt, latitude degrees, annual|summer|winter)", solar),
+    ("solar", "solar(panel, daily Wh, sun hours, efficiency), solar(controller, array current[, margin]) or solar(controller, array watts, battery voltage[, margin]), solar(tilt, latitude degrees, annual|summer|winter)", solar),
     ("hydro", "hydro(net head, US gallons per minute)", hydro),
     ("wind_power", "wind_power(rotor diameter, wind speed, capacity coefficient)", wind_power),
     ("tire", "tire(cold gauge pressure, initial temperature, final temperature)", tire),
@@ -95,8 +95,11 @@ fn insulation(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
 }
 
 fn burn_time(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
-    // https://www.eia.gov/energyexplained/units-and-calculators/
+    // https://www.eia.gov/energyexplained/units-and-calculators/british-thermal-units.php
+    // https://www.eia.gov/energyexplained/units-and-calculators/energy-conversion-calculators.php
     // https://afdc.energy.gov/files/u/publication/autogas_fueltanks_lines.pdf#page=22
+    // https://nj-vegetable-crops-online-resources.rutgers.edu/wp-content/uploads/2015/06/2011-NJ-Ag-Convention-and-Trade-Show-Proceedings.pdf#page=22
+    // https://www.umass.edu/agriculture-food-environment/greenhouse-floriculture/greenhouse-best-management-practices-bmp-manual/energy
     let (fuel, amount, power, efficiency) = match a {
         [fuel, amount, power] => (*fuel, *amount, *power, 1.0),
         ["generator", fuel, amount, power, efficiency] => (*fuel, *amount, *power, positive(fraction(f, efficiency)?, "generator efficiency")?),
@@ -104,7 +107,8 @@ fn burn_time(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     };
     let (unit, energy) = table(&[("propane", ("gal", 91452.0)), ("propane_mass", ("lb", 21548.0)),
         ("gasoline", ("gal", 120166.0)), ("diesel", ("gal", 137381.0)), ("heating_oil", ("gal", 138500.0)),
-        ("natural_gas", ("ft^3", 1036.0)), ("electric", ("kWh", 3412.0))], fuel)?;
+        ("natural_gas", ("ft^3", 1030.0)), ("electric", ("kWh", 3412.0)),
+        ("kerosene", ("gal", 134000.0)), ("pellets", ("lb", 8000.0))], fuel)?;
     let btu = f.n(amount, unit)? * energy;
     Ok(Answer::readings(&[("fuel energy", btu, "BTU"), ("estimated runtime", btu * efficiency / f.p(power, "BTU/h")?, "h")],
         "fuel amount × energy per unit × efficiency / appliance power")?.caution(CO))
@@ -165,13 +169,21 @@ fn battery(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
 }
 
 fn solar(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
+    // https://www.renogy.com/blogs/learn-center/learn-charge-controller-types
+    // https://www.renogy.com/blogs/user-story/do-you-need-a-solar-charge-controller-for-rv
     match a {
         ["panel", load, sun, efficiency] => Answer::measure(f.p(load, "Wh")? / (f.p(sun, "h")? * positive(fraction(f, efficiency)?, "efficiency")?), "W",
             "panel watts = daily load Wh / equivalent full-sun hours / system efficiency"),
-        ["controller", input, multiplier] => {
-            let multiplier = f.scalar(multiplier)?;
-            if multiplier < 1.0 { return Err("design multiplier must be at least one".into()); }
-            Ok(Answer::measure(f.p(input, "A")? * multiplier, "A", "rated current estimate = specified array current × design multiplier")?
+        ["controller", input, tail @ ..] => {
+            let (current, tail) = if let Ok(amps) = f.p(input, "A") {
+                (amps, tail)
+            } else {
+                let [voltage, tail @ ..] = tail else { return Err(ARGS.into()); };
+                (f.p(input, "W")? / f.p(voltage, "V")?, tail)
+            };
+            let margin = match tail { [] => 1.25, [margin] => f.scalar(margin)?, _ => return Err(ARGS.into()) };
+            if margin < 1.0 { return Err("design multiplier must be at least one".into()); }
+            Ok(Answer::measure(current * margin, "A", "planning output rating = current or array watts / battery volts, multiplied by margin (default 1.25)")?
                 .caution("Use manufacturer sizing instructions, local code and worst-case cold array open-circuit voltage. Include current and voltage limits, conductor ampacity and source protection."))
         }
         ["tilt", lat, season] => {
