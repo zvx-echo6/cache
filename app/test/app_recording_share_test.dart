@@ -87,11 +87,17 @@ void main() {
       );
       late Completer<void> requested;
       late Completer<String> path;
+      GatedRecordingWriter? writer;
       final c = createAppRecording(
         policy: recordingPolicy(),
         build: 65,
         platform: DiagnosticPlatform.ios,
         supportPath: () async => directory.path,
+        writerFactory: (path, limits) {
+          final recordingWriter = GatedRecordingWriter(path, limits)..gate.complete();
+          writer = recordingWriter;
+          return recordingWriter;
+        },
         tempPath: () {
           requested.complete();
           return path.future;
@@ -145,7 +151,11 @@ void main() {
           null,
         );
         c.dispose();
-        await tester.runAsync(() => directory.delete(recursive: true));
+        await tester.runAsync(() async {
+          // A bounded stop can return while the last disk write still owns the session.
+          await writer?.closed.future;
+          await directory.delete(recursive: true);
+        });
       }
     },
   );

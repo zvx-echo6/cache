@@ -729,7 +729,7 @@ fn borrowed_writer_bytes_are_never_replaced_or_published_as_group_edits() {
     fixture.install(&catalogue, &item, &first).unwrap();
     fs::write(&local, b"user edit before update").unwrap();
     fs::File::open(&local).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
-    let _ = catalogue.rescan_rooted_groups();
+    let _ = catalogue.rescan_rooted_groups(&AtomicBool::new(false));
     assert_eq!(catalogue.items(Kind::Maps)[&item.id].manifest.files[0].entry.hash, Hash::new(b"same bytes").to_hex());
     let update = [(path, b"group update".as_slice())];
     let revised = fixture.transfer(&catalogue, 2, &update);
@@ -742,7 +742,7 @@ fn borrowed_writer_bytes_are_never_replaced_or_published_as_group_edits() {
     assert!(linked.contains(placed.strip_prefix(&fixture.root).unwrap().to_str().unwrap()));
     assert!(!linked.contains(path));
     fs::write(&local, b"user edit after update").unwrap();
-    catalogue.rescan_rooted_groups().unwrap();
+    catalogue.rescan_rooted_groups(&AtomicBool::new(false)).unwrap();
     assert_eq!(catalogue.items(Kind::Maps)[&item.id].manifest.files[0].entry.hash, Hash::new(b"group update").to_hex());
 }
 
@@ -896,7 +896,7 @@ fn a_failed_pending_activation_backs_off_without_blocking_inventory() {
     let healthy = fixture.root.join("healthy.zim");
     fs::write(&healthy, b"healthy").unwrap();
     fs::File::open(&healthy).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
-    catalogue.rescan(&BTreeSet::new(), &BTreeMap::new(), |_| Index::default()).unwrap();
+    catalogue.rescan(&BTreeSet::new(), &BTreeMap::new(), &AtomicBool::new(false), |_| Index::default()).unwrap();
     assert!(catalogue.items(Kind::Library).values().any(|item| {
         item.available && item.manifest.files.iter().any(|file| file.path == "healthy.zim")
     }));
@@ -940,7 +940,7 @@ fn a_group_restore_blocks_linked_before_the_catalogue_commit() {
     let path = fixture.root.join("local.gguf");
     fs::write(&path, b"local model").unwrap();
     fs::File::open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(60)).unwrap();
-    catalogue.rescan(&BTreeSet::new(), &BTreeMap::new(), |_| Index::default()).unwrap();
+    catalogue.rescan(&BTreeSet::new(), &BTreeMap::new(), &AtomicBool::new(false), |_| Index::default()).unwrap();
     let ids = catalogue.items(Kind::Models);
     let (id, item) = ids.iter().next().unwrap();
     assert_eq!(item.origin, Origin::Local);
@@ -994,7 +994,7 @@ fn retirement_clears_root_origin_without_moving_the_file() {
         assert!(!catalogue.state.lock().unwrap().rooted_group_items.contains(&transfer.id), "{cause}");
         fs::remove_file(fixture.root.join("chat.gguf")).unwrap();
         fs::create_dir(fixture.root.join("chat.gguf")).unwrap();
-        catalogue.rescan_rooted_groups().unwrap();
+        catalogue.rescan_rooted_groups(&AtomicBool::new(false)).unwrap();
         assert!(!catalogue.state.lock().unwrap().root_issues.contains_key(&transfer.id), "{cause}");
     }
 }

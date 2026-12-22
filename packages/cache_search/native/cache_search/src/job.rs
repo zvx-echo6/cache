@@ -257,6 +257,7 @@ impl Job {
             "video_download" => Self::start_video_download(params_json),
             "video_repair" => Self::start_video_repair(params_json),
             "layer_download" => Self::start_layer_download(params_json),
+            "layer_delete" => Self::start_layer_delete(params_json),
             "pdfindex_finish" => Self::start_pdfindex_finish(params_json),
             "index_seal" => Self::start_index_seal(params_json),
             "test_pace" => Self::start_test_pace(params_json),
@@ -585,6 +586,8 @@ impl Job {
         #[derive(Deserialize)]
         struct P {
             layers: cache_layers::LayersCfg,
+            #[serde(default)]
+            start_paused: bool,
             #[serde(flatten)]
             req: cache_layers::AreaReq,
         }
@@ -605,7 +608,14 @@ impl Job {
         req.bounds().map_err(conv)?;
         let key = format!("{}/{}", base.id, req.area_id().map_err(conv)?);
         let guard = ActiveDownload::acquire(&key)?;
-        Self::spawn("cs-layer-download", guard, 0, move |sh| {
+        Self::spawn_with_pause("cs-layer-download", guard, 0, p.start_paused, move |sh| {
+            if p.start_paused {
+                // The app registers the job and checks download policy before it releases this gate.
+                sh.pace();
+                if sh.cancel.load(Ordering::SeqCst) {
+                    return Ok(Outcome::Cancelled);
+                }
+            }
             let r = inner.run_download(
                 &req,
                 &|d, t, detail| {
@@ -621,6 +631,21 @@ impl Job {
                 Ok(cache_layers::Done::Cancelled) => Ok(Outcome::Cancelled),
                 Err(e) => Err(conv(e)),
             }
+        })
+    }
+
+    /// A terrain delete can wait for an active writer. Keep the dispatch worker free to cancel that writer.
+    fn start_layer_delete(params_json: &str) -> Result<Job> {
+        #[derive(Deserialize)]
+        struct P {
+            layers: cache_layers::LayersCfg,
+            layer: String,
+            area: String,
+        }
+        let p: P = serde_json::from_str(params_json)?;
+        Self::spawn_result("cs-layer-delete", move |_| {
+            let layers = cache_layers::Layers::new(p.layers).map_err(crate::ext::layers_err)?;
+            layers.inner.delete_areas(&p.layer, Some(&p.area)).map_err(crate::ext::layers_err)
         })
     }
 
@@ -756,7 +781,21 @@ impl Job {
         total: u64,
         work: impl FnOnce(&Shared) -> Result<Outcome> + Send + 'static,
     ) -> Result<Job> {
+        Self::spawn_with_pause(name, guard, total, false, work)
+    }
+
+    fn spawn_with_pause<G: Send + 'static>(
+        name: &str,
+        guard: G,
+        total: u64,
+        paused: bool,
+        work: impl FnOnce(&Shared) -> Result<Outcome> + Send + 'static,
+    ) -> Result<Job> {
         let pending = PENDING_DUTY.with(|c| c.get());
+        let throttle = Throttle::new(pending.0);
+        if paused {
+            throttle.set(&json!({"paused":true}))?;
+        }
         let shared = Arc::new(Shared {
             cancel: AtomicBool::new(false),
             done: AtomicU64::new(0),
@@ -766,7 +805,7 @@ impl Job {
             phase: Mutex::new(None),
             phases: Mutex::new(Vec::new()),
             result: Mutex::new(None),
-            throttle: Throttle::new(pending.0),
+            throttle,
             pace_on_progress: pending.1,
         });
         let sh = shared.clone();

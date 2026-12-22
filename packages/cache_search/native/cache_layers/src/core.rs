@@ -925,7 +925,10 @@ impl Inner {
     }
 
     fn partial_entries(areas: &[AreaInfo]) -> Vec<Value> {
-        areas.iter().filter(|a| a.state == "partial").map(|a| json!({"area": a.id, "name": a.meta["name"], "tiles_total": a.meta["tiles_requested"], "version": a.meta["version"]})).collect()
+        areas.iter().filter(|a| a.state == "partial").map(|a| json!({
+            "area": a.id, "name": a.meta["name"], "tiles_total": a.meta["tiles_requested"],
+            "version": a.meta["version"], "tile_ring": a.meta["tile_ring"],
+        })).collect()
     }
 }
 

@@ -300,6 +300,12 @@ pub struct Config {
     /// Foreground UI bootstrap can hold package work while the authenticated roster opens.
     #[serde(default)]
     defer_group_inventory: bool,
+    /// Open local state first. The background job admits networking with set_policy after checking foreground intent.
+    #[serde(default)]
+    defer_network_start: bool,
+    /// Bounds local open and deferred carrier startup together, from native open.
+    #[serde(default)]
+    startup_timeout_ms: Option<u64>,
     /// The name other devices see (the app passes the device's name until the person changes it).
     #[serde(default)]
     pub name: Option<String>,
@@ -1090,6 +1096,9 @@ fn inventory_root_path(path: &Path, device: &Path) -> Result<PathBuf> {
 }
 
 struct Inner {
+    startup_stop: Notify,
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+    deferred_carrier: Mutex<Option<StartupCarrier>>,
     #[cfg(feature = "diagnostics")]
     diagnostic_generation: u64,
     dir: PathBuf,
@@ -1298,35 +1307,83 @@ type Settling = ((u64, i64), Instant);
 pub struct SyncEngine {
     rt: tokio::runtime::Runtime,
     inner: Arc<Inner>,
-    /// Held while this engine lives: the folder is not opened a second time in this process.
-    _folder: FolderGuard,
+    /// Drop after the runtime and its workers have finished with the store.
+    _folder: SyncFolderLease,
     _diagnostic: diagnostics::EngineGuard,
+    deferred_workers: Mutex<Option<Duration>>,
+    network_start_deadline: Option<Instant>,
+    network_start_pending: AtomicBool,
 }
 
-/// The folders engines of this process run on. A second `open` on one of them (the app's own engine is running and a background
-/// round opens another on the same folder, in the same process) answers at once with an error instead of waiting on the first
-/// one's store, which a background round did without ever coming back (found on a Pixel).
-static OPEN_FOLDERS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[derive(Debug)]
+enum StartupFailure {
+    TimedOut,
+    Cancelled,
+}
 
-struct FolderGuard(PathBuf);
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::TimedOut => "sync session expired while opening",
+            Self::Cancelled => "sync startup was cancelled",
+        })
+    }
+}
 
-impl FolderGuard {
-    fn take(dir: &Path) -> Result<FolderGuard> {
-        let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let mut open = OPEN_FOLDERS.lock().unwrap_or_else(|l| l.into_inner());
-        if open.contains(&key) {
-            bail!("another engine of this app already runs on this folder");
+impl std::error::Error for StartupFailure {}
+
+fn check_startup_deadline(deadline: Option<Instant>) -> std::result::Result<(), StartupFailure> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(StartupFailure::TimedOut);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+struct StartupCarrier {
+    transport: Arc<rns_transport::MultiTransport>,
+    interfaces: Vec<cache_rns::Iface>,
+    pair_local_tcp: bool,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+impl StartupCarrier {
+    async fn start(self, inner: &Arc<Inner>, deadline: Option<Instant>) -> Result<()> {
+        let start = async {
+            #[cfg(all(feature = "test-hooks", debug_assertions))]
+            {
+                let hold = inner.dir.join("test-hold-carrier");
+                if hold.exists() {
+                    std::fs::write(inner.dir.join("test-carrier-admitting"), b"waiting")?;
+                    while hold.exists() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+            self.transport.start_rns(
+                inner.device.clone(), inner.store.raw(), inner.clone(), self.interfaces, self.pair_local_tcp,
+            ).await
+        };
+        // Dropping startup joins any reactor it had already spawned.
+        tokio::select! {
+            biased;
+            _ = inner.startup_stop.notified() => {
+                check_startup_deadline(deadline)?;
+                Err(StartupFailure::Cancelled.into())
+            }
+            result = async {
+                if let Some(end) = deadline {
+                    tokio::time::timeout_at(end.into(), start).await.map_err(|_| StartupFailure::TimedOut)?
+                } else {
+                    start.await
+                }
+            } => result,
         }
-        open.push(key.clone());
-        Ok(FolderGuard(key))
     }
 }
 
-impl Drop for FolderGuard {
-    fn drop(&mut self) {
-        OPEN_FOLDERS.lock().unwrap_or_else(|l| l.into_inner()).retain(|p| p != &self.0);
-    }
-}
+mod folder_lease;
+pub use folder_lease::SyncFolderLease;
 
 /// Why a link code cannot be read. The text is what the person may be shown; [`LinkCodeError::kind`] is the stable name the app
 /// tells the cases apart by (the answer's `kind`, never the text).
@@ -1407,7 +1464,13 @@ impl std::error::Error for LinkFailure {}
 
 /// The kind of a failure that is a [`LinkCodeError`], for the answer to the app.
 pub fn error_kind(e: &anyhow::Error) -> Option<&'static str> {
-    e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind).or_else(|| e.downcast_ref::<LinkFailure>().map(LinkFailure::kind))
+    e.downcast_ref::<LinkCodeError>().map(LinkCodeError::kind)
+        .or_else(|| e.downcast_ref::<LinkFailure>().map(LinkFailure::kind))
+        .or_else(|| e.is::<folder_lease::Busy>().then_some("sync_busy"))
+        .or_else(|| e.downcast_ref::<StartupFailure>().map(|failure| match failure {
+            StartupFailure::TimedOut => "startup_timeout",
+            StartupFailure::Cancelled => "cancelled",
+        }))
 }
 
 /// The short code's prefix, and how long its base32 body is (21 bytes: the 16 byte destination, the 5 byte secret).
@@ -1612,12 +1675,16 @@ fn library_roots(root: &Path) -> std::io::Result<BTreeMap<String, LibraryRoot>> 
 ///
 /// `complete` is cleared when anything could not be read (a folder that cannot be listed, a file whose details cannot be
 /// read): what is missing from `out` then may only be unreadable, so a scan must not take it as gone.
-fn walk(root: &Path, dir: &Path, skip: &[String], hidden: &[String], out: &mut Vec<(String, PathBuf, std::fs::Metadata)>, complete: &mut bool) {
+fn walk(root: &Path, dir: &Path, skip: &[String], hidden: &[String], stop: &AtomicBool, out: &mut Vec<(String, PathBuf, std::fs::Metadata)>, complete: &mut bool) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         *complete = false;
         return;
     };
     for e in rd {
+        if stop.load(Ordering::Relaxed) {
+            *complete = false;
+            return;
+        }
         let Ok(e) = e else {
             *complete = false;
             continue;
@@ -1635,7 +1702,7 @@ fn walk(root: &Path, dir: &Path, skip: &[String], hidden: &[String], out: &mut V
             continue;
         }
         if m.is_dir() {
-            walk(root, &p, skip, hidden, out, complete);
+            walk(root, &p, skip, hidden, stop, out, complete);
         } else if m.is_file() {
             out.push((rel, p, m));
         }
@@ -2523,6 +2590,9 @@ impl Inner {
     /// Brings a shared folder's index up to date with what is on disk: new and changed files are hashed (and referenced by the
     /// store, not copied), vanished files become deletes. Returns whether the scan finished with no files held back.
     async fn rescan(self: &Arc<Self>, share: &Share) -> Result<bool> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         let mut idx = self.load_index(&share.id);
         let mut seen = self.load_seen(&share.id);
         // Deletes made fetchable again since the last round ([`Inner::refetch`]): forgotten, so the merge below fetches them.
@@ -2563,13 +2633,17 @@ impl Inner {
         }
         let skip = self.skip(&share.id).to_vec();
         let hidden = self.hidden_ok(&share.id).to_vec();
-        let (files, complete) = tokio::task::spawn_blocking(move || {
+        let engine = self.clone();
+        let (files, mut complete) = tokio::task::spawn_blocking(move || {
             let mut v = Vec::new();
             let mut complete = true;
-            walk(&root, &root, &skip, &hidden, &mut v, &mut complete);
+            walk(&root, &root, &skip, &hidden, &engine.stop, &mut v, &mut complete);
             (v, complete)
         })
         .await?;
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         if let Some(before) = &roots {
             if *before != library_roots(&share.path)? {
                 bail!("library directories changed during the scan");
@@ -2614,6 +2688,12 @@ impl Inner {
         let mut stale: Vec<String> = Vec::new();
         let mut present = HashSet::new();
         for (rel, full, m) in files {
+            if self.stop.load(Ordering::Relaxed) {
+                // Commit only the completed files. Unvisited paths cannot
+                // imply a delete or finish reconciling a moved share.
+                complete = false;
+                break;
+            }
             if linked_group_path(group_units.as_ref(), &rel) {
                 continue;
             }
@@ -3889,7 +3969,7 @@ impl Inner {
     }
 
     async fn rescan_circle_items(self: &Arc<Self>) -> Result<()> {
-        if !self.group_inventory_ready.load(Ordering::Acquire) {
+        if !self.group_inventory_ready.load(Ordering::Acquire) || self.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let active = if self.group_only {
@@ -3905,7 +3985,7 @@ impl Inner {
                 inner.circles.recover_root_installs();
                 inner.circles.migrate_root_installs(&inner.group_space);
             }
-            let result = inner.circles.rescan(&active, &inner.exclude, |folder| inner.load_index(folder.name()));
+            let result = inner.circles.rescan(&active, &inner.exclude, &inner.stop, |folder| inner.load_index(folder.name()));
             for note in inner.circles.take_root_notes() { inner.note(note); }
             result
         }).await?
@@ -5335,30 +5415,104 @@ fn add_peer(inner: &Inner, id: &str, name: &str, unconfirmed: bool) {
 impl SyncEngine {
     /// Opens (or creates) the identity, store and settings in `cfg.dir`, binds the endpoint and starts the sync rounds.
     pub fn open(cfg: Config) -> Result<SyncEngine> {
-        Self::open_using(cfg,||Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?))
+        Self::open_with_lease(cfg, None)
     }
-    fn open_using(cfg:Config,runtime:impl FnOnce()->Result<tokio::runtime::Runtime>)->Result<SyncEngine>{
+
+    /// A caller preparing an install marker or restoring an identity can acquire
+    /// the lease before touching the folder and transfer it here for the round.
+    pub fn open_with_lease(cfg: Config, lease: Option<SyncFolderLease>) -> Result<SyncEngine> {
+        Self::open_with_lease_until(cfg, lease, None)
+    }
+
+    /// Keep ownership through startup, including cancellation after an open
+    /// deadline. A late open shuts down before it can start automatic rounds.
+    pub fn open_with_lease_until(cfg: Config, lease: Option<SyncFolderLease>, deadline: Option<Instant>) -> Result<SyncEngine> {
+        Self::open_using(cfg, lease, deadline, || {
+            Ok(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("cache-sync").enable_all().build()?)
+        })
+    }
+
+    fn open_using(cfg: Config, lease: Option<SyncFolderLease>, deadline: Option<Instant>, runtime: impl FnOnce() -> Result<tokio::runtime::Runtime>) -> Result<SyncEngine> {
+        let startup_deadline = cfg.startup_timeout_ms.map(|ms| {
+            Instant::now().checked_add(Duration::from_millis(ms)).context("sync startup timeout is out of range")
+        }).transpose()?;
+        let deadline = deadline.into_iter().chain(startup_deadline).min();
+        check_startup_deadline(deadline)?;
         let diagnostic = diagnostics::EngineGuard::new();
         let steps = OpenSteps(Instant::now());
         steps.step("started");
-        std::fs::create_dir_all(&cfg.dir)?;
-        let folder = match FolderGuard::take(&cfg.dir) {
-            Ok(g) => g,
-            Err(e) => {
-                steps.step("folder already open in this process");
-                return Err(e);
+        let folder = match lease {
+            Some(lease) => {
+                lease.check(&cfg.dir)?;
+                lease
             }
+            None => match SyncFolderLease::acquire(&cfg.dir) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if error.is::<folder_lease::Busy>() {
+                        steps.step("folder already open by another engine");
+                    }
+                    return Err(error);
+                }
+            },
         };
-        let rt=runtime()?;
-        let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation())) {
+        std::fs::create_dir_all(&cfg.dir)?;
+        let rt = runtime()?;
+        check_startup_deadline(deadline)?;
+        let inner = match rt.block_on(Self::start(cfg.clone(), &steps, diagnostic.generation(), deadline)) {
             Ok(v) => v,
             Err(e) => {
                 steps.step("failed");
                 return Err(e);
             }
         };
-        let inner2 = inner.clone();
         let every = Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5));
+        let engine = SyncEngine {
+            rt, inner, _folder: folder, _diagnostic: diagnostic,
+            deferred_workers: Mutex::new(cfg.defer_network_start.then_some(every)),
+            network_start_deadline: deadline.filter(|_| cfg.defer_network_start),
+            network_start_pending: AtomicBool::new(cfg.defer_network_start),
+        };
+        if let Err(error) = check_startup_deadline(deadline) {
+            engine.close();
+            return Err(error.into());
+        }
+        if !cfg.defer_network_start {
+            engine.start_sync_workers(every);
+        }
+        if let Some(secs) = cfg.lifetime_secs {
+            let inner4 = engine.inner.clone();
+            let net4 = engine.inner.net.clone();
+            engine.rt.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                // Closed already (close sets `stop` first): nothing left to do.
+                if inner4.stop.swap(true, Ordering::Relaxed) {
+                    return;
+                }
+                inner4.startup_stop.notify_one();
+                inner4.round_reports.lock().unwrap().stopped();
+                inner4.note("Stopped: the time limit of this run was reached");
+                inner4.wake.notify_one();
+                let _ = tokio::time::timeout(Duration::from_secs(5), net4.shutdown()).await;
+                let _ = inner4.store.shutdown().await;
+            });
+        }
+        steps.step("done");
+        Ok(engine)
+    }
+
+    pub fn network_start_deadline(&self) -> Option<Instant> {
+        self.network_start_deadline
+    }
+
+    pub fn network_start_pending(&self) -> bool {
+        self.network_start_pending.load(Ordering::Acquire)
+    }
+
+    fn start_sync_workers(&self, every: Duration) {
+        let rt = &self.rt;
+        let inner = &self.inner;
+        let inner2 = inner.clone();
         rt.spawn(async move {
             if inner2.group_only { return; }
             // What woke the loop: a round asked for (the first, a change, Sync now, a device that asked) covers every device; the
@@ -5461,27 +5615,9 @@ impl SyncEngine {
             rt.spawn(inner.clone().resume_loop());
             rt.spawn(inner.clone().liveness_loop());
         }
-        if let Some(secs) = cfg.lifetime_secs {
-            let inner4 = inner.clone();
-            let net4 = inner.net.clone();
-            rt.spawn(async move {
-                tokio::time::sleep(Duration::from_secs(secs)).await;
-                // Closed already (close sets `stop` first): nothing left to do.
-                if inner4.stop.swap(true, Ordering::Relaxed) {
-                    return;
-                }
-                inner4.round_reports.lock().unwrap().stopped();
-                inner4.note("Stopped: the time limit of this run was reached");
-                inner4.wake.notify_one();
-                let _ = tokio::time::timeout(Duration::from_secs(5), net4.shutdown()).await;
-                let _ = inner4.store.shutdown().await;
-            });
-        }
-        steps.step("done");
-        Ok(SyncEngine { rt, inner, _folder: folder, _diagnostic: diagnostic })
     }
 
-    async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64) -> Result<Arc<Inner>> {
+    async fn start(cfg: Config, steps: &OpenSteps, _diagnostic_generation: u64, deadline: Option<Instant>) -> Result<Arc<Inner>> {
         std::fs::create_dir_all(&cfg.dir)?;
         // Read before anything is written: if the links cannot be read now, nothing here may be changed.
         let (mut saved, saved_note) = load_saved(&cfg.dir.join("sync.json"))?;
@@ -5633,13 +5769,16 @@ impl SyncEngine {
             every: Duration::from_secs(cfg.interval_secs.unwrap_or(30).max(5)),
             asked_at: Mutex::new(HashMap::new()),
             held_from: Mutex::new(HashMap::new()),
-            network: AtomicBool::new(true),
+            network: AtomicBool::new(!cfg.defer_network_start),
+            #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+            deferred_carrier: Mutex::default(),
             metered: AtomicBool::new(cfg.metered),
             relay_for_others: AtomicBool::new(cfg.relay_for_others),
             reserve: AtomicU64::new(cfg.reserve_bytes.unwrap_or(1024 * 1024 * 1024)),
             round: tokio::sync::Mutex::new(()),
             round_reports: Mutex::new(sync_request::Reports::default()),
             stop: AtomicBool::new(false),
+            startup_stop: Notify::new(),
             settle_again: Arc::default(),
             settling: Mutex::new(HashMap::new()),
             recovered: AtomicBool::new(false),
@@ -5740,6 +5879,11 @@ impl SyncEngine {
         inner.place_restore();
         inner.groups_members_changed();
         steps.step("state saved");
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            // Let open close the store and join its workers before releasing
+            // ownership. There is no need to start a carrier for this run.
+            return Ok(inner);
+        }
         // The network layer holds the metered rule (it caps the class of the links that use mobile data): it starts with it.
         inner.net.set_metered(cfg.metered);
         // Seed the saved route caps before opening a carrier. Waiting for the
@@ -5762,11 +5906,19 @@ impl SyncEngine {
             if let Some(ms) = cfg.speed_probe_ms {
                 m.set_probe_every(Duration::from_millis(ms));
             }
-            if let Err(e) = m.start_rns(secret.clone(), inner.store.raw(), inner.clone(), ifaces, pair_local_tcp).await {
+            let carrier = StartupCarrier { transport: m.clone(), interfaces: ifaces, pair_local_tcp };
+            if cfg.defer_network_start {
+                *inner.deferred_carrier.lock().unwrap() = Some(carrier);
+            } else if let Err(e) = carrier.start(&inner, deadline).await {
                 inner.note(format!("Reticulum did not start: {e:#}"));
             }
         }
-        inner.resume_code_announcements();
+        if deadline.is_some_and(|end| Instant::now() >= end) {
+            return Ok(inner);
+        }
+        if !cfg.defer_network_start {
+            inner.resume_code_announcements();
+        }
         // An older (iroh-blobs) store is moved into the new one first, in the background; rounds and serving wait for it.
         let old_dir = cfg.dir.join("blobs");
         if Store::has_old_store(&old_dir) {
@@ -5979,19 +6131,24 @@ impl SyncEngine {
                 let device = inner.dir.canonicalize()?;
                 anyhow::ensure!(!root.starts_with(&device) && !device.starts_with(&root),
                     "sync storage cannot be a package index root");
-                if let Some(configured) = inner.group_inventory_roots.lock().unwrap().get(&circles::Folder::Indexes) {
-                    anyhow::ensure!(configured.canonical.as_ref() == Some(&root),
-                        "package indexes must use the app's configured root");
-                }
-                if let Some(share) = inner.canonical_shares().get("indexes") {
-                    anyhow::ensure!(*share == root, "package and linked indexes use different roots");
-                }
                 let sources = serde_json::from_value(args["sources"].clone())?;
                 let rejected = serde_json::from_value(args["rejected"].clone())?;
+                let worker = inner.clone();
+                // Root validation shares the linked-offer fence with share_add.
+                // The catalogue serializes projection publication independently
+                // of a round's scans, peer contact, and transfers.
                 self.rt.block_on(async {
-                    let _guard = inner.round.lock().await;
-                    let worker = inner.clone();
-                    tokio::task::spawn_blocking(move || worker.circles.set_package_indexes(&root, sources, rejected)).await??;
+                    tokio::task::spawn_blocking(move || -> Result<()> {
+                        let _update = worker.linked_offer_updates.lock().unwrap();
+                        if let Some(configured) = worker.group_inventory_roots.lock().unwrap().get(&circles::Folder::Indexes) {
+                            anyhow::ensure!(configured.canonical.as_ref() == Some(&root),
+                                "package indexes must use the app's configured root");
+                        }
+                        if let Some(share) = worker.canonical_shares().get("indexes") {
+                            anyhow::ensure!(*share == root, "package and linked indexes use different roots");
+                        }
+                        worker.circles.set_package_indexes(&root, sources, rejected)
+                    }).await??;
                     Ok(json!({"enabled": true, "ok": true}))
                 })
             }
@@ -6866,8 +7023,14 @@ impl SyncEngine {
                 }
                 Ok(json!({"ok": true, "relay": on}))
             }
+            "cancel_startup" => {
+                self.request_stop();
+                Ok(json!({"ok": true}))
+            }
             "set_policy" => {
-                if let Some(n) = args.get("network").and_then(|v| v.as_bool()) {
+                let mut deferred = self.deferred_workers.lock().unwrap();
+                let network = args.get("network").and_then(|v| v.as_bool());
+                if let Some(n) = network.filter(|_| deferred.is_none()) {
                     if inner.network.swap(n,Ordering::Relaxed)!=n {inner.note_network_change();inner.recheck_routes(true);}
                 }
                 if let Some(m) = args.get("metered").and_then(|v| v.as_bool()) {
@@ -6889,6 +7052,42 @@ impl SyncEngine {
                 }
                 if let Some(r) = args.get("reserve_bytes").and_then(|v| v.as_u64()) {
                     inner.reserve.store(r, Ordering::Relaxed);
+                }
+                if let Some(every) = *deferred {
+                    if network == Some(true) {
+                        let deadline = self.network_start_deadline;
+                        let check = || {
+                            check_startup_deadline(deadline)?;
+                            if inner.stop.load(Ordering::Relaxed) {
+                                return Err(StartupFailure::Cancelled);
+                            }
+                            Ok(())
+                        };
+                        check()?;
+                        #[cfg(any(target_os = "linux", target_os = "android", target_os = "ios"))]
+                        {
+                            let carrier = inner.deferred_carrier.lock().unwrap().take();
+                            if let Some(carrier) = carrier {
+                                if let Err(e) = self.rt.block_on(carrier.start(inner, deadline)) {
+                                    if e.is::<StartupFailure>() {
+                                        self.rt.block_on(inner.net.shutdown());
+                                        return Err(e);
+                                    }
+                                    inner.note(format!("Reticulum did not start: {e:#}"));
+                                }
+                            }
+                        }
+                        if let Err(e) = check() {
+                            self.rt.block_on(inner.net.shutdown());
+                            return Err(e.into());
+                        }
+                        inner.network.store(true, Ordering::Relaxed);
+                        inner.resume_code_announcements();
+                        self.start_sync_workers(every);
+                        *deferred = None;
+                        self.network_start_pending.store(false, Ordering::Release);
+                    }
+                    return Ok(json!({"ok": true}));
                 }
                 inner.wake.notify_one();
                 Ok(json!({"ok": true}))
@@ -7035,17 +7234,25 @@ impl SyncEngine {
         status
     }
 
-    /// Stops the rounds, closes connections and flushes the store.
-    pub fn close(self) {
-        self.inner.positions_flush(true);
+    /// Stop new work and wake admitted calls so an owner can drain them.
+    pub fn request_stop(&self) {
         self.inner.stop.store(true, Ordering::Relaxed);
-        self.inner.round_reports.lock().unwrap().stopped();
-        if let Some(task)=self.inner.route_task.lock().unwrap().take(){task.abort();}
+        self.inner.startup_stop.notify_one();
+        self.inner.round_reports.lock().unwrap_or_else(|e| e.into_inner()).stopped();
+        if let Some(task) = self.inner.route_task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            task.abort();
+        }
         self.inner.connector_changed.notify_waiters();
         self.inner.connector_wake.notify_one();
         self.inner.wake.notify_one();
         self.inner.notice_wake.notify_one();
         self.inner.circles.group_wake.notify_one();
+    }
+
+    /// Stops the rounds, closes connections and flushes the store.
+    pub fn close(self) {
+        self.inner.positions_flush(true);
+        self.request_stop();
         let net = self.inner.net.clone();
         let store = self.inner.store.clone();
         self.rt.block_on(async move {
@@ -7301,6 +7508,33 @@ mod startup_inventory_tests {
         assert!(engine.call("groups", &json!({})).unwrap()["groups"].is_array());
         engine.call("start_group_inventory", &json!({})).unwrap();
         assert!(engine.inner.group_inventory_ready.load(Ordering::Acquire));
+        engine.close();
+    }
+
+    #[test]
+    fn package_index_registration_does_not_wait_for_the_linked_round() {
+        let tmp = tempfile::tempdir().unwrap();
+        let indexes = tmp.path().join("indexes");
+        std::fs::create_dir(&indexes).unwrap();
+        let engine = SyncEngine::open(serde_json::from_value(json!({
+            "dir": tmp.path().join("sync"), "reticulum": false, "network": false,
+            "group_only": true, "defer_group_inventory": true
+        })).unwrap()).unwrap();
+        let round = engine.rt.block_on(engine.inner.round.lock());
+        let (sent, result) = std::sync::mpsc::channel();
+        let response = std::thread::scope(|scope| {
+            let engine = &engine;
+            scope.spawn(move || {
+                let reply = engine.call("group_set_package_indexes", &json!({"path": indexes, "sources": [], "rejected": []}));
+                sent.send(reply).unwrap();
+            });
+            let response = result.recv_timeout(Duration::from_secs(5));
+            drop(round);
+            response
+        });
+        assert_eq!(response.unwrap().unwrap(), json!({"enabled": true, "ok": true}));
+        assert!(!engine.inner.group_inventory_ready.load(Ordering::Acquire));
+        assert!(engine.call("groups", &json!({})).unwrap()["groups"].is_array());
         engine.close();
     }
 }

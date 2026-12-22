@@ -87,6 +87,9 @@ impl Inner {
     async fn group_transfer_round(self: &Arc<Self>, sent: &mut BTreeMap<(Circle, PublicKey), ViewRevision>) -> Result<()> {
         {
             let _writer = self.round.lock().await;
+            if self.stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             if self.group_only && self.store_ready.load(Ordering::SeqCst) {
                 // The regular Linked round is absent, so refresh group inventory here.
                 if let Err(error) = self.rescan_circle_items().await {
@@ -95,12 +98,15 @@ impl Inner {
             } else {
                 let engine = self.clone();
                 tokio::task::spawn_blocking(move || {
-                    if let Err(error) = engine.circles.rescan_rooted_groups() {
+                    if let Err(error) = engine.circles.rescan_rooted_groups(&engine.stop) {
                         engine.note(format!("Group inventory roots could not be refreshed: {error:#}"));
                     }
                     for note in engine.circles.take_root_notes() { engine.note(note); }
                 }).await?;
             }
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
         let engine = self.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || engine.circles.refresh_package_indexes()).await? {

@@ -153,6 +153,26 @@ class OffroadCatalogue {
   List<OffroadPack>? _packs;
   DateTime? _readAt;
 
+  List<OffroadPack> get knownPacks => _packs ?? const [];
+
+  /// Load the last published pack bounds without refreshing the catalogue.
+  Future<void> readCached() async {
+    if (_packs != null) return;
+    if (plat.isWeb) {
+      final fs = _webFs ??= createAppFs();
+      const path = '$kRegionCatalogueDir/offroad-current.json';
+      final stat = await fs.stat(AppRoot.support, path);
+      if (stat == null) return;
+      final text = await fs.readString(AppRoot.support, path);
+      if (text != null) _keep(parseOffroadCatalogue(text), readAt: stat.mtime);
+    } else {
+      final file = File('${(await dir()).path}/offroad-current.json');
+      if (await file.exists()) {
+        _keep(parseOffroadCatalogue(await file.readAsString()), readAt: await file.lastModified());
+      }
+    }
+  }
+
   /// The published packs.
   Future<List<OffroadPack>> packs() async {
     final known = _packs;
@@ -198,8 +218,8 @@ class OffroadCatalogue {
     }
   }
 
-  List<OffroadPack> _keep(List<OffroadPack> list) {
-    _readAt = _now();
+  List<OffroadPack> _keep(List<OffroadPack> list, {DateTime? readAt}) {
+    _readAt = readAt ?? _now();
     return _packs = list;
   }
 }

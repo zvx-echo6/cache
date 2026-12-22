@@ -167,7 +167,7 @@ class _RegionsListSheetState extends State<RegionsListSheet> {
     final l = r.regionOf(rec.id);
     final waiting = r.waitingIds.contains(rec.id);
     // Add off-road where no pack covers the region (the plan's check): greyed, with the reason, and the row does not open the offer.
-    final noPack = o.kind == RegionOfferKind.addParts && o.offroad && !o.places && r.offroadCovered(rec.id) == false;
+    final noPack = o.kind == RegionOfferKind.addParts && o.offroad && !o.places && !o.map && r.offroadCovered(rec.id) == false;
     final pickable = o.kind == RegionOfferKind.download;
     // A region on its way is one download row's worth: its line, its bar and its Pause or Resume.
     final dl = l == null ? null : regionDl(r, l);
@@ -197,7 +197,7 @@ class _RegionsListSheetState extends State<RegionsListSheet> {
         RegionOfferKind.onPhone => Icon(Icons.check_circle, color: k.ok, semanticLabel: 'On this device'),
         RegionOfferKind.download || RegionOfferKind.addParts => IconButton(
           key: ValueKey('region-download-${rec.id}'),
-          tooltip: o.kind == RegionOfferKind.download ? 'Download ${rec.name}' : 'Add off-road to ${rec.name}',
+          tooltip: o.kind == RegionOfferKind.download ? 'Download ${rec.name}' : 'Add ${o.map ? 'map' : 'off-road'} to ${rec.name}',
           onPressed: noPack ? null : () => openRegionOffer(context, r, rec),
           icon: Container(
             width: 32,

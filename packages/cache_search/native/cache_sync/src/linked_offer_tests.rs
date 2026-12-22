@@ -19,6 +19,27 @@ fn file(contents: &[u8]) -> Entry {
 }
 
 #[test]
+fn stopping_a_linked_scan_keeps_the_previous_index() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = engine(&tmp.path().join("sync"));
+    let root = tmp.path().join("models");
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("model.gguf");
+    std::fs::write(&path, b"indexed data").unwrap();
+    std::fs::File::open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(30)).unwrap();
+    assert!(engine.test_scan_share("models", &root).unwrap()["files"]["model.gguf"].is_object());
+    let before = engine.inner.load_index("models").files;
+    let one = engine.rt.block_on(engine.inner.round.lock());
+    let share = engine.inner.saved.lock().unwrap().shares[0].clone();
+    std::fs::remove_file(&path).unwrap();
+    engine.inner.stop.store(true, Ordering::Relaxed);
+    assert!(!engine.rt.block_on(engine.inner.rescan(&share)).unwrap());
+    assert_eq!(engine.inner.load_index("models").files, before);
+    drop(one);
+    engine.close();
+}
+
+#[test]
 fn library_publication_journal_hides_the_library_in_every_scan_without_deleting_it() {
     use circles::{Circle, Folder, Kind, Operation, Selection};
     use group_serving::RecordOperation;

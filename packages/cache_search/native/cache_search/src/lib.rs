@@ -12,6 +12,7 @@ pub mod duty;
 pub mod error;
 pub mod ext;
 pub mod ffi;
+mod sync_owner;
 pub mod handle;
 pub mod epub;
 pub mod html;

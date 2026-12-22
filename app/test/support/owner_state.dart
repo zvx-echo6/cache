@@ -66,7 +66,8 @@ class OwnerState {
   /// The 1.0.0 per-layer downloads, by name.
   final Map<String, DownloadedArea> legacy = {};
 
-  static Future<OwnerState> boot(WidgetTester tester, {bool legacyOutside = false, bool legacyFiles = true, bool idaho = true, bool offroad = true}) async {
+  static Future<OwnerState> boot(WidgetTester tester, {bool legacyOutside = false, bool legacyUtahRing = false,
+      bool legacyIdahoBasemap = false, bool legacyFiles = true, bool idaho = true, bool offroad = true}) async {
     final o = OwnerState();
     o.s = await SettingsRig.create(tester);
     o.core = FakeRegions(tileDir: '${o.s.dir.path}/regions/tiles/2026-10')..placesEnabled = true;
@@ -97,6 +98,11 @@ class OwnerState {
       o.us = await o.catalogue.shard('us');
       await o.catalogue.geometry(o.us['us-id']!);
       final box = o.us['us-id']!.bounds!;
+      if (legacyIdahoBasemap) {
+        await e.saveDefinition(jsonEncode(big(e.layer('basemap')!.raw)));
+        o.legacy['standalone basemap'] = await e.download('basemap', box, label: 'Idaho');
+        e.finishAll();
+      }
       if (legacyFiles) {
         // 1.0.0: each layer downloaded on its own for the area, labelled with the area's name.
         Future<DownloadedArea> get(String layer) async => e.download(layer, box, label: 'Idaho');
@@ -108,6 +114,7 @@ class OwnerState {
         if (legacyOutside) {
           final moab = o.us['us-ut']!.bounds!;
           o.legacy['moab'] = await e.download('hillshade', moab, label: 'Utah');
+          if (legacyUtahRing) await e.download('elevation', moab, label: 'Utah', tileRing: true);
         }
         await Future<void>.delayed(const Duration(milliseconds: 80));
         // What each holds, as the published catalogue sizes Idaho's layers (the test engine counts 1000 bytes a tile).

@@ -14,6 +14,7 @@ import 'package:cache/screens/settings/sharing_page.dart' show syncBackgroundNot
 import 'package:cache/settings/app_settings.dart';
 import 'package:cache/settings/data_policy.dart';
 import 'package:cache/sharing/sharing_state.dart';
+import 'package:cache_search/cache_search.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:workmanager/workmanager.dart';
 
@@ -293,6 +294,7 @@ void main() {
       expect(opened!['interval_secs'], 3600, reason: 'one round, not one every 30 seconds');
       expect(opened!['lifetime_secs'], 240 + 90, reason: 'the engine ends itself if the run is cut off');
       expect(opened!['reticulum'], 'entries', reason: 'the stored entry points, and no Wi-Fi discovery: no multicast runs without the lock, which only the app holds');
+      expect(opened!['defer_network_start'], isTrue);
       expect(opened!['only'], {'indexes': <String>[]});
       expect(opened!.containsKey('group_only'), isFalse);
       expect(core.calls, contains('set_policy'));
@@ -344,6 +346,49 @@ void main() {
       final hung = Completer<SyncCoreLike>();
       await run(RoundCore(), opener: (_) => hung.future, openLimit: const Duration(milliseconds: 2300), drainLog: () => drains++);
       expect(drains, greaterThanOrEqualTo(3), reason: 'two timer drains while it hung, one at the end');
+    });
+
+    test('carrier admission shares the local open deadline', () async {
+      appLeaves();
+      final core = _SlowCarrier();
+      final result = run(core, openLimit: const Duration(seconds: 1), opener: (_) async {
+        await Future<void>.delayed(const Duration(milliseconds: 450));
+        return core;
+      });
+      Timer? later;
+      try {
+        await core.admitting.future;
+        // The carrier would be ready within a fresh one-second timer, but
+        // past the deadline that includes opening local state.
+        later = Timer(const Duration(milliseconds: 750), core.unblock);
+        expect(await result.timeout(const Duration(seconds: 2)), 'skipped: the engine did not open in time');
+        expect(core.calls, ['set_policy', 'cancel_startup']);
+        expect(core.closed, isTrue);
+        expect(lock.runs(kSyncWork), isFalse);
+      } finally {
+        later?.cancel();
+        core.unblock();
+        await result;
+      }
+    });
+
+    test('foreground intent cancels stalled carrier admission', () async {
+      appLeaves();
+      final core = _SlowCarrier();
+      final result = run(core);
+      try {
+        await core.admitting.future;
+        lock.appOpened();
+        expect(await result.timeout(const Duration(seconds: 2)),
+            'skipped: sync admission changed while the engine opened');
+        expect(core.calls, ['set_policy', 'cancel_startup']);
+        expect(core.closed, isTrue);
+        expect(lock.runs(kSyncWork), isFalse);
+      } finally {
+        lock.appClosed();
+        core.unblock();
+        await result;
+      }
     });
 
     test('opens nothing when the app is open, its own engine runs, Add PDF runs, or another run holds it', () async {
@@ -399,6 +444,35 @@ void main() {
       appLeaves();
       final out = await run(RoundCore(), opener: (_) async => throw StateError('store is locked'));
       expect(out, 'skipped: the engine could not be opened');
+      expect(lock.runs(kSyncWork), isFalse);
+    });
+
+    test('a scheduled round survives a foreground engine closing', () async {
+      appLeaves();
+      final core = RoundCore();
+      var attempts = 0;
+      final result = await run(core, opener: (_) async {
+        if (++attempts == 1) throw const CacheSearchException('busy', 'foreground close in progress');
+        return core;
+      });
+      expect(result, contains('synced'));
+      expect(attempts, 2);
+      expect(core.closed, isTrue);
+    });
+
+    test('persistent native contention asks the scheduler to retry', () async {
+      appLeaves();
+      var attempts = 0;
+      final tasks = BackgroundTasks(
+        battery: () async => null,
+        jobs: {kSyncTask: (_) => run(RoundCore(), opener: (_) async {
+          attempts++;
+          throw const CacheSearchException('busy', 'foreground close in progress');
+        })},
+      );
+      expect(await tasks.run(kSyncTask, null), isFalse);
+      expect(tasks.lastLine, contains('retry: sync folder still in use'));
+      expect(attempts, greaterThan(1));
       expect(lock.runs(kSyncWork), isFalse);
     });
 
@@ -532,17 +606,156 @@ void main() {
     test('a background round is asked to stop and given its time before the engine opens', () async {
       File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
       expect(lock.hold(kSyncWork, bump: false), isTrue);
+      final s = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        opener: (_) async {
+          if (lock.runs(kSyncWork)) throw const CacheSearchException('busy', 'background still owns the native lease');
+          return core;
+        },
+      );
+      addTearDown(s.dispose);
       var asked = false;
       Timer(const Duration(milliseconds: 300), () {
         asked = lock.stopAsked(kSyncWork);
+        expect(lock.engineRuns(kSyncWork), isTrue, reason: 'foreground intent is already reserved');
         lock.release(kSyncWork);
       });
-      await sharing.init();
+      await s.init();
       expect(asked, isTrue, reason: 'it was asked, not killed');
+      expect(s.running, isTrue);
+      expect(s.error, isNull);
+    });
+
+    test('a busy folder is retried while the foreground admits no new background round', () async {
+      File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
+      var attempts = 0;
+      final first = Completer<void>();
+      final s = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        opener: (_) async {
+          if (++attempts == 1) {
+            first.complete();
+            throw CacheSearchException('busy', 'sync folder is still owned');
+          }
+          return core;
+        },
+      );
+      addTearDown(s.dispose);
+      final init = s.init();
+      await first.future;
+      expect(s.starting, isTrue);
+      expect(s.running, isFalse);
+      expect(lock.hold(kSyncWork, bump: false), isFalse);
+      await init;
+      expect(attempts, 2);
+      expect(s.running, isTrue);
+    });
+
+    test('Sharing recovers when the native lease outlives the foreground wait', () async {
+      File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
+      var held = true;
+      final recovered = Completer<void>();
+      final sharing = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        log: (line) {
+          if (line.startsWith('Sharing: started in') && !recovered.isCompleted) recovered.complete();
+        },
+        opener: (_) async {
+          if (held) throw const CacheSearchException('busy', 'background still owns the lease');
+          return core;
+        },
+      );
+      addTearDown(sharing.dispose);
+      await sharing.init();
+      expect(sharing.error, isNotNull);
+      expect(sharing.running, isFalse);
+      held = false;
+      await recovered.future.timeout(const Duration(seconds: 5));
       expect(sharing.running, isTrue);
+      expect(lock.engineRuns(kSyncWork), isTrue);
       expect(sharing.error, isNull);
+    }, timeout: const Timeout(Duration(seconds: 45)));
+
+    test('a fresh background mark cannot delay a free native folder', () async {
+      File('${support.path}/sharing.json').writeAsStringSync(jsonEncode({'enabled': true}));
+      expect(lock.hold(kSyncWork, bump: false), isTrue);
+      var openedWhileMarked = false;
+      final s = SharingState(
+        policy: DataPolicy(settings: AppSettings(), probe: FakeProbe(ConnectionKind.wifi)),
+        supportDir: () async => support,
+        kinds: const [],
+        opener: (_) async {
+          openedWhileMarked = lock.runs(kSyncWork);
+          return core;
+        },
+      );
+      final release = Timer(const Duration(milliseconds: 600), () => lock.release(kSyncWork));
+      try {
+        await s.init();
+        expect(openedWhileMarked, isTrue);
+        expect(s.running, isTrue);
+      } finally {
+        release.cancel();
+        lock.release(kSyncWork);
+        s.dispose();
+      }
     });
   });
+
+  test('the native lease covers install preparation and transfers to the engine', () async {
+    final library = Platform.environment['CACHE_CORE_LIB'];
+    final dir = '${support.path}/sync';
+    final config = <String, Object?>{'dir': dir, 'reticulum': false, 'network': false};
+    Future<void> expectBusy() async {
+      await expectLater(SyncCore.open(config, libraryPath: library), throwsA(isA<CacheSearchException>().having((e) => e.code, 'code', 'busy')));
+    }
+    final core = await SyncCore.open(config, libraryPath: library, prepare: () async {
+      expect(Directory(dir).existsSync(), isFalse);
+      await expectBusy();
+      Directory(dir).createSync();
+      return config;
+    });
+    try {
+      await expectBusy();
+      expect((await core.call('groups'))['groups'], isA<List>());
+    } finally {
+      await core.close();
+    }
+    await (await SyncCore.open(config, libraryPath: library)).close();
+  }, skip: Platform.environment['CACHE_CORE_LIB'] == null);
+
+  test('a background engine expires without a Dart close', () async {
+    final library = Platform.environment['CACHE_CORE_LIB'];
+    final config = <String, Object?>{'dir': '${support.path}/sync', 'reticulum': false, 'network': false};
+    final abandoned = await SyncCore.open({...config, 'lifetime_secs': 1}, libraryPath: library);
+    try {
+      await Future<void>.delayed(const Duration(seconds: 2));
+      for (var attempt = 0; ; attempt++) {
+        try {
+          final foreground = await SyncCore.open(config, libraryPath: library);
+          try {
+            await expectLater(abandoned.call('groups'), throwsA(isA<CacheSearchException>()
+                .having((e) => e.code, 'code', 'cancelled')));
+            expect((await foreground.call('groups'))['groups'], isA<List>());
+          } finally {
+            await foreground.close();
+          }
+          break;
+        } on CacheSearchException catch (e) {
+          if (e.code != 'busy' || attempt == 8) rethrow;
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        }
+      }
+    } finally {
+      await abandoned.close();
+    }
+  }, skip: Platform.environment['CACHE_CORE_LIB'] == null);
 
   group('the words on the Sharing page', () {
     test('Android and iPhone get their own sentence, any other platform none', () {
@@ -551,6 +764,28 @@ void main() {
       expect(syncBackgroundNote(android: false, ios: false), isNull);
     });
   });
+}
+
+class _SlowCarrier extends RoundCore {
+  final admitting = Completer<void>();
+  final _policy = Completer<Map<String, dynamic>>();
+
+  void unblock() {
+    if (!_policy.isCompleted) _policy.complete({'ok': true});
+  }
+
+  @override
+  Future<Map<String, dynamic>> call(String method, [Map<String, Object?> args = const {}]) async {
+    if (method == 'set_policy') {
+      calls.add(method);
+      admitting.complete();
+      return _policy.future;
+    }
+    if (method == 'cancel_startup' && !_policy.isCompleted) {
+      _policy.completeError(const CacheSearchException('cancelled', 'carrier stopped'));
+    }
+    return super.call(method, args);
+  }
 }
 
 class _SlowClose implements SyncCoreLike {

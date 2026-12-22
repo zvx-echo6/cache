@@ -22,7 +22,7 @@ class FirstAreaOffer extends StatefulWidget {
   State<FirstAreaOffer> createState() => _FirstAreaOfferState();
 }
 
-typedef _LocalOffer = ({RegionRecord record, RegionOffer offer, int? download, int? disk, Space space});
+typedef _LocalOffer = ({RegionRecord record, RegionOffer offer, int? download, Space space});
 
 class _FirstAreaOfferState extends State<FirstAreaOffer> {
   Future<_LocalOffer?>? _offer;
@@ -74,7 +74,7 @@ class _FirstAreaOfferState extends State<FirstAreaOffer> {
     final offer = await honestOffer(regions, rec, proposed, plan: regionPlan);
     final plan = await planSizeOf(regions, [(rec, offer)], singlePlan: regionPlan);
     final space = (regions.spaceOf ?? downloadSpace)((await regions.supportDir()).path);
-    return (record: rec, offer: offer, download: plan?.download ?? offer.bytes, disk: plan?.onDevice ?? offer.bytes, space: space);
+    return (record: rec, offer: offer, download: plan?.download ?? offer.bytes, space: space);
   }
 
   Future<void> _start(_LocalOffer data, {bool wifi = false, bool anyway = false}) async {
@@ -86,13 +86,13 @@ class _FirstAreaOfferState extends State<FirstAreaOffer> {
       final space = (regions.spaceOf ?? downloadSpace)((await regions.supportDir()).path);
       if (!mounted || regions != widget.regions) return;
       setState(() => _spaceNow = space);
-      if (data.disk != null && space.shortBy(data.disk!) > 0) return;
+      if (data.download != null && space.shortBy(data.download!) > 0) return;
       if (regions.regionOf(rec.id) != null || regions.waitingIds.contains(rec.id)) return;
       _committed = true;
       if (wifi) {
-        await regions.downloadOnWifi(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad);
+        await regions.downloadOnWifi(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad, mapDeferred: offer.mapDeferred);
       } else {
-        await regions.download(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad, anyway: anyway);
+        await regions.download(rec, map: offer.map, routing: offer.routing, places: offer.places, offroad: offer.offroad, mapDeferred: offer.mapDeferred, anyway: anyway);
       }
     } catch (e) {
       if (mounted) {
@@ -158,9 +158,9 @@ class _FirstAreaOfferState extends State<FirstAreaOffer> {
       ]);
     }
     if (regions.waitingIds.contains(rec.id)) return Text('${rec.name} · Waiting for Wi-Fi');
-    final space = _spaceNow ?? data.space, disk = data.disk;
+    final space = _spaceNow ?? data.space, download = data.download;
     final free = space.usable;
-    final short = disk == null ? 0 : space.shortBy(disk);
+    final short = download == null ? 0 : space.shortBy(download);
     final mobile = regions.waitingForWifi;
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Text(rec.name, style: Theme.of(context).textTheme.titleMedium),
