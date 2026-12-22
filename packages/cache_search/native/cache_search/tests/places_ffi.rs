@@ -212,7 +212,9 @@ fn interactive_map_search_includes_mine_and_preserves_coordinate_and_home_querie
     let coords = h.search(map_items_request("42.5, -113.7"));
     assert_eq!(coords["results"].as_array().unwrap().len(), 1);
     assert_eq!(coords["results"][0]["type"], "coordinates");
-    let grid = h.search(map_items_request("563412mE 4812345mN"));
+    let mut local_grid = map_items_request("563412mE 4812345mN");
+    local_grid["near"] = json!({"lat": 43.6, "lon": -116.2});
+    let grid = h.search(local_grid);
     assert_eq!(grid["results"][0]["type"], "coordinates", "{grid}");
     let full_grid = h.search(map_items_request("11T 563412 4812345"));
     assert_eq!(grid["results"][0]["id"], full_grid["results"][0]["id"]);
