@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
+import '../notebook/notebook_model.dart';
 import '../platform/app_log.dart';
 
 /// The core's user-layer calls (cs_userlayer*): `import`, `list`, `get`, `set_visible`, `delete`, `export`.
@@ -59,6 +60,7 @@ class Repeater {
     this.mode,
     this.onAir,
     this.detailsLink,
+    this.notebookEntry,
   });
 
   final String listId;
@@ -85,8 +87,40 @@ class Repeater {
 
   /// The list's page for the repeater, when it has one.
   final String? detailsLink;
+  final NbEntry? notebookEntry;
 
   bool get located => lat != null && lon != null;
+
+  static Repeater fromNotebook(NbEntry entry, Notebook book) {
+    Object? value(String label) {
+      final field = book.def.visible.where((f) => f.label == label).firstOrNull;
+      return entry.values[field?.fid];
+    }
+
+    String? text(String label) {
+      final v = value(label);
+      return v is String && v.trim().isNotEmpty ? v : null;
+    }
+
+    final air = value('On air');
+    return Repeater(
+      listId: book.id,
+      listName: book.name,
+      item: 0,
+      address: 'repeater:${entry.id}',
+      name: entry.title ?? text('Frequency') ?? 'Repeater',
+      town: text('Town'),
+      lat: entry.place?.lat,
+      lon: entry.place?.lon,
+      frequency: text('Frequency'),
+      offset: text('Offset'),
+      tone: text('Tone'),
+      mode: text('Mode'),
+      onAir: air is bool ? (air ? 'yes' : 'no') : null,
+      detailsLink: text('Details link'),
+      notebookEntry: entry,
+    );
+  }
 
   static Repeater fromJson(String listId, String listName, Map j) {
     String? str(String k) => j[k] is String && (j[k] as String).isNotEmpty ? j[k] as String : null;
@@ -183,8 +217,8 @@ class UserLayersState extends ChangeNotifier {
 
   /// A repeater chosen outside the map (a row of its list notebook): the map opens on it with its card. [focusPending] tells the map
   /// to bring it into view once.
-  void showRepeater(Repeater r) {
-    focusPending = true;
+  void showRepeater(Repeater r, {bool focus = true}) {
+    focusPending = focus;
     selectedRepeater.value = r;
   }
 

@@ -2371,17 +2371,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
       final at = picked?.place;
       if (picked == null || picked.draft || !picked.onMap || at == null || !current()) return;
       close();
-      if (place.hidden || !_pins.any((e) => e.id == picked.id)) {
-        _searchSheetPin = MapPlace.pin(at.lat, at.lon, name: place.name);
-      }
-      unawaited(_pushNav());
-      unawaited(_showSpot(at.lat, at.lon));
-      try {
-        await _notebookCard(picked);
-      } finally {
-        _searchSheetPin = null;
-        if (mounted) unawaited(_pushNav());
-      }
+      await _notebookCard(picked, fromSearch: true);
       return;
     }
     if (!ref.startsWith('item:')) return;
@@ -2453,7 +2443,10 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
   MapPlace? get _hiddenRepeaterPin {
     final layers = widget.userLayers;
     final r = layers?.selectedRepeater.value;
-    if (r == null || !r.located || layers?.layerById(r.listId)?.visible != false) return null;
+    if (r == null || !r.located) return null;
+    final entry = r.notebookEntry;
+    final hidden = entry == null ? layers?.layerById(r.listId)?.visible == false : !_pins.any((e) => e.id == entry.id);
+    if (!hidden) return null;
     return MapPlace.pin(r.lat!, r.lon!, name: r.name);
   }
 
@@ -2463,6 +2456,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     final r = u?.selectedRepeater.value;
     if (u == null || r == null) return null;
     final here = nav.here;
+    final entry = r.notebookEntry;
+    final openEntry = widget.onOpenEntry;
+    final openList = widget.onOpenRepeaterList;
     return RepeaterCard(
       repeater: r,
       distance: repeaterDistance(r, nav.fmt, fromLat: here?.lat ?? _lat, fromLon: here?.lon ?? _lon, fromMapCentre: here == null),
@@ -2473,7 +2469,9 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
               u.clearRepeater();
               nav.openDirections(MapPlace.pin(r.lat!, r.lon!, name: r.name));
             },
-      onOpenList: widget.onOpenRepeaterList == null ? null : () => widget.onOpenRepeaterList!(r),
+      onOpenList: entry != null
+          ? (openEntry == null ? null : () => openEntry(entry))
+          : (openList == null ? null : () => openList(r)),
     );
   }
 
@@ -2915,13 +2913,34 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
     await _pushAreaFade(c);
   }
 
-  Future<void> _notebookCard(NbEntry e) {
+  Future<void> _notebookCard(NbEntry e, {bool fromSearch = false}) async {
     final book = widget.notebooks?.notebook(e.notebookId);
-    return showFittedSheet<void>(
-      context: context,
-      showDragHandle: true,
-      builder: (ctx) => NotebookPinSheet(entry: e, book: book, nav: nav, onOpenEntry: widget.onOpenEntry),
-    );
+    final layers = widget.userLayers;
+    if (layers != null && book != null && book.isRepeaters) {
+      nav.clearSelection();
+      layers.showRepeater(Repeater.fromNotebook(e, book), focus: fromSearch);
+      return;
+    }
+    final at = e.place;
+    if (fromSearch && at != null) {
+      if (!_pins.any((p) => p.id == e.id)) {
+        _searchSheetPin = MapPlace.pin(at.lat, at.lon, name: entryTitle(e));
+        unawaited(_pushNav());
+      }
+      unawaited(_showSpot(at.lat, at.lon));
+    }
+    try {
+      await showFittedSheet<void>(
+        context: context,
+        showDragHandle: true,
+        builder: (ctx) => NotebookPinSheet(entry: e, book: book, nav: nav, onOpenEntry: widget.onOpenEntry),
+      );
+    } finally {
+      if (fromSearch && _searchSheetPin != null) {
+        _searchSheetPin = null;
+        if (mounted) unawaited(_pushNav());
+      }
+    }
   }
 
   Future<void> _onMapTap(math.Point<double> point, LatLng at) async {

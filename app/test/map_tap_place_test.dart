@@ -303,6 +303,7 @@ class _Maps {
   final layerWrites = <String>[];
   final _TapCamera camera = _TapCamera();
   final List<String> openedBooks = [];
+  void Function(NbEntry)? onOpenEntry;
   AreaSource? areas;
   GroupsMapState? groups;
   NotebookState? notebooks;
@@ -363,6 +364,7 @@ class _Maps {
         groupsMap: groups,
         notebooks: notebooks,
         onOpenNotebook: openedBooks.add,
+        onOpenEntry: onOpenEntry,
         areas: areas,
       ),
     ));
@@ -931,6 +933,37 @@ void _screenTests() {
       expect(m.userLayers.layerById('y2')?.visible, isFalse);
       expect(m.userLayers.layerById('l3')?.visible, isFalse);
       await m.finish(tester);
+    });
+
+    testWidgets('search opens a notebook repeater with its radio settings and entry action', (tester) async {
+      final notebooks = fakeNotebook(FakeNotebookBackend());
+      final book = await notebooks.saveNotebook(template: 'repeaters', map: false,
+        def: const NotebookDef(name: 'Camp radio', fields: [LogField(label: 'Frequency', type: FieldType.text)]));
+      final pin = await notebooks.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00',
+        title: 'KM7DEF', place: const NbPlace(lat: 42.5, lon: -113.5),
+        values: {book.def.visible.single.fid!: '440.125 MHz'});
+      final opened = <String>[];
+      final m = _Maps()
+        ..notebooks = notebooks
+        ..onOpenEntry = (entry) => opened.add(entry.id);
+      await m.pump(tester);
+      final id = 'entry:${pin.id}';
+      m.rig.backend.onSearch = (q, {near, meaning}) async => MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [
+        MapPlace(id: id, ref: id, source: 'mine', type: 'repeater', name: 'KM7DEF', kind: '', lat: 42.5, lon: -113.5, hidden: true),
+      ]);
+      m.nav.onQueryChanged('KM7DEF');
+      await m.nav.submitSearch();
+      await tester.pump();
+      await tester.tap(find.byKey(ValueKey('map-result-$id')));
+      await tester.pump();
+      expect(find.byKey(const ValueKey('repeater-card')), findsOneWidget);
+      expect(find.text('440.125 MHz'), findsOneWidget);
+      expect(find.byType(NotebookPinSheet), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('repeater-open-list')));
+      expect(opened, [pin.id]);
+      expect(notebooks.notebook(book.id)?.map, isFalse);
+      await m.finish(tester);
+      notebooks.dispose();
     });
 
     testWidgets('search opens the notebook pin and approximate member sheets', (tester) async {
