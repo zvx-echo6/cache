@@ -387,6 +387,17 @@ class BatchSession:
                     "terminal_at": terminal_at.isoformat() if terminal_at else None, "cutoff": cutoff.isoformat(),
                 })
         self.collect_results(batch, batch_id, document)
+        if self.status(document) == "failed":
+            errors = document.get("errors")
+            entries = errors.get("data") if isinstance(errors, dict) else None
+            codes = sorted({
+                entry["code"] for entry in entries if isinstance(entry, dict)
+                and isinstance(entry.get("code"), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", entry["code"])
+            }) if isinstance(entries, list) else []
+            detail = ", ".join(codes) or "unknown_validation_error"
+            print(f"Batch {batch_id} failed validation ({detail}). New submissions paused for this session.",
+                  flush=True)
+            return True
         print(f"Collected {batch_id} ({self.status(document)}) for {batch['stage']}.", flush=True)
 
     def collect_results(self, batch, batch_id, document):
@@ -516,9 +527,10 @@ class BatchSession:
 
 
 def collect_pending(ledger, session_for, clock_session, *, closeout=False):
-    """Settle each ready job. On closeout, send cancels across the queue and poll in rounds."""
+    """Settle ready jobs and report whether a validation failure paused dispatch."""
     waiting = dict(ledger.pending_batches)
     errors = []
+    validation_failed = False
     while waiting:
         for key, job in list(waiting.items()):
             if "batch_create_intent" not in job:
@@ -527,7 +539,8 @@ def collect_pending(ledger, session_for, clock_session, *, closeout=False):
                 del waiting[key]
                 continue
             try:
-                session_for(job).collect(closeout=closeout, batch=job, one_poll=True)
+                failed = session_for(job).collect(closeout=closeout, batch=job, one_poll=True)
+                validation_failed |= bool(failed)
             except BatchPaused:
                 if closeout:
                     continue
@@ -539,3 +552,4 @@ def collect_pending(ledger, session_for, clock_session, *, closeout=False):
             clock_session.sleep(max(0, min(CLOSEOUT_POLL_SECONDS, (collection_deadline(now) - now).total_seconds())))
     if errors:
         raise errors[0]
+    return validation_failed

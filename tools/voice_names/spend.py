@@ -444,17 +444,22 @@ class BatchLedger(Ledger):
     def apply(self, event):
         kind = event["event"]
         if kind == "source_update":
-            current = self.contract["source_sha256"]
+            sources = (*self.resume_sources, self.contract["source_sha256"])
+            previous = self.active_contract.get("source_sha256")
+            updated = event["source_sha256"]
             if "budget" in event:
                 if (self.active_contract != self.previous_budget_contract or event["budget"] != self.budget
-                        or event["source_sha256"] not in (*self.resume_sources, current)):
+                        or updated not in sources):
                     raise Stop("ledger budget update does not match the approved cap change")
-            elif (self.active_contract.get("source_sha256") not in self.resume_sources
+            elif (previous not in self.resume_sources
                   or not self.matches_run_contract({"contract": self.active_contract})
-                  or event["source_sha256"] != current):
+                  or updated not in sources[sources.index(previous) + 1:]):
                 raise Stop("ledger source update does not match the approved predecessor")
             super().apply(event)
             self.active_contract |= event.get("budget", {})
+            # Reforecast restored IDs after upgrading the attempt rules.
+            if updated == sources[-1]:
+                self.notes.pop("projection", None)
             return
         if kind in ("projection_stop", "reservation_stop"):
             self.cap_stop = event
@@ -540,6 +545,9 @@ class BatchLedger(Ledger):
             if request["stage"] != stage or request["attempt"] in pending:
                 continue
             receipt = request.get("response")
+            if (receipt and receipt.get("disposition") == "not_executed"
+                    and receipt["charged_nusd"] == 0 and not receipt["accounting_stop"]):
+                continue
             if not receipt or receipt.get("disposition") != "cancelled_unfinished":
                 attempted.update(request["ids"])
             if (not receipt or receipt.get("disposition") in ("unreconciled", "held_unbilled")

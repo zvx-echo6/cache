@@ -611,7 +611,15 @@ PRE_PARALLEL_TRANSPORT = {
     "batch.py": "0cc2e7161a2b79bc77b7f1fb58903214896a2adca443f9eb96acd649010af787",
     "haiku.py": "2fcfbbe91e1e93fdd72e377482b83899ff93f2c17f2cd03e9bf958efc5f2c9cd",
 }
-LEDGER_PREDECESSORS = (PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE)
+PRE_QUEUE_RETRY_SOURCE = {
+    "generate.py": "ff91b14d77e3d3cdb0ff2438e6d8bd12ec7d23b6ec965d0a5389e56d37634f97",
+    "pipeline.py": "9c53c312f12920b70df71b4d9cfa03d5752fb0c49bdee1a71735230b0ce0fb58",
+    "spend.py": "5047d21c0bbf717fd412554c8bc5819415f3f80a0bbf7910723489bae57d1d2a",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
+LEDGER_PREDECESSORS = (
+    PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE, PRE_QUEUE_RETRY_SOURCE,
+)
 SEQUENTIAL_SOURCE = {
     "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
     "pipeline.py": "1eec5042a8011f295011e0a22fdb99a08ea03a2ecb8611eaeca2db5413da63b9",
@@ -781,10 +789,14 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
         name: old for name, old in PRE_PARALLEL_TRANSPORT.items()
         if sources[name] == digest(pathlib.Path(__file__).with_name(name).read_bytes())
     }
+    a12_transport = prior_transport.copy()
+    if "batch.py" in prior_transport:
+        a12_transport["batch.py"] = "77ea41e6de4ba71f18cfc26fd40befccf7d59f63f8da2e8e136abd3fb942e6fc"
     return BatchLedger(
         path, contract, pricing, max_in_flight=max_in_flight,
         budget_predecessor=sources | prior_transport | PRE_CAP_RAISE_SOURCE,
-        resume_sources=(sources | prior_transport | PRE_PARALLEL_SOURCE,),
+        resume_sources=(sources | prior_transport | PRE_PARALLEL_SOURCE,
+                        sources | a12_transport | PRE_QUEUE_RETRY_SOURCE),
     )
 
 
@@ -890,7 +902,7 @@ def batch_live(args):
                 session.window("closeout")
             elif collect_only:
                 session.window("collect")
-            collect_pending(ledger, session_for, session, closeout=closeout)
+            collect_only |= collect_pending(ledger, session_for, session, closeout=closeout)
             if not closeout and session.now().hour >= 21:
                 collect_pending(ledger, session_for, session, closeout=True)
                 collect_only = True

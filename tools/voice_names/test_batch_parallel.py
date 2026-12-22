@@ -44,15 +44,18 @@ class ParallelBatchTest(unittest.TestCase):
         argv = ["generate.py", "--mode", "batch", "--items", str(self.feed), "--ledger", str(self.path),
                 "--out", str(self.root / "decisions.jsonl"), "--batch-size", "1", "--batch-requests", "1",
                 "--max-in-flight", "2", *args]
+        output = io.StringIO()
         with (
             patch.object(generate.sys, "argv", argv),
             patch.object(generate, "BatchAPI", return_value=self.api),
             patch.object(generate, "stdin_key", return_value=TEST_BEARER),
             patch.object(batch.BatchSession, "now", return_value=boise(10)),
             patch("pipeline.calibration_sample", return_value=list(sample)),
-            contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()),
         ):
-            return generate.main()
+            code = generate.main()
+        self.output = output.getvalue()
+        return code
 
     def events(self, kind):
         return [event for line in self.path.read_bytes().splitlines()
@@ -125,6 +128,25 @@ class ParallelBatchTest(unittest.TestCase):
         self.assertEqual(len(self.api.jobs), 2)
         self.assertEqual(self.invoke("--max-in-flight", "11"), 2)
 
+    def test_validation_failure_pauses_this_session_and_the_next_can_retry(self):
+        self.assertEqual(self.invoke(), 0)
+        self.api.complete("batch_0", state="failed")
+        self.api.jobs["batch_0"]["errors"] = {"data": [{"code": "token_limit_exceeded"}]}
+        self.api.complete("batch_1")
+        self.assertEqual(self.invoke(), 0)
+        self.assertEqual(len(self.api.jobs), 2)
+        self.assertEqual([line for line in self.output.splitlines() if "failed validation" in line],
+                         ["Batch batch_0 failed validation (token_limit_exceeded). New submissions paused for this session."])
+        with self.ledger() as ledger:
+            self.assertFalse(ledger.pending_batches)
+            self.assertEqual(set(ledger.stage_progress("full/luna")[0]), {"test-1"})
+            self.assertEqual(ledger.stage_progress("full/luna")[1], set())
+            self.assertEqual(ledger.spent, ledger.actual)
+        self.assertEqual(self.invoke(), 0)
+        retry = self.events("batch_start")[2]
+        self.assertEqual((retry["stage"], retry["requests"][0]["ids"]), ("full/luna", ["test-0"]))
+        self.assertEqual(len(self.api.jobs), 4)
+
     def test_trend_stop_keeps_collecting_other_jobs(self):
         self.assertEqual(self.invoke(), 0)
         self.api.complete("batch_1")
@@ -188,6 +210,24 @@ class ParallelBatchTest(unittest.TestCase):
             self.assertEqual(set(ledger.stage_progress("full/luna")[0]), {"test-0"})
         self.assertEqual(len(self.events("source_update")), 1)
         self.assertEqual(len(self.api.jobs), 1)
+
+    def test_a12_migration_event_replays_before_opening_the_new_source(self):
+        a11 = self.contract["source_sha256"] | generate.PRE_PARALLEL_TRANSPORT | generate.PRE_PARALLEL_SOURCE
+        a12 = a11 | generate.PRE_QUEUE_RETRY_SOURCE | {
+            "batch.py": "77ea41e6de4ba71f18cfc26fd40befccf7d59f63f8da2e8e136abd3fb942e6fc",
+        }
+        with BatchLedger(self.path, self.contract | {"source_sha256": a11}, self.pricing) as old:
+            with self.assertRaises(BatchPaused):
+                self.session(old).fetch("full/luna", rows(1), 1)
+            reserved = old.spent
+        with BatchLedger(self.path, self.contract | {"source_sha256": a12},
+                         self.pricing, resume_sources=(a11,)) as upgraded:
+            self.assertEqual(upgraded.spent, reserved)
+        with self.ledger() as ledger:
+            self.assertEqual(ledger.active_contract, ledger.contract)
+            self.assertEqual(ledger.pending_batch["batch_submitted"]["batch_id"], "batch_0")
+            self.assertEqual(ledger.spent, reserved)
+        self.assertEqual(len(self.events("source_update")), 2)
 
     def test_lost_create_reply_recovers_one_of_several_jobs_without_resubmitting(self):
         with self.ledger() as ledger:

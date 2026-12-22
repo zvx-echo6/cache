@@ -313,20 +313,60 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.spent - ledger.actual, ledger.attempts[2]["reserve_nusd"])
             self.assertEqual(self.session(ledger).fetch("cal/sol", items, 1), accepted)
 
-    def test_failed_validation_releases_reservation_and_bounds_retries(self):
+    def test_repeated_unexecuted_requests_release_reservations_and_stay_ready(self):
+        for state in ("failed", "expired"):
+            with self.subTest(state=state):
+                self.path = self.root / f"{state}.jsonl"
+                self.api = FakeBatch()
+                items = rows(1)
+                with self.ledger() as ledger:
+                    self.submit(ledger, "cal/luna", items)
+                for job in ("batch_0", "batch_1"):
+                    self.api.complete(job, state=state, expire=(0,))
+                    with self.ledger() as ledger:
+                        self.session(ledger).collect()
+                        self.assertEqual(ledger.spent, 0)
+                        self.assertEqual(ledger.actual, 0)
+                        self.assertEqual(ledger.stage_progress("cal/luna"), ({}, set()))
+                        self.submit(ledger, "cal/luna", items)
+                self.assertEqual(len(self.events("batch_start")), 3)
+                self.assertTrue(all(event["responses"][0]["disposition"] == "not_executed"
+                                    for event in self.events("batch_terminal")))
+                self.api.complete("batch_2")
+                with self.ledger() as ledger:
+                    self.session(ledger).collect()
+                    self.assertEqual(set(ledger.stage_progress("cal/luna")[0]), {"test-0"})
+
+    def test_billed_failed_requests_still_exhaust_the_attempt_limit(self):
         items = rows(1)
-        with self.ledger() as ledger:
-            self.submit(ledger, "cal/luna", items)
-        for job in ("batch_0", "batch_1"):
-            self.api.complete(job, state="failed")
+        for number in range(2):
+            with self.ledger() as ledger:
+                self.submit(ledger, "cal/luna", items)
+            self.api.complete(
+                f"batch_{number}", lambda request: reply(request["body"], rows=[]) | {"status": "failed"},
+            )
             with self.ledger() as ledger:
                 self.session(ledger).collect()
-                self.assertEqual(ledger.spent, 0)
-                if job == "batch_0":
-                    self.submit(ledger, "cal/luna", items)
-                else:
-                    self.assertEqual(self.session(ledger).fetch("cal/luna", items, 1), {})
+                accepted, blocked = ledger.stage_progress("cal/luna")
+                self.assertFalse(accepted)
+                self.assertEqual(blocked, {"test-0"} if number else set())
+                self.assertGreater(ledger.actual, 0)
+                self.assertEqual(ledger.spent, ledger.actual)
+        with self.ledger() as ledger:
+            self.assertEqual(self.session(ledger).fetch("cal/luna", items, 1), {})
         self.assertEqual(len(self.events("batch_start")), 2)
+
+    def test_validation_failure_with_execution_evidence_keeps_its_reservation(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            reserved = ledger.spent
+            self.api.complete("batch_0", state="failed")
+            self.api.jobs["batch_0"]["in_progress_at"] = 1
+            with self.assertRaisesRegex(Stop, "inconsistent execution evidence"):
+                self.session(ledger).collect()
+            self.assertEqual(ledger.spent, reserved)
+            self.assertEqual(ledger.stage_progress("cal/luna"), ({}, {"test-0"}))
+        self.assertFalse(self.events("batch_terminal"))
 
     def test_billed_partial_response_repairs_only_rejected_item(self):
         items = rows(2)
