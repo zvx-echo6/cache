@@ -254,7 +254,9 @@ impl Beat {
         if let Some(p) = &own {
             // Replaying a cached record to a returning member does not put off the next fresh heartbeat.
             if changed || self.last.is_none_or(|last| p.t > last.t) {
-                self.last = Some(LastSent::of(p, now));
+                let legacy_hides_exact = p.order != 0 && p.state == SenderState::Sharing && p.precision == Precision::Approx
+                    && (downgrade || self.last.is_some_and(|l| l.legacy_hides_exact));
+                self.last = Some(LastSent { legacy_hides_exact, ..LastSent::of(p, now) });
             }
             // The members owed it get it too.
             for t in std::mem::take(&mut self.owed) {
@@ -492,6 +494,9 @@ mod tests {
             assert_eq!(reader.ingest(&[resumed], NOW), 1);
             assert_eq!(reader.ingest(&[notice], NOW), 0);
         }
+        b.owe(tg(1));
+        let replay = b.run(&mut t, &approximate)[0].1[0].pos;
+        assert_eq!(Position { hops: 1, ..replay }, *reader.get(&tg(0)).unwrap());
     }
 
     #[test]

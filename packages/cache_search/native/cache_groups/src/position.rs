@@ -225,6 +225,8 @@ pub struct LastSent {
     /// The timestamp on the wire (fix time for a shared position).
     pub t: u32,
     pub order: u64,
+    /// An older peer may still have an exact pin for this reading.
+    pub legacy_hides_exact: bool,
     /// As sent: snapped when Approximate.
     pub lat: i32,
     pub lon: i32,
@@ -286,7 +288,7 @@ pub fn own_record(share: ShareState, fix: Option<(Fix, u64)>, precision: Precisi
 impl LastSent {
     /// Notes that `p` was sent at `now` (Unix seconds).
     pub fn of(p: &Position, now: u64) -> Self {
-        Self { at: now, t: p.t, order: p.order, lat: p.lat, lon: p.lon, precision: p.precision, state: p.state }
+        Self { at: now, t: p.t, order: p.order, legacy_hides_exact: false, lat: p.lat, lon: p.lon, precision: p.precision, state: p.state }
     }
 }
 
@@ -396,7 +398,7 @@ mod tests {
     fn send_rule_exact() {
         let t0 = EPOCH_2026 + 1000;
         let a = fix(43.6, -116.2);
-        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), order: 0, lat: a.lat, lon: a.lon, precision: Precision::Exact, state: SenderState::Sharing };
+        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), order: 0, legacy_hides_exact: false, lat: a.lat, lon: a.lon, precision: Precision::Exact, state: SenderState::Sharing };
         let m150 = fix(43.6 + 150.0 / 111_000.0, -116.2);
         let m50 = fix(43.6 + 50.0 / 111_000.0, -116.2);
         let ex = Precision::Exact;
@@ -430,7 +432,7 @@ mod tests {
         let c = snap(fix(43.6005, -116.2005).lat, fix(43.6005, -116.2005).lon);
         let a = Fix { lat: c.0, lon: c.1, accuracy: 5 };
         let (sl, so) = c;
-        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), order: 0, lat: sl, lon: so, precision: ap, state: SenderState::Sharing };
+        let last = LastSent { at: t0, t: rel_time(t0).unwrap(), order: 0, legacy_hides_exact: false, lat: sl, lon: so, precision: ap, state: SenderState::Sharing };
         // 300 m away but in the same cell: not due before the heartbeat.
         let near = Fix { lat: c.0 + 27_000, lon: c.1, accuracy: 5 };
         assert_eq!(cell(near.lat, near.lon), cell(a.lat, a.lon));

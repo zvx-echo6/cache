@@ -147,7 +147,7 @@ fn precision_name(p: Precision) -> &'static str {
 
 /// Older peers still receive signed v2 records. They can hide a superseded fix using a coordinate-free
 /// notice when a coarsened reading has the same old fix time. They resume on the next genuinely newer fix.
-fn position_payloads(header: &Header, signed: Vec<(bundle::Record, bundle::RecordSig)>, own: MemberTag, key: &SecretKey, gid: &GroupId) -> Vec<Vec<u8>> {
+fn position_payloads(header: &Header, signed: Vec<(bundle::Record, bundle::RecordSig)>, own: MemberTag, key: &SecretKey, gid: &GroupId, legacy_hides_exact: bool) -> Vec<Vec<u8>> {
     let (mut legacy, ordered): (Vec<_>, Vec<_>) = signed.into_iter().partition(|(r, _)| r.pos.order == 0);
     if let Some((r, _)) = ordered.iter().find(|(r, _)| r.tag == own) {
         let mut r = *r;
@@ -155,13 +155,13 @@ fn position_payloads(header: &Header, signed: Vec<(bundle::Record, bundle::Recor
         r.pos.order = 0;
         match r.pos.state {
             SenderState::Off | SenderState::Paused => r.pos.t = notice_time,
-            SenderState::Sharing if r.pos.precision == Precision::Approx => r.pos = Position::off(notice_time),
+            SenderState::Sharing if legacy_hides_exact => r.pos = Position::off(notice_time),
             SenderState::Sharing => {}
         }
         legacy.insert(0, (r, bundle::sign_record(key, gid, &r)));
     }
-    let mut payloads: Vec<_> = bundle::encode_signed(header, &legacy).into_iter().collect();
-    payloads.extend(ordered.chunks(bundle::MAX_ORDERED_RECORDS).filter_map(|records| bundle::encode_ordered(header, records).ok()));
+    let mut payloads: Vec<_> = ordered.chunks(bundle::MAX_ORDERED_RECORDS).filter_map(|records| bundle::encode_ordered(header, records).ok()).collect();
+    payloads.extend(bundle::encode_signed(header, &legacy));
     payloads
 }
 
@@ -179,9 +179,9 @@ mod tests {
         let original = Position::sharing(436_123_000, -1_162_070_000, t, 3, Precision::Exact);
         let mut approx = Position::sharing(436_087_500, -1_162_110_000, t, 10, Precision::Approx);
         approx.order = unix_time(t + 1) * 1000 + 1;
-        let payloads = |p| {
+        let payloads = |p, hides_exact| {
             let r = bundle::Record { tag: own, pos: p };
-            position_payloads(&header, vec![(r, bundle::sign_record(&key, &gid, &r))], own, &key, &gid)
+            position_payloads(&header, vec![(r, bundle::sign_record(&key, &gid, &r))], own, &key, &gid, hides_exact)
         };
         let read_legacy = |bytes: &[u8]| {
             assert_eq!(bytes[0] >> 4, bundle::SIGNED_VERSION);
@@ -189,11 +189,12 @@ mod tests {
             assert!(bundle::record_signed_by(&key.public(), &gid, &r.0, &r.1.unwrap()));
             r.0
         };
-        let initial = read_legacy(&payloads(original)[0]);
-        let changed = payloads(approx);
-        let hide = read_legacy(&changed[0]);
+        let initial = read_legacy(&payloads(original, false)[0]);
+        let changed = payloads(approx, true);
+        let hide = read_legacy(&changed[1]);
         assert!(hide.pos.t > initial.pos.t && hide.pos.fix().is_none());
-        let new = bundle::decode_any(&changed[1]).unwrap().1[0];
+        assert_eq!(read_legacy(&payloads(approx, false)[1]).pos.fix(), approx.fix());
+        let new = bundle::decode_any(&changed[0]).unwrap().1[0];
         assert_eq!(new.0.pos, approx);
         assert!(bundle::record_signed_by(&key.public(), &gid, &new.0, &new.1.unwrap()));
         let mut tampered = new.0;
@@ -205,7 +206,7 @@ mod tests {
             assert_eq!(reader.ingest(&[r], now), 1);
         }
         assert_eq!(reader.ingest(&[initial, hide], now), 0);
-        let fresh = read_legacy(&payloads(Position { order: 0, t: t + 2, ..approx })[0]);
+        let fresh = read_legacy(&payloads(Position { order: 0, t: t + 2, ..approx }, false)[0]);
         assert!(fresh.pos.t > hide.pos.t && fresh.pos.fix().is_some());
         assert_eq!(reader.ingest(&[fresh], now), 1);
     }
@@ -237,9 +238,7 @@ impl Inner {
                         }
                     }
                     if joined {
-                        // A member came: it has not been told where this device is (what was sent before it was in the group is not what it
-                        // holds), so the own record is due again, a little later so the new member has taken the group by then.
-                        p.beat.last = None;
+                        // Replay the current record, including its order, once the new member has taken the group.
                         p.next_ms = self.code_now() + NEW_MEMBER_BEAT_MS;
                     } else {
                         // The number of members changes the beat length, so the next beat is worked out again.
@@ -553,7 +552,7 @@ impl Inner {
             if signed.is_empty() {
                 continue;
             }
-            let payloads = position_payloads(&header, signed, me_tag, &self.device, &gid);
+            let payloads = position_payloads(&header, signed, me_tag, &self.device, &gid, attempted.is_some_and(|l| l.legacy_hides_exact));
             carried_own |= records.iter().any(|r| r.tag == me_tag);
             self.groups.pos.sent.fetch_add(payloads.len() as u64, Ordering::Relaxed);
             let (inner, rid) = (self.clone(), *rid);
