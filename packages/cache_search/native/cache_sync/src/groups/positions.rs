@@ -260,7 +260,7 @@ impl Inner {
                     changed |= back > 0;
                     let now = self.code_now();
                     let policy = (s.share_state_for(g, now / 1000), g.location.precision);
-                    pg.insert(g.id(), PosGroup { table, beat: Beat::new(seed), next_ms: 0, base_ms: 0, expedite: false, policy, dirty: false, saved_ms: now });
+                    pg.insert(g.id(), PosGroup { table, beat: Beat::restored(seed, now / 1000), next_ms: 0, base_ms: 0, expedite: false, policy, dirty: false, saved_ms: now });
                 }
             }
         }

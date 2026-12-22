@@ -117,6 +117,7 @@ pub struct Inputs<'a> {
 #[derive(Debug, Clone)]
 pub struct Beat {
     pub last: Option<LastSent>,
+    min_order: u64,
     cursor: usize,
     /// Targets per beat at most (3; tests force fewer).
     pub max_fanout: usize,
@@ -132,7 +133,13 @@ pub struct Beat {
 impl Beat {
     /// `seed` starts the round-robin somewhere different on each device (for example from the slot hash).
     pub fn new(seed: u64) -> Self {
-        Self { last: None, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new(), owed: BTreeSet::new() }
+        Self { last: None, min_order: 0, cursor: seed as usize, max_fanout: MAX_FANOUT, beats: 0, swaps: HashMap::new(), owed: BTreeSet::new() }
+    }
+
+    /// A previously signed sharing record can still be in a peer's table after this engine restarts.
+    pub fn restored(seed: u64, now: u64) -> Self {
+        // Reserve the preceding whole second for the compatible legacy notice.
+        Self { min_order: now.saturating_add(2).saturating_mul(1000).saturating_add(1), ..Self::new(seed) }
     }
 
     /// Whether to swap whole position tables with `peer` now, over a link that is open: yes on the first ask after the link opens,
@@ -243,6 +250,8 @@ impl Beat {
             } else if p.ordering_time() <= l.order {
                 p.order = l.order;
             }
+        } else if let Some(p) = &mut own {
+            self.order_change(p, now);
         }
         if own.is_none() && !table.has_news() {
             return Vec::new();
@@ -275,11 +284,10 @@ impl Beat {
     }
 
     fn order_change(&self, p: &mut Position, now: u64) {
-        let Some(last) = self.last else { return };
-        let previous = (unix_time(last.t) * 1000).max(last.order);
-        if p.ordering_time() <= previous {
+        let previous = self.last.map_or(0, |last| (unix_time(last.t) * 1000).max(last.order));
+        if p.ordering_time() <= previous || p.ordering_time() < self.min_order {
             // Reserve the preceding whole-second value for the older peer's coordinate-free notice.
-            p.order = (now.saturating_add(1) * 1000 + 1).max(previous + 1);
+            p.order = (now.saturating_add(1) * 1000 + 1).max(previous + 1).max(self.min_order);
         }
     }
 }
@@ -511,6 +519,22 @@ mod tests {
         });
         assert_eq!(out[0].1[0].pos.state, SenderState::Off);
         assert!(out[0].1[0].pos.fix().is_none());
+    }
+
+    #[test]
+    fn a_pause_after_restart_supersedes_a_pre_restart_order() {
+        let mut sender = Table::new(tg(0), [tg(0), tg(1)]);
+        let mut reader = Table::new(tg(1), [tg(0), tg(1)]);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 4 };
+        let mut before = Beat::restored(0, NOW);
+        let live = before.run(&mut sender, &inp(ShareState::Sharing, Some(fix), NOW))[0].1[0];
+        assert_eq!(reader.ingest(&[live], NOW), 1);
+        let mut restarted = Beat::restored(0, NOW + 1);
+        let notice = restarted.run(&mut sender, &inp(ShareState::Paused { until: NOW + 300 }, None, NOW + 1))[0].1[0];
+        assert!(notice.pos.order >= (NOW + 3) * 1000);
+        assert_eq!(reader.ingest(&[notice], NOW + 1), 1);
+        assert_eq!(reader.ingest(&[live], NOW + 1), 0);
+        assert_eq!(reader.get(&tg(0)).unwrap().state, SenderState::Paused);
     }
 
     #[test]
