@@ -239,17 +239,11 @@ To turn it off for your questions:
 
 - If the device blocks location, the switch is grayed out. It says "Blocked in the device's settings" or "The device's location is switched off".
 
-## Open a route from Ask
+## Open a place from Ask
 
-When the assistant works out a route, the answer has an "Open navigation" button.
+Tap the cited place in the answer to open its card in Maps. Tap "Directions" on the card to plan a route.
 
-![An answer with Open navigation](shot:ask-open-navigation)
-
-1. Tap "Open navigation". The route opens in "Maps".
-2. Tap "Start" to be guided.
-
-- If you see "Navigation unavailable: this route snapshot is no longer available.", ask for directions again.
-- If you're already guiding, Cache says "Finish or end the route first".
+An older answer can still show "Open navigation". If that route is no longer available, open the destination in Maps and tap "Directions".
 
 ## Switch or unload the model in Ask
 
@@ -442,7 +436,6 @@ Road directions work offline if the region is downloaded.
 - If you see "Your position is not known yet. Turn on location to get directions from where you are.", tap "Find me" and allow location.
 - If you see "No way found between these places" or "One of these places is outside the downloaded maps", try another way of travel or download the region.
 - If part of a route has no road, that part is dashed.
-- If Ask planned the route, "Open navigation" shows it with the choices that fit it. A route that goes by any vehicle, and on foot where none can go, shows nothing chosen in the first row and says "Ask's route: by any vehicle, on foot where none can go." A route that stays on open land shows neither "Standard" nor "Emergency" chosen and says "Ask's route stays on open land." Tap any choice to plan the route again with it.
 
 ## Leaving the road
 
