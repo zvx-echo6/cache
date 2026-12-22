@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'engine.dart';
 import 'errors.dart';
 import 'models.dart';
@@ -27,9 +29,17 @@ class CoreDispatcher {
   SearchEngine? engine;
   final convs = <int, ConversationNumbers>{};
   final jobs = <int, CoreJob>{};
+  final _jobStartGates = <int, Timer>{};
   var nextKey = 1;
 
   SearchEngine eng() => engine ?? (throw const CacheSearchException('internal', 'The search core is not open'));
+
+  CoreJob _job(int id) => jobs[id] ?? (throw const CacheSearchException('not_found', 'The job is no longer running in this core'));
+
+  void _freeJob(int id) {
+    _jobStartGates.remove(id)?.cancel();
+    jobs.remove(id)?.free();
+  }
 
   Object? handle(String op, Map<String, dynamic> a) {
     Object? result;
@@ -231,12 +241,21 @@ class CoreDispatcher {
       case 'convFree':
         convs.remove(a['conv'])?.free();
       case 'jobStart':
-        final j = CoreJob.start(native ?? (native = factory()), a['kind'] as String, (a['params'] as Map).cast<String, dynamic>());
+        final kind = a['kind'] as String;
+        final params = (a['params'] as Map).cast<String, dynamic>();
+        final j = CoreJob.start(native ?? (native = factory()), kind, params);
         final key = nextKey++;
         jobs[key] = j;
+        if (kind == 'layer_download' && params['start_paused'] == true) {
+          // A browser may vanish before it gives the job permission to start or saves its job number.
+          _jobStartGates[key] = Timer(const Duration(seconds: 30), () {
+            jobs[key]?.cancel();
+            _freeJob(key);
+          });
+        }
         result = key;
       case 'jobProgress':
-        final p = jobs[a['job']]!.progress();
+        final p = _job(a['job'] as int).progress();
         result = {
           'state': p.state.name,
           'done': p.done,
@@ -249,20 +268,22 @@ class CoreDispatcher {
           if (p.effective != null) 'effective': p.effective,
         };
       case 'jobCancel':
-        jobs[a['job']]!.cancel();
+        jobs[a['job']]?.cancel();
       case 'jobSet':
-        result = jobs[a['job']]!.set((a['pace'] as Map).cast<String, Object?>());
+        final id = a['job'] as int;
+        final pace = _job(id).set((a['pace'] as Map).cast<String, Object?>());
+        if (pace?['paused'] == false) _jobStartGates.remove(id)?.cancel();
+        result = pace;
       case 'jobFree':
-        jobs.remove(a['job'])?.free();
+        _freeJob(a['job'] as int);
       case 'close':
         for (final c in convs.values) {
           c.free();
         }
         convs.clear();
-        for (final j in jobs.values) {
-          j.free();
+        for (final id in jobs.keys.toList()) {
+          _freeJob(id);
         }
-        jobs.clear();
         engine?.close();
         engine = null;
       default:

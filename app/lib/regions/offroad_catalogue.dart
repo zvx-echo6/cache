@@ -153,6 +153,8 @@ class OffroadCatalogue {
   List<OffroadPack>? _packs;
   DateTime? _readAt;
 
+  List<OffroadPack> get knownPacks => _packs ?? const [];
+
   /// The published packs.
   Future<List<OffroadPack>> packs() async {
     final known = _packs;

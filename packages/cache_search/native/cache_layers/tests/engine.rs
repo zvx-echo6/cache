@@ -871,14 +871,14 @@ fn a_download_that_does_not_fit_the_disk_is_refused_before_it_starts() {
     let src = sc.path("huge.pmtiles");
     let mut w = Writer::create(&src).unwrap();
     let mut tiles = Vec::new();
-    for x in 0..8u32 {
-        for y in 0..8u32 {
-            tiles.push((pmtiles::zxy_to_id(3, x, y), 0u64, 4_000_000_000u32));
+    for x in 0..32u32 {
+        for y in 0..32u32 {
+            tiles.push((pmtiles::zxy_to_id(5, x, y), 0u64, 4_000_000_000u32));
         }
     }
     w.append(b"x").unwrap();
     tiles.sort();
-    w.finish(Header { tile_type: pmtiles::TYPE_PNG, tile_compression: pmtiles::COMP_NONE, max_zoom: 3, ..Default::default() }, &tiles, &json!({})).unwrap();
+    w.finish(Header { tile_type: pmtiles::TYPE_PNG, tile_compression: pmtiles::COMP_NONE, max_zoom: 5, ..Default::default() }, &tiles, &json!({})).unwrap();
     let bytes = Arc::new(std::fs::read(&src).unwrap());
     let host = fake_host(0, move |url, range| {
         if url == "/huge.pmtiles" {
@@ -892,9 +892,9 @@ fn a_download_that_does_not_fit_the_disk_is_refused_before_it_starts() {
     let inner = engine(&sc);
     inner
         .save_user_def(&json!({"format": 1, "id": "huge", "title": "H", "kind": "raster", "transform": "as_is",
-            "source": {"type": "pmtiles", "url": format!("http://127.0.0.1:{}/huge.pmtiles", host.port), "minzoom": 0, "maxzoom": 3, "tile_format": "png"}}).to_string())
+            "source": {"type": "pmtiles", "url": format!("http://127.0.0.1:{}/huge.pmtiles", host.port), "minzoom": 0, "maxzoom": 5, "tile_format": "png"}}).to_string())
         .unwrap();
-    let req = r#"{"layer":"huge","area":"h","bbox":[-179,-80,179,80],"minzoom":3,"maxzoom":3}"#;
+    let req = r#"{"layer":"huge","area":"h","bbox":[-179,-80,179,80],"minzoom":5,"maxzoom":5}"#;
     let plan = inner.plan(&AreaReq::parse(req).unwrap()).unwrap();
     assert_eq!(plan["ok_to_start"], false);
     assert_eq!(plan["problems"][0]["code"], "no_space");

@@ -454,13 +454,17 @@ pub struct Group {
 /// The merged reads for tile ranges `want` ((offset, length) in the tile data): neighbours closer than [MAX_GAP_BYTES] share a
 /// read of at most [MAX_GROUP_BYTES]; in the order of the file.
 pub fn groups(want: &[(u64, u32)]) -> Vec<Group> {
+    groups_with_gap(want, MAX_GAP_BYTES)
+}
+
+pub(crate) fn groups_with_gap(want: &[(u64, u32)], max_gap: u64) -> Vec<Group> {
     let mut order: Vec<usize> = (0..want.len()).collect();
     order.sort_by_key(|&i| want[i].0);
     let mut groups: Vec<Group> = Vec::new();
     for i in order {
         let (o, l) = (want[i].0, want[i].1 as u64);
         match groups.last_mut() {
-            Some(g) if o <= g.offset + g.len + MAX_GAP_BYTES && (o + l).max(g.offset + g.len) - g.offset <= MAX_GROUP_BYTES => {
+            Some(g) if o <= g.offset + g.len + max_gap && (o + l).max(g.offset + g.len) - g.offset <= MAX_GROUP_BYTES => {
                 g.len = (o + l).max(g.offset + g.len) - g.offset;
                 g.members.push(i);
             }

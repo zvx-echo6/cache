@@ -150,7 +150,7 @@ fn user_err(e: cache_user::Error) -> Error {
     Error::new(ErrorCode::from_str_code(e.code), e.message)
 }
 
-fn layers_err(e: cache_layers::Error) -> Error {
+pub(crate) fn layers_err(e: cache_layers::Error) -> Error {
     let mut r = Error::new(ErrorCode::from_str_code(e.code), e.message);
     r.space = e.space;
     r

@@ -49,7 +49,8 @@ class _Regions extends Fake implements RegionsState {
   var attempts = 0;
 
   @override
-  Future<void> download(RegionRecord r, {required bool routing, required bool map, bool places = false, bool offroad = false, bool anyway = false}) async {
+  Future<void> download(RegionRecord r, {required bool routing, required bool map, bool places = false, bool offroad = false,
+      bool mapDeferred = false, bool anyway = false}) async {
     attempts++;
     if (attempts == 1) throw StateError('offline');
   }
