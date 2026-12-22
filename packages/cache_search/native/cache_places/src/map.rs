@@ -883,7 +883,8 @@ impl PlacesCore {
                 }
                 continue;
             }
-            if kept.iter().any(|(_, k)| k.kind_t == c.kind_t && norm(&k.name) == norm(&c.name) && haversine_km(k.lat, k.lon, c.lat, c.lon) < 0.3) {
+            let peak = crate::kind::is_peak(c.kind_id.as_deref()) || matches!(c.kind.as_str(), "Peak" | "Volcano");
+            if !peak && kept.iter().any(|(_, k)| k.kind_t == c.kind_t && norm(&k.name) == norm(&c.name) && haversine_km(k.lat, k.lon, c.lat, c.lon) < 0.3) {
                 continue;
             }
             kept.push((s, c));

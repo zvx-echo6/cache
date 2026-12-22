@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
 pub(crate) fn mapped_elevation_source(kind: Option<&str>) -> &'static str {
-    if matches!(kind, Some("peak" | "volcano")) {
+    if crate::kind::is_peak(kind) {
         "map data (surveyed summit elevation)"
     } else {
         "map data (mapped elevation)"

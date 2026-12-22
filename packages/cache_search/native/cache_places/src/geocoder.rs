@@ -693,7 +693,8 @@ impl PackGeocoder {
             if !seen.insert(h.address.clone()) {
                 continue;
             }
-            let peak = h.category.as_deref() == Some("peak") || matches!(h.kind_id.as_deref(), Some("peak" | "volcano"));
+            let peak = h.category.as_deref() == Some("peak") || crate::kind::is_peak(h.kind_id.as_deref())
+                || crate::kind::is_peak(h.what.as_deref());
             if !peak && kept.iter().any(|k| k.kind == h.kind && norm(&k.name) == norm(&h.name) && haversine_km(k.lat, k.lon, h.lat, h.lon) < 0.3) {
                 continue;
             }
