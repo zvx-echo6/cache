@@ -72,6 +72,8 @@ unknown); reference article `<ZIM title>: <article title>`; video concept `<vide
 
 Nothing found: `No results found.`
 
+A weak library match gives the same text: a library whose settings carry `strong_match_min` (see LIBRARY-FORMAT.md) shows nothing for a query whose best cosine to it is under that value, so the answer is `No results found.` when nothing else matches. The text, the numbering and the number of results are otherwise unchanged.
+
 What it searches: every installed source except a saved video's captions, which the app's own search (Home, Videos)
 finds and the assistant does not (decided for 1.1). Captions inside a ZIM are searched.
 

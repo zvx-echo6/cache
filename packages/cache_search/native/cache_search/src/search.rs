@@ -879,6 +879,19 @@ impl Handle {
             .filter(|(src_i, _)| is_guide(*src_i))
             .flat_map(|(_, hits)| hits.iter().map(|h| h.score))
             .fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x))));
+
+        // The strong-match gate: a library whose settings give `strong_match_min` and whose best meaning (cosine) score
+        // for this query is below it has no strong match; its hits are left out below, unless a hit is marked
+        // `exempt_from_strong_match`. A library with no value, or with no meaning list for this query, is never gated.
+        let weak_libs: HashSet<usize> = libs
+            .iter()
+            .filter_map(|(src_i, hits)| {
+                let Source::Library(l) = &self.sources[*src_i] else { return None };
+                let min = l.settings.strong_match_min?;
+                let best = hits.iter().map(|h| h.score).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.max(x))))?;
+                (best < min).then_some(*src_i)
+            })
+            .collect();
         let order = demote_guide(order, gate_score, GUIDE_GATE, |e| match e {
             Entry::Zim(..) | Entry::Pdf(..) | Entry::Kw(..) => false,
             Entry::Lib(li, _) => is_guide(libs[*li].0),
@@ -929,6 +942,9 @@ impl Handle {
                 Entry::Kw(ki, hi) => shown.push(Shown::Kw(ki, hi)),
                 Entry::Lib(li, hi) => {
                     let h = &libs[li].1[hi];
+                    if weak_libs.contains(&libs[li].0) && !h.exempt_from_strong_match {
+                        continue;
+                    }
                     if seen.insert(h.key.clone()) {
                         shown.push(Shown::Lib(libs[li].0, Box::new(h.clone())));
                     }
@@ -942,7 +958,7 @@ impl Handle {
                             _ => None,
                         },
                     };
-                    if let Some(h) = hit {
+                    if let Some(h) = hit.filter(|h| !weak_libs.contains(&src_i) || h.exempt_from_strong_match) {
                         if seen.insert(h.key.clone()) {
                             shown.push(Shown::Lib(src_i, Box::new(h)));
                         }

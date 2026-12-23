@@ -194,6 +194,9 @@ pub struct LibrarySettings {
     pub embedding: Embedding,
     /// The settings key: "auto" | "on" | "off".
     pub keyword_index: String,
+    /// The lowest best-match cosine at which this library counts as having a strong match for a query (`strong_match_min`).
+    /// None: no gate (every result is shown, as before). Valid only for this library's embedding model.
+    pub strong_match_min: Option<f32>,
     /// True when the settings were guessed from the payload (no settings object was given).
     pub guessed: bool,
 }
@@ -202,7 +205,7 @@ impl LibrarySettings {
     /// The settings in the v1 layout, plus `"guessed"`. Shown by `cs_status`.
     pub fn to_json(&self) -> Value {
         let f = &self.fields;
-        json!({
+        let mut v = json!({
             "format": 1,
             "library_id": self.library_id,
             "version": self.version,
@@ -222,7 +225,11 @@ impl LibrarySettings {
             },
             "keyword_index": self.keyword_index,
             "guessed": self.guessed,
-        })
+        });
+        if let Some(m) = self.strong_match_min {
+            v["strong_match_min"] = json!((m as f64 * 1e4).round() / 1e4);
+        }
+        v
     }
 
     /// The payload fields the core reads: text, title(s), summary, page, source_type, author, link, time, document and
@@ -351,7 +358,12 @@ impl LibrarySettings {
             Some(Value::String(s)) if matches!(s.as_str(), "auto" | "on" | "off") => s.clone(),
             Some(_) => return Err(Error::bad_json("keyword_index must be \"auto\", \"on\" or \"off\"")),
         };
-        Ok(LibrarySettings { library_id, version, title, fields, leave_out, embedding, keyword_index, guessed: false })
+        let strong_match_min = match o.get("strong_match_min") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) if n.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x)) => n.as_f64().map(|x| x as f32),
+            Some(_) => return Err(Error::bad_json("strong_match_min must be a number from 0 to 1")),
+        };
+        Ok(LibrarySettings { library_id, version, title, fields, leave_out, embedding, keyword_index, strong_match_min, guessed: false })
     }
 }
 
@@ -593,6 +605,7 @@ fn guess_settings(shard: &Shard, path: &Path) -> Result<LibrarySettings> {
         leave_out: Vec::new(),
         embedding: Embedding { vector: String::new(), model: String::new(), sha256: String::new(), dims: vector_dims(shard, "") },
         keyword_index: "auto".into(),
+        strong_match_min: None,
         guessed: true,
     })
 }
@@ -881,6 +894,9 @@ pub struct LibHit {
     pub key: String,
     /// Where a citation of the point opens (the mapped `link` and `time`); kept beside the numbering, never in results.
     pub cite: Cite,
+    /// The strong-match gate (`strong_match_min`) never hides a hit with this set. Always false today; the hook for a
+    /// later exact-title hit.
+    pub exempt_from_strong_match: bool,
 }
 
 /// A keyword hit of a library before its fields are built. `hit` is set when the source already returned the
@@ -1012,7 +1028,7 @@ impl LibSlot {
             Some(d) => format!("d\u{1}{d}\u{1}{title}"),
             None => format!("t\u{1}{title}\u{1}{snippet}"),
         };
-        LibHit { address: self.address(id), score, title, snippet, page: self.page_value(p), key, cite: self.cite(p) }
+        LibHit { address: self.address(id), score, title, snippet, page: self.page_value(p), key, cite: self.cite(p), exempt_from_strong_match: false }
     }
 
     /// The hit for a point found by the keyword index, read from the shard payload. `None` when the point is
@@ -1520,6 +1536,24 @@ mod tests {
         assert_eq!(parse_lib_address("lib:a/b/9f1c").unwrap(), ("a/b", "9f1c"));
         for bad in ["lib:", "lib:x", "lib:/1", "lib:x/", "zim:x/1"] {
             assert!(parse_lib_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn strong_match_min_parses_round_trips_and_defaults_to_off() {
+        let base = json!({"format":1,"library_id":"r","title":"R","fields":{"text":"content"}});
+        let s = LibrarySettings::parse(&base).unwrap();
+        assert_eq!(s.strong_match_min, None);
+        assert!(s.to_json().get("strong_match_min").is_none(), "left out when not set");
+        let mut v = base.clone();
+        v["strong_match_min"] = json!(0.57);
+        let s = LibrarySettings::parse(&v).unwrap();
+        assert_eq!(s.strong_match_min, Some(0.57));
+        assert_eq!(s.to_json()["strong_match_min"], json!(0.57));
+        for bad in [json!("x"), json!(-0.1), json!(1.5)] {
+            let mut v = base.clone();
+            v["strong_match_min"] = bad;
+            assert!(LibrarySettings::parse(&v).is_err());
         }
     }
 
