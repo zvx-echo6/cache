@@ -150,7 +150,7 @@ impl<'a> Evaluator<'a> {
         let end = value.find(|c: char| !c.is_ascii_digit() && !matches!(c, '.' | '-' | '+' | 'e' | 'E'))
             .ok_or_else(|| format!("expected a value in {unit}"))?;
         let suffix = value[end..].trim();
-        if suffix.is_empty() || suffix.starts_with(|c: char| matches!(c, '+' | '-')) {
+        if suffix.is_empty() || suffix.starts_with(['+', '-']) {
             return Err(format!("expected a real value in {unit}"));
         }
         real_number(&value[..end])

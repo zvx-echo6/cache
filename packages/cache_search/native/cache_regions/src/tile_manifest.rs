@@ -73,10 +73,8 @@ impl Directory {
         let stamp_before = stamp(&dir);
         let reusable = stamp_before.as_ref().is_some_and(Stamp::settled);
         let reused = reusable && self.stamp == stamp_before && stamp(&dir) == stamp_before;
-        if !reused {
-            if !self.read_entries(&dir, relative, stamp_before, reusable) {
-                self.read_entries(&dir, relative, stamp(&dir), false);
-            }
+        if !reused && !self.read_entries(&dir, relative, stamp_before, reusable) {
+            self.read_entries(&dir, relative, stamp(&dir), false);
         }
         have.extend(self.tiles.iter().cloned());
         // A leaf can change without touching any ancestor's timestamp.

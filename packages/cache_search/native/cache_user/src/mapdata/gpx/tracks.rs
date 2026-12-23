@@ -136,7 +136,7 @@ pub fn parse_tracks(bytes: &[u8]) -> crate::Result<GpxTrackFile> {
                     .filter(|v| (-20_000.0..=100_000.0).contains(v));
                 let sample = extension(p, "sample");
                 let elapsed_ms = sample.and_then(|x| x.attr("elapsedMs")).and_then(|v| v.parse::<i64>().ok())
-                    .filter(|&n| n >= 0 && n <= 86_400_000 * 366);
+                    .filter(|&n| (0..=86_400_000 * 366).contains(&n));
                 let height_source = elevation.map(|_| sample.and_then(|x| x.attr("heightSource"))
                     .and_then(HeightSource::parse).unwrap_or(HeightSource::Gpx));
                 points.push(GpxTrackPoint { lat, lon, time_ms, elevation, elapsed_ms, height_source });

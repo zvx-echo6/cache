@@ -226,11 +226,9 @@ struct Elevation {
 impl Elevation {
     fn point(&mut self, distance: f64, height: Option<f64>, source: HeightSource) {
         let same = self.source == Some(source);
-        if height.is_none() || !same {
-            if !self.run.is_empty() {
-                self.missing = true;
-                self.flush();
-            }
+        if (height.is_none() || !same) && !self.run.is_empty() {
+            self.missing = true;
+            self.flush();
         }
         if let Some(height) = height {
             self.source = Some(source);
