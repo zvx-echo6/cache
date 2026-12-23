@@ -9,13 +9,18 @@ fn unit_char(c: char) -> bool {
 }
 
 pub(super) fn prepare(input: &str, deadline: &Deadline) -> String {
+    let normalized = prepare_pass(input, None);
+    prepare_pass(&normalized, Some(deadline))
+}
+
+fn prepare_pass(input: &str, deadline: Option<&Deadline>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     let mut quote = None;
     let mut escaped = false;
     let mut boundary = true;
     while let Some(c) = rest.chars().next() {
-        if quote.is_none() && boundary {
+        if deadline.is_none() && quote.is_none() && boundary {
             if let Some(after_fluid) = rest.strip_prefix("fluid").filter(|s| s.starts_with(char::is_whitespace)) {
                 let label = after_fluid.trim_start();
                 let word = label.split(|ch: char| !unit_char(ch)).next().unwrap_or("");
@@ -37,7 +42,7 @@ pub(super) fn prepare(input: &str, deadline: &Deadline) -> String {
         } else if matches!(c, '"' | '\'') {
             quote = Some(c);
         } else if c == '/' && out[..out.len() - 1].trim_end().chars().last().is_some_and(|c| unit_char(c) || c == ')') {
-            if let Some((denominator, remainder)) = quantity_prefix(rest, deadline) {
+            if let Some((denominator, remainder)) = deadline.and_then(|deadline| quantity_prefix(rest, deadline)) {
                 out.push_str(" (");
                 out.push_str(denominator);
                 out.push(')');
@@ -56,11 +61,20 @@ fn quantity_prefix<'a>(input: &'a str, deadline: &Deadline) -> Option<(&'a str, 
         .last().map(|(i, c)| i + c.len_utf8())?;
     front[..number_end].replace('_', "").parse::<f64>().ok()?;
     let unit = front[number_end..].trim_start();
-    let rest = unit.trim_start_matches(unit_char);
-    if unit.len() == rest.len() || rest.starts_with(|c: char| c.is_ascii_digit() || c == '^') {
+    let mut rest = unit.trim_start_matches(unit_char);
+    if unit.len() == rest.len() || rest.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
     }
     let name = &unit[..unit.len() - rest.len()];
+    if let Some(power) = rest.trim_start().strip_prefix('^') {
+        let power = power.trim_start();
+        let digits = power.strip_prefix(['-', '+']).unwrap_or(power);
+        let after = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+        if after.len() == digits.len() || after.starts_with(|c: char| matches!(c, '.' | '^' | '(') || unit_char(c)) {
+            return None;
+        }
+        rest = after;
+    }
     // Probe in a separate context so constants and user variables keep fend's grammar.
     let test = evaluate_with_interrupt(&format!("1 {name}"), &mut context(), deadline).ok()?;
     if !test.get_main_result_spans().any(|span| span.kind() == SpanKind::Ident) {
@@ -70,11 +84,19 @@ fn quantity_prefix<'a>(input: &'a str, deadline: &Deadline) -> Option<(&'a str, 
 }
 
 pub(super) fn evaluate(input: &str, deadline: &Deadline) -> Result<String, String> {
+    if input.split(|c| !unit_char(c)).any(|unit| unit.eq_ignore_ascii_case("gtt")) {
+        return Err("For IV calculations use drip(volume, duration, actual drop factor from the IV set label).".into());
+    }
     let result = evaluate_with_interrupt(input, &mut context(), deadline)?;
     let main = result.get_main_result();
-    if input.contains('/') && input.split(|c| !unit_char(c)).any(|unit| unit.ends_with("Wh") || unit.ends_with("Ah"))
-        && !input.split_whitespace().any(|word| matches!(word, "to" | "as" | "in"))
-    {
+    let implicit_quotient = input.contains('/') && !input.split_whitespace().any(|word| matches!(word, "to" | "as" | "in"));
+    if implicit_quotient && main.contains(" / ") && result.get_main_result_spans().any(|span| span.kind() == SpanKind::Ident) {
+        // Fend can display mixed units even when their physical dimensions cancel.
+        if let Ok(scalar) = evaluate_with_interrupt(&format!("({input}) to 1"), &mut context(), deadline) {
+            return Ok(scalar.get_main_result().to_owned());
+        }
+    }
+    if implicit_quotient && input.split(|c| !unit_char(c)).any(|unit| unit.ends_with("Wh") || unit.ends_with("Ah")) {
         // A quotient such as Wh/W or Ah/A is elapsed time. Fend itself checks
         // the dimension and does the conversion.
         if let Ok(duration) = evaluate_with_interrupt(&format!("({input}) to hours"), &mut context(), deadline) {

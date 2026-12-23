@@ -311,7 +311,8 @@ same files. Private layers are shown like the rest.
     "place": {"type": "string", "minLength": 1, "maxLength": 300,
               "description": "Place name or coordinates (lat/lon, UTM, MGRS, Maidenhead). Omit for the phone's current location."},
     "from": {"type": "string", "minLength": 1, "maxLength": 300,
-             "description": "Starting place for distance, direction and terrain line of sight. Omit for distance from the phone."},
+             "description": "Starting place for distance and direction. Omit for distance from the phone."},
+    "line_of_sight": {"type": "boolean", "description": "With from, request radio terrain sampling. Report direct and Fresnel clearance separately."},
     "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna metres above ground (default 2)."},
     "to_height_m": {"type": "number", "minimum": 0, "description": "Destination antenna metres above ground (default 2)."},
     "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."},
@@ -335,7 +336,7 @@ For a destination, `distance_mi` (one decimal), `distance_m`, `bearing_deg` (tru
 
 Set `grid` to `utm`, `mgrs` or `maidenhead` to include that grid in the answer. The phone, a named point, and an input coordinate all work. Maidenhead input uses the centre of the four- or six-character grid cell. UTM and MGRS cover the UTM latitude bands. Give both `bearing_deg` and `distance_m` to estimate a destination from `place` or the phone's fix. Dead reckoning assumes one great-circle leg along the initial true bearing and cannot be combined with `from`.
 
-With `from`, `line_of_sight` samples installed terrain along the great-circle path at intervals of up to 10 m and corrects for curvature with a 4/3 effective Earth radius. It gives the path's `distance_m`, sampled ground elevations at both ends and antenna heights above them. Its `status` is `clear` or `blocked`, with `worst_at_m` measured from the start and `shortfall_m` giving the clearance deficit (zero when clear). A positive `frequency_mhz` adds a separate `fresnel_60` result with the same status and measurements for 60% of the first Fresnel zone. Both checks cover terrain as represented by the elevation grid. When the grid has a gap, the status is `terrain_missing`, with any available endpoint elevations and the distance of the missing sample. The optional heights and frequency require `from`.
+For a radio path, give `from` and set `line_of_sight` to true. An antenna height or frequency also requests sampling unless `line_of_sight` is false. A plain distance call with `from` does no path sampling. The radio check samples the installed terrain at intervals of up to 10 m over at most 200 km, with a 4/3 effective Earth radius. `direct_path_status` is `clear_at_sampled_points` or `blocked`. A frequency adds `fresnel_60.fresnel_clearance_status` using the separate test for 60% of the first Fresnel zone. Report both statuses distinctly. Each check gives `worst_at_m` from the start and `shortfall_m`, and the path result gives sampled ground elevations and antenna heights. A clear status covers the sampled points only. Missing samples give `assessment_status: terrain_missing`. A request above the limit gives `assessment_status: path_too_long`.
 
 `place` and `from` resolve saved places first, then exact names of user layer points, coordinates, and the places data. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
 
@@ -524,7 +525,7 @@ behaviour generalises to sources added later.
 ```json
 {"type": "function", "function": {
   "name": "calculate",
-  "description": "Exact arithmetic, formulas, unit conversions and dates. Use for every calculation and quote the result. Write a formal expression with units. Dates use YYYY-MM-DD or today. Add days or weeks to a date, or subtract two dates. Water: rain, tank, water, head, snow_water, ram_pump, boil, bleach, shock, iodine, latrine. Mixing: mix, dilute, percent. Food: canning, cure, cups, food_stock, calories, year_supply, cooked, game_yield, fridge. Growing: plant, garden, fertilizer, animal_weight, due, feed, livestock_water. Heat: firewood, cords, heatloss, insulation, burn_time, propane_left, snowload. Power: inverter, battery, solar, hydro, wind_power. Travel: tire, recovery, stopping, pace, offcourse, map_scale, optical, angle_height, slope, twelfths. Loads: rope, sling, pulley, concrete, boardfeet, rafter, sandbags, ice, material_weight. Weather: wind_chill, frostbite, heat_index, heat_water, dewpoint, lapse, sun, moon, utc, morse. Medical: dose, concentration, drip, burn_area, parkland, child_weight, maintenance, ors, oxygen, pregnancy_due, ascent. Radiation: fallout, fallout_dose, fallout_time, shelter_pf, radiation. Electrical: ohm, network, divider, led, rcode, smd, capcode, time_constant, reactance, resonance, coil, transformer, wire, fuse, pack, regulator, ac. Radio: fspl, fresnel, horizon, w_to_dbm, dbm_to_w, eirp, db, swr, link_margin, coax, stub, antenna, lora, offset.",
+  "description": "Exact arithmetic, formulas, unit conversions and dates. Quote the result with its conditions and cautions. Use drip with the actual IV set factor. Write a formal expression with units. Dates use YYYY-MM-DD or today. Add days or weeks to a date, or subtract two dates. Water: rain, tank, water, head, snow_water, ram_pump, boil, bleach, shock, iodine, latrine. Mixing: mix, dilute, percent. Food: canning, cure, cups, food_stock, calories, year_supply, cooked, game_yield, fridge. Growing: plant, garden, fertilizer, animal_weight, due, feed, livestock_water. Heat: firewood, cords, heatloss, insulation, burn_time, propane_left, snowload. Power: inverter, battery, solar, hydro, wind_power. Travel: tire, recovery, stopping, pace, offcourse, map_scale, optical, angle_height, slope, twelfths. Loads: rope, sling, pulley, concrete, boardfeet, rafter, sandbags, ice, material_weight. Weather: wind_chill, frostbite, heat_index, heat_water, dewpoint, lapse, sun, moon, utc, morse. Medical: dose, concentration, drip, burn_area, parkland, child_weight, maintenance, ors, oxygen, pregnancy_due, ascent. Radiation: fallout, fallout_dose, fallout_time, shelter_pf, radiation. Electrical: ohm, network, divider, led, rcode, smd, capcode, time_constant, reactance, resonance, coil, transformer, wire, fuse, pack, regulator, ac. Radio: fspl, fresnel, horizon, w_to_dbm, dbm_to_w, eirp, db, swr, link_margin, coax, stub, antenna, lora, offset.",
   "parameters": {"type": "object", "properties": {
     "expression": {"type": "string", "minLength": 1, "maxLength": 300,
                    "description": "Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. Use name(arguments) for named formulas, e.g. fspl(1 km, 915 MHz)."}},
@@ -557,17 +558,18 @@ RF calls take fend expressions with units, such as `fspl(1 km, 915 MHz)`, and re
 
 Other named calculations use the same formal syntax. A recognized call with missing or invalid arguments returns a
 `Usage:` line in the error detail. The result includes the calculation or table in `formula`, and safety-critical
-calculations include a fixed `caution` to convey with the result. Percent arguments take values such as `85%` or `0.85`.
-Kinds such as `oak` and `dial` are arguments. For scalar results with a convertible unit, append `to <unit>` after the call.
+calculations include a fixed `caution`. Give the result with all applicable conditions and the caution, including in voice mode. Ask carries the caution into the answer even if the model omits it. Percent arguments take values such as `85%` or `0.85`.
+Kinds such as `oak` and `dial` are arguments and may be double-quoted. For scalar results with a convertible unit, append `to <unit>` after the call.
 
 | Area | Examples |
 | --- | --- |
 | Water | `rain(100 m^2, 10 mm, 85%)`, `tank(cylinder, 6 ft, 4 ft)`, `boil(6500 ft)`, `water(group, 8, 2 days)` |
-| Food | `food_stock(4, 2000 kcal/day, 200 lb, white rice, 60 lb, pinto beans)`, `cups(all-purpose flour, 2 cups)`, `canning(5200 ft, dial)` |
-| Growing | `plant(tomato, indoors, 2026-05-20)`, `due(goat, 2026-11-03)`, `garden(60 lb, tomato)` |
-| Heat and power | `firewood(oak, 3 cords)`, `battery(runtime, 100 Ah, 12 V, 50%, 90%, 35 W)`, `burn_time(propane_mass, 20 lb, 18000 BTU/h)` |
+| Food | `cups(all-purpose flour, 2 cups)`, `canning(5200 ft, dial)`, `canning(5200 ft, peaches_hot_quarts, yellow_flesh)` |
+| Growing | `plant(tomato, indoors, 2026-05-20)`, `due(goat, 2026-11-03)`, `livestock_water(cow_calf_pair, 2, 3 days)` |
+| Heat and power | `firewood(oak, 3 cords)`, `battery(runtime, 100 Ah, 12 V, 50%, 90%, 35 W)`, `solar(controller, 400 W, 12 V)` |
+| Loads | `ice(5000 lb, clear, stationary)`, `rope(500 lbf, general, knotted)` |
 | Travel and weather | `pace(800, 64, 100 m)`, `wind_chill(20 degF, 20 mph)`, `sun(times, 43.615, -116.202, today)`, `moon(times, 43.615, -116.202, today)` |
-| Medical | `dose(20 kg, 10 mg/kg, 20 mg/mL, 100 mg)` uses supplied directions. `drip(100 mL, 30 min, 15)` uses the supplied tubing drop factor. |
+| Medical | `dose(20 kg, 10 mg/kg, 20 mg/mL, 100 mg)` uses supplied directions. `drip(100 mL, 30 min, 60 gtt/mL)` requires the factor from the actual IV set label. |
 | Electrical and radio | `wire(20 A, 10 ft, 12 V)`, `rcode(yellow violet red gold)`, `antenna(dipole, 7.15 MHz)`, `coax(lmr-400, 50 ft, 915 MHz)` |
 
 Sun and Moon times are in UTC and assume an unobstructed horizon. Medical dose calculations use the supplied prescription and label concentration.
@@ -599,7 +601,7 @@ impossible date such as `2026-02-30`, or a result outside the years 0001-9999) f
 `today` with no readable date in `now` fails with `unable to get the current date`.
 
 `assumptions` has one line for each unit in the expression whose definition varies by country or convention, in order of
-first appearance, each line once; it is empty when there are none. `drop`, `drops` and `gtt` give "1 drop = 0.05 mL".
+first appearance, each line once; it is empty when there are none. `drop` and `drops` give "1 drop = 0.05 mL". For IV tubing use `drip` with the actual labelled factor. General arithmetic has no `gtt` volume conversion.
 `gallon`, `gal`, `quart`, `qt`, `pint`, `pt`, `cup`, `fluid_ounce`, `floz`, `tablespoon`, `tbsp`, `teaspoon` and `tsp`
 (and their plurals) are US customary units and give "US customary units (1 gallon = 3.785 L)". For the imperial
 gallon write `imperial_gallon` (or `ukgal`): 4.54609 L, no assumption line. fend has no plain `ton`; use `short_ton`,

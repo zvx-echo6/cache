@@ -54,7 +54,7 @@ fn network(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     let [connection, kind, items @ ..] = a else { return Err(ARGS.into()); };
     if items.len() < 2 { return Err(ARGS.into()); }
     let unit = table(&[("resistor","ohm"),("capacitor","farad"),("inductor","henry")],kind)?;
-    let reciprocal = match *connection { "series" => *kind == "capacitor", "parallel" => *kind != "capacitor", _ => return Err(ARGS.into()) };
+    let reciprocal = match *connection { "series" => unit == "farad", "parallel" => unit != "farad", _ => return Err(ARGS.into()) };
     let mut sum = 0.0;
     for item in items {
         let x = f.p(item,unit)?;
@@ -86,21 +86,26 @@ fn led(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
         ("dissipation at selected value",drop*drop/selected,"W")],"series resistor = (supply − sum of specified LED forward voltages) / target current")
 }
 
-// Vishay's IEC colour and temperature-coefficient markings.
-// https://www.vishay.com/docs/20143/colorcod.pdf
+// IEC 60062:2016, Table 1.
+// https://cdn.standards.iteh.ai/samples/20940/4ae014b83a7c49adb888d27fd4b35b6b/IEC-60062-2016.pdf#page=9
 const COLORS: [&str; 10] = ["black","brown","red","orange","yellow","green","blue","violet","grey","white"];
 const TOLERANCE: &[(&str,f64)] = &[("brown",1.0),("red",2.0),("green",0.5),("blue",0.25),("violet",0.1),
-    ("grey",0.05),("gold",5.0),("silver",10.0)];
-const TCR: &[(&str,f64)] = &[("brown",100.0),("red",50.0),("orange",15.0),("yellow",25.0),("blue",10.0),("violet",5.0)];
+    ("orange",0.05),("yellow",0.02),("grey",0.01),("gold",5.0),("silver",10.0)];
+const TCR: &[(&str,f64)] = &[("black",250.0),("brown",100.0),("red",50.0),("orange",15.0),("yellow",25.0),
+    ("green",20.0),("blue",10.0),("violet",5.0),("grey",1.0)];
+
+fn band_colour(word: &str) -> &str {
+    if word.eq_ignore_ascii_case("gray") { "grey" } else { word }
+}
 
 fn band_digit(word: &str) -> Option<usize> {
-    let word = if word.eq_ignore_ascii_case("gray") { "grey" } else { word };
+    let word = band_colour(word);
     COLORS.iter().position(|c| c.eq_ignore_ascii_case(word))
 }
 
 fn band_multiplier(word: &str) -> Result<i32,String> {
     match word.to_ascii_lowercase().as_str() {
-        "gold" => Ok(-1), "silver" => Ok(-2),
+        "gold" => Ok(-1), "silver" => Ok(-2), "pink" => Ok(-3),
         _ => band_digit(word).map(|d| d as i32).ok_or_else(|| format!("unknown colour {word}")),
     }
 }
@@ -109,29 +114,35 @@ fn rcode(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     if let ["encode", res, tolerance] = a {
         let resistance = f.p(res,"ohm")?;
         let tol = 100.0*fraction(f,tolerance)?;
-        let tol = TOLERANCE.iter().find(|(_,pct)| (*pct-tol).abs()<1e-6).map(|(name,_)| *name).ok_or("unsupported tolerance")?;
+        let tol = if (tol - 20.0).abs() < 1e-6 { None } else {
+            Some(TOLERANCE.iter().find(|(_,pct)| (*pct-tol).abs()<1e-6).map(|(name,_)| *name).ok_or("unsupported tolerance")?)
+        };
         for digits in [2,3] {
             let exponent = resistance.log10().floor() as i32 - (digits-1);
             let significant = resistance / 10_f64.powi(exponent);
-            if (significant.round()-significant).abs() > 1e-7 || !(-2..=9).contains(&exponent) { continue; }
+            if (significant.round()-significant).abs() > 1e-7 || !(-3..=9).contains(&exponent) || (tol.is_none() && digits == 3) { continue; }
             let significant = format!("{:.*}",0,significant);
             if significant.len() != digits as usize { continue; }
             let mut bands = significant.bytes().map(|b| COLORS[(b-b'0') as usize]).collect::<Vec<_>>();
-            bands.push(match exponent { -2 => "silver", -1 => "gold", d => COLORS[d as usize] });
-            bands.push(tol);
-            return Answer::text(bands.join(" "), "IEC resistor colour bands for the exact supplied nominal value and tolerance");
+            bands.push(match exponent { -3 => "pink", -2 => "silver", -1 => "gold", d => COLORS[d as usize] });
+            if let Some(tol) = tol { bands.push(tol); }
+            return Answer::text(bands.join(" "), "IEC 60062:2016 resistor colour bands for the supplied nominal value and tolerance");
         }
         return Err("resistance cannot be represented by four or five standard bands".into());
     }
     let [bands] = a else { return Err(ARGS.into()) };
     let bands: Vec<_> = bands.split_whitespace().collect();
-    let digits = match bands.len() { 4 => 2, 5 | 6 => 3, _ => return Err("use four, five or six bands".into()) };
+    let digits = match bands.len() { 3 | 4 => 2, 5 | 6 => 3, _ => return Err("use three, four, five or six bands".into()) };
     let mut significant = 0;
     for band in &bands[..digits] { significant = 10*significant + band_digit(band).ok_or("invalid digit colour")?; }
     let value = significant as f64 * 10_f64.powi(band_multiplier(bands[digits])?);
-    let mut readings = vec![("resistance",value,"ohm"),("tolerance",table(TOLERANCE,bands[digits+1])?,"%")];
-    if bands.len() == 6 { readings.push(("temperature coefficient",table(TCR,bands[5])?,"ppm/K")); }
-    Answer::readings(&readings,"IEC colour digit bands, multiplier, tolerance and optional temperature coefficient")
+    let tolerance = match bands.get(digits + 1) {
+        Some(band) => table(TOLERANCE, band_colour(band))?,
+        None => 20.0,
+    };
+    let mut readings = vec![("resistance",value,"ohm"),("tolerance",tolerance,"%")];
+    if bands.len() == 6 { readings.push(("temperature coefficient",table(TCR,band_colour(bands[5]))?,"ppm/K")); }
+    Answer::readings(&readings,"IEC 60062:2016 colour digit bands, multiplier, tolerance and optional temperature coefficient")
 }
 
 // https://www.bourns.com/docs/product-datasheets/cr-a.pdf#page=10

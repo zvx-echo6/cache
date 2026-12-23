@@ -340,7 +340,7 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     assert_eq!(v["direction"], "NW");
     assert_eq!(v["distance_note"], "straight-line from Burley, ID");
     assert_eq!(v["distance_mi"], 142.6);
-    assert_eq!(v["line_of_sight"]["status"], "terrain_missing");
+    assert!(v.get("line_of_sight").is_none());
     assert_eq!(run(tool, Some(&fix), json!({"place": "Boise", "from": "Nowhereville"}))["error"]["type"], "geocode_empty");
     assert_eq!(run(tool, Some(&fix), json!({"from": "Boise"}))["error"]["type"], "bad_arguments");
 }
@@ -415,7 +415,7 @@ fn locate_samples_installed_terrain_for_line_of_sight() {
         let locate = cache_places::LocateTool::new(packs, geo).with_elevation(slot);
         let places = Endpoints(end_lon);
         let ctx = ToolCtx { location: None, places: &places, now: FIXTURE_NOW, geocoder: None, live_fetcher: None };
-        let mut args = json!({"place": "End", "from": "Start"});
+        let mut args = json!({"place": "End", "from": "Start", "line_of_sight": true});
         args.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
         let ToolOutput::Json(answer) = locate.run(&ctx, &args).unwrap() else { panic!("expected JSON") };
         let path = &answer["line_of_sight"];
@@ -425,26 +425,26 @@ fn locate_samples_installed_terrain_for_line_of_sight() {
     };
 
     let ridge = evaluate(0.009, Some(115.0), json!({}));
-    assert_eq!(ridge["status"], "blocked");
+    assert_eq!(ridge["direct_path_status"], "blocked");
     assert_eq!(ridge["from_height_m"], 2.0);
     assert!((495.0..505.0).contains(&ridge["worst_at_m"].as_f64().unwrap()), "{ridge}");
     assert!((13.0..13.1).contains(&ridge["shortfall_m"].as_f64().unwrap()), "{ridge}");
     let raised = evaluate(0.009, Some(115.0), json!({"from_height_m": 20, "to_height_m": 20}));
-    assert_eq!(raised["status"], "clear");
+    assert_eq!(raised["direct_path_status"], "clear_at_sampled_points");
     assert_eq!(raised["shortfall_m"], 0.0);
 
     let flat = evaluate(0.009, Some(100.0), json!({"frequency_mhz": 915}));
-    assert_eq!(flat["status"], "clear");
-    assert_eq!(flat["fresnel_60"]["status"], "blocked");
+    assert_eq!(flat["direct_path_status"], "clear_at_sampled_points");
+    assert_eq!(flat["fresnel_60"]["fresnel_clearance_status"], "blocked");
     assert!((3.4..3.5).contains(&flat["fresnel_60"]["shortfall_m"].as_f64().unwrap()), "{flat}");
 
     let curvature = evaluate(0.27, Some(100.0), json!({}));
-    assert_eq!(curvature["status"], "blocked");
+    assert_eq!(curvature["direct_path_status"], "blocked");
     assert!((14_990.0..15_030.0).contains(&curvature["worst_at_m"].as_f64().unwrap()), "{curvature}");
     assert!((11.2..11.4).contains(&curvature["shortfall_m"].as_f64().unwrap()), "{curvature}");
 
     let missing = evaluate(0.009, None, json!({"frequency_mhz": 915}));
-    assert_eq!(missing["status"], "terrain_missing");
+    assert_eq!(missing["assessment_status"], "terrain_missing");
     assert!(missing.get("fresnel_60").is_none());
     assert!(missing.get("shortfall_m").is_none());
     assert!((480.0..510.0).contains(&missing["missing_at_m"].as_f64().unwrap()), "{missing}");
@@ -887,4 +887,57 @@ fn locate_weak_near_is_not_used_as_the_bias() {
     assert!(plain["place_name"].as_str().unwrap().contains("Magic Valley"), "{plain}");
     let weak = run(l, Some(&twin), json!({"place": "St. Luke's", "near": "Alphonsus location"}));
     assert_eq!(weak["place_name"], plain["place_name"]);
+}
+
+#[test]
+fn review_signed_zero_in_dms() {
+    let ts = tools(&PlacesCfg { packs: vec![], merged_dir: None, elevation_pmtiles: None });
+    let locate = tool(&ts, "locate");
+    let reply = run(locate, None, json!({"place": "-0°30′ 0°30′"}));
+    assert_eq!(reply["lat"], -0.5, "{reply}");
+    assert_eq!(reply["lon"], 0.5, "{reply}");
+}
+
+#[test]
+fn review_distance_only_and_radio_request_bound() {
+    use cache_tool::places::{PointElevation, PointElevationSlot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Terrain(AtomicUsize);
+    impl PointElevation for Terrain {
+        fn elevation_m(&self, _lat: f64, _lon: f64) -> Option<f64> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(0.0)
+        }
+    }
+    let packs = Arc::new(PackSet::new(Vec::new(), None));
+    let geo = Arc::new(PackGeocoder::new(packs.clone()));
+    let terrain = Arc::new(Terrain(AtomicUsize::new(0)));
+    let slot: PointElevationSlot = Arc::new(std::sync::RwLock::new(Some(terrain.clone())));
+    let locate = cache_places::LocateTool::new(packs, geo).with_elevation(slot);
+    let distance = run(&locate, None, json!({"from": "0, 0", "place": "0, 1"}));
+    assert!(distance["distance_m"].as_f64().unwrap() > 100_000.0);
+    assert!(distance.get("line_of_sight").is_none(), "{distance}");
+    assert!(terrain.0.load(Ordering::Relaxed) <= 1);
+    let far = run(&locate, None, json!({"from": "0, 0", "place": "0, 179", "line_of_sight": true}));
+    assert_eq!(far["line_of_sight"]["assessment_status"], "path_too_long", "{far}");
+    assert!(terrain.0.load(Ordering::Relaxed) < 10);
+}
+
+#[test]
+fn review_radio_statuses_distinguish_direct_and_fresnel() {
+    use cache_tool::places::{PointElevation, PointElevationSlot};
+
+    struct Flat;
+    impl PointElevation for Flat {
+        fn elevation_m(&self, _lat: f64, _lon: f64) -> Option<f64> { Some(0.0) }
+    }
+    let packs = Arc::new(PackSet::new(Vec::new(), None));
+    let geo = Arc::new(PackGeocoder::new(packs.clone()));
+    let slot: PointElevationSlot = Arc::new(std::sync::RwLock::new(Some(Arc::new(Flat))));
+    let locate = cache_places::LocateTool::new(packs, geo).with_elevation(slot);
+    let reply = run(&locate, None, json!({"from": "0, 0", "place": "0, 0.009", "frequency_mhz": 915}));
+    let radio = &reply["line_of_sight"];
+    assert_eq!(radio["direct_path_status"], "clear_at_sampled_points", "{radio}");
+    assert_eq!(radio["fresnel_60"]["fresnel_clearance_status"], "blocked", "{radio}");
 }

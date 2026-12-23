@@ -313,6 +313,20 @@ class ToolLoop {
     final prompt = _lastPrompt = systemPrompt?.call() ?? kSystemPrompt;
     var finalAnswer = false;
     var searched = false;
+    final cautions = <String>{};
+    Future<void> addResult(ToolCall call) async {
+      final caution = await _addResult(call);
+      if (caution != null) cautions.add(caution);
+    }
+
+    String withCautions(String text) {
+      final missing = cautions.where((caution) => !text.contains(caution));
+      return [
+        if (text.isNotEmpty) text,
+        ...missing,
+      ].join('\n\n');
+    }
+
     try {
       await _loadSchemas();
       if (seed != null) {
@@ -321,7 +335,7 @@ class ToolLoop {
         final step = _stepOf(call);
         yield TurnUpdate(phase: TurnPhase.searching, activeTool: seed.name, step: step);
         _messages.add({'role': 'assistant', 'content': null, 'tool_calls': [call.toJson()]});
-        await _addResult(call);
+        await addResult(call);
         yield TurnUpdate(phase: TurnPhase.thinking, finishedStep: _finished(step));
       }
       while (true) {
@@ -329,8 +343,9 @@ class ToolLoop {
         // finished and its result is kept, but no further generation starts. The turn ends as one stopped before the model's
         // first word does: an empty answer in the conversation and the done update.
         if (_stopped) {
-          _messages.add({'role': 'assistant', 'content': ''});
-          yield TurnUpdate(phase: TurnPhase.done, promptTokens: promptTokens, generatedTokens: generatedTokens);
+          final text = withCautions('');
+          _messages.add({'role': 'assistant', 'content': text});
+          yield TurnUpdate(phase: TurnPhase.done, text: text, promptTokens: promptTokens, generatedTokens: generatedTokens);
           return;
         }
         // After kMaxToolRounds rounds the same tool schemas are still sent (a request without them renders a different prompt,
@@ -395,16 +410,17 @@ class ToolLoop {
             final step = _stepOf(call);
             yield TurnUpdate(phase: TurnPhase.searching, activeTool: call.name, step: step);
             if (usesSources(call.name)) searched = true;
-            await _addResult(call);
+            await addResult(call);
             yield TurnUpdate(phase: TurnPhase.thinking, finishedStep: _finished(step));
           }
           rounds++;
           continue;
         }
 
-        // The person reads the answer without any tool call the model wrote as text; the conversation keeps what it wrote.
-        final check = checkCitations(stripToolCalls(last.content), _results.keys.toSet());
-        _messages.add({'role': 'assistant', 'content': last.content});
+        // The shared text/voice answer and its saved transcript both carry the calculator's required cautions.
+        final answer = withCautions(last.content);
+        final check = checkCitations(stripToolCalls(answer), _results.keys.toSet());
+        _messages.add({'role': 'assistant', 'content': answer});
         yield TurnUpdate(
           phase: TurnPhase.done,
           text: check.text.trim(),
@@ -418,9 +434,9 @@ class ToolLoop {
       }
     } on ContextFullException catch (e) {
       logError('Ask: the chat is full (${e.detail})');  // the engine text goes to the log, never to the screen
-      yield const TurnUpdate(phase: TurnPhase.done, chatFull: true);
+      yield TurnUpdate(phase: TurnPhase.done, text: withCautions(''), chatFull: true);
     } catch (e) {
-      yield TurnUpdate(phase: TurnPhase.done, error: e.toString().replaceFirst('Bad state: ', ''));
+      yield TurnUpdate(phase: TurnPhase.done, text: withCautions(''), error: e.toString().replaceFirst('Bad state: ', ''));
     }
   }
 
@@ -446,13 +462,21 @@ class ToolLoop {
       };
 
   /// Runs [call] and adds its tool message; an `act` call that needs a tap shows its confirm card.
-  Future<void> _addResult(ToolCall call) async {
+  Future<String?> _addResult(ToolCall call) async {
     final content = await _runCall(call);
     _messages.add({'role': 'tool', 'tool_call_id': call.id, 'content': content});
     if (call.name == 'act') {
       final card = ConfirmCard.fromResult(call.id, call.argumentsMap, content);
       if (card != null) onConfirmations?.call([card]);
     }
+    if (call.name != 'calculate') return null;
+    try {
+      final reply = jsonDecode(content);
+      if (reply case {'ok': true, 'caution': final String caution} when caution.isNotEmpty) return caution;
+    } on FormatException {
+      // A failed tool may return a plain-text error.
+    }
+    return null;
   }
 
   /// Runs one tool call and returns the tool message content: `[n] title — snippet`, one per line.

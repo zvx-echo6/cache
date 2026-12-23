@@ -502,7 +502,7 @@ fn parse_degrees(text: &str) -> Option<Parsed> {
         if g.is_empty() || g.len() > 3 {
             return None;
         }
-        let neg = g[0].0 < 0.0 || (g[0].0 == 0.0 && false);
+        let neg = g[0].0.is_sign_negative();
         let deg = g[0].0.abs();
         let min = g.get(1).map(|m| m.0).unwrap_or(0.0);
         let sec = g.get(2).map(|m| m.0).unwrap_or(0.0);
@@ -514,7 +514,7 @@ fn parse_degrees(text: &str) -> Option<Parsed> {
             v = -v;
         }
         if let Some(h) = signs[k] {
-            if g[0].0 < 0.0 {
+            if neg {
                 return None;
             }
             if h == 'S' || h == 'W' {

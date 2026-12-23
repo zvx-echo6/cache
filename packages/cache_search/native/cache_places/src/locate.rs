@@ -149,7 +149,8 @@ impl Tool for LocateTool {
                 "place": {"type": "string", "minLength": 1, "maxLength": 300,
                           "description": "Place name or coordinates (lat/lon, UTM, MGRS, Maidenhead). Omit for the phone's current location."},
                 "from": {"type": "string", "minLength": 1, "maxLength": 300,
-                         "description": "Starting place for distance, direction and terrain line of sight. Omit for distance from the phone."},
+                         "description": "Starting place for distance and direction. Omit for distance from the phone."},
+                "line_of_sight": {"type": "boolean", "description": "With from, request radio terrain sampling. Report direct and Fresnel clearance separately."},
                 "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna metres above ground (default 2)."},
                 "to_height_m": {"type": "number", "minimum": 0, "description": "Destination antenna metres above ground (default 2)."},
                 "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."},
@@ -243,7 +244,7 @@ impl Tool for LocateTool {
             );
             out.insert("distance_note".into(), json!(note));
         }
-        if let Some(origin) = origin {
+        if let (Some(origin), Some(path_options)) = (origin, path_options) {
             let terrain = self.elevation.read().unwrap_or_else(|e| e.into_inner()).clone();
             out.insert("line_of_sight".into(), line_of_sight::check(
                 terrain.as_deref(), (origin.lat, origin.lon), (lat, lon), &path_options,

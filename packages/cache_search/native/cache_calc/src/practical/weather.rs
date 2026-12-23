@@ -204,7 +204,10 @@ fn sun(a: &[&str], f: &mut Evaluator<'_>, now: &str) -> Calc {
     }
     let day_span = 4.0 * rise.acos().to_degrees();
     if given {
-        return Answer::measure((noon + day_span - minute).clamp(0.0, 2.0 * day_span), "min", "remaining daylight before apparent sunset, bounded by the day's daylight duration");
+        // The solar day centred at noon can straddle either UTC midnight.
+        let offset = (minute - noon + 720.0).rem_euclid(1440.0) - 720.0;
+        let minutes = if offset.abs() <= day_span { day_span - offset } else { 0.0 };
+        return Answer::measure(minutes, "min", "remaining daylight in the apparent sunrise-to-sunset interval containing the requested time");
     }
     let mut result = format!("Sunrise {}\nSolar noon {}\nSunset {}", utc_clock(noon-day_span), utc_clock(noon), utc_clock(noon+day_span));
     let twilight = hour_angle(96.0);

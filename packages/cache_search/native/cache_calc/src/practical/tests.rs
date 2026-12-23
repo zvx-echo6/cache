@@ -45,7 +45,7 @@ fn references_cover_every_named_calculation() {
         ("canning(5200 ft, dial)", "13 psi"),
         ("canning(1000 ft, weighted)", "10 psi"),
         ("canning(1001 ft, weighted)", "15 psi"),
-        ("canning(5200 ft, peaches_hot_quarts)", "35 min"),
+        ("canning(5200 ft, peaches_hot_quarts, yellow_flesh)", "35 min"),
         ("cure(1 kg, 156, 6.25%)", "Cure #1 = 2.496 g"),
         ("cups(all-purpose flour, 2 cups)", "240 g"),
         ("cups(rolled oats, 89 g)", "1 cup"),
@@ -108,9 +108,9 @@ fn references_cover_every_named_calculation() {
         ("rafter(12 ft, 5)", "13 ft"),
         ("sandbags(50 ft, 2 ft)", "1050 bags"),
         ("sandbags(50 ft, 1 ft)", "400 bags"),
-        ("ice(walking, white)", "8 in"),
-        ("ice(snowmobile, white)", "14 in"),
-        ("ice(5000 lb, clear)", "10 in"),
+        ("ice(200 lb, white, travel)", "8 in"),
+        ("ice(2450 lb, white, travel)", "14 in"),
+        ("ice(5000 lb, clear, travel)", "10 in"),
         ("material_weight(2 m^3, 1000 kg/m^3)", "2000 kg"),
         ("material_weight(1 ft^3, concrete) to lb", "150"),
         ("wind_chill(20 degF, 20 mph)", "4.24278 °F"),
@@ -217,7 +217,7 @@ fn critical_calculations_embed_safety_text() {
         ("wire(20 A, 10 ft, 12 V)", "ampacity"),
         ("pack(lifepo4, 100 Ah, 4, 2)", "lithium"),
         ("sling(100 lbf, 120°)", "rated gear"),
-        ("ice(walking, white)", "Ice is never fully safe"),
+        ("ice(200 lb, white, travel)", "Ice is never fully safe"),
         ("snowload(2 ft, 20 lb/ft^3)", "cannot certify a roof"),
     ];
     for (expression, expected) in cases {
@@ -237,4 +237,133 @@ fn lunar_times_agree_with_the_boise_ephemeris() {
     assert!((minute - 35).abs() <= 5, "{moon}");
     let before = calculate("moon(position, 43.615, -116.202, 2026-12-22, 21:00)");
     assert!(before["result"].as_str().unwrap().contains("below the apparent horizon"), "{before}");
+}
+
+fn review_result(expression: &str) -> String {
+    let reply = calculate(expression);
+    reply["result"].as_str().unwrap_or_else(|| panic!("{expression}: {reply}")).to_owned()
+}
+
+fn review_error(expression: &str, expected: &str) {
+    let reply = calculate(expression);
+    assert_eq!(reply["error"]["type"], "calc_failed", "{reply}");
+    assert!(reply.to_string().contains(expected), "{reply}");
+}
+
+#[test]
+fn review_bleach_published_doses() {
+    for (volume, condition, drops) in [("1 L", "clear", 2), ("1 L", "cloudy", 4), ("1 qt", "clear", 2), ("1 gal", "cloudy", 16)] {
+        assert!(review_result(&format!("bleach({volume}, 7.5%, {condition})")).contains(&format!("unscented bleach = {drops} drops")));
+    }
+}
+
+#[test]
+fn review_disinfectants_warn_about_parasites_and_label() {
+    for expression in ["bleach(1 L, 7.5%, clear)", "shock(20 L)", "iodine(1 L, clear)"] {
+        assert!(calculate(expression)["caution"].as_str().unwrap().contains("Cryptosporidium"), "{expression}");
+    }
+    assert!(calculate("bleach(1 L, 7.5%, clear)")["caution"].as_str().unwrap().starts_with("Follow the product label"));
+}
+
+#[test]
+fn review_peaches_require_yellow_flesh() {
+    review_error("canning(5200 ft, peaches_hot_quarts)", "yellow_flesh");
+    review_error("canning(5200 ft, peaches_hot_quarts, white_flesh)", "Freeze white-flesh peaches");
+    assert!(review_result("canning(5200 ft, peaches_hot_quarts, yellow_flesh)").starts_with("35 min"));
+    let caution = calculate("canning(5200 ft, peaches_hot_quarts, yellow_flesh)")["caution"].as_str().unwrap().to_owned();
+    assert!(caution.contains("Freeze white-flesh peaches"), "{caution}");
+    assert!(!caution.contains("Pressure-can"), "{caution}");
+}
+
+#[test]
+fn review_refrigeration_discards_after_uncooled_outage() {
+    let reply = calculate("fridge(fridge, 4 h)");
+    let caution = reply["caution"].as_str().unwrap();
+    for fact in ["4 hours without power or another cold source", "40 °F", "outage duration alone"] {
+        assert!(caution.contains(fact), "{reply}");
+    }
+}
+
+#[test]
+fn review_quoted_kind_from_voice_replay() {
+    let reply = calculate(r#"fridge("fridge", 6 h)"#);
+    assert!(reply["caution"].as_str().is_some_and(|caution|
+        caution.contains("4 hours without power or another cold source")), "{reply}");
+    assert_eq!(calculate(r#"cups("all-purpose flour", 2 cups)"#)["result"], "240 g");
+}
+
+#[test]
+fn review_mppt_output_above_pv_input_current() {
+    review_error("solar(controller, 10 A)", "array watts");
+    assert!(review_result("solar(controller, 400 W, 12 V)").starts_with("41.6667 A"));
+    assert!(calculate("solar(controller, 400 W, 12 V)")["caution"].as_str().unwrap().contains("PV input current"));
+}
+
+#[test]
+fn review_ice_stays_within_applicable_weight_table() {
+    review_error("ice(5000 lb, clear)", "travel|stationary");
+    assert!(review_result("ice(5000 lb, clear, travel)").starts_with("10 in"));
+    assert!(review_result("ice(5000 lb, clear, stationary)").starts_with("18 in"));
+    review_error("ice(20001 lb, clear, travel)", "table");
+    review_error("ice(5000 lb, white, stationary)", "clear ice");
+}
+
+#[test]
+fn review_personnel_rope_requires_rated_equipment() {
+    review_error("rope(5000 lbf, people, knotted)", "equipment rated for the intended use");
+}
+
+#[test]
+fn review_altitude_warns_before_zero_ascent_nights() {
+    let reply = calculate("ascent(0 m, 3000 m)");
+    let caution = reply["caution"].as_str().unwrap();
+    assert!(caution.contains("2,750 m") && caution.contains("3 nights") && caution.contains("500 m"), "{reply}");
+    assert!(!reply["result"].as_str().unwrap().starts_with("minimum ascent nights"), "{reply}");
+}
+
+#[test]
+fn review_drip_uses_only_the_labelled_iv_set_factor() {
+    review_error("1 gtt to mL", "drip");
+    review_error("drip(100 mL, 30 min)", "set label");
+    assert!(review_result("drip(100 mL, 30 min, 60 gtt/mL)").contains("estimated drip rate = 200 drops/min"));
+}
+
+#[test]
+fn review_denominator_grouping_with_powers_and_spelled_units() {
+    assert_eq!(review_result("12 L / 0.008 m^3"), "1.5");
+    assert_eq!(review_result("12 fluid ounces / 0.8 fluid ounces"), "15");
+}
+
+#[test]
+fn review_capacitor_case_and_swr_display() {
+    assert_eq!(review_result("network(series, Capacitor, 1 uF, 1 uF) to uF"), "0.5 uF");
+    assert!(review_result("swr(ratio, 3)").starts_with("SWR = 3:1\n"));
+}
+
+#[test]
+fn review_iec_2016_resistor_bands() {
+    for (bands, expected) in [("brown black red", "tolerance = 20 %"), ("brown black pink orange", "tolerance = 0.05 %"),
+        ("brown black red yellow", "tolerance = 0.02 %"), ("brown black red grey", "tolerance = 0.01 %"),
+        ("brown black black red grey black", "temperature coefficient = 250 ppm/K"),
+        ("brown black black red grey green", "temperature coefficient = 20 ppm/K"),
+        ("brown black black red grey grey", "temperature coefficient = 1 ppm/K")] {
+        assert!(review_result(&format!("rcode({bands})")).contains(expected), "{bands}");
+    }
+    assert!(review_result("rcode(brown black pink orange)").contains("resistance = 0.01 ohm"));
+}
+
+#[test]
+fn review_daylight_uses_interval_containing_the_utc_instant() {
+    let minutes = |time| review_result(&format!("sun(daylight_left, 0, -170, 2026-03-20, {time})")).split_whitespace()
+        .next().unwrap().parse::<f64>().unwrap();
+    assert!((320.0..340.0).contains(&minutes("00:00")));
+    assert_eq!(minutes("12:00"), 0.0);
+}
+
+#[test]
+fn review_livestock_water_depends_on_cattle_stage() {
+    for (kind, gallons) in [("finishing_cattle", 22), ("bull", 30), ("cow_calf_pair", 35)] {
+        assert!(review_result(&format!("livestock_water({kind}, 1, 1 day)")).contains(&format!("upper estimate = {gallons} gal")));
+    }
+    review_error("livestock_water(beef, 1, 1 day)", "finishing_cattle");
 }

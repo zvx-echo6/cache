@@ -12,7 +12,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("snowload", "snowload(snow depth, measured density or fresh|ice) or snowload(snow depth, water equivalent depth, area)", snowload),
     ("inverter", "inverter(running power, additional surge, battery voltage, efficiency)", inverter),
     ("battery", "battery(usable|runtime|charge, nameplate Ah, voltage or current, depth or efficiency[, efficiency, load])", battery),
-    ("solar", "solar(panel, daily Wh, sun hours, efficiency), solar(controller, array current[, margin]) or solar(controller, array watts, battery voltage[, margin]), solar(tilt, latitude degrees, annual|summer|winter)", solar),
+    ("solar", "solar(panel, daily Wh, sun hours, efficiency), solar(controller, array watts, battery voltage[, margin]), solar(tilt, latitude degrees, annual|summer|winter)", solar),
     ("hydro", "hydro(net head, US gallons per minute)", hydro),
     ("wind_power", "wind_power(rotor diameter, wind speed, capacity coefficient)", wind_power),
     ("tire", "tire(cold gauge pressure, initial temperature, final temperature)", tire),
@@ -25,14 +25,14 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("angle_height", "angle_height(horizontal distance, angle, observer height)", angle_height),
     ("slope", "slope(rise, horizontal run)", slope),
     ("twelfths", "twelfths(tidal range, hours after low tide as a number)", twelfths),
-    ("rope", "rope(breaking strength, general|people, unknotted|knotted)", rope),
+    ("rope", "rope(breaking strength, general, unknotted|knotted)", rope),
     ("sling", "sling(total weight force, included angle)", sling),
     ("pulley", "pulley(load force, ideal advantage, total efficiency)", pulley),
     ("concrete", "concrete(length, width, thickness, bag weight)", concrete),
     ("boardfeet", "boardfeet(thickness, width, length)", boardfeet),
     ("rafter", "rafter(run, rise per 12 units of run)", rafter),
     ("sandbags", "sandbags(length, levee height)", sandbags),
-    ("ice", "ice(total load weight or walking|snowmobile|side_by_side|small_car|small_truck|medium_truck|heavy_truck, clear|white)", ice),
+    ("ice", "ice(loaded weight, clear|white, travel|stationary[, person|snowmobile|vehicle|three_quarter_ton_4x4])", ice),
     ("material_weight", "material_weight(volume, density or water|concrete|lightweight_concrete|green_red_oak) or material_weight(log, diameter, length, density or kind)", material_weight),
 ];
 
@@ -169,22 +169,17 @@ fn battery(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
 }
 
 fn solar(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
-    // https://www.renogy.com/blogs/learn-center/learn-charge-controller-types
+    // https://www.renogy.com/blogs/buyers-guide/solar-charge-controller-sizing-and-how-to-choose-one
     // https://www.renogy.com/blogs/user-story/do-you-need-a-solar-charge-controller-for-rv
     match a {
         ["panel", load, sun, efficiency] => Answer::measure(f.p(load, "Wh")? / (f.p(sun, "h")? * positive(fraction(f, efficiency)?, "efficiency")?), "W",
             "panel watts = daily load Wh / equivalent full-sun hours / system efficiency"),
-        ["controller", input, tail @ ..] => {
-            let (current, tail) = if let Ok(amps) = f.p(input, "A") {
-                (amps, tail)
-            } else {
-                let [voltage, tail @ ..] = tail else { return Err(ARGS.into()); };
-                (f.p(input, "W")? / f.p(voltage, "V")?, tail)
-            };
+        ["controller", watts, volts, tail @ ..] => {
+            let current = f.p(watts, "W")? / f.p(volts, "V")?;
             let margin = match tail { [] => 1.25, [margin] => f.scalar(margin)?, _ => return Err(ARGS.into()) };
             if margin < 1.0 { return Err("design multiplier must be at least one".into()); }
-            Ok(Answer::measure(current * margin, "A", "planning output rating = current or array watts / battery volts, multiplied by margin (default 1.25)")?
-                .caution("Use manufacturer sizing instructions, local code and worst-case cold array open-circuit voltage. Include current and voltage limits, conductor ampacity and source protection."))
+            Ok(Answer::measure(current * margin, "A", "MPPT battery-side output rating estimate = array watts / battery volts × margin (default 1.25)")?
+                .caution("Check PV input current separately against the manufacturer's input and short-circuit current limits. Also check worst-case cold array open-circuit voltage, manufacturer sizing instructions, local code, conductor ampacity and source protection."))
         }
         ["tilt", lat, season] => {
             // https://www.nrel.gov/docs/fy00osti/27943.pdf#page=41
@@ -301,9 +296,12 @@ fn rope(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     // https://www.cmcpro.com/itrs-2025-presentation-testing-old-and-unused-rope/
     // https://www.osha.gov/sites/default/files/2021-04/Advanced%20Rigging%20Principles%20-%20Instructor%20Workbook.pdf#page=61
     let [rating, use_case, knot] = a else { return Err(ARGS.into()) };
-    let safety = table(&[("general", 10.0), ("people", 15.0)], use_case)?;
+    if use_case.eq_ignore_ascii_case("people") {
+        return Err("Use equipment rated for the intended use. Breaking strength alone cannot establish a personnel or fall-protection rating.".into());
+    }
+    if !use_case.eq_ignore_ascii_case("general") { return Err(ARGS.into()); }
     let efficiency = table(&[("unknotted", 1.0), ("knotted", 0.5)], knot)?;
-    Ok(Answer::measure(f.p(rating, "lbf")? * efficiency / safety, "lbf", "planning estimate = breaking strength × knot allowance / selected safety factor")?.caution(LOAD))
+    Ok(Answer::measure(f.p(rating, "lbf")? * efficiency / 10.0, "lbf", "general load estimate = breaking strength × knot allowance / 10")?.caution(LOAD))
 }
 
 fn sling(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
@@ -358,13 +356,33 @@ fn ice(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     // https://www.dnr.state.mn.us/safety/ice/ice-thickness-guidelines-weight.html
     // https://www.dnr.state.mn.us/safety/ice/thickness.html
     // https://www.dnr.state.mn.us/safety/ice/check-ice-thickness.html
-    let [load, kind] = a else { return Err(ARGS.into()) };
+    let [load, kind, use_case, category @ ..] = a else { return Err(ARGS.into()) };
     let factor = table(&[("clear", 1.0), ("white", 2.0)], kind)?;
-    let clear = table(&[("walking", 4.0), ("snowmobile", 7.0), ("side_by_side", 8.0), ("small_car", 10.0),
-        ("small_truck", 12.0), ("medium_truck", 13.0), ("heavy_truck", 17.0)], load)
-        .or_else(|_| f.p(load, "lb").map(|lb| (lb / 50.0).sqrt().ceil().max(4.0)))?;
-    Ok(Answer::measure(clear * factor, "in", "Minnesota DNR thickness estimate for new clear ice; double for white ice")?
-        .caution("Ice is never fully safe. Thickness can vary sharply along the route. Check as you go and follow local closures and advice."))
+    let lb = f.p(load, "lb")?;
+    let (minimum, formula, caution) = match (*use_case, category) {
+        ("travel", []) if lb <= 20_000.0 => (
+            (lb / 50.0).sqrt().ceil().max(4.0) * factor,
+            "Minnesota DNR travel weight table for new clear ice, doubled for white ice",
+            "Ice is never fully safe. Include people, vehicle and gear in the loaded weight. Check thickness as you go and follow local closures and advice.",
+        ),
+        ("travel", []) => return Err("loaded weight exceeds the travel table's 20,000 lb limit".into()),
+        ("stationary", _) if factor != 1.0 => return Err("the stationary table applies only to new, clear ice".into()),
+        ("stationary", category) => {
+            let thickness = match category {
+                ["person"] if lb <= 800.0 => 6.0,
+                ["snowmobile"] if lb < 1100.0 => 10.0,
+                [] | ["vehicle"] if (1100.0..2200.0).contains(&lb) => 13.0,
+                [] | ["vehicle"] if (2200.0..4400.0).contains(&lb) => 16.0,
+                [] | ["vehicle"] if (4400.0..6600.0).contains(&lb) => 18.0,
+                ["three_quarter_ton_4x4"] if lb <= 11_000.0 => 22.0,
+                _ => return Err("load is outside the applicable stationary table; select person, snowmobile, vehicle or three_quarter_ton_4x4".into()),
+            };
+            (thickness, "Minnesota DNR stationary load table for more than 2 hours and less than 7 days",
+             "Ice is never fully safe. Use the total loaded weight including people and gear, and check new, clear ice at the site. This table covers more than 2 hours and less than 7 days. Follow local closures and advice.")
+        }
+        _ => return Err(ARGS.into()),
+    };
+    Ok(Answer::measure(minimum, "in", formula)?.caution(caution))
 }
 
 fn material_weight(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {

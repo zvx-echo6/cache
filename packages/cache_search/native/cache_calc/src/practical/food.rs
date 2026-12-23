@@ -2,7 +2,7 @@ use super::*;
 use crate::dates;
 
 pub(super) const FUNCTIONS: &[Function] = &[
-    ("canning", "canning(elevation, dial|weighted|peaches_hot_quarts)", canning),
+    ("canning", "canning(elevation, dial|weighted) or canning(elevation, peaches_hot_quarts, yellow_flesh)", canning),
     ("cure", "cure(meat mass, tested recipe ppm, Cure #1 label percentage)", cure),
     ("cups", "cups(ingredient, volume or mass)", cups),
     ("food_stock", "food_stock(people, kcal per person per day, mass, food name or label kcal/kg[, mass, food or kcal/kg ...])", food_stock),
@@ -17,7 +17,7 @@ pub(super) const FUNCTIONS: &[Function] = &[
     ("animal_weight", "animal_weight(cattle|horse|yearling_horse|weanling_horse|pig, girth, body length)", animal_weight),
     ("due", "due(cow|mare|ewe|goat|sow|rabbit|dog|cat|hen|duck|turkey|goose, date)", due),
     ("feed", "feed(count, weight per animal, dry matter fraction or mature_cattle|mature_horse, days, dry matter per bale) or feed(hen|lactating_goat, count, days)", feed),
-    ("livestock_water", "livestock_water(kind, head count, days)", livestock_water),
+    ("livestock_water", "livestock_water(finishing_cattle|bull|cow_calf_pair|dairy|horse|sheep|goat|pig|hen, head or pair count, days)", livestock_water),
 ];
 
 const CANNING: &str = "Use the tested recipe for the food, preparation, jar size and altitude. Pressure-can low-acid foods. Keep the specified time, pressure and salt. Verify the gauge.";
@@ -25,15 +25,19 @@ const CANNING: &str = "Use the tested recipe for the food, preparation, jar size
 fn canning(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     // https://nchfp.uga.edu/how/can/canning-vegetables-and-vegetable-products/beans-snap-and-italian-pieces-green-and-wax/
     // https://nchfp.uga.edu/how/can/canning-fruit-and-fruit-products/peaches-halved-or-sliced/
-    let [altitude, kind] = a else { return Err(ARGS.into()) };
+    let [altitude, kind, extra @ ..] = a else { return Err(ARGS.into()) };
+    if *kind == "peaches_hot_quarts" && extra != ["yellow_flesh"] {
+        return Err("Confirm yellow_flesh for the tested process. Freeze white-flesh peaches. There is no tested home-canning process for them.".into());
+    }
     let ft = f.quantity(altitude, "ft")?.max(0.0);
     if ft > 8000.0 { return Err("above 8,000 ft, obtain the tested high-altitude process from your extension service".into()); }
-    let (result, unit, formula) = match *kind {
-        "dial" => (11.0 + (ft / 2000.0).ceil().max(1.0) - 1.0, "psi", "USDA dial-gauge altitude bands for recipes specifying 11 psi at 0–2,000 ft, such as snap beans"),
-        "weighted" => (if ft <= 1000.0 { 10.0 } else { 15.0 }, "psi", "USDA weighted-gauge bands for recipes specifying 10 psi at 0–1,000 ft, such as snap beans"),
-        "peaches_hot_quarts" => {
+    let (result, unit, formula) = match (*kind, extra) {
+        ("dial", []) => (11.0 + (ft / 2000.0).ceil().max(1.0) - 1.0, "psi", "USDA dial-gauge altitude bands for recipes specifying 11 psi at 0–2,000 ft, such as snap beans"),
+        ("weighted", []) => (if ft <= 1000.0 { 10.0 } else { 15.0 }, "psi", "USDA weighted-gauge bands for recipes specifying 10 psi at 0–1,000 ft, such as snap beans"),
+        ("peaches_hot_quarts", ["yellow_flesh"]) => {
             let minutes = if ft <= 1000.0 { 25.0 } else if ft <= 3000.0 { 30.0 } else if ft <= 6000.0 { 35.0 } else { 40.0 };
-            (minutes, "min", "USDA boiling-water recipe for ripe hot-packed yellow-flesh peaches in quart jars")
+            return Ok(Answer::measure(minutes, "min", "USDA boiling-water recipe for ripe hot-packed yellow-flesh peaches in quart jars")?
+                .caution("Use the tested boiling-water recipe for ripe yellow-flesh peaches, hot-packed in quart jars at the stated elevation. Freeze white-flesh peaches. There is no tested home-canning process for them."));
         }
         _ => return Err(ARGS.into()),
     };
@@ -169,7 +173,7 @@ fn fridge(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     let limit = table(&[("fridge", 4.0), ("full_freezer", 48.0), ("half_freezer", 24.0)], kind)?;
     let hours = f.n(outage, "h")?;
     Ok(Answer::readings(&[("closed-appliance guidance", limit, "h"), ("outage", hours, "h"), ("time past guidance", (hours - limit).max(0.0), "h")], "CDC estimates for a closed refrigerator or freezer during an outage")?
-        .caution("Use a food thermometer. Discard perishable refrigerated food held above 40 °F for 2 hours or more. Follow CDC guidance for thawed freezer food."))
+        .caution("Discard refrigerated perishables after 4 hours without power or another cold source. Use a food thermometer and discard perishables held above 40 °F for 2 hours or more. The outage duration alone does not tell you how long food was above 40 °F. Follow CDC guidance for thawed freezer food."))
 }
 
 fn plant(a: &[&str], f: &mut Evaluator<'_>, now: &str) -> Calc {
@@ -291,9 +295,10 @@ fn livestock_water(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     // Higher hot-weather reserves and the laying-hen table: https://extension.missouri.edu/publications/eq378
     // https://goats.langston.edu/nutritional-considerations/
     let [kind, head, days] = a else { return Err(ARGS.into()) };
-    let (lo, hi) = table(&[("beef", (6.0, 22.0)), ("dairy", (9.0, 45.0)), ("horse", (8.1, 21.7)),
+    let (lo, hi) = table(&[("finishing_cattle", (8.0, 22.0)), ("bull", (14.0, 30.0)), ("cow_calf_pair", (13.0, 35.0)),
+        ("dairy", (9.0, 45.0)), ("horse", (8.1, 21.7)),
         ("sheep", (1.0, 3.5)), ("goat", (0.5, 4.0)), ("pig", (2.0, 8.0)), ("hen", (0.048, 0.084))], kind)?;
     let x = count(f, head)? * f.p(days, "day")?;
-    Ok(Answer::readings(&[("lower estimate", lo * x, "gal"), ("upper estimate", hi * x, "gal")], "extension adult water planning ranges × animals × days")?
+    Ok(Answer::readings(&[("lower estimate", lo * x, "gal"), ("upper estimate", hi * x, "gal")], "extension water planning ranges × supplied head or cow/calf pair count × days")?
         .caution("Provide ample clean water. Heat, lactation, feed and animal size can raise demand substantially. Seek veterinary advice after water deprivation, especially in swine."))
 }

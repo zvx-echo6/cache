@@ -55,7 +55,7 @@ impl Answer {
             ResultValue::Text(value) if suffix.is_empty() => value,
             ResultValue::Readings(values) if suffix.is_empty() => values.iter().map(|(key, value, unit)| {
                 let number = round_sig(*value);
-                let quantity = if unit.is_empty() { number } else { format!("{number} {unit}") };
+                let quantity = if unit.is_empty() || unit.starts_with(':') { format!("{number}{unit}") } else { format!("{number} {unit}") };
                 if key.is_empty() { quantity } else { format!("{key} = {quantity}") }
             }).collect::<Vec<_>>().join("\n"),
             ResultValue::Readings(values) if values.len() == 1 && !values[0].2.is_empty() => {
@@ -86,7 +86,12 @@ pub(super) fn evaluate(expression: &str, now: &str, deadline: &Deadline) -> Opti
     let (name, body) = expression.split_once('(').unwrap_or((expression, ""));
     let &(_, usage, run) = functions().find(|entry| entry.0 == name.trim())?;
     Some((|| {
-        let (args, suffix) = arguments(body).ok_or("expected a complete function call")?;
+        let (mut args, suffix) = arguments(body).ok_or("expected a complete function call")?;
+        for arg in &mut args {
+            if let Some(quoted) = arg.strip_prefix('"').and_then(|value| value.strip_suffix('"')) {
+                *arg = quoted.trim();
+            }
+        }
         let mut fend = Evaluator::new(deadline);
         let input = units::prepare(expression, deadline);
         run(&args, &mut fend, now)?.json(expression, &assumptions(&input), suffix, &mut fend)

@@ -4,7 +4,7 @@ use crate::dates;
 pub(super) const FUNCTIONS: &[Function] = &[
     ("dose", "dose(weight, prescribed mg/kg, label mg/mL[, prescribed maximum mg])", dose),
     ("concentration", "concentration(percent, weight/volume percent) or concentration(ratio, ratio such as 1:1000)", concentration),
-    ("drip", "drip(prescribed volume, infusion time, tubing drops per mL as a number)", drip),
+    ("drip", "drip(prescribed volume, infusion time, actual drop factor from the IV set label in gtt/mL)", drip),
     ("burn_area", "burn_area(adult, body region[, region ...]) or burn_area(palmar, handprint count)", burn_area),
     ("parkland", "parkland(adult|classic, weighable body mass, burn surface percent)", parkland),
     ("child_weight", "child_weight(age in whole years)", child_weight),
@@ -56,10 +56,14 @@ fn concentration(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
 }
 
 fn drip(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
+    // https://www.ncbi.nlm.nih.gov/books/NBK593207/
     let [volume, duration, set] = a else { return Err(ARGS.into()) };
     let rate = f.p(volume, "mL")? / f.p(duration, "min")?;
-    let factor = count(f, set)?;
-    Ok(Answer::readings(&[("volume rate", rate * 60.0, "mL/h"), ("estimated drip rate", rate * factor, "drops/min")], "drops/min = volume in mL × tubing drops/mL / prescribed minutes")?.caution(DOSE))
+    let factor = set.strip_suffix("gtt/mL").unwrap_or(set).trim().parse::<u32>()
+        .ok().filter(|factor| *factor > 0).ok_or("supply the whole-number factor from the IV set label")?;
+    Ok(Answer::readings(&[("volume rate", rate * 60.0, "mL/h"), ("actual IV set factor supplied", f64::from(factor), "gtt/mL"),
+        ("estimated drip rate", rate * f64::from(factor), "drops/min")], "drops/min = volume in mL × tubing drops/mL / prescribed minutes")?
+        .caution("Use the actual drop factor from the IV set label and confirm the volume, time and rate with a clinician before use. Tubing sets have different factors."))
 }
 
 fn burn_area(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
@@ -159,9 +163,16 @@ fn ascent(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     let start = f.quantity(start, "m")?;
     let end = f.quantity(end, "m")?;
     let gain = (end - start.max(3000.0)).max(0.0);
-    Ok(Answer::readings(&[("minimum ascent nights for gain above 3,000 m", (gain / 500.0).ceil(), ""),
-        ("additional acclimatization nights", (gain / 1000.0).floor(), "")], "CDC gradual ascent guidance above 3,000 m")?
-        .caution("Acclimatize before going high. Stop ascending when altitude illness symptoms appear and descend if they worsen. The estimate covers the gain above 3,000 m."))
+    let mut readings = Vec::new();
+    let caution = if start <= 1200.0 && end >= 2750.0 {
+        readings.push(("staging nights before higher ascent", 3.0, ""));
+        "Avoid a direct ascent from low altitude to a sleeping altitude of 2,750 m or higher. Stage for 3 nights around 2,450–2,750 m before going higher. Above 3,000 m, increase sleeping altitude by at most 500 m per night with an extra night for each 1,000 m gained. Stop ascending if symptoms appear and descend if they worsen."
+    } else {
+        "Acclimatize before going high. Stop ascending when altitude illness symptoms appear and descend if they worsen. The ascent estimate covers the gain above 3,000 m."
+    };
+    readings.extend([("minimum ascent nights for gain above 3,000 m", (gain / 500.0).ceil(), ""),
+        ("additional acclimatization nights above 3,000 m", (gain / 1000.0).floor(), "")]);
+    Ok(Answer::readings(&readings, "CDC staging guidance and gradual ascent above 3,000 m")?.caution(caution))
 }
 
 fn fallout_rate(rate: f64, hours: f64) -> f64 {

@@ -97,12 +97,13 @@ fn boil(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
 fn bleach(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     // https://www.cdc.gov/water-emergency/about/index.html
     let [water, strength, kind] = a else { return Err(ARGS.into()) };
-    let gallons = f.p(water, "gal")?;
+    let unit = if assumptions(water).contains(&crate::US_NOTE) { "quart" } else { "L" };
+    let volume = f.p(water, unit)?;
     let strength = fraction(f, strength)?;
     if !(0.05..=0.09).contains(&strength) { return Err("this CDC table applies to 5%–9% sodium hypochlorite".into()); }
     let factor = match *kind { "clear" => 1.0, "cloudy" | "cold" | "colored" => 2.0, _ => return Err(ARGS.into()) };
-    Ok(Answer::readings(&[("unscented bleach", (8.0 * gallons * factor).ceil(), "drops"), ("stock strength", strength * 100.0, "%")], "CDC drops for 5%–9% sodium hypochlorite: 8 per US gallon, double for cloudy or very cold water")?
-        .caution("Use regular unscented household bleach suitable for disinfection. Filter cloudy water first. Do not mix bleach with other cleaners. Wait at least 30 minutes. Chemicals and fuel in water are not removed."))
+    Ok(Answer::readings(&[("unscented bleach", (2.0 * volume * factor).ceil(), "drops"), ("stock strength", strength * 100.0, "%")], "CDC fallback for 5%–9% sodium hypochlorite: 2 drops per litre or US quart, 8 per US gallon; double for cloudy, coloured or very cold water")?
+        .caution("Follow the product label's drinking-water directions first. Use regular unscented bleach suitable for disinfection. Filter cloudy water, stir and wait at least 30 minutes. Bleach alone is unreliable against parasites such as Cryptosporidium. Use safe bottled or boiled water when possible. Chemicals and fuel are not removed."))
 }
 
 fn shock(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
@@ -110,7 +111,7 @@ fn shock(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     let [water] = a else { return Err(ARGS.into()) };
     let water_l = f.p(water, "L")?;
     Ok(Answer::readings(&[("prepared stock to add", water_l * 10.0, "mL"), ("water to treat", water_l, "L")], "EPA recipe uses one part prepared stock per 100 parts drinking water")?
-        .caution("Wear eye protection and make stock in a ventilated area. Use one heaping teaspoon (about ¼ oz) of high-test granular calcium hypochlorite for 2 US gallons of water. Use a product approved for this purpose, without additives or algaecide, and follow its label. Then measure the stock above into the water to treat. Wait at least 30 minutes. A slight chlorine smell is expected. This does not remove fuel or toxic chemicals."))
+        .caution("Wear eye protection and make stock in a ventilated area. Use one heaping teaspoon (about ¼ oz) of high-test granular calcium hypochlorite for 2 US gallons of water. Use a product approved for this purpose, without additives or algaecide, and follow its label. Then measure the stock above into the water to treat. Wait at least 30 minutes. A slight chlorine smell is expected. Calcium hypochlorite alone is unreliable against parasites such as Cryptosporidium. Use safe bottled or boiled water when possible. Chemicals and fuel are not removed."))
 }
 
 fn iodine(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
@@ -123,7 +124,7 @@ fn iodine(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     let target = if assumptions(water).contains(&crate::US_NOTE) { "quart" } else { "L" };
     let volume = f.p(water, target)?;
     Ok(Answer::measure((volume * drops).ceil(), "drops", "EPA 2% iodine tincture: 5 drops per US quart or litre, double for cloudy or coloured water")?
-        .caution("Use 2% tincture of iodine and wait 30 minutes. Avoid during pregnancy, with thyroid disease or iodine hypersensitivity, and for long-term use. Chemicals and fuel in water are not removed."))
+        .caution("Use 2% tincture of iodine and wait 30 minutes. Avoid during pregnancy, with thyroid disease or iodine hypersensitivity, and for long-term use. Iodine alone is unreliable against parasites such as Cryptosporidium. Use safe bottled or boiled water when possible. Chemicals and fuel are not removed."))
 }
 
 fn latrine(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {

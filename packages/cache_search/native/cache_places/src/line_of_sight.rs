@@ -7,6 +7,7 @@ use cache_tool::ToolError;
 use serde_json::{json, Map, Value};
 
 const SAMPLE_STEP_M: f64 = 10.0;
+const MAX_PATH_M: f64 = 200_000.0;
 const DEFAULT_HEIGHT_M: f64 = 2.0;
 const FRESNEL_CLEARANCE: f64 = 0.6;
 
@@ -17,7 +18,15 @@ pub(super) struct Options {
 }
 
 impl Options {
-    pub(super) fn from_args(args: &Map<String, Value>, has_from: bool) -> Result<Self, ToolError> {
+    pub(super) fn from_args(args: &Map<String, Value>, has_from: bool) -> Result<Option<Self>, ToolError> {
+        let requested = match args.get("line_of_sight") {
+            None => None,
+            Some(Value::Bool(value)) => Some(*value),
+            Some(_) => return Err(ToolError::new(ToolError::BAD_ARGUMENTS, "line_of_sight must be a boolean")),
+        };
+        if requested == Some(true) && !has_from {
+            return Err(ToolError::new(ToolError::BAD_ARGUMENTS, "line_of_sight requires from"));
+        }
         let number = |key: &str| -> Result<Option<f64>, ToolError> {
             let Some(value) = args.get(key) else { return Ok(None) };
             if !has_from {
@@ -26,13 +35,18 @@ impl Options {
             value.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(Some)
                 .ok_or_else(|| ToolError::new(ToolError::BAD_ARGUMENTS, format!("{key} must be a non-negative number")))
         };
-        let from_height_m = number("from_height_m")?.unwrap_or(DEFAULT_HEIGHT_M);
-        let to_height_m = number("to_height_m")?.unwrap_or(DEFAULT_HEIGHT_M);
+        let from_height_m = number("from_height_m")?;
+        let to_height_m = number("to_height_m")?;
         let frequency_hz = number("frequency_mhz")?.map(|mhz| mhz * 1e6);
         if frequency_hz.is_some_and(|hz| hz <= 0.0 || !hz.is_finite()) {
             return Err(ToolError::new(ToolError::BAD_ARGUMENTS, "frequency_mhz must be positive and in range"));
         }
-        Ok(Self { from_height_m, to_height_m, frequency_hz })
+        let enabled = requested.unwrap_or(from_height_m.is_some() || to_height_m.is_some() || frequency_hz.is_some());
+        Ok(enabled.then_some(Self {
+            from_height_m: from_height_m.unwrap_or(DEFAULT_HEIGHT_M),
+            to_height_m: to_height_m.unwrap_or(DEFAULT_HEIGHT_M),
+            frequency_hz,
+        }))
     }
 }
 
@@ -48,12 +62,20 @@ impl Clearance {
         }
     }
 
-    fn json(&self) -> Value {
+    fn json(&self, status_key: &str) -> Value {
         json!({
-            "status": if self.margin_m < 0.0 { "blocked" } else { "clear" },
+            status_key: if self.margin_m < 0.0 { "blocked" } else { "clear_at_sampled_points" },
             "worst_at_m": round_to(self.distance_m, 1),
             "shortfall_m": round_to((-self.margin_m).max(0.0), 2),
         })
+    }
+
+    fn describe(&self, subject: &str) -> String {
+        if self.margin_m < 0.0 {
+            format!("{subject} is blocked by {:.2} m at {:.1} m from the start.", -self.margin_m, self.distance_m)
+        } else {
+            format!("{subject} is clear at the sampled points.")
+        }
     }
 }
 
@@ -65,6 +87,13 @@ pub(super) fn check(
 ) -> Value {
     let sample = |(lat, lon)| terrain?.elevation_m(lat, lon).filter(|m| valid_elevation_m(*m));
     let length_m = haversine_km(from.0, from.1, to.0, to.1) * 1000.0;
+    if length_m > MAX_PATH_M {
+        return json!({
+            "assessment_status": "path_too_long",
+            "distance_m": round_to(length_m, 1),
+            "detail": "Terrain sampling is limited to paths of 200 km or less.",
+        });
+    }
     let start = sample(from);
     let end = sample(to);
     let mut result = json!({
@@ -75,7 +104,7 @@ pub(super) fn check(
         "to_height_m": options.to_height_m,
     });
     let missing = |mut result: Value, at_m: f64| {
-        result["status"] = json!("terrain_missing");
+        result["assessment_status"] = json!("terrain_missing");
         result["missing_at_m"] = json!(round_to(at_m, 1));
         result["detail"] = json!("Terrain data is not available for the whole path on this device.");
         result
@@ -103,11 +132,15 @@ pub(super) fn check(
             }
         }
     }
+    let mut summary = direct.describe("The direct path");
     let result_fields = result.as_object_mut().unwrap();
-    result_fields.extend(direct.json().as_object().unwrap().clone());
+    result_fields.extend(direct.json("direct_path_status").as_object().unwrap().clone());
     if let Some(hz) = options.frequency_hz {
         result_fields.insert("frequency_mhz".into(), json!(hz / 1e6));
-        result_fields.insert("fresnel_60".into(), fresnel.json());
+        result_fields.insert("fresnel_60".into(), fresnel.json("fresnel_clearance_status"));
+        summary.push(' ');
+        summary.push_str(&fresnel.describe("The 60% first Fresnel zone"));
     }
+    result_fields.insert("summary".into(), json!(summary));
     result
 }
