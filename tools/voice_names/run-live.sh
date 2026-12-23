@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run one daytime Batch session using the same feed, ledger and output paths each time.
+# Run one Batch session (any hour) using the same feed, ledger and output paths each time.
 # Batch uses the fixed $110 overall cap, including a $3 held reserve ($107 dispatch).
 # Stage caps are $71 blind, $36 judge and $3.50 Haiku.
 # Each session collects finished jobs and fills up to 10 slots. Use --max-in-flight 1..10
@@ -8,7 +8,7 @@
 # If the lookup is already available, supply --published-readings and --kokoro-tokens together
 # for published-first dispatch. Keep that input choice fixed for every session on the ledger.
 # Otherwise start Batch without either input and apply the finished lookup when building the pack.
-# Start the end-of-day pass at 23:30 MT using --collect-and-cancel. Collection closes at midnight.
+# Batch runs at all hours. Cancel and collect everything only on demand with --collect-and-cancel (any hour; never automatic).
 # Keep the pass open until all provider jobs are terminal and their receipts are settled.
 # Use the same arguments during the next daytime session to pick up unfinished IDs.
 # For Haiku, pass --haiku-key-env VARIABLE_NAME using the name supplied by cache-pm.

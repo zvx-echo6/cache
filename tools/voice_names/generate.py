@@ -624,9 +624,16 @@ PRE_WINDOW_EXTENSION_SOURCE = {
     "spend.py": "92eba72df14e0c75de32239e5108450e90e6845054259700e9040e66798fb641",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
+# 8d702e4b, before dispatch ran around the clock.
+PRE_ALL_DAY_SOURCE = {
+    "generate.py": "638eed43cea3526f2561ec8041fd6709be3b804b6d12d5bf0f1e2f07d5777a80",
+    "pipeline.py": "9c53c312f12920b70df71b4d9cfa03d5752fb0c49bdee1a71735230b0ce0fb58",
+    "spend.py": "4bad60fdf013bcd34874e82d5fae61ce32d4c4f31a1cac2158a63fe7065af071",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
 LEDGER_PREDECESSORS = (
     PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE, PRE_QUEUE_RETRY_SOURCE,
-    PRE_WINDOW_EXTENSION_SOURCE,
+    PRE_WINDOW_EXTENSION_SOURCE, PRE_ALL_DAY_SOURCE,
 )
 SEQUENTIAL_SOURCE = {
     "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
@@ -799,15 +806,18 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
     }
     a12_transport = prior_transport.copy()
     a12b_transport = {}
+    a13_transport = {}
     if "batch.py" in prior_transport:
         a12_transport["batch.py"] = "77ea41e6de4ba71f18cfc26fd40befccf7d59f63f8da2e8e136abd3fb942e6fc"
         a12b_transport["batch.py"] = "390fedb54aa532b6488661c20e2f1017c8bac666ec64903db53b8f4f1b94ae00"
+        a13_transport["batch.py"] = "777e99350ac467758b98b01db886966ab3cfa472d59c2a6030a8b5d6882b1a9a"
     return BatchLedger(
         path, contract, pricing, max_in_flight=max_in_flight,
         budget_predecessor=sources | prior_transport | PRE_CAP_RAISE_SOURCE,
         resume_sources=(sources | prior_transport | PRE_PARALLEL_SOURCE,
                         sources | a12_transport | PRE_QUEUE_RETRY_SOURCE,
-                        sources | a12b_transport | PRE_WINDOW_EXTENSION_SOURCE),
+                        sources | a12b_transport | PRE_WINDOW_EXTENSION_SOURCE,
+                        sources | a13_transport | PRE_ALL_DAY_SOURCE),
     )
 
 
@@ -1005,7 +1015,7 @@ def main():
                         help=f"unsettled Batch jobs, 1..{MAX_IN_FLIGHT} (default {MAX_IN_FLIGHT})")
     parser.add_argument("--collect-only", action="store_true", help="poll and collect without opening a new Batch job")
     parser.add_argument("--collect-and-cancel", action="store_true",
-                        help="from 23:30 MT until midnight, cancel active Batch jobs and collect partial output")
+                        help="at any hour, cancel active Batch jobs and collect partial output (never automatic)")
     parser.add_argument("--resume-cap-stop", metavar="STOP_ID",
                         help="resume the reviewed cap stop on the same ledger for one job before reforecasting")
     parser.add_argument("--published-readings", type=pathlib.Path,

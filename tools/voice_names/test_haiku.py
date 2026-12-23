@@ -228,7 +228,7 @@ class HaikuTest(unittest.TestCase):
                             else {"type": "canceled"}, ended_at=clock)
 
         with self.ledger() as ledger:
-            with self.assertRaisesRegex(Stop, "window closed"):
+            with self.assertRaisesRegex(BatchPaused, "is in_progress"):
                 self.session(ledger, clock=lambda: boise(1)).collect()
             self.session(ledger, clock=lambda: clock, sleep=wait).collect(closeout=True)
             self.assertIsNone(ledger.pending_batch)
@@ -240,7 +240,7 @@ class HaikuTest(unittest.TestCase):
             self.assertEqual(len(self.api.requests["msgbatch_1"]), 1)
             self.assertEqual(ledger.pending_batch["requests"][0]["ids"], ["test-1"])
         self.assertEqual([op for op, _ in self.api.calls],
-                         ["create", "retrieve", "cancel", "retrieve", "results", "create"])
+                         ["create", "retrieve", "retrieve", "cancel", "retrieve", "results", "create"])
 
     def test_lost_create_reply_does_not_resubmit_and_recovers_by_terminal_custom_ids(self):
         self.api.lose_reply = True

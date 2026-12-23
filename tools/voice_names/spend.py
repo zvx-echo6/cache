@@ -35,7 +35,7 @@ ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
 HAIKU_REVIEW_STOP = 5
-CLOSEOUT_START_MINUTE = 23 * 60 + 30
+DAY_START_MINUTE = 0
 COLLECTION_END_MINUTE = 24 * 60
 
 
@@ -62,16 +62,17 @@ def encode(value):
 
 
 def closeout_started(local):
-    return local.hour * 60 + local.minute >= CLOSEOUT_START_MINUTE
+    # Dispatch runs around the clock, so closeout only happens when an operator asks for it.
+    return False
 
 
 def check_window(ledger, operation, now=None):
     local = datetime.now(BOISE) if now is None else now.astimezone(BOISE)
     minute = local.hour * 60 + local.minute
     begin, end = {
-        "submit": (8 * 60, CLOSEOUT_START_MINUTE),
-        "collect": (8 * 60, COLLECTION_END_MINUTE),
-        "closeout": (CLOSEOUT_START_MINUTE, COLLECTION_END_MINUTE),
+        "submit": (DAY_START_MINUTE, COLLECTION_END_MINUTE),
+        "collect": (DAY_START_MINUTE, COLLECTION_END_MINUTE),
+        "closeout": (DAY_START_MINUTE, COLLECTION_END_MINUTE),
     }[operation]
     if not begin <= minute < end:
         ledger.append({

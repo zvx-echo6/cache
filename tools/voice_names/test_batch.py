@@ -22,7 +22,7 @@ from pipeline import (
 )
 from spend import (
     BOISE, FRAMING_TOKENS, HAIKU, LUNA, NANODOLLARS, SOL, BatchLedger, BatchPricing, Stop,
-    check_window, encode,
+    check_window, closeout_started, encode,
 )
 from test_live import TEST_BEARER, USAGE, fixture_items, reply, request_payload, request_rows
 
@@ -477,49 +477,59 @@ class BatchTest(unittest.TestCase):
 
     def test_window_boundaries_in_mountain_time_and_utc(self):
         operations = ("submit", "collect", "closeout")
-        cases = (
-            (boise(7, 59), ()), (boise(8), ("submit", "collect")),
-            (boise(22), ("submit", "collect")), (boise(23, 29), ("submit", "collect")),
-            (boise(23, 30), ("collect", "closeout")), (boise(23, 45), ("collect", "closeout")),
-            (boise(23, 59), ("collect", "closeout")),
-            (boise(0) + timedelta(days=1), ()), (boise(0, 30) + timedelta(days=1), ()),
-            (boise(1) + timedelta(days=1), ()),
+        instants = (
+            boise(0), boise(2), boise(3), boise(7, 59), boise(8), boise(22), boise(23, 29), boise(23, 30),
+            boise(23, 45), boise(23, 59), boise(0) + timedelta(days=1), boise(0, 1) + timedelta(days=1),
         )
         with self.ledger() as ledger:
-            for instant, allowed in cases:
+            for instant in instants:
                 utc = instant.astimezone(timezone.utc)
                 for operation in operations:
                     with self.subTest(operation=operation, instant=instant):
-                        if operation in allowed:
-                            check_window(ledger, operation, utc)
-                        else:
-                            with self.assertRaises(Stop):
-                                check_window(ledger, operation, utc)
+                        check_window(ledger, operation, utc)
+                self.assertFalse(closeout_started(instant))
             summer = datetime(2026, 7, 1, 14, tzinfo=timezone.utc)
             check_window(ledger, "submit", summer)
-        self.assertEqual(len(self.events("window_refusal")), 18)
-        self.assertEqual(self.events("window_refusal")[0]["at"], "2026-12-20T07:59:00-07:00")
+        self.assertEqual(self.events("window_refusal"), [])
 
-    def test_window_closes_after_upload_and_open_hold_resumes(self):
-        times = iter([boise(23, 29), boise(23, 29), boise(23, 29), boise(23, 30)])
-        with self.ledger() as ledger:
-            with self.assertRaisesRegex(Stop, "window closed"):
-                self.session(ledger, clock=lambda: next(times)).fetch("cal/luna", rows(1), 1)
-            self.assertNotIn("batch_create_intent", ledger.pending_batch)
-            reserve = ledger.spent
-        self.assertEqual([name for name, _ in self.api.calls], ["upload"])
-        with self.ledger() as ledger:
-            with self.assertRaises(BatchPaused):
-                self.session(ledger).submit(ledger.pending_batch)
-            self.assertEqual(ledger.spent, reserve)
-        self.assertEqual([name for name, _ in self.api.calls], ["upload", "create"])
+    def test_session_spans_midnight_without_automatic_closeout(self):
+        for start in (boise(23, 59), boise(0, 1)):
+            with self.subTest(start=start):
+                self.api = FakeBatch()
+                self.path.unlink(missing_ok=True)
+                current = start
+                with self.ledger() as ledger:
+                    session = self.session(ledger, clock=lambda: current)
+                    with self.assertRaisesRegex(BatchPaused, "Submitted"):
+                        session.fetch("cal/luna", rows(1), 1)
+                    self.api.jobs["batch_0"]["status"] = "in_progress"
+                    current += timedelta(minutes=2)
+                    with self.assertRaisesRegex(BatchPaused, "is in_progress"):
+                        session.collect()
+                    self.assertFalse([call for call in self.api.calls if call[0] == "cancel"])
+                    self.assertFalse(self.events("batch_cancel_requested"))
+                    self.api.complete("batch_0")
+                    session.collect()
+                    self.assertIsNone(ledger.pending_batch)
+                    self.assertEqual(self.events("batch_closeout_overdue"), [])
 
-    def test_poll_is_refused_through_quiet_hours(self):
+    def test_explicit_closeout_works_at_any_hour(self):
         with self.ledger() as ledger:
             self.submit(ledger, "cal/luna", rows(1))
-            with self.assertRaisesRegex(Stop, "window closed for collect"):
+        self.api.jobs["batch_0"]["status"] = "in_progress"
+        with self.ledger() as ledger:
+            session = self.session(ledger, clock=lambda: boise(3))
+            session.sleep = lambda _: self.api.complete("batch_0", omit=(0,), state="cancelled")
+            session.collect(closeout=True)
+            self.assertIsNone(ledger.pending_batch)
+        self.assertEqual([call for call in self.api.calls if call[0] == "cancel"], [("cancel", "batch_0")])
+
+    def test_poll_runs_through_the_night(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            with self.assertRaisesRegex(BatchPaused, "is validating"):
                 self.session(ledger, clock=lambda: boise(3)).collect()
-        self.assertEqual([name for name, _ in self.api.calls], ["upload", "create"])
+        self.assertEqual([name for name, _ in self.api.calls], ["upload", "create", "retrieve"])
 
     def test_end_of_day_cancels_collects_and_requeues_only_unfinished_across_days(self):
         items = rows(2)
@@ -540,8 +550,6 @@ class BatchTest(unittest.TestCase):
             self.assertIsNone(ledger.pending_batch)
             self.assertEqual(ledger.actual, 14100)
             self.assertEqual(ledger.spent, 14100)
-            with self.assertRaisesRegex(Stop, "window closed"):
-                session.fetch("cal/luna", items, 1)
         event, = self.events("batch_terminal")
         self.assertEqual(event["cancelled_unfinished_ids"], ["test-1"])
         self.assertEqual([name for name, _ in self.api.calls], [
@@ -568,23 +576,27 @@ class BatchTest(unittest.TestCase):
             self.submit(ledger, "cal/luna", items)
         self.assertEqual(len(self.events("batch_start")), 3)
 
-    def test_closeout_deadline_records_unconfirmed_provider_state(self):
+    def test_explicit_closeout_keeps_polling_across_midnight(self):
         with self.ledger() as ledger:
             self.submit(ledger, "cal/luna", rows(1))
             current = boise(23, 59)
+            waits = []
 
             def wait(seconds):
                 nonlocal current
                 current += timedelta(seconds=seconds)
+                waits.append(current)
+                if current.date() > boise(0).date():
+                    self.api.complete("batch_0", omit=(0,), state="cancelled")
 
             session = self.session(ledger, clock=lambda: current)
             session.sleep = wait
-            with self.assertRaisesRegex(Stop, "window closed"):
-                session.collect(closeout=True)
-            self.assertIsNotNone(ledger.pending_batch)
-            event, = self.events("batch_closeout_unconfirmed")
-            self.assertEqual(event["at"], (boise(0) + timedelta(days=1)).isoformat())
+            session.collect(closeout=True)
+            self.assertIsNone(ledger.pending_batch)
+            self.assertTrue(waits and waits[-1].date() > boise(0).date())
+            self.assertEqual(self.events("batch_closeout_unconfirmed"), [])
             self.assertEqual([call for call in self.api.calls if call[0] == "cancel"], [("cancel", "batch_0")])
+
 
     def test_closeout_attempts_cancel_when_initial_retrieve_is_unavailable(self):
         with self.ledger() as ledger:
@@ -611,7 +623,7 @@ class BatchTest(unittest.TestCase):
     def test_overdue_provider_job_is_cancelled_and_freezes_new_dispatch(self):
         with self.ledger() as ledger:
             self.submit(ledger, "cal/luna", rows(1))
-        morning = boise(8) + timedelta(days=1)
+        morning = boise(10) + timedelta(days=1)
         with self.ledger() as ledger:
             session = self.session(ledger, clock=lambda: morning)
 

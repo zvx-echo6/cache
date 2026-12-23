@@ -36,7 +36,8 @@ def batch_groups(rows, size):
 
 
 def collection_deadline(local):
-    return local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(minutes=COLLECTION_END_MINUTE)
+    # Sessions run at all hours; bound waits by the provider's 24-hour completion window, not by midnight.
+    return local + timedelta(minutes=COLLECTION_END_MINUTE)
 
 
 def digest(value):
@@ -233,7 +234,7 @@ class BatchSession:
 
     def overdue(self, batch):
         submitted = batch.get("batch_create_intent", {}).get("at")
-        return bool(submitted and datetime.fromisoformat(submitted).astimezone(BOISE).date() < self.now().date())
+        return bool(submitted and self.now() >= collection_deadline(datetime.fromisoformat(submitted).astimezone(BOISE)))
 
     def recover(self, batch):
         # The create endpoint does not document an idempotency guarantee.

@@ -61,11 +61,12 @@ class ParallelBatchTest(unittest.TestCase):
         return [event for line in self.path.read_bytes().splitlines()
                 if (event := strict_json(line))["event"] == kind]
 
-    def test_cli_dispatches_at_22_and_automatically_closes_at_2330(self):
+    def test_cli_runs_at_any_hour_and_cancels_only_on_request(self):
         self.assertEqual(self.invoke(hour=22), 0)
         self.assertEqual(len(self.api.jobs), 2)
-        self.assertEqual(self.invoke(hour=23, minute=29), 0)
-        self.assertFalse(self.events("batch_cancel_requested"))
+        for hour, minute in ((23, 30), (23, 59), (0, 1), (3, 0)):
+            self.assertEqual(self.invoke(hour=hour, minute=minute), 0)
+            self.assertFalse(self.events("batch_cancel_requested"))
         cancel = self.api.cancel
 
         def finish(batch_id):
@@ -74,7 +75,7 @@ class ParallelBatchTest(unittest.TestCase):
             return self.api.jobs[batch_id].copy()
 
         with patch.object(self.api, "cancel", side_effect=finish):
-            self.assertEqual(self.invoke(hour=23, minute=30), 0)
+            self.assertEqual(self.invoke("--collect-and-cancel", hour=3), 0)
         self.assertEqual(len(self.events("batch_cancel_requested")), 2)
         self.assertEqual(len(self.api.jobs), 2)
 
