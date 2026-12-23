@@ -1557,6 +1557,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn settings_parse_and_ignore_unknown() {
         let v = json!({"format":1,"library_id":"r","title":"R","extra":1,
             "fields":{"title":"title","title_fallback":null,"text":"content","summary":"summary","page":"_start_page","document":"doc_hash","zzz":1},
