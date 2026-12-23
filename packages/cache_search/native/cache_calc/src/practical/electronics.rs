@@ -299,7 +299,7 @@ fn pack(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     let ah = f.p(capacity,"Ah")? * count(f,parallel)?;
     Ok(Answer::readings(&[("nominal pack voltage",volts,"V"),("capacity",ah,"Ah"),("nominal energy",volts*ah,"Wh")],
         "series adds nominal voltage, parallel adds Ah, energy = V × Ah")?
-        .caution("Follow the pack and charger manufacturer instructions. Match cells and states of charge before paralleling, use a correctly designed lithium protection system, and protect wiring at the source.")) 
+        .caution("Follow the pack and charger manufacturer instructions. Match cells and states of charge before paralleling, use a correctly designed lithium protection system, and protect wiring at the source."))
 }
 
 fn regulator(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
