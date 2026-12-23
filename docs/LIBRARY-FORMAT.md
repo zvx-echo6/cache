@@ -85,6 +85,7 @@ Unknown keys are ignored, so a newer file still opens in an older Cache.
 | `embedding.dims` | no | The vector size (read from the collection when missing). |
 | `embedding.repo`, `.revision`, `.path`, `.size` | no | Where the model is downloaded from on Hugging Face: repository, commit, file in it and its size in bytes. |
 | `keyword_index` | no ("auto") | `"auto"`: use the collection's own BM25-scored text index on the text field if it has one, else build a keyword index on the device when the library is added; `"on"` / `"off"`: always / never build one. |
+| `strong_match_min` | no (off) | A number from 0 to 1. When the best cosine of the query to this library is under it, the library shows no results for that query (the Ask `search` tool then answers `No results found.`). Valid only for the library's own embedding model; leave it out for no gate. |
 
 ## Entries
 
