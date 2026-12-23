@@ -174,7 +174,10 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     assert_eq!(layer_words(&ours), layer_words(&recorded));
     let o = b.schemas().into_iter().find(|s| s["function"]["name"] == "locate").unwrap();
     let properties = o["function"]["parameters"]["properties"].as_object().unwrap();
-    assert_eq!(properties.keys().map(String::as_str).collect::<Vec<_>>(), ["place", "from"]);
+    assert_eq!(
+        properties.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["place", "from", "line_of_sight", "from_height_m", "to_height_m", "frequency_mhz", "grid", "bearing_deg", "distance_m"],
+    );
 
     // every tool answer, byte for byte (numbering included)
     for (tool, args) in [
@@ -209,6 +212,14 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     assert_eq!(loc, b.content("locate", json!({"place": "Rally Point", "near": "ignored"})));
     assert_eq!(b.content("locate", json!({"place": "Rally Point", "other": 0}))["error"]["type"], "bad_arguments");
     assert_eq!((loc["kind"].clone(), loc["kind_label"].clone()), (json!("layer_point"), json!("Ham Club")));
+
+    let distance = json!({"place": "Rally Point", "from": "chinese peak repeater site"});
+    let measured = b.content("locate", distance.clone());
+    assert!(measured["distance_m"].is_number(), "{measured}");
+    assert!(measured.get("line_of_sight").is_none(), "{measured}");
+    let mut radio = distance;
+    radio["line_of_sight"] = json!(true);
+    assert_eq!(b.content("locate", radio)["line_of_sight"]["assessment_status"], "terrain_missing");
 
     // navigate's matching by exact name: the most recently used layer's point first, the other as a candidate (as recorded)
     let rec_nav: Value = serde_json::from_str(g["navigate_layer_point"]["tool_message"].as_str().unwrap()).unwrap();

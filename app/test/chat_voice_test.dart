@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:cache/chat/chat_controller.dart';
 import 'package:cache/chat/system_prompt.dart';
+import 'package:cache/chat/tool.dart';
 import 'package:cache/history/conversation_store.dart';
+import 'package:cache_llama/cache_llama.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqlite3/sqlite3.dart';
 
@@ -16,7 +18,47 @@ const _clockLine = 'Current local date: ';
 /// The prompt without its clock line, which is the current time on every turn.
 String _fixed(String prompt) => [for (final l in prompt.split('\n')) if (!l.startsWith(_clockLine)) l].join('\n');
 
+const _coolingCaution = 'Discard refrigerated perishables after four hours without power or another cold source.';
+
+class _CalculationHost implements ToolHost {
+  @override
+  Future<List<Map<String, dynamic>>> schemas() async => [
+        {'type': 'function', 'function': {'name': 'calculate'}},
+      ];
+
+  @override
+  Future<HostToolResult> call(String name, Map<String, dynamic> args, DateTime now) async => const HostToolResult(
+        content: '{"ok":true,"result":"4 hours","caution":"$_coolingCaution"}',
+        ids: [],
+      );
+
+  @override
+  Future<void> dispose() async {}
+}
+
 void main() {
+  for (final voice in [false, true]) {
+    test('review delivers a calculation caution when the model omits it, voice=$voice', () async {
+      final backend = ScriptedBackend([
+        (_) => const PartialMessage(isFinal: true, toolCalls: [
+              ToolCall(id: 'calc', name: 'calculate', arguments: '{"expression":"fridge(fridge, 4 h)"}'),
+            ]),
+        (_) => say('The threshold is four hours.'),
+      ]);
+      final chat = ChatController(
+        actCore: const ActCoreStandIn(),
+        tools: const [],
+        newHost: (_) => _CalculationHost(),
+      )..setBackend(backend);
+      addTearDown(chat.dispose);
+      chat.setVoice(voice);
+      await chat.send('The refrigerator lost power for four hours.');
+      expect(chat.messages.last.text, contains(_coolingCaution));
+      expect(_prompt(backend.requests.last).contains(kVoiceLine), voice);
+      await chat.send('Thanks.');
+      expect(chat.messages.last.text, isNot(contains(_coolingCaution)));
+    });
+  }
   test('voice mode is per conversation: set before the first question, on every request, and a new chat is text', () async {
     final backend = ScriptedBackend([(_) => say('Hello')]);
     final chat = ChatController(actCore: const ActCoreStandIn(), tools: const [])..setBackend(backend);

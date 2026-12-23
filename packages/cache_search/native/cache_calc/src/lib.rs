@@ -5,6 +5,9 @@
 //! answers them first, with `today` taken from the tool's `now` (never the system clock).
 
 mod dates;
+mod rf;
+mod practical;
+mod units;
 
 use cache_tool::{Tool, ToolCtx, ToolError, ToolOutput};
 use serde_json::{json, Value};
@@ -51,11 +54,14 @@ fn context() -> fend_core::Context {
     let none = fend_core::CustomUnitAttribute::None;
     let alias = fend_core::CustomUnitAttribute::Alias;
     c.define_custom_unit_v1("drop", "drops", "1/20 mL", &none);
-    c.define_custom_unit_v1("gtt", "gtt", "drop", &alias);
     c.define_custom_unit_v1("imperial_gallon", "imperial_gallons", "4.54609 L", &none);
     c.define_custom_unit_v1("ukgal", "ukgal", "imperial_gallon", &alias);
     c.define_custom_unit_v1("degF", "degF", "\u{b0}F", &alias);
     c.define_custom_unit_v1("degC", "degC", "\u{b0}C", &alias);
+    c.define_custom_unit_v1("deltaF", "deltaF", "5 K / 9", &none);
+    c.define_custom_unit_v1("cord", "cords", "128 ft^3", &none);
+    c.define_custom_unit_v1("kohm", "kohms", "1000 ohms", &none);
+    c.define_custom_unit_v1("Mohm", "Mohms", "1000000 ohms", &none);
     c
 }
 
@@ -63,7 +69,7 @@ fn context() -> fend_core::Context {
 /// definition the result used. fend has no plain "ton" (it fails with an unknown identifier), so there is no note for it.
 fn note_for(ident: &str) -> Option<&'static str> {
     match ident {
-        "drop" | "drops" | "gtt" => Some(DROP_NOTE),
+        "drop" | "drops" => Some(DROP_NOTE),
         "gallon" | "gallons" | "gal" | "quart" | "quarts" | "qt" | "pint" | "pints" | "pt" | "cup" | "cups" | "fluid_ounce"
         | "fluid_ounces" | "floz" | "tablespoon" | "tablespoons" | "tbsp" | "teaspoon" | "teaspoons" | "tsp" => Some(US_NOTE),
         _ => None,
@@ -145,10 +151,10 @@ impl Tool for CalculateTool {
     fn schema(&self) -> Option<Value> {
         Some(json!({"type": "function", "function": {
             "name": "calculate",
-            "description": "Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.",
+            "description": "Exact arithmetic, formulas, unit conversions and dates. Quote the result with its conditions and cautions. Use drip with the actual IV set factor. Write a formal expression with units. Dates use YYYY-MM-DD or today. Add days or weeks to a date, or subtract two dates. Water: rain, tank, water, head, snow_water, ram_pump, boil, bleach, shock, iodine, latrine. Mixing: mix, dilute, percent. Food: canning, cure, cups, food_stock, calories, year_supply, cooked, game_yield, fridge. Growing: plant, garden, fertilizer, animal_weight, due, feed, livestock_water. Heat: firewood, cords, heatloss, insulation, burn_time, propane_left, snowload. Power: inverter, battery, solar, hydro, wind_power. Travel: tire, recovery, stopping, pace, offcourse, map_scale, optical, angle_height, slope, twelfths. Loads: rope, sling, pulley, concrete, boardfeet, rafter, sandbags, ice, material_weight. Weather: wind_chill, frostbite, heat_index, heat_water, dewpoint, lapse, sun, moon, utc, morse. Medical: dose, concentration, drip, burn_area, parkland, child_weight, maintenance, ors, oxygen, pregnancy_due, ascent. Radiation: fallout, fallout_dose, fallout_time, shelter_pf, radiation. Electrical: ohm, network, divider, led, rcode, smd, capcode, time_constant, reactance, resonance, coil, transformer, wire, fuse, pack, regulator, ac. Radio: fspl, fresnel, horizon, w_to_dbm, dbm_to_w, eirp, db, swr, link_margin, coax, stub, antenna, lora, offset.",
             "parameters": {"type": "object", "properties": {
                 "expression": {"type": "string", "minLength": 1, "maxLength": 300,
-                               "description": "Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},
+                               "description": "Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. Use name(arguments) for named formulas, e.g. fspl(1 km, 915 MHz)."}},
                 "required": ["expression"], "additionalProperties": false}}}))
     }
 
@@ -162,6 +168,10 @@ impl Tool for CalculateTool {
             return Err(err(ToolError::BAD_ARGUMENTS, format!("\"expression\" must be at most {MAX_EXPRESSION_CHARS} characters")));
         }
 
+        let deadline = Deadline { end: Instant::now() + TIME_LIMIT, fired: AtomicBool::new(false) };
+        if let Some(result) = practical::evaluate(expression, ctx.now, &deadline).or_else(|| rf::evaluate(expression, &deadline)) {
+            return result.map(ToolOutput::Json).map_err(|detail| err("calc_failed", detail));
+        }
         match dates::evaluate(expression, ctx.now) {
             dates::Outcome::NotDates => {}
             dates::Outcome::Failed(detail) => return Err(err("calc_failed", detail)),
@@ -177,14 +187,13 @@ impl Tool for CalculateTool {
             }
         }
 
-        let deadline = Deadline { end: Instant::now() + TIME_LIMIT, fired: AtomicBool::new(false) };
-        let mut ctx = context();
-        let res = fend_core::evaluate_with_interrupt(expression, &mut ctx, &deadline);
+        let input = units::prepare(expression, &deadline);
+        let res = units::evaluate(&input, &deadline);
         if deadline.fired.load(Ordering::Relaxed) {
             return Err(err("calc_failed", "took too long"));
         }
         let res = res.map_err(|e| err("calc_failed", e))?;
-        let main = res.get_main_result();
+        let main = res.as_str();
         if main.is_empty() {
             return Err(err("calc_failed", "the expression has no result"));
         }
@@ -198,7 +207,7 @@ impl Tool for CalculateTool {
             "expression": expression,
             "result": result,
             "exact": exact,
-            "assumptions": assumptions(expression),
+            "assumptions": assumptions(&input),
         })))
     }
 }
@@ -226,17 +235,77 @@ mod tests {
     }
 
     #[test]
+    fn battery_capacity_over_current_is_hours() {
+        let reply: Value = serde_json::from_str(&call("12000 mAh / 0.8 A to hours")).unwrap();
+        assert_eq!(reply["result"], "15 hours", "{reply}");
+    }
+
+    #[test]
+    fn spelled_out_fluid_ounces_are_us_volume() {
+        let reply: Value = serde_json::from_str(&call("1 liter to fluid ounces")).unwrap();
+        assert_eq!(reply["result"], "33.814 fluid ounces", "{reply}");
+        assert_eq!(reply["assumptions"], json!([US_NOTE]));
+    }
+
+    #[test]
+    fn energy_over_power_simplifies_to_hours() {
+        let reply: Value = serde_json::from_str(&call("8 Wh / 2 W")).unwrap();
+        assert_eq!(reply["result"], "4 hours", "{reply}");
+    }
+
+    #[test]
+    fn rf_formulas_with_units() {
+        for (expression, expected, unit) in [
+            ("fspl(1 km, 915 MHz)", 91.6762, "dB"),
+            ("fspl((500 m + 500 m), 0.915 GHz)", 91.6762, "dB"),
+            ("fspl(1 mi, 146 MHz)", 79.8672, "dB"),
+            ("fresnel(1 km, 915 MHz)", 9.0505, "m"),
+            ("fresnel(1 km, 915 MHz, 250 m)", 7.8377, "m"),
+            ("fresnel(1 km, 915 MHz, 0 m)", 0.0, "m"),
+            ("horizon(10 m, 32.8084 ft)", 26.0687, "km"),
+            ("horizon(0 m, 0 m)", 0.0, "km"),
+            ("w_to_dbm(5 W)", 36.9897, "dBm"),
+            ("w_to_dbm(500 mW)", 26.9897, "dBm"),
+            ("dbm_to_w(30 dBm)", 1.0, "W"),
+            ("dbm_to_w(-30 dBm)", 0.000001, "W"),
+            ("eirp(5 W, 6 dBi, 2 dB)", 40.9897, "dBm"),
+            ("eirp(20 dBm, 6, 2)", 24.0, "dBm"),
+        ] {
+            let reply: Value = serde_json::from_str(&call(expression)).unwrap();
+            assert_eq!(reply["ok"], true, "{expression}: {reply}");
+            assert_eq!(reply["exact"], false);
+            assert!(!reply["formula"].as_str().unwrap().is_empty());
+            let result = reply["result"].as_str().unwrap();
+            let value = result.strip_suffix(unit).unwrap().trim().parse::<f64>().unwrap();
+            assert!((value - expected).abs() <= (expected.abs() * 0.00003).max(1e-9), "{expression}: {value} != {expected}");
+        }
+    }
+
+    #[test]
+    fn rf_formula_argument_errors() {
+        for expression in [
+            "fspl(0 m, 915 MHz)", "fspl(1 W, 915 MHz)", "fspl(1 km)",
+            "fresnel(1 km, 915 MHz, 2 km)", "horizon(-1 m, 2 m)",
+            "w_to_dbm(0 W)", "dbm_to_w(1 W)", "eirp(5 W, 6 dBi, -2 dB)",
+            "fspl(1 km, 915 MHz", "horizon(1 m, 2 m) + 1 km",
+        ] {
+            let reply: Value = serde_json::from_str(&call(expression)).unwrap();
+            assert_eq!(reply["error"]["type"], "calc_failed", "{expression}: {reply}");
+        }
+    }
+
+    #[test]
     fn schema_json_bytes() {
         assert_eq!(CalculateTool.name(), "calculate");
         assert_eq!(
             serde_json::to_string(&CalculateTool.schema().unwrap()).unwrap(),
-            r#"{"type":"function","function":{"name":"calculate","description":"Exact arithmetic and unit conversion. Use it for any sum, dose, ratio, range or unit change instead of working it out yourself, and quote the result as given. Write a formal expression with numbers and units, e.g. \"8 drops/gallon * 5 gallons\", \"0.15 mg/kg * 70 kg\", \"12 gallons * 18 mpg\", \"98.6 degF to degC\". For dates write YYYY-MM-DD or today: \"today - 2026-10-20\" gives the days between, \"today + 30 days\" gives a date.","parameters":{"type":"object","properties":{"expression":{"type":"string","minLength":1,"maxLength":300,"description":"Numbers, units, + - * / ^ and parentheses. Optionally end with 'to <unit>'."}},"required":["expression"],"additionalProperties":false}}}"#
+            r#"{"type":"function","function":{"name":"calculate","description":"Exact arithmetic, formulas, unit conversions and dates. Quote the result with its conditions and cautions. Use drip with the actual IV set factor. Write a formal expression with units. Dates use YYYY-MM-DD or today. Add days or weeks to a date, or subtract two dates. Water: rain, tank, water, head, snow_water, ram_pump, boil, bleach, shock, iodine, latrine. Mixing: mix, dilute, percent. Food: canning, cure, cups, food_stock, calories, year_supply, cooked, game_yield, fridge. Growing: plant, garden, fertilizer, animal_weight, due, feed, livestock_water. Heat: firewood, cords, heatloss, insulation, burn_time, propane_left, snowload. Power: inverter, battery, solar, hydro, wind_power. Travel: tire, recovery, stopping, pace, offcourse, map_scale, optical, angle_height, slope, twelfths. Loads: rope, sling, pulley, concrete, boardfeet, rafter, sandbags, ice, material_weight. Weather: wind_chill, frostbite, heat_index, heat_water, dewpoint, lapse, sun, moon, utc, morse. Medical: dose, concentration, drip, burn_area, parkland, child_weight, maintenance, ors, oxygen, pregnancy_due, ascent. Radiation: fallout, fallout_dose, fallout_time, shelter_pf, radiation. Electrical: ohm, network, divider, led, rcode, smd, capcode, time_constant, reactance, resonance, coil, transformer, wire, fuse, pack, regulator, ac. Radio: fspl, fresnel, horizon, w_to_dbm, dbm_to_w, eirp, db, swr, link_margin, coax, stub, antenna, lora, offset.","parameters":{"type":"object","properties":{"expression":{"type":"string","minLength":1,"maxLength":300,"description":"Numbers, units, + - * / ^ and parentheses. Optional 'to <unit>'. Use name(arguments) for named formulas, e.g. fspl(1 km, 915 MHz)."}},"required":["expression"],"additionalProperties":false}}}"#
         );
     }
 
     #[test]
     fn results_byte_for_byte() {
-        let cases: [(&str, &str); 22] = [
+        let cases = [
             ("8 drops/gallon * 5 gallons",
              r#"{"ok":true,"expression":"8 drops/gallon * 5 gallons","result":"40 drops","exact":true,"assumptions":["1 drop = 0.05 mL","US customary units (1 gallon = 3.785 L)"]}"#),
             ("0.15 mg/kg * 70 kg",
@@ -259,8 +328,6 @@ mod tests {
              r#"{"ok":true,"expression":"1 gal to L","result":"3.785411784 L","exact":true,"assumptions":["US customary units (1 gallon = 3.785 L)"]}"#),
             ("1 cup to mL",
              r#"{"ok":true,"expression":"1 cup to mL","result":"236.5882365 mL","exact":true,"assumptions":["US customary units (1 gallon = 3.785 L)"]}"#),
-            ("1 gtt to mL",
-             r#"{"ok":true,"expression":"1 gtt to mL","result":"0.05 mL","exact":true,"assumptions":["1 drop = 0.05 mL"]}"#),
             ("8drops to mL",
              r#"{"ok":true,"expression":"8drops to mL","result":"0.4 mL","exact":true,"assumptions":["1 drop = 0.05 mL"]}"#),
             ("5 mL to drops",
@@ -405,7 +472,7 @@ mod tests {
 
     #[test]
     fn assumptions_in_order_without_duplicates() {
-        assert_eq!(assumptions("1 gal + 2 gallons + 3 drops + 4 gtt"), [US_NOTE, DROP_NOTE]);
+        assert_eq!(assumptions("1 gal + 2 gallons + 3 drops"), [US_NOTE, DROP_NOTE]);
         assert_eq!(assumptions("1 cup + 2 tsp + 1 tbsp + 1 floz + 1 qt + 1 pt"), [US_NOTE]);
         assert_eq!(assumptions("2 imperial_gallons + 3 ukgal + 5 L"), Vec::<&str>::new());
         assert_eq!(assumptions("1 gallons_per_minute"), Vec::<&str>::new());

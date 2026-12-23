@@ -13,6 +13,7 @@ use serde_json::{Map, Value};
 pub mod fetcher;
 pub mod hours;
 pub mod places;
+pub mod rf;
 pub mod user;
 
 /// A GPS fix as the app passes it with cs_set_location.
