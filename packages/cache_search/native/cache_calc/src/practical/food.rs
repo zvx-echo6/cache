@@ -99,7 +99,7 @@ fn food_stock(a: &[&str], f: &mut Evaluator<'_>, _: &str) -> Calc {
     if inventory.is_empty() || inventory.len() % 2 != 0 { return Err(ARGS.into()); }
     let use_per_day = count(f, people)? * f.p(daily, "kcal/day")?;
     let mut stored = 0.0;
-    for pair in inventory.chunks_exact(2) {
+    for pair in inventory.as_chunks::<2>().0 {
         let kcal_per_kg = table(FOOD_ENERGY, pair[1]).map(|x| x * 10.0)
             .or_else(|_| f.p(pair[1], "kcal/kg"))?;
         stored += f.n(pair[0], "kg")? * kcal_per_kg;

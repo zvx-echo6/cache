@@ -22,6 +22,7 @@ use std::sync::Arc;
 pub const MAX_KM: f64 = 300.0;
 const DEFAULT_LIMIT: usize = 5;
 const DISTANCE_NOTE: &str = "Distances are straight-line to the nearest mapped point of each place, not travel distance.";
+type NearbySeen<'a> = HashMap<(&'a str, &'a str, String), Vec<(usize, f64, f64)>>;
 
 pub(crate) fn outdoor_category(category: &str) -> bool {
     matches!(category, "peak" | "river_stream" | "lake" | "trail" | "public_land")
@@ -52,7 +53,7 @@ pub(crate) fn outdoor_representatives<'a, T>(
 
     let mut parent: Vec<usize> = (0..rows.len()).collect();
     let distances: Vec<f64> = rows.iter().map(distance).collect();
-    let mut seen: HashMap<(&str, &str, String), Vec<(usize, f64, f64)>> = HashMap::new();
+    let mut seen: NearbySeen<'_> = HashMap::new();
     for (i, row) in rows.iter().enumerate() {
         let Some(OutdoorPoint { category, mut kind, name, lat, lon }) = point(row) else { continue };
         let radius_km = match category {
