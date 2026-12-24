@@ -327,6 +327,21 @@ class NavState extends ChangeNotifier {
   String _keptMode = 'drive';
   bool _touched = false;
 
+  /// Set while an Ask route (previewSnapshot) is on the phone: what its preview replaced in memory (the avoid options; the mode comes
+  /// back from [_keptMode]). The remembered choices are never written from an Ask route; [_leaveAsk] puts the screen back when the route ends
+  /// (End, Back, a route or way of travel the person picks).
+  ({bool avoidHighways, bool avoidTolls})? _beforeAsk;
+
+  void _leaveAsk() {
+    final before = _beforeAsk;
+    if (before == null) return;
+    _beforeAsk = null;
+    mode = _keptMode;
+    landAccess = 'pragmatic';
+    avoidHighways = before.avoidHighways;
+    avoidTolls = before.avoidTolls;
+  }
+
   /// The way of travel is one of the off-road modes (they leave the roads: Walk > Off-road, Bike > Dirt bike, ATV, and the
   /// assistant's offroad_vehicle).
   bool get offroad => isOffroadMode(mode);
@@ -1042,6 +1057,7 @@ class NavState extends ChangeNotifier {
         lat: end.lat, lon: end.lon, matched: 'route');
     routes = [snapshot];
     routeIndex = 0;
+    _beforeAsk ??= (avoidHighways: avoidHighways, avoidTolls: avoidTolls);
     mode = snapshot.mode;
     landAccess = snapshot.landAccess;
     avoidHighways = false;
@@ -1071,6 +1087,7 @@ class NavState extends ChangeNotifier {
       return;
     }
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    _leaveAsk(); // a route the phone starts is not the Ask route: back to the way of travel the person chose
     if (drivingOnly && mode != 'drive') {
       _invalidateChoice();
       mode = 'drive';
@@ -1091,7 +1108,9 @@ class NavState extends ChangeNotifier {
   /// Choose the way of travel by its engine id (see [mode]): the options of Walk, Bike and ATV, or a way of travel as it was last
   /// set. Routes again while previewing. Remembered across restarts.
   Future<void> setMode(String m) async {
-    if (m == mode) return;
+    final wasAsk = _beforeAsk != null;
+    _leaveAsk(); // a tap is the person's own choice: the Ask route's mode is let go first
+    if (m == mode && !wasAsk) return;
     _invalidateChoice();
     mode = m;
     switch (m) {
@@ -1130,6 +1149,7 @@ class NavState extends ChangeNotifier {
     _invalidateChoice();
     avoidHighways = h;
     avoidTolls = t;
+    if (_beforeAsk != null) _beforeAsk = (avoidHighways: h, avoidTolls: t); // the person's own tap, kept when the Ask route is let go
     _remember();
     notifyListeners();
     if (phase == NavPhase.previewing && mode == 'drive') await _fetchRoutes();
@@ -1291,6 +1311,7 @@ class NavState extends ChangeNotifier {
 
   /// Back from the preview to looking at the map (the place stays selected).
   void cancelDirections() {
+    _leaveAsk();
     _invalidateChoice();
     _routeSeq++;
     _waitingForPosition = false;
@@ -2149,6 +2170,7 @@ class NavState extends ChangeNotifier {
         unawaited(location.request(explain: () async => false, diagnostics: () => recorder));
       }
       await _stopSpeech();
+      _leaveAsk();
       phase = NavPhase.browsing;
       routes = const [];
       fromPlace = null;
