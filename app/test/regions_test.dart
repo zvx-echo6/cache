@@ -155,6 +155,16 @@ class _Rig {
 
 bool _shown(Finder f) => f.evaluate().isNotEmpty;
 
+/// Waits (inside a runAsync body) until [done] holds, looking again after each yield to the event loop. The only limit is a
+/// generous deadline so a real hang still ends the test; a busy machine just takes longer, it never fails the wait.
+Future<void> _waitFor(FutureOr<bool> Function() done) async {
+  final stop = DateTime.now().add(const Duration(minutes: 2));
+  while (!await done()) {
+    if (DateTime.now().isAfter(stop)) fail('waited two minutes for a condition that never held');
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
 Future<void> _openCountySheet(WidgetTester tester) async {
   await tester.enterText(find.byKey(const ValueKey('region-search')), 'twin falls county');
   await tester.pump();
@@ -307,7 +317,7 @@ void main() {
       r.s.engine.finishAll();
       await r.refreshUntil(tester, () => r.regions.regionOf(_county)?.phase == RegionPhase.ready);
       expect(r.s.engine.storageTotal, greaterThan(0));
-      final when = DateTime.now().millisecondsSinceEpoch + 1000;
+      final when = DateTime.now().millisecondsSinceEpoch;
       peerDeletes(r, 'peerdev', [(_county, when)]);
       await r.refreshUntil(tester, () => r.regions.regionOf(_county) == null);
       expect(r.regions.regionOf(_county), isNull);
@@ -316,7 +326,8 @@ void main() {
       expect(r.s.engine.storageTotal, 0, reason: 'its map area went too');
       expect(File('${r.s.dir.path}/regions/regions-share/phone1.deletes.json').existsSync(), isFalse, reason: 'the delete is the other device\'s, with its own time');
       // downloaded again after that delete: it stays, and the old record does not end it
-      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 1200)));
+      // the new copy must be stamped after the delete: wait until the clock has moved past the delete's time (one millisecond)
+      await tester.runAsync(() => _waitFor(() => DateTime.now().millisecondsSinceEpoch > when));
       await tester.runAsync(() => r.regions.download(r.county, routing: true, map: false));
       r.core.finish(_county);
       await r.refreshUntil(tester, () => r.regions.regionOf(_county)?.phase == RegionPhase.ready);
@@ -376,7 +387,10 @@ void main() {
         final pending = again.refresh();
         again.dispose();
         await pending;
-        await Future<void>.delayed(const Duration(milliseconds: 100));
+        // let anything the finished refresh queued run (many turns of the event loop, not a stretch of time)
+        for (var i = 0; i < 50; i++) {
+          await Future<void>.delayed(Duration.zero);
+        }
       });
       expect(tester.takeException(), isNull);
       await r.dispose(tester);
@@ -396,9 +410,7 @@ void main() {
       r.s.settings.setMobileForDownloads(true); // so the download itself may run on mobile data; the tests set it as they need after
       await tester.runAsync(() => r.regions.download(r.county, routing: true, map: false));
       await tester.runAsync(() async {
-        for (var i = 0; i < 200 && !await r.catalogue.outlinesDone(r.county.id); i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
+        await _waitFor(() => r.catalogue.outlinesDone(r.county.id));
       });
       return r;
     }
@@ -502,9 +514,7 @@ void main() {
       });
       await tester.runAsync(() => r.regions.download(r.county, routing: true, map: false));
       await tester.runAsync(() async {
-        for (var i = 0; i < 200 && !await r.catalogue.outlinesDone(r.county.id); i++) {
-          await Future<void>.delayed(const Duration(milliseconds: 20));
-        }
+        await _waitFor(() => r.catalogue.outlinesDone(r.county.id));
       });
       forget(r);
       fail = true;
@@ -582,7 +592,7 @@ void main() {
       await tester.runAsync(() async {
         await again.init();
         await again.refresh();
-        await Future<void>.delayed(const Duration(milliseconds: 300));
+        await _waitFor(() => (jsonDecode(File('${r.s.dir.path}/$kRegionsAppFile').readAsStringSync()) as Map)['regions'].isEmpty);
       });
       expect({for (final l in again.local) l.id}, {'monaco-id'}, reason: 'Monaco once, the other device\'s; nothing left as 0 B');
       final saved = (jsonDecode(File('${r.s.dir.path}/$kRegionsAppFile').readAsStringSync()) as Map)['regions'] as Map;
@@ -2263,7 +2273,7 @@ void main() {
       regions: r.regions,
       glyphsLoader: () async => 'file:///test/fonts/{fontstack}/{range}.pbf',
     ));
-    for (var i = 0; i < 100 && find.byType(MapLibreMap).evaluate().isEmpty; i++) {
+    for (var i = 0; i < 6000 && find.byType(MapLibreMap).evaluate().isEmpty; i++) {
       await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
       await tester.pump();
     }
