@@ -869,6 +869,36 @@ fn the_pack_is_the_builders_pack_but_for_the_extractor() {
     assert_eq!(cache_pack::pack::pack_bytes(&want).unwrap(), std::fs::read(lib.join("packs").join(format!("{}@1.cdoc", got.header.doc_id))).unwrap());
 }
 
+/// A fully scanned PDF: every page is OCR'd, and each passage must keep the page its text came from (not one piece for the book).
+#[test]
+fn a_fully_scanned_pdf_keeps_each_ocr_page_in_its_own_passages() {
+    let rig = Rig::new();
+    let lib = rig.lib("mine");
+    let pages = vec![FakePage::scanned(), FakePage::scanned(), FakePage::scanned()];
+    let pdf = rig.pdf_file("scan.pdf", None, Kind::Ok, &pages);
+    let svc = rig.service();
+    let job = ok(svc.start(&start_params(&lib, &pdf, &rig.job_dir("s"), json!({}))))["job"].as_u64().unwrap();
+    run(&svc, job, &["needs_ocr"]);
+    let ocr = json!([
+        {"page": 1, "text": "The lantern oil is stored in the red shed.\nKeep it away from the stove."},
+        {"page": 2, "text": "Alignment screws on the finder scope are loosened first.\nThen tighten them one at a time."},
+        {"page": 3, "text": "The ferry leaves the dock at noon on weekdays only."}
+    ]);
+    ok(ocr_call(&svc, job, "mlkit", "1", ocr));
+    let (done, _) = run(&svc, job, &[]);
+    let pack = read_pack(&lib, done["result"]["copy"].as_str().unwrap());
+    let found: Vec<(usize, Option<usize>, bool)> = pack
+        .pieces
+        .iter()
+        .map(|p| {
+            let page = p.pdf_page.unwrap() as usize;
+            let want = ["lantern oil", "Alignment screws", "ferry leaves"][page - 1];
+            (page, p.pdf_page_end.map(|e| e as usize).filter(|e| *e != page), p.text.contains(want))
+        })
+        .collect();
+    assert_eq!(found, vec![(1, None, true), (2, None, true), (3, None, true)], "one passage per scanned page, each on its own page");
+}
+
 #[test]
 fn a_text_page_and_a_scanned_page_make_one_book() {
     let rig = Rig::new();
