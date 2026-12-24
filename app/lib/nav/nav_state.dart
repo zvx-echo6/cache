@@ -1060,12 +1060,21 @@ class NavState extends ChangeNotifier {
   /// Directions from the phone's position to [to]. The app's own screens do not ask while guiding (they say to finish or end
   /// the route first); if this is reached while guiding all the same, guidance is ended first, so its position service is
   /// never left running behind a preview.
-  Future<void> openDirections(MapPlace to, {DiagnosticRecorderGetter? diagnostics}) async {
+  ///
+  /// [drivingOnly] is for the places that have no way-of-travel row to show or change: the car screens (CarPlay, Android Auto)
+  /// and Siri's Navigate. They always mean a drive, and they show the time as plain minutes, so a Walk, Bike or off-road mode left
+  /// on the phone (by its last tap, or by an Ask route) must not be what they are routed with: the trip is a Drive. The person's
+  /// remembered choice is not touched: the phone's own screens come back to it on the next start.
+  Future<void> openDirections(MapPlace to, {DiagnosticRecorderGetter? diagnostics, bool drivingOnly = false}) async {
     if (coreStatus case final message?) {
       _events.add(NavNotice(message));
       return;
     }
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
+    if (drivingOnly && mode != 'drive') {
+      _invalidateChoice();
+      mode = 'drive';
+    }
     // Emergency routing lasts for one trip: a destination that is not the one being previewed starts a trip on Standard.
     final sameTrip = phase == NavPhase.previewing && selected?.id == to.id;
     if (guiding || _ending) await end(diagnostics: () => recorder);
