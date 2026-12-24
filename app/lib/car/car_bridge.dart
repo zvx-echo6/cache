@@ -517,7 +517,7 @@ class CarBridge {
         case 'directions':
           final p = _shown[a['id']];
           if (p == null) return false;
-          unawaited(nav.openDirections(p, diagnostics: () => recorder));
+          unawaited(nav.openDirections(p, diagnostics: () => recorder, drivingOnly: true));
           return true;
         case 'addStop':
           // Add stop on the car: a place the car was shown joins the route. Before Start it is added as the phone's own Add
@@ -776,7 +776,7 @@ class CarBridge {
         return {'started': nav.guiding, 'id': to.id, 'added': added};
       }
       if (nav.guiding) await nav.end(diagnostics: () => recorder);
-      await nav.openDirections(to, diagnostics: () => recorder);
+      await nav.openDirections(to, diagnostics: () => recorder, drivingOnly: true);
       // Siri says "Starting the route to <name>" itself: the phone's opening line is left out for this start.
       if (start && nav.route != null) await nav.start(quietOpening: fromSiri, diagnostics: () => recorder);
       // Siri says the route's time and distance itself, in the words of the opening line that is left out for it.
