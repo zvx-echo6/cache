@@ -85,4 +85,57 @@ class GroupLocationRestartTest {
             notifications.cancelAll()
         }
     }
+
+    @Test
+    fun refusedStartInFrontRetriesOnceThenFailsWithoutNoticeOrResumeFlag() {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        GroupLocationRestore.cacheResumed()
+        GroupLocationRestore.setInFront(true)
+        try {
+            assertEquals(GroupLocationRestore.Refusal.RETRY, GroupLocationRestore.onStartRefused(app, false))
+            assertEquals(GroupLocationRestore.Refusal.FAIL, GroupLocationRestore.onStartRefused(app, true))
+            assertFalse(GroupLocationRestore.waitingForResume)
+            assertEquals(0, notifications.activeNotifications.size)
+        } finally {
+            GroupLocationRestore.setInFront(false)
+            GroupLocationRestore.cacheResumed()
+            notifications.cancelAll()
+        }
+    }
+
+    @Test
+    fun refusedStartInFrontClearsAStaleResumeFlag() {
+        val app = RuntimeEnvironment.getApplication()
+        GroupLocationRestore.setInFront(false)
+        GroupLocationRestore.deferStart(app)
+        assertTrue(GroupLocationRestore.waitingForResume)
+        GroupLocationRestore.setInFront(true)
+        try {
+            assertEquals(GroupLocationRestore.Refusal.RETRY, GroupLocationRestore.onStartRefused(app, false))
+            assertFalse(GroupLocationRestore.waitingForResume)
+        } finally {
+            GroupLocationRestore.setInFront(false)
+            GroupLocationRestore.cacheResumed()
+        }
+    }
+
+    @Test
+    fun refusedStartInBackgroundStillDefersWithOneNotice() {
+        val app = RuntimeEnvironment.getApplication()
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val notifications = app.getSystemService(NotificationManager::class.java)
+        GroupLocationRestore.cacheResumed()
+        GroupLocationRestore.setInFront(false)
+        try {
+            assertEquals(GroupLocationRestore.Refusal.DEFER, GroupLocationRestore.onStartRefused(app, false))
+            assertEquals(GroupLocationRestore.Refusal.DEFER, GroupLocationRestore.onStartRefused(app, true))
+            assertTrue(GroupLocationRestore.waitingForResume)
+            assertEquals(1, notifications.activeNotifications.size)
+        } finally {
+            GroupLocationRestore.cacheResumed()
+            notifications.cancelAll()
+        }
+    }
 }

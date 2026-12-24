@@ -60,6 +60,7 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
     private var request: SharedLocationRequest? = null
     private var service: SharedLocationService? = null
     private var bound = false
+    private var startRetried = false
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
@@ -73,6 +74,7 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
                     result.success(false)
                 } else {
                     request = next
+                    startRetried = false
                     configure()
                     result.success(true)
                 }
@@ -90,6 +92,7 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
 
     override fun onListen(arguments: Any?, eventSink: EventChannel.EventSink) {
         sink = eventSink
+        startRetried = false
         request = SharedLocationRequest.from(arguments)
         if (request == null) {
             setupFailed(ErrorCodes.errorWhileAcquiringPosition)
@@ -99,6 +102,10 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
             groupStartRefused()
             return
         }
+        bindToService()
+    }
+
+    private fun bindToService() {
         try {
             bound = context.bindService(
                 Intent(context, SharedLocationService::class.java), this, Context.BIND_AUTO_CREATE,
@@ -146,11 +153,21 @@ class SharedLocationPlugin : FlutterPlugin, EventChannel.StreamHandler, ServiceC
     }
 
     private fun groupStartRefused() {
-        GroupLocationRestore.deferStart(context)
-        val failed = sink
-        failed?.error("group_location_resume_needed", "Open Cache to resume location sharing", null)
-        onCancel(null)
-        failed?.endOfStream()
+        when (GroupLocationRestore.onStartRefused(context, startRetried)) {
+            GroupLocationRestore.Refusal.RETRY -> {
+                // Cache is in front, so Android allows the start: try once more right away.
+                startRetried = true
+                if (service != null) configure() else bindToService()
+            }
+            // In front and still refused: a normal error; no notice, nothing waits for a resume that will not come.
+            GroupLocationRestore.Refusal.FAIL -> setupFailed(ErrorCodes.errorWhileAcquiringPosition)
+            GroupLocationRestore.Refusal.DEFER -> {
+                val failed = sink
+                failed?.error("group_location_resume_needed", "Open Cache to resume location sharing", null)
+                onCancel(null)
+                failed?.endOfStream()
+            }
+        }
     }
 
     private fun report(error: ErrorCodes) {

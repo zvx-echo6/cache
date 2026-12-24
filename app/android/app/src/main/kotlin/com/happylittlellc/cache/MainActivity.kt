@@ -157,12 +157,14 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onPause() {
+        GroupLocationRestore.setInFront(false)
         super.onPause()
         if (isFinishing) FgsAddArm.onLeave(this, FgsAddArm.Leave.HINT) else window.decorView.postDelayed(leaveCheck, 1500)
     }
 
     override fun onResume() {
         GroupLocationRestore.cacheResumed()
+        GroupLocationRestore.setInFront(true)
         super.onResume()
         window.decorView.removeCallbacks(leaveCheck)
         FgsAddArm.resumed()
