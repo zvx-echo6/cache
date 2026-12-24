@@ -1786,3 +1786,56 @@ fn the_highest_generation_is_picked_only_for_an_own_library_whatever_copies_json
     assert_eq!(snapshot_in_use(h), "zz-generation-1", "an own library takes the highest generation");
     unsafe { cs_close(h) };
 }
+
+/// Fixture for the short-query tests: a scanned book that holds the words "signal mirror" side by side deep inside one
+/// long piece, many short guide pages that carry the words apart or only one of them, and a meaning side that does not
+/// point at the book (a two-word query has a poor vector).
+fn short_query_library(name: &str) -> (TempDir, PathBuf, PathBuf) {
+    let tmp = TempDir::new(name);
+    let dir = tmp.0.join("shard");
+    let idx = tmp.0.join("index");
+    let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+    ensure_init();
+    let shard = EdgeShard::new(&dir, cfg).unwrap();
+    let point = |id, vector, title: String, content: String| PointStruct::new(id, vector, json!({
+        "title": title, "content": content, "doc_hash": title, "_start_page": 1, "source_type": "book",
+    }));
+    let mut opposite = cluster_vec(0);
+    opposite.iter_mut().for_each(|x| *x = -*x);
+    let filler = "Pack the water, the knife and the rope before leaving camp and keep the fire small at night. ";
+    let book = format!("{}Hold the signal mirror so the flash reaches the aircraft. {}", filler.repeat(40), filler.repeat(40));
+    let mut points = vec![point(1u64, opposite.clone(), "Scanned field handbook".into(), book)];
+    for id in 2..=70u64 {
+        let content = match id % 3 {
+            0 => "Signal flags and signal fires: a signal fire needs green boughs for smoke, a signal must be seen.".to_string(),
+            1 => "The mirror on the car door should be set before you drive; check each mirror twice.".to_string(),
+            _ => "A signal worn on a hat. A mirror on the wall in the hall.".to_string(),
+        };
+        points.push(point(id, cluster_vec(id), format!("Guide page {id}"), content));
+    }
+    upsert(&shard, points);
+    shard.flush().unwrap();
+    drop(shard);
+    assert_eq!(build_index(&dir, &idx, 100)["state"], "done");
+    (tmp, dir, idx)
+}
+
+fn hybrid(h: *mut Handle, query: &str, k: usize) -> Value {
+    let opts = json!({"k":k, "query_vector":{"model": MODEL, "vector":cluster_vec(0)}});
+    serde_json::from_str(&take(unsafe { cs_search(h, cstr(query).as_ptr(), cstr(&opts.to_string()).as_ptr()) }).unwrap()).unwrap()
+}
+
+#[test]
+fn a_two_word_search_finds_the_book_that_holds_the_words_together() {
+    let (_tmp, dir, idx) = short_query_library("short-query");
+    let h = open_idx(&dir, Some(settings(default_leave_out(), true)), idx.to_str().unwrap());
+    // the book's BM25 is a small fraction of a short page's (it is one long piece), which used to drop it from the list
+    let kw = ksearch(h, "signal mirror", 12);
+    let r = hybrid(h, "signal mirror", 12);
+    // the exact line of the same book, as a full sentence, is found as well
+    let line = hybrid(h, "Hold the signal mirror so the flash reaches the aircraft", 12);
+    unsafe { cs_close(h) };
+    assert_eq!(addrs(&kw)[0], "lib:t/1", "{kw}");
+    assert_eq!(addrs(&r)[0], "lib:t/1", "{r}");
+    assert_eq!(addrs(&line)[0], "lib:t/1", "{line}");
+}

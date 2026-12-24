@@ -1261,7 +1261,7 @@ impl LibSlot {
 
     /// The library's keyword candidates for `query` and the number of matches. A ready device index can also score
     /// passages returned by vector retrieval. Returns `None` when the library has no ready keyword source.
-    pub(crate) fn keyword_list(&mut self, query: &str, candidates: usize, snippet_chars: usize, dense_hits: &[LibHit], min_rel: f32) -> Result<Option<(Vec<LibKwHit>, usize)>> {
+    pub(crate) fn keyword_list(&mut self, query: &str, candidates: usize, snippet_chars: usize, dense_hits: &[LibHit]) -> Result<Option<(Vec<LibKwHit>, usize)>> {
         let lib_id = self.id().to_string();
         let addr = |pid: &str| format!("lib:{lib_id}/{pid}");
         match self.keyword_source() {
@@ -1289,7 +1289,7 @@ impl LibSlot {
                 let dense_ids: Vec<_> = dense_hits.iter().filter_map(|h| h.address.rsplit_once('/').map(|(_, id)| id)).collect();
                 let (hits, count) = libindex::keyword_candidates(oi, query, candidates, &dense_ids)?;
                 let proximity = libindex::PassageProximity::new(oi, query);
-                let mut measured = proximity.map(|p| self.measure_passage_proximity(p, &hits, min_rel, snippet_chars))
+                let mut measured = proximity.map(|p| self.measure_passage_proximity(p, &hits, snippet_chars))
                     .unwrap_or_default();
                 let out = hits
                     .into_iter()
@@ -1308,15 +1308,19 @@ impl LibSlot {
     }
 
     fn measure_passage_proximity(
-        &self, mut proximity: libindex::PassageProximity, hits: &[libindex::KwHit], min_rel: f32, snippet_chars: usize,
+        &self, mut proximity: libindex::PassageProximity, hits: &[libindex::KwHit], snippet_chars: usize,
     ) -> HashMap<String, (libindex::PassageMatch, LibHit)> {
         let best = hits.iter().filter_map(|h| h.body_raw).fold(0.0, f32::max);
         if best <= 0.0 {
             return HashMap::new();
         }
+        // Every passage that holds all the query words is measured, not only those whose BM25 is close to the best one:
+        // BM25 divides by passage length, so a long passage (a scanned book is one piece) that holds the words side by side
+        // scores a small fraction of a short page that merely mentions both, and a cutoff on that fraction would drop it
+        // before its proximity is ever read. The words' nearness decides below how much of the match counts.
         let candidates: HashMap<PointId, (f32, f32)> = hits.iter().filter_map(|h| {
             let rel = h.body_raw? / best;
-            (rel >= min_rel).then_some((h.point_id.parse().ok()?, (h.raw, rel)))
+            Some((h.point_id.parse().ok()?, (h.raw, rel)))
         }).collect();
         if candidates.is_empty() {
             return HashMap::new();
@@ -1333,7 +1337,11 @@ impl LibSlot {
             }
             let (raw, rel) = candidates[&rec.id];
             let proximity = proximity.measure(&self.settings.main_text(payload)?);
-            let body_match = libindex::PassageMatch { relevance: f64::from(rel) * proximity, proximity };
+            // Words side by side in the query's order (proximity 1) are a full match whatever the passage length does to
+            // BM25; each word further apart weighs the match down quickly (squared), and a scattered passage keeps only its
+            // BM25 share scaled by that nearness, as before.
+            let relevance = (f64::from(rel) * proximity).max(proximity * proximity);
+            let body_match = libindex::PassageMatch { relevance, proximity };
             let hit = self.make_hit(&rec.id, raw, payload, snippet_chars);
             Some((rec.id.to_string(), (body_match, hit)))
         }).collect()

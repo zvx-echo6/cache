@@ -264,6 +264,12 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
     let keyword: HashMap<_, _> = merged.iter().map(|m| (m.addr.as_str(), m)).collect();
     let best = merged.iter().map(|m| m.score).fold(0.0, f64::max);
     let first_vote = 1.0 / (RRF_K + 1.0);
+    // Words side by side say more when few passages have them so: of the keyword hits, the smaller the share
+    // that has the words (nearly) side by side, the more that match is worth. When most of them do (a crowded Library,
+    // every page close), nearness separates nothing and the bonus stays at half a vote.
+    let qualifying = merged.len();
+    let side_by_side = merged.iter().filter(|m| m.proximity >= 0.5).count();
+    let rare = if qualifying == 0 { 0.0 } else { 1.0 - side_by_side as f64 / qualifying as f64 };
     fuse_ranks(lists, |list, addr, vote| {
         if list != 0 || best <= 0.0 {
             return vote;
@@ -271,8 +277,9 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
         let Some(hit) = keyword.get(addr) else { return vote };
         // A crowded Library can spread close body matches over dozens of ranks. The closer the
         // tokens in the body, the more the keyword vote reflects the score itself. Proximity adds
-        // up to half a vote.
-        let score_vote = first_vote * (hit.score / best + 0.5);
+        // up to half a vote, and up to one and a half when a side-by-side match is rare (see `rare`), so
+        // that the only passage holding the words together is not outvoted by pages the meaning list likes.
+        let score_vote = first_vote * (hit.score / best + 0.5 + hit.proximity.round() * rare);
         vote + hit.proximity * (score_vote - vote)
     })
 }
@@ -740,7 +747,7 @@ impl Handle {
                 }
             }
             let dense_hits = libs.iter().find(|(i, _)| *i == src_i).map(|(_, hits)| hits.as_slice()).unwrap_or_default();
-            if let Ok(Some((hits, count))) = l.keyword_list(query, candidates, snippet_chars, dense_hits, min_rel) {
+            if let Ok(Some((hits, count))) = l.keyword_list(query, candidates, snippet_chars, dense_hits) {
                 lib_kw.push(LibKw { src_i, hits, count });
             }
         }
