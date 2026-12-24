@@ -26,10 +26,16 @@ PICODOLLARS_PER_NANODOLLAR = 1000
 FRAMING_TOKENS = 4096
 BOISE = ZoneInfo("America/Boise")
 BATCH_MODELS = {"luna": LUNA, "sol": SOL, "judge": SOL, "tie-breaker": HAIKU}
-STAGE_ALLOWANCES = {"blind": 71, "judge": 36, "tie-breaker": 3.5}
+STAGE_ALLOWANCES = {"blind": 71, "judge": 42, "tie-breaker": 3.5}
 STAGE_CAP_NUSD = {stage: int(cap * NANODOLLARS) for stage, cap in STAGE_ALLOWANCES.items()}
 OVERALL_USD = 110
 HELD_USD = 3
+# Budgets a live ledger recorded before the current one. A ledger on one of these
+# may move to the current budget with a recorded source update.
+PRIOR_BUDGETS = (
+    {"allowances_usd": {"blind": 71, "judge": 36, "tie-breaker": 3.5}, "anthropic_cap_usd": 3.5,
+     "held_reserve_usd": 3, "overall_cap_usd": 110},
+)
 MAX_IN_FLIGHT = 10
 ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
 REQUEST_ATTEMPTS = 2
@@ -452,10 +458,28 @@ class BatchLedger(Ledger):
     def matches_run_contract(self, head):
         if head["contract"] == self.previous_budget_contract:
             return head.get("cap_nusd") == 100 * NANODOLLARS
-        return super().matches_run_contract(head)
+        return super().matches_run_contract(head) or self.on_prior_budget(head["contract"])
+
+    def on_prior_budget(self, contract):
+        """True when the contract is this one except for source hashes and a recorded prior budget."""
+        for budget in PRIOR_BUDGETS:
+            # Only a move up from the recorded prior budget is accepted, never a cut.
+            if (any(self.budget["allowances_usd"][stage] < cap for stage, cap in budget["allowances_usd"].items())
+                    or self.budget["overall_cap_usd"] < budget["overall_cap_usd"]):
+                continue
+            expected = self.contract | budget
+            if contract.keys() == expected.keys() and all(
+                contract[key] == value for key, value in expected.items() if key != "source_sha256"
+            ):
+                return True
+        return False
 
     def compatible_source_update(self):
         previous = self.active_contract.get("source_sha256")
+        if (previous in self.resume_sources and not self.halted
+                and self.on_prior_budget(self.active_contract)):
+            return {"event": "source_update", "previous_source_sha256": previous,
+                    "source_sha256": self.contract["source_sha256"], "budget": self.budget}
         if previous in self.resume_sources and self.matches_run_contract({"contract": self.active_contract}):
             return {"event": "source_update", "previous_source_sha256": previous,
                     "source_sha256": self.contract["source_sha256"]}
@@ -474,7 +498,9 @@ class BatchLedger(Ledger):
             previous = self.active_contract.get("source_sha256")
             updated = event["source_sha256"]
             if "budget" in event:
-                if (self.active_contract != self.previous_budget_contract or event["budget"] != self.budget
+                if ((self.active_contract != self.previous_budget_contract
+                     and not self.on_prior_budget(self.active_contract))
+                        or event["budget"] not in (self.budget, *PRIOR_BUDGETS)
                         or updated not in sources):
                     raise Stop("ledger budget update does not match the approved cap change")
             elif (previous not in self.resume_sources

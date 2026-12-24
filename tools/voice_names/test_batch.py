@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import batch
 import generate
+import spend
 from batch import BatchAPI, BatchHTTPError, BatchPaused, BatchSession, strict_json
 from pipeline import (
     PublishedSelection, batch_projection, batch_receipt_rates, check_batch_projection,
@@ -730,7 +731,7 @@ class BatchTest(unittest.TestCase):
 
         cases = [
             ("full/sol", SOL, (7_100_000, 7_100_000), ["blind"]),
-            ("full/judge", SOL, (7_200_000,), ["judge"]),
+            ("full/judge", SOL, (8_500_000,), ["judge"]),
             ("full/judge", SOL, (21_400_000,), ["held_reserve", "judge"]),
             ("full/judge", SOL, (22_000_000,), ["overall", "held_reserve", "judge"]),
             ("full/tie-breaker", HAIKU, (14_000_000,), ["tie-breaker", "anthropic"]),
@@ -749,6 +750,71 @@ class BatchTest(unittest.TestCase):
                     self.assertFalse(ledger.attempts)
                     self.assertEqual(ledger.spent, 0)
         self.assertEqual(self.api.calls, [])
+
+    def test_judge_reservation_between_36_and_42_dispatches_but_107_still_refuses(self):
+        def spec(limit, item_number):
+            return {"body": {"model": SOL, "max_output_tokens": limit},
+                    "custom_id": f"request-{item_number}", "ids": [f"test-{item_number}"]}
+
+        self.assertEqual(spend.STAGE_ALLOWANCES["judge"], 42)
+        self.assertEqual((spend.OVERALL_USD, spend.HELD_USD), (110, 3))
+        with self.ledger() as ledger:
+            reserve = ledger.reservation("full/judge", "openai", spec(7_200_000, 0), 1)["reserve_nusd"]
+            self.assertGreater(reserve, 36 * NANODOLLARS)
+            self.assertLess(reserve, 42 * NANODOLLARS)
+            ledger.reserve_batch("test", "full/judge", [spec(7_200_000, 0)], "fits-42")
+            self.assertEqual(ledger.stage_spend["judge"], reserve)
+            self.assertEqual(self.events("stop"), [])
+            # Over the dispatch cap of $107 is refused, whatever the stage allowance says.
+            with self.assertRaises(Stop) as stopped:
+                ledger.reserve_batch("test2", "full/judge", [spec(21_400_000, 1)], "over-107")
+            self.assertEqual(stopped.exception.code, 3)
+            self.assertIn("held_reserve", self.events("stop")[-1]["limits"])
+            self.assertEqual(ledger.stage_spend["judge"], reserve)
+
+    def old_judge_ledger(self, judge):
+        allowances = dict(spend.STAGE_ALLOWANCES, judge=judge)
+        old = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "old"}}
+        with patch.object(spend, "STAGE_ALLOWANCES", allowances), BatchLedger(self.path, old, self.pricing) as ledger:
+            ledger.reserve_batch("old", "full/judge", [{
+                "body": {"model": SOL, "max_output_tokens": 100_000},
+                "custom_id": "request-0", "ids": ["test-0"]}], "old-budget")
+            return ledger.spent
+
+    def reopen_new(self):
+        new = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "new"}}
+        return BatchLedger(self.path, new, self.pricing, resume_sources=({"spend.py": "old"},))
+
+    def test_ledger_on_the_recorded_36_budget_resumes_on_the_42_budget(self):
+        spent = self.old_judge_ledger(36)
+        with self.reopen_new() as ledger:
+            self.assertEqual(ledger.spent, spent)
+            self.assertEqual(ledger.stage_spend["judge"], spent)
+            self.assertEqual(ledger.active_contract["allowances_usd"]["judge"], 42)
+        updates = self.events("source_update")
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["budget"]["allowances_usd"]["judge"], 42)
+        with self.reopen_new() as ledger:
+            self.assertEqual(ledger.spent, spent)
+        self.assertEqual(len(self.events("source_update")), 1)
+
+    def test_a_budget_that_is_neither_current_nor_the_recorded_prior_is_refused(self):
+        for judge in (33, 40, 50):
+            with self.subTest(judge=judge):
+                self.setUp()
+                self.old_judge_ledger(judge)
+                with self.assertRaisesRegex(Stop, "does not match"):
+                    with self.reopen_new():
+                        self.fail("an unapproved budget reopened the ledger")
+                self.assertEqual(self.events("source_update"), [])
+
+    def test_prior_budget_is_refused_when_the_new_budget_is_lower(self):
+        self.old_judge_ledger(36)
+        lower = dict(spend.STAGE_ALLOWANCES, judge=34)
+        with patch.object(spend, "STAGE_ALLOWANCES", lower):
+            with self.assertRaisesRegex(Stop, "does not match"):
+                with self.reopen_new():
+                    self.fail("a lower budget reopened the ledger")
 
     def test_haiku_stage_spend_and_held_reserve_survive_reopen(self):
         spec = {"body": {"model": HAIKU, "max_tokens": 100}, "custom_id": "haiku-1", "ids": ["test-0"]}

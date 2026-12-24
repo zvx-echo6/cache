@@ -638,9 +638,16 @@ PRE_CANCEL_23H_SOURCE = {
     "spend.py": "81ad9d299d886c01d703c1254fe39a7873706867c53af0a5b9c2cd303f9657ee",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
+# 6817adfa, before the judge allowance rose from $36 to $42.
+PRE_JUDGE_CAP_SOURCE = {
+    "generate.py": "b41f2424242c9adb97e765f1ffd101aa0a2a23cc39de99c24e2301e140ea8b9b",
+    "pipeline.py": "9c53c312f12920b70df71b4d9cfa03d5752fb0c49bdee1a71735230b0ce0fb58",
+    "spend.py": "c139485bf762c891a48850a04678899b992a714d384481d6b93d0efe7baf7803",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
 LEDGER_PREDECESSORS = (
     PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE, PRE_QUEUE_RETRY_SOURCE,
-    PRE_WINDOW_EXTENSION_SOURCE, PRE_ALL_DAY_SOURCE, PRE_CANCEL_23H_SOURCE,
+    PRE_WINDOW_EXTENSION_SOURCE, PRE_ALL_DAY_SOURCE, PRE_CANCEL_23H_SOURCE, PRE_JUDGE_CAP_SOURCE,
 )
 SEQUENTIAL_SOURCE = {
     "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
@@ -815,7 +822,9 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
     a12b_transport = {}
     a13_transport = {}
     a14_transport = {}
+    a15_transport = {}
     if "batch.py" in prior_transport:
+        a15_transport["batch.py"] = "0eff30e79ebf67864422dd98bef973d23b840defb72d6abc2545ace40c8e3604"
         a14_transport["batch.py"] = "b41c3dc481e77ec7288946452af0ae278108e1676409943481366d2259caa210"
         a12_transport["batch.py"] = "77ea41e6de4ba71f18cfc26fd40befccf7d59f63f8da2e8e136abd3fb942e6fc"
         a12b_transport["batch.py"] = "390fedb54aa532b6488661c20e2f1017c8bac666ec64903db53b8f4f1b94ae00"
@@ -827,7 +836,8 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
                         sources | a12_transport | PRE_QUEUE_RETRY_SOURCE,
                         sources | a12b_transport | PRE_WINDOW_EXTENSION_SOURCE,
                         sources | a13_transport | PRE_ALL_DAY_SOURCE,
-                        sources | a14_transport | PRE_CANCEL_23H_SOURCE),
+                        sources | a14_transport | PRE_CANCEL_23H_SOURCE,
+                        sources | a15_transport | PRE_JUDGE_CAP_SOURCE),
     )
 
 
