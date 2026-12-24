@@ -50,6 +50,16 @@ class TestLayerEngine extends LayerEngine {
   @override
   bool get inventoryReady => !inventoryPending && ready;
 
+  bool _inventoryFailed = false;
+
+  @override
+  bool get inventoryFailed => _inventoryFailed;
+
+  void failInventory() {
+    _inventoryFailed = true;
+    notifyListeners();
+  }
+
   void finishInventory() {
     inventoryPending = false;
     notifyListeners();

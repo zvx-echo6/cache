@@ -19,6 +19,7 @@ class LayersNative implements CsNative, CsJobNative {
   String? startMarker;
   bool holdForCancellation = false;
   bool failBasemapBeforeInventory = false;
+  bool failListOnce = false;
 
   /// After a job has reported done, every list call takes this long (a call that queues behind a long one at the server).
   int listBlockMs = 0;
@@ -92,6 +93,7 @@ class LayersNative implements CsNative, CsJobNative {
     startMarker = (jsonDecode(configJson) as Map)['test_start_marker'] as String?;
     holdForCancellation = (jsonDecode(configJson) as Map)['test_hold_for_cancellation'] == true;
     failBasemapBeforeInventory = (jsonDecode(configJson) as Map)['test_fail_basemap_before_inventory'] == true;
+    failListOnce = (jsonDecode(configJson) as Map)['test_fail_list_once'] == true;
     listBlockMs = ((jsonDecode(configJson) as Map)['test_list_block_ms'] as num?)?.toInt() ?? 0;
     initialListMs = ((jsonDecode(configJson) as Map)['test_initial_list_ms'] as num?)?.toInt() ?? 0;
     supportsDefinitions = (jsonDecode(configJson) as Map)['test_definitions'] == true;
@@ -124,6 +126,11 @@ class LayersNative implements CsNative, CsJobNative {
         port = int.parse(arg!);
         return jsonEncode({'port': port});
       case 'list':
+        if (failListOnce) {
+          failListOnce = false;
+          error = 'list failed';
+          return null;
+        }
         if (initialListMs > 0) sleep(Duration(milliseconds: initialListMs));
         if (_jobDone && listBlockMs > 0) sleep(Duration(milliseconds: listBlockMs));
         return jsonEncode(_list());

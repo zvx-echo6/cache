@@ -72,7 +72,7 @@ class _MapsPageState extends State<MapsPage> {
     return ListenableBuilder(
       listenable: Listenable.merge([maps, ?regions, ?widget.deps.carVoice, if (widget.deps.hub.weather.roads != null) widget.deps.hub.weather]),
       builder: (context, _) {
-        final inventoryReady = maps.engine.inventoryReady;
+        final inventoryReady = maps.engine.inventoryReady || maps.engine.inventoryFailed;
         final layers = maps.catalogueLayers;
         final on = layers.where((l) => maps.isOn(l.id)).length;
         final local = regions?.local ?? const <LocalRegion>[];

@@ -77,6 +77,10 @@ abstract class LayerEngine extends ChangeNotifier {
   /// Whether a missing area can be treated as absent.
   bool get inventoryReady => ready;
 
+  /// The last read of the downloaded-area inventory failed: [inventoryReady] stays false (a missing area is not known to be
+  /// absent), but a page waiting on it can stop waiting and show what it has. A later [loadInventory] tries again.
+  bool get inventoryFailed => false;
+
   /// Read the initial offline area and storage inventory on demand.
   Future<void> loadInventory() async {}
 

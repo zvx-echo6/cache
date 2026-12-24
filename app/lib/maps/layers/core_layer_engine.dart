@@ -135,6 +135,11 @@ class CoreLayerEngine extends LayerEngine {
   @override
   bool get inventoryReady => _inventoryReady;
 
+  bool _inventoryFailed = false;
+
+  @override
+  bool get inventoryFailed => _inventoryFailed;
+
   @override
   Future<void> loadInventory() async {
     if (_disposed || _inventoryReady || _core == null) return;
@@ -142,10 +147,18 @@ class CoreLayerEngine extends LayerEngine {
   }
 
   Future<void> _loadInventory() async {
-    await _loadSaved();
     final clock = Stopwatch()..start();
-    await _reload();
-    if (reattachJobs) await _reattach(_core!);
+    try {
+      await _loadSaved();
+      await _reload();
+      if (reattachJobs) await _reattach(_core!);
+    } catch (_) {
+      // Pages waiting for the list stop waiting; the next loadInventory tries again.
+      _inventoryFailed = true;
+      if (!_disposed) notifyListeners();
+      rethrow;
+    }
+    _inventoryFailed = false;
     _inventoryReady = true;
     logInfo('Maps inventory: ${clock.elapsedMilliseconds} ms (${_areas.length} area rows, ${_entries.values.map((e) => e['download_layer']).toSet().length} stores)');
     notifyListeners();

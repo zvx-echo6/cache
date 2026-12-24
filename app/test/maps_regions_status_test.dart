@@ -121,6 +121,24 @@ void main() {
     await rig.dispose(tester);
   });
 
+  testWidgets('Maps settings stops saying Checking when the area inventory read fails', (tester) async {
+    final rig = await SettingsRig.create(tester);
+    rig.engine.inventoryPending = true;
+    final regions = _Regions(rig, ready: true);
+    _attach(rig, regions);
+    await _show(tester, rig);
+    expect(find.byKey(const ValueKey('regions-loading')), findsOneWidget);
+
+    rig.engine.failInventory();
+    await tester.pump();
+    expect(find.byKey(const ValueKey('regions-loading')), findsNothing);
+    expect(find.text('Download a region'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    regions.dispose();
+    await rig.dispose(tester);
+  });
+
   testWidgets('Maps settings lists the loaded regions', (tester) async {
     final rig = await SettingsRig.create(tester);
     final regions = _Regions(
