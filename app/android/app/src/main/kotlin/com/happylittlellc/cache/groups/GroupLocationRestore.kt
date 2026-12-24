@@ -23,6 +23,30 @@ internal object GroupLocationRestore {
     private val resumeRequired = AtomicBoolean(false)
     val waitingForResume get() = resumeRequired.get()
 
+    /** True while Cache's activity is resumed (set in MainActivity onResume, cleared in onPause). */
+    private val inFront = AtomicBoolean(false)
+    val cacheInFront get() = inFront.get()
+
+    fun setInFront(value: Boolean) {
+        inFront.set(value)
+    }
+
+    enum class Refusal { RETRY, FAIL, DEFER }
+
+    /**
+     * Decides what a refused group start does. In front, Android allows the start, so retry once at once, then fail normally
+     * (no notice, no resume flag: no resume would ever come). In the background, defer until Cache is opened.
+     */
+    fun onStartRefused(context: Context, alreadyRetried: Boolean): Refusal {
+        if (!cacheInFront) {
+            deferStart(context)
+            return Refusal.DEFER
+        }
+        resumeRequired.set(false)
+        clearNotice(context)
+        return if (alreadyRetried) Refusal.FAIL else Refusal.RETRY
+    }
+
     fun cacheResumed() {
         resumeRequired.set(false)
     }
