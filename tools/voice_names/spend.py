@@ -227,6 +227,10 @@ class Ledger:
         self.attempts = {}
         self.jobs = {}
         self.notes = {}
+        # Closeout review state: notes keep only the last event of a kind, so track ids separately.
+        self.closeout_overdue = set()
+        self.closeout_reviewed = set()
+        self.submitted_batch_ids = set()
         self.halted = False
         self.lock = threading.RLock()
 
@@ -331,6 +335,23 @@ class Ledger:
             self.active_contract = self.active_contract | {"source_sha256": event["source_sha256"]}
         elif kind not in ("run", "stop"):
             self.notes[kind] = event
+            if kind == "batch_closeout_overdue":
+                self.closeout_overdue.add(event["batch_id"])
+                self.submitted_batch_ids.add(event["batch_id"])
+            elif kind == "batch_closeout_overdue_reviewed":
+                self.closeout_reviewed.add(event["batch_id"])
+
+    def closeout_blocked(self):
+        """True while an overdue closeout note has no reviewed event (in either order)."""
+        return bool(self.closeout_overdue - self.closeout_reviewed)
+
+    def review_closeout_overdue(self, batch_ids, at):
+        """Append one reviewed event per id; refuse every id unless all were submitted in this ledger."""
+        unknown = [value for value in batch_ids if value not in self.submitted_batch_ids]
+        if unknown:
+            raise Stop(f"Batch ID {unknown[0]} was never submitted in this ledger.", 2)
+        for value in dict.fromkeys(batch_ids):
+            self.append({"event": "batch_closeout_overdue_reviewed", "batch_id": value, "at": at})
 
     def reserve(self, job, stage, ids, body, output_limit, *, defer_for_settlement=False):
         input_limit = len(body) + FRAMING_TOKENS
@@ -486,9 +507,11 @@ class BatchLedger(Ledger):
             for request in event["requests"]:
                 self.apply(request)
             return
+        if kind == "batch_submitted":
+            self.submitted_batch_ids.add(event["batch_id"])
         if kind in ("batch_upload", "batch_create_intent", "batch_create_deferred",
                     "batch_submitted", "batch_terminal"):
-            batch = self.pending_batches.get(event["key"])
+            batch =self.pending_batches.get(event["key"])
             if batch is None:
                 raise Stop("ledger Batch checkpoint does not match the active job")
             if kind == "batch_terminal":
@@ -602,7 +625,7 @@ class BatchLedger(Ledger):
         if self.halted:
             raise Stop("ledger halted because previous response accounting failed")
         self.require_dispatch()
-        if "batch_closeout_overdue" in self.notes:
+        if self.closeout_blocked():
             raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
         total = sum(request["reserve_nusd"] for request in requests)
         exceeded = []

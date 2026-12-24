@@ -639,6 +639,89 @@ class BatchTest(unittest.TestCase):
         self.assertEqual(len(self.events("batch_start")), 1)
         self.assertEqual(len(self.events("batch_closeout_overdue")), 1)
 
+    def run_overdue(self, ledger, finished_at, *, state="cancelled", clock=None):
+        """Collect the one submitted job at `clock`; the provider ends it at `finished_at`."""
+        clock = finished_at if clock is None else clock
+        session = self.session(ledger, clock=lambda: clock)
+
+        def finish(_):
+            self.api.complete("batch_0", omit=(0,), state=state)
+            self.api.jobs["batch_0"][f"{state}_at"] = int(finished_at.timestamp())
+
+        session.sleep = finish
+        session.collect()
+        return session
+
+    def test_job_is_overdue_at_23_hours_not_before(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            job = ledger.pending_batch
+            before = boise(10) + timedelta(hours=23) - timedelta(minutes=1)
+            self.assertFalse(self.session(ledger, clock=lambda: before).overdue(job))
+            at = boise(10) + timedelta(hours=23)
+            self.assertTrue(self.session(ledger, clock=lambda: at).overdue(job))
+
+    def test_cancel_before_24_hours_writes_no_closeout_note(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            ended = boise(10) + timedelta(hours=23, minutes=5)
+            self.run_overdue(ledger, ended)
+            self.assertIsNone(ledger.pending_batch)
+            self.assertFalse(ledger.closeout_blocked())
+        self.assertEqual(self.events("batch_cancel_requested")[0]["batch_id"], "batch_0")
+        self.assertEqual(self.events("batch_closeout_overdue"), [])
+
+    def test_job_expired_at_24_hours_still_writes_the_note(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            self.run_overdue(ledger, boise(10) + timedelta(hours=24), state="expired")
+            self.assertTrue(ledger.closeout_blocked())
+        self.assertEqual(len(self.events("batch_closeout_overdue")), 1)
+
+    def overdue_ledger(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            self.run_overdue(ledger, boise(10) + timedelta(hours=24), state="expired")
+
+    def test_reviewed_id_unblocks_dispatch(self):
+        self.overdue_ledger()
+        with self.ledger() as ledger:
+            self.assertTrue(ledger.closeout_blocked())
+            with self.assertRaisesRegex(Stop, "missed its closeout cutoff"):
+                ledger.enforce_budget([])
+            before = (ledger.spent, ledger.actual)
+            ledger.review_closeout_overdue(["batch_0"], boise(11).isoformat())
+            self.assertFalse(ledger.closeout_blocked())
+            ledger.enforce_budget([])
+            self.assertEqual((ledger.spent, ledger.actual), before)
+        with self.ledger() as ledger:
+            self.assertFalse(ledger.closeout_blocked())
+        self.assertEqual(self.events("batch_closeout_overdue_reviewed")[0]["batch_id"], "batch_0")
+
+    def test_unreviewed_note_still_blocks(self):
+        self.overdue_ledger()
+        with self.ledger() as ledger:
+            ledger.append({"event": "batch_closeout_overdue_reviewed", "batch_id": "batch_other", "at": "x"})
+            self.assertTrue(ledger.closeout_blocked())
+            with self.assertRaisesRegex(Stop, "missed its closeout cutoff"):
+                ledger.enforce_budget([])
+
+    def test_unknown_id_is_refused_and_appends_nothing(self):
+        self.overdue_ledger()
+        with self.ledger() as ledger:
+            with self.assertRaisesRegex(Stop, "never submitted"):
+                ledger.review_closeout_overdue(["batch_0", "batch_99"], boise(11).isoformat())
+            self.assertTrue(ledger.closeout_blocked())
+        self.assertEqual(self.events("batch_closeout_overdue_reviewed"), [])
+
+    def test_reviewed_event_before_the_note_also_unblocks(self):
+        with self.ledger() as ledger:
+            self.submit(ledger, "cal/luna", rows(1))
+            ledger.review_closeout_overdue(["batch_0"], boise(11).isoformat())
+            self.run_overdue(ledger, boise(10) + timedelta(hours=24), state="expired")
+            self.assertEqual(len(self.events("batch_closeout_overdue")), 1)
+            self.assertFalse(ledger.closeout_blocked())
+
     def test_batch_and_haiku_caps_apply_atomically(self):
         def spec(model, limit, item_number):
             output_field = "max_tokens" if model == HAIKU else "max_output_tokens"

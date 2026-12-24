@@ -35,6 +35,10 @@ def batch_groups(rows, size):
         yield ordered[start:start + size]
 
 
+# Cancel an unfinished job an hour before the provider's 24-hour expiry so it ends before the closeout cutoff.
+CANCEL_AFTER_MINUTES = 23 * 60
+
+
 def collection_deadline(local):
     # Sessions run at all hours; bound waits by the provider's 24-hour completion window, not by midnight.
     return local + timedelta(minutes=COLLECTION_END_MINUTE)
@@ -234,7 +238,9 @@ class BatchSession:
 
     def overdue(self, batch):
         submitted = batch.get("batch_create_intent", {}).get("at")
-        return bool(submitted and self.now() >= collection_deadline(datetime.fromisoformat(submitted).astimezone(BOISE)))
+        # Overdue means time to cancel (submit + 23 h). The missed-closeout cutoff stays at submit + 24 h.
+        return bool(submitted and self.now()
+                    >= datetime.fromisoformat(submitted).astimezone(BOISE) + timedelta(minutes=CANCEL_AFTER_MINUTES))
 
     def recover(self, batch):
         # The create endpoint does not document an idempotency guarantee.

@@ -9,6 +9,9 @@
 # for published-first dispatch. Keep that input choice fixed for every session on the ledger.
 # Otherwise start Batch without either input and apply the finished lookup when building the pack.
 # Batch runs at all hours. Cancel and collect everything only on demand with --collect-and-cancel (any hour; never automatic).
+# A job still running 23 hours after submission is cancelled automatically (before the provider's 24-hour expiry);
+# a job that ends at or after 24 hours is recorded as a missed closeout and blocks dispatch.
+# After reviewing such a job, pass --clear-closeout-overdue BATCH_ID (repeatable) once per ID to unblock dispatch.
 # Keep the pass open until all provider jobs are terminal and their receipts are settled.
 # Use the same arguments during the next daytime session to pick up unfinished IDs.
 # For Haiku, pass --haiku-key-env VARIABLE_NAME using the name supplied by cache-pm.

@@ -631,9 +631,16 @@ PRE_ALL_DAY_SOURCE = {
     "spend.py": "4bad60fdf013bcd34874e82d5fae61ce32d4c4f31a1cac2158a63fe7065af071",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
+# 514890cc, before Batch jobs were cancelled at 23 hours.
+PRE_CANCEL_23H_SOURCE = {
+    "generate.py": "17892adf4f8ae5906a4deec78174a7fd9c97b3a1a74b1bd11af0a34927a5e0c0",
+    "pipeline.py": "9c53c312f12920b70df71b4d9cfa03d5752fb0c49bdee1a71735230b0ce0fb58",
+    "spend.py": "81ad9d299d886c01d703c1254fe39a7873706867c53af0a5b9c2cd303f9657ee",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+}
 LEDGER_PREDECESSORS = (
     PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE, PRE_QUEUE_RETRY_SOURCE,
-    PRE_WINDOW_EXTENSION_SOURCE, PRE_ALL_DAY_SOURCE,
+    PRE_WINDOW_EXTENSION_SOURCE, PRE_ALL_DAY_SOURCE, PRE_CANCEL_23H_SOURCE,
 )
 SEQUENTIAL_SOURCE = {
     "generate.py": "7eb2b525acc1a4f4f826f8df824b2d7170a20f0afbafa097d004147e2fa137ae",
@@ -807,7 +814,9 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
     a12_transport = prior_transport.copy()
     a12b_transport = {}
     a13_transport = {}
+    a14_transport = {}
     if "batch.py" in prior_transport:
+        a14_transport["batch.py"] = "b41c3dc481e77ec7288946452af0ae278108e1676409943481366d2259caa210"
         a12_transport["batch.py"] = "77ea41e6de4ba71f18cfc26fd40befccf7d59f63f8da2e8e136abd3fb942e6fc"
         a12b_transport["batch.py"] = "390fedb54aa532b6488661c20e2f1017c8bac666ec64903db53b8f4f1b94ae00"
         a13_transport["batch.py"] = "777e99350ac467758b98b01db886966ab3cfa472d59c2a6030a8b5d6882b1a9a"
@@ -817,7 +826,8 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
         resume_sources=(sources | prior_transport | PRE_PARALLEL_SOURCE,
                         sources | a12_transport | PRE_QUEUE_RETRY_SOURCE,
                         sources | a12b_transport | PRE_WINDOW_EXTENSION_SOURCE,
-                        sources | a13_transport | PRE_ALL_DAY_SOURCE),
+                        sources | a13_transport | PRE_ALL_DAY_SOURCE,
+                        sources | a14_transport | PRE_CANCEL_23H_SOURCE),
     )
 
 
@@ -915,6 +925,9 @@ def batch_live(args):
                 raise BatchPaused("Awaiting the single job authorized by this cap resume.")
 
         try:
+            if args.clear_closeout_overdue:
+                # Reviewed by the operator: only unblocks dispatch; pricing, results and reservations are untouched.
+                ledger.review_closeout_overdue(args.clear_closeout_overdue, session.now().isoformat())
             if selection is not None and "published_selection" not in ledger.notes:
                 ledger.append({"event": "published_selection", **selection.manifest})
             closeout = args.collect_and_cancel or closeout_started(session.now())
@@ -929,7 +942,7 @@ def batch_live(args):
                 collect_only = True
             if ledger.halted:
                 raise Stop("ledger halted because previous response accounting failed")
-            if "batch_closeout_overdue" in ledger.notes:
+            if ledger.closeout_blocked():
                 raise Stop("A prior Batch job missed its closeout cutoff. Review the ledger before dispatch.")
             if any(session.overdue(job) for job in ledger.pending_batches.values()):
                 raise BatchPaused("An overdue Batch job is still closing. New submissions are paused.")
@@ -1018,6 +1031,9 @@ def main():
                         help="at any hour, cancel active Batch jobs and collect partial output (never automatic)")
     parser.add_argument("--resume-cap-stop", metavar="STOP_ID",
                         help="resume the reviewed cap stop on the same ledger for one job before reforecasting")
+    parser.add_argument("--clear-closeout-overdue", metavar="BATCH_ID", action="append", default=[],
+                        help="repeatable: record that you reviewed a Batch job that missed its closeout cutoff, "
+                             "so dispatch is no longer blocked by it (refused for an ID never submitted in this ledger)")
     parser.add_argument("--published-readings", type=pathlib.Path,
                         help="optional feed-bound readings for published-first dispatch")
     parser.add_argument("--kokoro-tokens", type=pathlib.Path, help="Kokoro v1.0 tokens.txt")
@@ -1031,7 +1047,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.mode != "batch" and (
-            args.collect_and_cancel or args.resume_cap_stop or args.published_readings or args.kokoro_tokens or args.haiku_key_env
+            args.collect_and_cancel or args.resume_cap_stop or args.clear_closeout_overdue or args.published_readings or args.kokoro_tokens or args.haiku_key_env
             or args.haiku_review_approval or args.haiku_reconcile_batch_id or args.haiku_loopback_port is not None
             or args.max_in_flight is not None
         ):

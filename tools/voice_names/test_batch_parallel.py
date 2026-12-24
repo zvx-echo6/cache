@@ -61,6 +61,13 @@ class ParallelBatchTest(unittest.TestCase):
         return [event for line in self.path.read_bytes().splitlines()
                 if (event := strict_json(line))["event"] == kind]
 
+    def test_cli_clear_closeout_overdue_refuses_unknown_id(self):
+        self.assertEqual(self.invoke(hour=10), 0)
+        self.assertNotEqual(self.invoke("--clear-closeout-overdue", "batch_nope", hour=10), 0)
+        self.assertEqual(self.events("batch_closeout_overdue_reviewed"), [])
+        self.assertEqual(self.invoke("--clear-closeout-overdue", "batch_0", hour=10), 0)
+        self.assertEqual(self.events("batch_closeout_overdue_reviewed")[0]["batch_id"], "batch_0")
+
     def test_cli_runs_at_any_hour_and_cancels_only_on_request(self):
         self.assertEqual(self.invoke(hour=22), 0)
         self.assertEqual(len(self.api.jobs), 2)
