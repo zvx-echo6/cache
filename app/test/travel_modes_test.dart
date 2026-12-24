@@ -434,6 +434,72 @@ void main() {
       b.dispose();
     });
 
+    test('when the assistant\'s route ends the screen is back on the person\'s choice; the file is never written from it', () async {
+      final modes = <String>[];
+      backend.onRoute = (to, mode, from) async {
+        modes.add(mode);
+        return MapRoute.fromJson(fakeRouteJson(id: 'phone-$mode', mode: mode));
+      };
+      backend.onProgress = (r, lat, lon) async => MapProgress.fromJson(fakeProgressJson(r.raw, 0.05));
+      location.publish(fixAt(42.5, -113.8));
+      final a = fresh();
+      await a.restored;
+      await a.setMode('bike');
+      await a.setAvoid(highways: true);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      final file = File('${prefsDir.path}/${TravelPrefs.fileName}');
+      final saved = file.readAsStringSync();
+      MapRoute ask(String id, String mode) => MapRoute.fromJson(fakeRouteJson(id: id, mode: mode, offroad: mode.startsWith('offroad')));
+      void backOnTheChoice(String why) {
+        expect(a.mode, 'bike', reason: why);
+        expect(a.travel, 'bike', reason: why);
+        expect(a.avoidHighways, isTrue, reason: why);
+        expect(a.landAccess, 'pragmatic', reason: why);
+      }
+
+      for (final asked in ['walk', 'bike', 'offroad_foot', 'offroad_vehicle']) {
+        // while it is on the phone it is its own mode
+        expect(a.previewSnapshot(ask('ask-$asked', asked)), isTrue);
+        expect(a.mode, asked);
+        // Back
+        a.cancelDirections();
+        backOnTheChoice('Back after an Ask $asked route');
+        // End, after Start
+        expect(a.previewSnapshot(ask('ask-g-$asked', asked)), isTrue);
+        await a.start();
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+        expect(a.guiding, isTrue);
+        expect(a.mode, asked, reason: 'the Ask route is followed with its own mode');
+        await a.end();
+        backOnTheChoice('End after an Ask $asked route');
+        // replaced by a route the phone starts: it is routed with the person's choice
+        expect(a.previewSnapshot(ask('ask-r-$asked', asked)), isTrue);
+        modes.clear();
+        await a.openDirections(MapPlace.pin(42.5, -113.5, name: 'Somewhere'));
+        expect(modes, ['bike'], reason: 'a phone-started route after an Ask $asked route');
+        backOnTheChoice('a phone-started route after an Ask $asked route');
+        a.cancelDirections();
+      }
+      // the person's own tap while an Ask route is shown is theirs, and the avoid option they had comes back with it
+      expect(a.previewSnapshot(ask('ask-t', 'walk')), isTrue);
+      await a.setMode('drive');
+      expect(a.mode, 'drive');
+      expect(a.avoidHighways, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(file.readAsStringSync(), contains('"mode":"drive"'));
+      expect(saved, contains('"mode":"bike"'));
+      a.dispose();
+      // an Ask route alone never touches the file
+      await file.writeAsString(saved);
+      final b = fresh();
+      await b.restored;
+      expect(b.previewSnapshot(ask('ask-b', 'walk')), isTrue);
+      b.cancelDirections();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(file.readAsStringSync(), saved);
+      b.dispose();
+    });
+
     test('what the person chooses before the file is read wins over it', () async {
       final a = fresh();
       await a.restored;
