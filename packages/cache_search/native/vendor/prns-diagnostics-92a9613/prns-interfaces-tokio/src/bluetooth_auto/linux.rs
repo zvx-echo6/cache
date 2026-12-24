@@ -30,7 +30,7 @@ use prns_core::interfaces::bluetooth_auto::{
     columba_connection_role, columba_role_capabilities_from_manufacturer, encode_stream_frame,
     fragments_of, BleAddress, BleIdentity, BleRoleCapabilities, BleUuid, ColumbaConnectionRole,
     Control, Fragment, L2capPlan, PeerProtocol, Psm, Reassembler, StreamDeframer, BLE_HW_MTU,
-    BLE_SERVICE_UUID, COLUMBA_IDENTITY_UUID, COLUMBA_RX_UUID, COLUMBA_TX_UUID, CONTROL_MAX_LEN,
+    BLE_SERVICE_UUID, BLE_WIRE_FRAME_LEN, COLUMBA_IDENTITY_UUID, COLUMBA_RX_UUID, COLUMBA_TX_UUID, CONTROL_MAX_LEN,
     FRAGMENT_HEADER_LEN, NATIVE_CONTROL_UUID, NATIVE_DATA_UUID, STREAM_FRAME_PREFIX_LEN,
 };
 use prns_core::interfaces::bluetooth_auto::{
@@ -53,6 +53,15 @@ use peer_lifecycle::{
 };
 
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
+/// Receive MTU every L2CAP socket (listening or dialing) advertises: one stream frame.
+const L2CAP_RECV_MTU: u16 = L2CAP_SDU_LEN as u16; // 502
+/// The kernel's default L2CAP receive MTU, in force if setting ours did not take.
+const L2CAP_KERNEL_DEFAULT_MTU: usize = 672;
+/// One byte more than the largest SDU the kernel can hand us, so a full buffer means "too big".
+const L2CAP_READ_BUF_LEN: usize = L2CAP_KERNEL_DEFAULT_MTU + 1; // 673
+/// The longest incomplete frame the deframer can hold (prefix + 564-byte body, less one byte) plus one whole SDU.
+const L2CAP_DEFRAMER_CAP: usize =
+    STREAM_FRAME_PREFIX_LEN + BLE_WIRE_FRAME_LEN + L2CAP_KERNEL_DEFAULT_MTU; // 1238
 
 const GATT_FRAGMENT_PAYLOAD: usize = 180;
 const GATT_REASSEMBLY_CAP: usize = 600;
@@ -106,6 +115,86 @@ fn log_dial_failure(target: Address, error: &BluerError, retry_in: Duration) {
         "cache-log: bluetooth: {}",
         dial_failure_line(target, error, retry_in)
     );
+}
+
+/// One `cache-log: bluetooth:` line on stderr, the path that reaches cache.log.
+fn log_bluetooth(text: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "cache-log: bluetooth: {text}");
+}
+
+fn number_or_unknown<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |value| value.to_string())
+}
+
+/// L1: the adapter picked from BlueZ's list, with every candidate in BlueZ order.
+fn adapter_chosen_line(
+    candidates: &[bluez::AdapterCandidate],
+    index: usize,
+    reason: bluez::AdapterChoiceReason,
+) -> String {
+    let listed = candidates
+        .iter()
+        .map(|candidate| format!("{}:{}", candidate.name, candidate.power.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let (name, address, power) = candidates.get(index).map_or(("", "", "unknown"), |chosen| {
+        (chosen.name.as_str(), chosen.address.as_str(), chosen.power.as_str())
+    });
+    format!(
+        "adapter chosen name={name} address={address} power={power} bluez_default={} candidates={listed} reason={}",
+        if index == 0 { "yes" } else { "no" },
+        reason.as_str()
+    )
+}
+
+/// L1b: BlueZ's adapter list could not be read, so bluer's default adapter is used.
+fn adapter_list_unavailable_line(name: &str, error: &dbus::Error) -> String {
+    format!(
+        "adapter chosen name={name} address=unknown power=unknown bluez_default=unknown candidates=unknown error={error:?} reason=adapter-list-unavailable"
+    )
+}
+
+/// L1c: BlueZ lists no adapter.
+fn no_adapter_line() -> String {
+    "no bluetooth adapter reason=bluez-lists-none".to_owned()
+}
+
+/// L2: the backend retires its adapter session.
+fn adapter_session_ended_line(name: &str, reason: &str) -> String {
+    format!("adapter session ended name={name} reason={reason}")
+}
+
+/// L3: an L2CAP data plane is up.
+fn l2cap_link_up_line(peer: Address, side: &str, recv_mtu: Option<usize>, send_mtu: Option<usize>) -> String {
+    format!(
+        "l2cap link up peer={peer} side={side} recv_mtu={} send_mtu={}",
+        number_or_unknown(recv_mtu),
+        number_or_unknown(send_mtu)
+    )
+}
+
+fn log_l2cap_link_up(peer: Address, side: &str, socket: &SeqPacket) {
+    log_bluetooth(&l2cap_link_up_line(peer, side, socket.recv_mtu().ok(), socket.send_mtu().ok()));
+}
+
+/// L4: a socket's receive MTU is not Cache's 502.
+fn l2cap_recv_mtu_not_applied_line(side: &str, actual: Option<u16>, error: Option<&std::io::Error>) -> String {
+    let error = error.map_or_else(|| "none".to_owned(), |error| format!("{error:?}"));
+    format!(
+        "l2cap recv mtu not applied side={side} wanted={L2CAP_RECV_MTU} actual={} error={error}",
+        number_or_unknown(actual)
+    )
+}
+
+/// L5: an L2CAP upgrade failed and the link stays on GATT.
+fn l2cap_upgrade_failed_line(peer: Address, side: &str, error: &BluerError) -> String {
+    format!("l2cap upgrade failed peer={peer} side={side} error={error:?} fallback=gatt")
+}
+
+/// L6: a source or sink failed, so the link is closing.
+fn link_closed_line(peer: Address, plane: &str, side: &str, error: &BluerError) -> String {
+    format!("link closed peer={peer} plane={plane} side={side} error={error:?}")
 }
 
 struct ResweepSchedule {
@@ -216,6 +305,12 @@ pub enum BluerError {
     MalformedControl,
     NotUpgraded,
     FrameTooLarge,
+    /// An inbound L2CAP SDU filled the read buffer, so its tail may have been cut. `received` is a lower bound.
+    SduOversize { received: usize, limit: usize },
+    /// The stream deframer had no room for an inbound SDU.
+    DeframerOverflow { incoming: usize, capacity: usize },
+    /// A stream frame declared a length no frame can have: the stream is out of step.
+    FrameLengthInvalid { length: usize, capacity: usize },
     DialTimeout,
     DeviceNotDiscovered,
     L2capTimeout,
@@ -765,6 +860,70 @@ impl Drop for BluerBackend {
     }
 }
 
+/// Opens the adapter BlueZ lists first among those that are on (see `bluez::choose_adapter`).
+/// Runs only when the backend opens; a running session never moves to another adapter.
+async fn open_chosen_adapter(session: &Session) -> Result<Adapter, BluerError> {
+    match bluez::adapters_in_bluez_order().await {
+        Ok(list) => match bluez::choose_adapter(&list) {
+            Some((index, reason)) => {
+                log_bluetooth(&adapter_chosen_line(&list, index, reason));
+                Ok(session.adapter(&list[index].name)?)
+            }
+            None => {
+                log_bluetooth(&no_adapter_line());
+                Ok(session.default_adapter().await?)
+            }
+        },
+        Err(error) => {
+            let adapter = session.default_adapter().await?;
+            log_bluetooth(&adapter_list_unavailable_line(adapter.name(), &error));
+            Ok(adapter)
+        }
+    }
+}
+
+/// A bound L2CAP SEQPACKET socket that advertises Cache's receive MTU.
+///
+/// The MTU is set after `bind`: `BT_RCVMTU` applies to LE sockets, and a socket is LE only
+/// once bound to an LE address. A refused setting is logged and the socket is still returned,
+/// because the reader also handles the kernel default (672).
+fn bound_l2cap_socket(local: L2capSocketAddr, side: &'static str) -> Result<Socket<SeqPacket>, BluerError> {
+    let socket = Socket::<SeqPacket>::new_seq_packet()?;
+    socket.set_security(BluerBackend::l2cap_security())?;
+    socket.bind(local)?;
+    let set = socket.set_recv_mtu(L2CAP_RECV_MTU);
+    let read = socket.recv_mtu();
+    let actual = read.as_ref().ok().copied();
+    if set.is_err() || actual != Some(L2CAP_RECV_MTU) {
+        let error = set.as_ref().err().or(read.as_ref().err());
+        log_bluetooth(&l2cap_recv_mtu_not_applied_line(side, actual, error));
+    }
+    Ok(socket)
+}
+
+/// Appends one inbound SDU. `sdu` is the bytes `recv` returned from an `L2CAP_READ_BUF_LEN` buffer.
+fn absorb_sdu<const N: usize>(deframer: &mut StreamDeframer<N>, sdu: &[u8]) -> Result<(), BluerError> {
+    if sdu.len() > L2CAP_KERNEL_DEFAULT_MTU {
+        return Err(BluerError::SduOversize { received: sdu.len(), limit: L2CAP_KERNEL_DEFAULT_MTU });
+    }
+    if !deframer.absorb(sdu) {
+        return Err(BluerError::DeframerOverflow { incoming: sdu.len(), capacity: N });
+    }
+    Ok(())
+}
+
+/// The next whole frame, `None` when more bytes are needed.
+fn next_l2cap_frame<const N: usize>(
+    deframer: &mut StreamDeframer<N>,
+    out: &mut [u8],
+) -> Result<Option<usize>, BluerError> {
+    deframer.next_frame_checked(out).map_err(|error| match error {
+        prns_core::interfaces::bluetooth_auto::BleReceiveError::BufferTooSmall { length, capacity } => {
+            BluerError::FrameLengthInvalid { length, capacity }
+        }
+    })
+}
+
 impl BluerBackend {
     pub const MAX_PEERS: usize = 8;
 
@@ -772,7 +931,7 @@ impl BluerBackend {
 
     pub async fn open(psm: Psm, identity: BleIdentity) -> Result<Self, BluerError> {
         let session = Session::new().await?;
-        let adapter = session.default_adapter().await?;
+        let adapter = open_chosen_adapter(&session).await?;
         let bluez = BluezWatch::open(adapter.name()).await?;
         let address = adapter.address().await?;
         let address_type = adapter.address_type().await?;
@@ -956,13 +1115,10 @@ impl BluerBackend {
     }
 
     fn bind_l2cap_listener(&self) -> Result<SeqPacketListener, BluerError> {
-        let socket = Socket::<SeqPacket>::new_seq_packet()?;
-        socket.set_security(Self::l2cap_security())?;
-        socket.bind(L2capSocketAddr::new(
-            self.address,
-            self.address_type,
-            self.psm.get(),
-        ))?;
+        let socket = bound_l2cap_socket(
+            L2capSocketAddr::new(self.address, self.address_type, self.psm.get()),
+            "listen",
+        )?;
         Ok(socket.listen(1)?)
     }
 
@@ -1127,6 +1283,7 @@ impl BluerBackend {
     }
 
     fn retire(&mut self, reason: &'static str) {
+        log_bluetooth(&adapter_session_ended_line(self.adapter.name(), reason));
         self.retired = true;
         self.radio = RadioState::default();
         self.power_on = None;
@@ -2289,10 +2446,14 @@ impl BleLink for BluerLink {
     }
 
     async fn upgrade(&mut self, plan: &L2capPlan) -> Result<(), BluerError> {
-        match self {
-            BluerLink::Dialed(link) => link.upgrade(plan).await,
-            BluerLink::Accepted(link) => link.upgrade(plan).await,
+        let (peer, side, result) = match self {
+            BluerLink::Dialed(link) => (link.peer_address, "dial", link.upgrade(plan).await),
+            BluerLink::Accepted(link) => (link.address, "accept", link.upgrade(plan).await),
+        };
+        if let Err(error) = &result {
+            log_bluetooth(&l2cap_upgrade_failed_line(peer, side, error));
         }
+        result
     }
 
     fn into_data(self) -> (BluerSource, BluerSink) {
@@ -2393,10 +2554,7 @@ impl BleLink for DialedLink {
                     self.peer_address,
                     psm.get()
                 );
-                let socket = Socket::<SeqPacket>::new_seq_packet()?;
-                socket.set_security(BluerBackend::l2cap_security())?;
-                socket.set_recv_mtu(L2CAP_SDU_LEN as u16)?;
-                socket.bind(L2capSocketAddr::any_le())?;
+                let socket = bound_l2cap_socket(L2capSocketAddr::any_le(), "dial")?;
                 let target =
                     L2capSocketAddr::new(self.peer_address, self.peer_address_type, psm.get());
                 let connected = match tokio::time::timeout(
@@ -2424,6 +2582,9 @@ impl BleLink for DialedLink {
                     }
                 };
                 self.socket = Some(Arc::new(connected));
+                if let Some(socket) = &self.socket {
+                    log_l2cap_link_up(self.peer_address, "dial", socket);
+                }
                 crate::diagnostic_log::debug!(
                     "bluetooth: {} L2CAP data plane up",
                     self.peer_address
@@ -2447,9 +2608,10 @@ impl BleLink for DialedLink {
                 BluerSource::L2cap(Box::new(L2capSource {
                     socket: Some(socket.clone()),
                     deframer: StreamDeframer::new(),
+                    peer: self.peer_address,
                     _gatt_lifetime: L2capGattLifetime::Dialed,
                 })),
-                BluerSink::L2cap(L2capSink(Some(socket))),
+                BluerSink::L2cap(L2capSink { socket: Some(socket), peer: self.peer_address }),
             ),
             None => {
                 crate::diagnostic_log::debug!(
@@ -2470,8 +2632,9 @@ impl BleLink for DialedLink {
                     BluerSource::Gatt(Box::new(GattSource {
                         rx,
                         reassembler: Reassembler::new(),
+                        peer: self.peer_address,
                     })),
-                    BluerSink::Gatt(GattSink::new(tx)),
+                    BluerSink::Gatt(GattSink::new(tx, self.peer_address)),
                 )
             }
         }
@@ -2563,6 +2726,9 @@ impl BleLink for AcceptedLink {
                 match tokio::time::timeout(L2CAP_UPGRADE_TIMEOUT, inbound).await {
                     Ok(Ok(connected)) => {
                         self.socket = Some(Arc::new(connected));
+                        if let Some(socket) = &self.socket {
+                            log_l2cap_link_up(self.address, "accept", socket);
+                        }
                         crate::diagnostic_log::debug!(
                             "bluetooth: {} L2CAP data plane up",
                             self.address
@@ -2610,13 +2776,14 @@ impl BleLink for AcceptedLink {
                 BluerSource::L2cap(Box::new(L2capSource {
                     socket: Some(socket.clone()),
                     deframer: StreamDeframer::new(),
+                    peer: address,
                     _gatt_lifetime: L2capGattLifetime::Accepted {
                         _control_reader: reader,
                         _control_writer: writer,
                         _data: Box::new(data),
                     },
                 })),
-                BluerSink::L2cap(L2capSink(Some(socket))),
+                BluerSink::L2cap(L2capSink { socket: Some(socket), peer: address }),
             ),
             None => {
                 crate::diagnostic_log::debug!("bluetooth: {address} GATT data plane up");
@@ -2638,8 +2805,9 @@ impl BleLink for AcceptedLink {
                     BluerSource::Gatt(Box::new(GattSource {
                         rx,
                         reassembler: Reassembler::new(),
+                        peer: address,
                     })),
-                    BluerSink::Gatt(GattSink::new(tx)),
+                    BluerSink::Gatt(GattSink::new(tx, address)),
                 )
             }
         }
@@ -2657,7 +2825,8 @@ enum L2capGattLifetime {
 
 pub struct L2capSource {
     socket: Option<Arc<SeqPacket>>,
-    deframer: StreamDeframer<{ 2 * L2CAP_SDU_LEN }>,
+    deframer: StreamDeframer<L2CAP_DEFRAMER_CAP>,
+    peer: Address,
     _gatt_lifetime: L2capGattLifetime,
 }
 
@@ -2669,32 +2838,29 @@ impl BleSource for L2capSource {
             return Err(BluerError::NotUpgraded);
         };
         loop {
-            if let Some(len) = self
-                .deframer
-                .next_frame_checked(out)
-                .map_err(|_| BluerError::FrameTooLarge)?
-            {
+            if let Some(len) = next_l2cap_frame(&mut self.deframer, out)? {
                 return Ok(len);
             }
-            let mut scratch = [0u8; L2CAP_SDU_LEN];
+            let mut scratch = [0u8; L2CAP_READ_BUF_LEN];
             let read = socket.recv(&mut scratch).await?;
             if read == 0 {
                 return Err(BluerError::Closed);
             }
-            if !self.deframer.absorb(&scratch[..read]) {
-                return Err(BluerError::FrameTooLarge);
-            }
+            absorb_sdu(&mut self.deframer, &scratch[..read])?;
         }
     }
 }
 
-pub struct L2capSink(Option<Arc<SeqPacket>>);
+pub struct L2capSink {
+    socket: Option<Arc<SeqPacket>>,
+    peer: Address,
+}
 
 impl BleSink for L2capSink {
     type Error = BluerError;
 
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), BluerError> {
-        match &self.0 {
+        match &self.socket {
             Some(socket) => {
                 let mut framed = [0u8; L2CAP_SDU_LEN];
                 let n = encode_stream_frame(frame, &mut framed).ok_or(BluerError::FrameTooLarge)?;
@@ -2715,10 +2881,14 @@ impl BleSource for BluerSource {
     type Error = BluerError;
 
     async fn recv_frame(&mut self, out: &mut [u8]) -> Result<usize, BluerError> {
-        match self {
-            BluerSource::L2cap(source) => source.recv_frame(out).await,
-            BluerSource::Gatt(source) => source.recv_frame(out).await,
+        let (peer, plane, result) = match self {
+            BluerSource::L2cap(source) => (source.peer, "l2cap", source.recv_frame(out).await),
+            BluerSource::Gatt(source) => (source.peer, "gatt", source.recv_frame(out).await),
+        };
+        if let Err(error) = &result {
+            log_bluetooth(&link_closed_line(peer, plane, "recv", error));
         }
+        result
     }
 }
 
@@ -2731,10 +2901,14 @@ impl BleSink for BluerSink {
     type Error = BluerError;
 
     async fn send_frame(&mut self, frame: &[u8]) -> Result<(), BluerError> {
-        match self {
-            BluerSink::L2cap(sink) => sink.send_frame(frame).await,
-            BluerSink::Gatt(sink) => sink.send_frame(frame).await,
+        let (peer, plane, result) = match self {
+            BluerSink::L2cap(sink) => (sink.peer, "l2cap", sink.send_frame(frame).await),
+            BluerSink::Gatt(sink) => (sink.peer, "gatt", sink.send_frame(frame).await),
+        };
+        if let Err(error) = &result {
+            log_bluetooth(&link_closed_line(peer, plane, "send", error));
         }
+        result
     }
 }
 
@@ -2763,6 +2937,7 @@ impl GattTx {
 pub struct GattSource {
     rx: GattRx,
     reassembler: Reassembler<GATT_REASSEMBLY_CAP>,
+    peer: Address,
 }
 
 impl BleSource for GattSource {
@@ -2804,11 +2979,12 @@ impl BleSource for GattSource {
 
 pub struct GattSink {
     tx: GattTx,
+    peer: Address,
 }
 
 impl GattSink {
-    fn new(tx: GattTx) -> Self {
-        Self { tx }
+    fn new(tx: GattTx, peer: Address) -> Self {
+        Self { tx, peer }
     }
 }
 
@@ -3111,6 +3287,7 @@ mod tests {
         let mut source = GattSource {
             rx: GattRx::Notify(Box::pin(futures_util::stream::iter(values))),
             reassembler: Reassembler::new(),
+            peer: Address::new([0x11; 6]),
         };
         let mut small = [0xA5; 2];
         assert!(matches!(
@@ -3374,6 +3551,7 @@ mod tests {
         let mut source = GattSource {
             rx: GattRx::Pending(receiver),
             reassembler: Reassembler::new(),
+            peer: Address::new([0x11; 6]),
         };
         let mut out = [0u8; BLE_HW_MTU];
 
@@ -3397,6 +3575,7 @@ mod tests {
         let (sender, receiver) = oneshot::channel::<CharacteristicWriter>();
         let mut sink = GattSink {
             tx: GattTx::Pending(receiver),
+            peer: Address::new([0x11; 6]),
         };
 
         {
@@ -3464,5 +3643,163 @@ mod tests {
         let received = tokio::time::timeout(Duration::from_secs(1), receiver).await;
         assert!(matches!(received, Ok(Ok(0xA))));
         assert!(matches!(delivery.await, Ok(true)));
+    }
+
+    /// One wire frame: the 2-byte length prefix and `len` payload bytes of `fill`.
+    fn stream_frame(len: usize, fill: u8) -> Vec<u8> {
+        let payload = vec![fill; len];
+        let mut wire = vec![0u8; STREAM_FRAME_PREFIX_LEN + len];
+        let n = encode_stream_frame(&payload, &mut wire).expect("frame fits");
+        wire.truncate(n);
+        wire
+    }
+
+    fn assert_frame<const N: usize>(deframer: &mut StreamDeframer<N>, len: usize, fill: u8) {
+        let mut out = [0u8; BLE_WIRE_FRAME_LEN];
+        let got = next_l2cap_frame(deframer, &mut out).expect("valid frame").expect("a whole frame");
+        assert_eq!(got, len);
+        assert!(out[..got].iter().all(|byte| *byte == fill));
+    }
+
+    fn assert_no_frame<const N: usize>(deframer: &mut StreamDeframer<N>) {
+        let mut out = [0u8; BLE_WIRE_FRAME_LEN];
+        assert!(matches!(next_l2cap_frame(deframer, &mut out), Ok(None)));
+    }
+
+    fn two_frames_in_two_sdus(first_sdu: usize) {
+        let mut wire = stream_frame(483, 0x01);
+        wire.extend(stream_frame(483, 0x02));
+        assert_eq!(wire.len(), 970);
+        let mut deframer = StreamDeframer::<L2CAP_DEFRAMER_CAP>::new();
+        absorb_sdu(&mut deframer, &wire[..first_sdu]).expect("first SDU fits");
+        assert_frame(&mut deframer, 483, 0x01);
+        assert_no_frame(&mut deframer);
+        absorb_sdu(&mut deframer, &wire[first_sdu..]).expect("second SDU fits");
+        assert_frame(&mut deframer, 483, 0x02);
+        assert_no_frame(&mut deframer);
+    }
+
+    #[test]
+    fn l2cap_receive_sizes_are_one_frame_and_one_default_sdu() {
+        assert_eq!(L2CAP_RECV_MTU, 502);
+        assert_eq!(L2CAP_RECV_MTU as usize, L2CAP_SDU_LEN);
+        assert_eq!(L2CAP_READ_BUF_LEN, 673);
+        assert_eq!(L2CAP_DEFRAMER_CAP, 1238);
+    }
+
+    #[test]
+    fn a_packed_672_byte_inbound_sdu_yields_both_frames() {
+        let mut sdu = stream_frame(334, 0x01);
+        sdu.extend(stream_frame(334, 0x02));
+        assert_eq!(sdu.len(), 672);
+        let mut deframer = StreamDeframer::<L2CAP_DEFRAMER_CAP>::new();
+        absorb_sdu(&mut deframer, &sdu).expect("a 672-byte SDU is accepted");
+        assert_frame(&mut deframer, 334, 0x01);
+        assert_frame(&mut deframer, 334, 0x02);
+        assert_no_frame(&mut deframer);
+    }
+
+    #[test]
+    fn two_frames_split_as_672_then_298_rejoin() {
+        two_frames_in_two_sdus(672);
+    }
+
+    #[test]
+    fn two_frames_split_at_502_rejoin() {
+        two_frames_in_two_sdus(502);
+    }
+
+    #[test]
+    fn the_longest_partial_frame_plus_a_full_sdu_fits() {
+        let longest = stream_frame(BLE_WIRE_FRAME_LEN, 0x03);
+        let mut deframer = StreamDeframer::<L2CAP_DEFRAMER_CAP>::new();
+        absorb_sdu(&mut deframer, &longest[..565]).expect("partial frame fits");
+        assert_no_frame(&mut deframer);
+        absorb_sdu(&mut deframer, &[0u8; L2CAP_KERNEL_DEFAULT_MTU]).expect("a full SDU still fits");
+    }
+
+    #[test]
+    fn an_sdu_that_fills_the_read_buffer_is_oversize() {
+        let mut deframer = StreamDeframer::<L2CAP_DEFRAMER_CAP>::new();
+        assert!(matches!(
+            absorb_sdu(&mut deframer, &[0u8; L2CAP_READ_BUF_LEN]),
+            Err(BluerError::SduOversize { received: 673, limit: 672 })
+        ));
+        assert_no_frame(&mut deframer);
+    }
+
+    #[test]
+    fn a_full_deframer_reports_overflow_by_name() {
+        let mut deframer = StreamDeframer::<16>::new();
+        absorb_sdu(&mut deframer, &[0u8; 10]).expect("10 bytes fit");
+        assert!(matches!(
+            absorb_sdu(&mut deframer, &[0u8; 10]),
+            Err(BluerError::DeframerOverflow { incoming: 10, capacity: 16 })
+        ));
+    }
+
+    #[test]
+    fn an_impossible_declared_length_is_named() {
+        let mut deframer = StreamDeframer::<L2CAP_DEFRAMER_CAP>::new();
+        absorb_sdu(&mut deframer, &[0xFF, 0xFF]).expect("prefix fits");
+        let mut out = [0u8; BLE_WIRE_FRAME_LEN];
+        assert!(matches!(
+            next_l2cap_frame(&mut deframer, &mut out),
+            Err(BluerError::FrameLengthInvalid { length: 65535, capacity: 564 })
+        ));
+    }
+
+    #[test]
+    fn the_link_closed_line_names_peer_plane_side_and_error() {
+        let peer = Address::new([1, 2, 3, 4, 5, 6]);
+        let error = BluerError::SduOversize { received: 673, limit: 672 };
+        assert_eq!(
+            link_closed_line(peer, "l2cap", "recv", &error),
+            "link closed peer=01:02:03:04:05:06 plane=l2cap side=recv error=SduOversize { received: 673, limit: 672 }"
+        );
+    }
+
+    #[test]
+    fn the_l2cap_lines_have_their_exact_text() {
+        let peer = Address::new([0x7A, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(
+            l2cap_link_up_line(peer, "accept", Some(502), Some(65535)),
+            "l2cap link up peer=7A:11:22:33:44:55 side=accept recv_mtu=502 send_mtu=65535"
+        );
+        assert_eq!(
+            l2cap_link_up_line(peer, "dial", None, None),
+            "l2cap link up peer=7A:11:22:33:44:55 side=dial recv_mtu=unknown send_mtu=unknown"
+        );
+        assert_eq!(
+            l2cap_recv_mtu_not_applied_line("listen", Some(672), None),
+            "l2cap recv mtu not applied side=listen wanted=502 actual=672 error=none"
+        );
+        let refused = std::io::Error::other("refused");
+        assert_eq!(
+            l2cap_recv_mtu_not_applied_line("dial", None, Some(&refused)),
+            "l2cap recv mtu not applied side=dial wanted=502 actual=unknown error=Custom { kind: Other, error: \"refused\" }"
+        );
+        assert_eq!(
+            l2cap_upgrade_failed_line(peer, "dial", &BluerError::L2capTimeout),
+            "l2cap upgrade failed peer=7A:11:22:33:44:55 side=dial error=L2capTimeout fallback=gatt"
+        );
+    }
+
+    #[test]
+    fn the_adapter_chosen_line_lists_candidates_in_bluez_order() {
+        use bluez::{AdapterCandidate, AdapterChoiceReason, AdapterPower};
+        let candidates = [
+            AdapterCandidate { name: "hci2".into(), address: "00:E0:43:61:95:58".into(), power: AdapterPower::On },
+            AdapterCandidate { name: "hci0".into(), address: "D0:57:7E:86:C8:91".into(), power: AdapterPower::On },
+        ];
+        assert_eq!(
+            adapter_chosen_line(&candidates, 0, AdapterChoiceReason::BluezDefault),
+            "adapter chosen name=hci2 address=00:E0:43:61:95:58 power=on bluez_default=yes candidates=hci2:on,hci0:on reason=bluez-default"
+        );
+        assert_eq!(no_adapter_line(), "no bluetooth adapter reason=bluez-lists-none");
+        assert_eq!(
+            adapter_session_ended_line("hci2", "Bluetooth adapter removed"),
+            "adapter session ended name=hci2 reason=Bluetooth adapter removed"
+        );
     }
 }
