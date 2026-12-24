@@ -109,7 +109,7 @@ void main() {
 
     test('any other extension is not known, whatever is inside', () {
       expect(incomingKindOf('photo.jpg', utf8.encode(_gpxTrack)), isNull);
-      expect(incomingKindOf('card.vcf', const []), isNull);
+      expect(incomingKindOf('card.docx', const []), isNull);
     });
   });
 
@@ -315,6 +315,70 @@ void main() {
       await r.open(tester, 'bad.md', [0xff, 0xfe, 0xfd, 0x00, 0x80]);
       expect(find.text("Cache can't open this file."), findsOneWidget);
       expect(r.bookNamed('Notes'), isNull);
+    });
+  });
+
+  group('a vCard goes into the Contacts notebook, one entry per card', () {
+    const one = 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nEMAIL:ada@example.com\r\nX-CALLSIGN:W1AW\r\nNOTE:Met at the swap\r\nEND:VCARD\r\n';
+    const two = 'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Grace Hopper\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:4.0\r\nFN:Alan Turing\r\nEMAIL:alan@example.com\r\nEND:VCARD\r\n';
+
+    test('is told by extension or by its first line', () {
+      expect(incomingKindOf('ada.vcf', const []), IncomingKind.vcard);
+      expect(incomingKindOf('download', utf8.encode(one)), IncomingKind.vcard);
+    });
+
+    testWidgets('a single card: a Contacts notebook is made when there is none, and the card is an entry in it', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      expect(r.nb.notebooks.where((n) => n.template == 'contacts'), isEmpty);
+      await r.open(tester, 'ada.vcf', one);
+      final book = r.bookNamed('Contacts')!;
+      expect(book.template, 'contacts');
+      final e = (await r.entriesOf(book.id)).single;
+      expect(e.title, 'Ada Lovelace');
+      expect(e.body, 'Met at the swap');
+      expect(e.values.values, containsAll(['ada@example.com', 'W1AW']));
+      expect(find.text('Added "Ada Lovelace" to Contacts.'), findsOneWidget);
+    });
+
+    testWidgets('several cards: one entry each, in the existing Contacts notebook; Show opens it', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'ada.vcf', one);
+      final book = r.bookNamed('Contacts')!;
+      await r.open(tester, 'two.vcf', two);
+      expect(r.nb.notebooks.where((n) => n.template == 'contacts'), hasLength(1));
+      expect((await r.entriesOf(book.id)).map((e) => e.title), unorderedEquals(['Ada Lovelace', 'Grace Hopper', 'Alan Turing']));
+      expect(find.text('Added 2 contacts to Contacts.'), findsOneWidget);
+      await r.tap(tester, 'imported-show');
+      expect(r.shownLists, [book.id]);
+    });
+
+    testWidgets('Undo removes every entry the file added, and keeps earlier ones', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'ada.vcf', one);
+      final book = r.bookNamed('Contacts')!;
+      await r.open(tester, 'two.vcf', two);
+      await r.tap(tester, 'imported-undo');
+      expect((await r.entriesOf(book.id)).map((e) => e.title), ['Ada Lovelace']);
+    });
+
+    testWidgets('Undo also removes the Contacts notebook the file made', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'two.vcf', two);
+      expect(r.bookNamed('Contacts'), isNotNull);
+      await r.tap(tester, 'imported-undo');
+      expect(r.bookNamed('Contacts'), isNull);
+    });
+
+    testWidgets('a file with no card in it says Cache can\'t open it', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'empty.vcf', 'nothing here');
+      expect(find.text("Cache can't open this file."), findsOneWidget);
+      expect(r.bookNamed('Contacts'), isNull);
     });
   });
 

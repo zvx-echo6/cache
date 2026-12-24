@@ -102,6 +102,8 @@
                 <data android:mimeType="application/vnd.google-earth.kml+xml"/>
                 <data android:mimeType="text/markdown"/>
                 <data android:mimeType="text/x-markdown"/>
+                <data android:mimeType="text/vcard"/>
+                <data android:mimeType="text/x-vcard"/>
             </intent-filter>
             <!-- Files a sender gives no useful type (a generic binary type, or plain text for Markdown): by the file name. The host
                  element is what makes the path patterns count. -->
@@ -116,6 +118,7 @@
                 <data android:pathPattern=".*\\.gpx"/>
                 <data android:pathPattern=".*\\.kml"/>
                 <data android:pathPattern=".*\\.md"/>
+                <data android:pathPattern=".*\\.vcf"/>
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW"/>

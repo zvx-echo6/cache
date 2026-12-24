@@ -8,6 +8,7 @@ import '../notebook/notebook_state.dart';
 import '../notebook/notebook_text.dart';
 import '../notebook/sync/formats.dart';
 import '../notebook/templates.dart';
+import '../notebook/vcard.dart';
 import '../screens/notebooks/places_screen.dart' show importPlacesInto;
 import 'file_inbox.dart';
 import 'imported_bar.dart';
@@ -23,6 +24,9 @@ enum IncomingKind {
 
   /// A Markdown note: one new entry in the Notes notebook.
   markdown,
+
+  /// A vCard file: each card becomes a contact in the Contacts notebook.
+  vcard,
 }
 
 const String kCantOpenFile = "Cache can't open this file.";
@@ -39,11 +43,14 @@ IncomingKind? incomingKindOf(String name, List<int> head) {
       return IncomingKind.kml;
     case 'md' || 'markdown':
       return IncomingKind.markdown;
+    case 'vcf' || 'vcard':
+      return IncomingKind.vcard;
   }
   if (ext.isNotEmpty) return null;
   final start = latin1.decode(head.take(1024).toList(), allowInvalid: true).toLowerCase();
   if (start.contains('<gpx')) return IncomingKind.gpx;
   if (start.contains('<kml')) return IncomingKind.kml;
+  if (start.trimLeft().startsWith('begin:vcard')) return IncomingKind.vcard;
   return null;
 }
 
@@ -94,6 +101,8 @@ Future<void> openIncomingFile(
           await _importPlaces(context, file, nb: nb, now: now, onShowList: onShowList, onOpenTrack: onOpenTrack);
         case IncomingKind.markdown:
           await _importNote(context, messenger, file, nb: nb, now: now, templates: templates ?? loadTemplates, onOpenEntry: onOpenEntry);
+        case IncomingKind.vcard:
+          await _importContacts(context, messenger, file, nb: nb, now: now, templates: templates ?? loadTemplates, onShowList: onShowList);
       }
     } finally {
       // The copy has been read; the phone's cache folder does not keep it.
@@ -182,25 +191,7 @@ Future<void> _importNote(
       // Front matter that cannot be read: the whole text is the note's text.
       EntryDoc(id: '', notebook: 'Notes', when: fallbackWhen, title: stem, body: text.trim());
 
-  var madeBook = false;
-  Notebook? book = nb.notebooks.where((n) => n.template == 'notes' && n.groupOrigin == null).firstOrNull;
-  if (book == null) {
-    final notes = (await templates()).byId('notes');
-    if (notes == null) throw StateError('no notes template');
-    var name = 'Notes';
-    for (var i = 2; nb.nameTaken(name); i++) {
-      name = 'Notes $i';
-    }
-    book = await nb.saveNotebook(
-      template: notes.template,
-      def: NotebookDef(name: name, fields: notes.def.fields, sort: notes.def.sort, quickAdd: notes.def.quickAdd, meta: notes.def.meta),
-      private: false,
-      map: false,
-      templateRef: notes.ref,
-    );
-    madeBook = true;
-  }
-  final home = book;
+  final (home, madeBook) = await _bookFor(nb, 'notes', 'Notes', templates);
   final entry = await nb.saveEntry(
     notebookId: home.id,
     occurredAt: withOffset(doc.when, offsetOf(null, now: at)),
@@ -221,6 +212,82 @@ Future<void> _importNote(
       onUndo: () async {
         await nb.deleteEntryPermanently(entry.id);
         // The Notes notebook this note made goes with it, unless something else has been written in it since.
+        if (madeBook && (await nb.entries(home.id)).isEmpty) await nb.deleteNotebookPermanently(home.id);
+      },
+    ));
+}
+
+/// The person's notebook of [template] (not one that came from a group), or a new one named [name] made from that template when
+/// there is none. Returns it and whether it was just made.
+Future<(Notebook, bool)> _bookFor(NotebookState nb, String template, String name, Future<Templates> Function() templates) async {
+  final have = nb.notebooks.where((n) => n.template == template && n.groupOrigin == null).firstOrNull;
+  if (have != null) return (have, false);
+  final t = (await templates()).byId(template);
+  if (t == null) throw StateError('no $template template');
+  var made = name;
+  for (var i = 2; nb.nameTaken(made); i++) {
+    made = '$name $i';
+  }
+  final book = await nb.saveNotebook(
+    template: t.template,
+    def: t.def.copyWith(name: made),
+    private: t.private,
+    map: false,
+    templateRef: t.ref,
+  );
+  return (book, true);
+}
+
+/// vCard: each card in the file becomes one entry in the Contacts notebook (made, named "Contacts", when there is none). Undo
+/// removes every entry the file added, and the notebook if the file made it.
+Future<void> _importContacts(
+  BuildContext context,
+  ScaffoldMessengerState messenger,
+  IncomingFile file, {
+  required NotebookState nb,
+  required DateTime Function() now,
+  required Future<Templates> Function() templates,
+  void Function(String notebookId)? onShowList,
+}) async {
+  final String text;
+  try {
+    text = utf8.decode(await File(file.path).readAsBytes());
+  } on FormatException {
+    messenger
+      ..removeCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
+    return;
+  }
+  final cards = [for (final c in parseVCards(text.startsWith('\uFEFF') ? text.substring(1) : text)) if (!c.isEmpty) c];
+  if (cards.isEmpty) {
+    messenger
+      ..removeCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
+    return;
+  }
+  final (home, madeBook) = await _bookFor(nb, 'contacts', 'Contacts', templates);
+  final occurredAt = isoLocal(now());
+  final ids = <String>[];
+  for (final c in cards) {
+    final parts = entryPartsFromVCard(c, home.def);
+    final e = await nb.saveEntry(notebookId: home.id, occurredAt: occurredAt, title: parts.title.isEmpty ? null : parts.title, body: parts.body, values: parts.values);
+    ids.add(e.id);
+  }
+  if (!context.mounted) return;
+  final named = cards.first.name.trim();
+  messenger
+    ..removeCurrentSnackBar()
+    ..showSnackBar(importedBar(
+      context,
+      messenger,
+      message: cards.length == 1
+          ? (named.isEmpty ? 'Added 1 contact to ${home.name}.' : 'Added "$named" to ${home.name}.')
+          : 'Added ${cards.length} contacts to ${home.name}.',
+      onShow: onShowList == null ? null : () => onShowList(home.id),
+      onUndo: () async {
+        for (final id in ids) {
+          await nb.deleteEntryPermanently(id);
+        }
         if (madeBook && (await nb.entries(home.id)).isEmpty) await nb.deleteNotebookPermanently(home.id);
       },
     ));
