@@ -1,10 +1,11 @@
 //! BlueZ signals for the selected adapter, and the local advertisement's Release callback.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use bluer::Uuid;
-use dbus::arg::PropMap;
+use dbus::arg::{prop_cast, ArgType, Iter, PropMap, ReadAll, TypeMismatchError};
 use dbus::channel::MatchingReceiver;
 use dbus::nonblock::Proxy;
 use dbus::{Error, Message, Path};
@@ -148,6 +149,146 @@ pub(super) async fn adapter_has_connect_device(adapter_name: &str) -> bool {
     reply.is_ok_and(|(xml,)| introspection_has_method(&xml, ADAPTER, "ConnectDevice"))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdapterPower {
+    On,
+    Off,
+    Blocked,
+}
+
+impl AdapterPower {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdapterPower::On => "on",
+            AdapterPower::Off => "off",
+            AdapterPower::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AdapterCandidate {
+    pub name: String,
+    pub address: String,
+    pub power: AdapterPower,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdapterChoiceReason {
+    BluezDefault,
+    BluezDefaultNotOn,
+    NoAdapterOn,
+}
+
+impl AdapterChoiceReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AdapterChoiceReason::BluezDefault => "bluez-default",
+            AdapterChoiceReason::BluezDefaultNotOn => "bluez-default-not-on",
+            AdapterChoiceReason::NoAdapterOn => "no-adapter-on",
+        }
+    }
+}
+
+/// Pure. `powered` is Adapter1.Powered, `power_state` is Adapter1.PowerState when BlueZ has it.
+pub(super) fn adapter_power(powered: bool, power_state: Option<&str>) -> AdapterPower {
+    if powered {
+        AdapterPower::On
+    } else if power_state == Some("off-blocked") {
+        AdapterPower::Blocked
+    } else {
+        AdapterPower::Off
+    }
+}
+
+/// Pure. `candidates` is in BlueZ order (index 0 is BlueZ's default).
+/// Returns the index of the adapter to open and why; `None` only when `candidates` is empty.
+pub(super) fn choose_adapter(candidates: &[AdapterCandidate]) -> Option<(usize, AdapterChoiceReason)> {
+    let first = |power: AdapterPower| candidates.iter().position(|candidate| candidate.power == power);
+    if let Some(index) = first(AdapterPower::On) {
+        let reason = if index == 0 {
+            AdapterChoiceReason::BluezDefault
+        } else {
+            AdapterChoiceReason::BluezDefaultNotOn
+        };
+        return Some((index, reason));
+    }
+    first(AdapterPower::Off)
+        .or_else(|| first(AdapterPower::Blocked))
+        .map(|index| (index, AdapterChoiceReason::NoAdapterOn))
+}
+
+/// Pure. Keeps, in the given order, each object whose path is `/org/bluez/<name>` (one segment)
+/// and which has the `org.bluez.Adapter1` interface. Missing Address -> "", missing Powered -> false.
+pub(super) fn adapter_candidates(objects: Vec<(String, HashMap<String, PropMap>)>) -> Vec<AdapterCandidate> {
+    objects
+        .into_iter()
+        .filter_map(|(path, interfaces)| {
+            let name = path.strip_prefix("/org/bluez/")?;
+            if name.is_empty() || name.contains('/') {
+                return None;
+            }
+            let properties = interfaces.get(ADAPTER)?;
+            let address = prop_cast::<String>(properties, "Address").cloned().unwrap_or_default();
+            let powered = prop_cast::<bool>(properties, "Powered").copied().unwrap_or(false);
+            let power_state = prop_cast::<String>(properties, "PowerState").map(String::as_str);
+            Some(AdapterCandidate {
+                name: name.to_owned(),
+                address,
+                power: adapter_power(powered, power_state),
+            })
+        })
+        .collect()
+}
+
+/// The `GetManagedObjects` reply in wire order. The outer `a{oa{sa{sv}}}` is walked by hand so
+/// no `HashMap` sits between the wire and the order BlueZ sent the objects in. A reply of the
+/// wrong shape is kept as a message rather than a `TypeMismatchError`, whose fields are private.
+struct ManagedObjectsInWireOrder(Result<Vec<ManagedObject>, String>);
+
+/// One object of a `GetManagedObjects` reply: its path and its interfaces' properties.
+type ManagedObject = (String, HashMap<String, PropMap>);
+
+impl ReadAll for ManagedObjectsInWireOrder {
+    fn read(reply: &mut Iter) -> Result<Self, TypeMismatchError> {
+        Ok(Self(read_managed_objects(reply)))
+    }
+}
+
+fn read_managed_objects(reply: &mut Iter) -> Result<Vec<ManagedObject>, String> {
+    let mut entries = reply
+        .recurse(ArgType::Array)
+        .ok_or_else(|| format!("GetManagedObjects reply is {:?}, not an array", reply.arg_type()))?;
+    let mut objects = Vec::new();
+    while entries.arg_type() == ArgType::DictEntry {
+        let mut entry = entries
+            .recurse(ArgType::DictEntry)
+            .ok_or_else(|| "GetManagedObjects entry is not a dict entry".to_owned())?;
+        let path: Path = entry.read().map_err(|error| format!("GetManagedObjects object path: {error}"))?;
+        let interfaces: HashMap<String, PropMap> = entry
+            .read()
+            .map_err(|error| format!("GetManagedObjects interfaces of {path}: {error}"))?;
+        objects.push((path.to_string(), interfaces));
+        entries.next();
+    }
+    Ok(objects)
+}
+
+/// One `org.freedesktop.DBus.ObjectManager.GetManagedObjects` call on `org.bluez`, path `/`,
+/// read in wire order.
+pub(super) async fn adapters_in_bluez_order() -> Result<Vec<AdapterCandidate>, Error> {
+    let (io, connection) = dbus_tokio::connection::new_system_sync()?;
+    let io = tokio::spawn(async move {
+        let _ = io.await;
+    });
+    let proxy = Proxy::new(BLUEZ, "/", CALL_TIMEOUT, connection.as_ref());
+    let reply: Result<ManagedObjectsInWireOrder, Error> =
+        proxy.method_call("org.freedesktop.DBus.ObjectManager", "GetManagedObjects", ()).await;
+    io.abort();
+    let objects = reply?.0.map_err(|message| Error::new_failed(&message))?;
+    Ok(adapter_candidates(objects))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +311,96 @@ mod tests {
         );
         assert!(introspection_has_method(&experimental, ADAPTER, "ConnectDevice"));
         assert!(!introspection_has_method("<node/>", ADAPTER, "ConnectDevice"));
+    }
+
+    fn candidate(name: &str, power: AdapterPower) -> AdapterCandidate {
+        AdapterCandidate { name: name.to_owned(), address: String::new(), power }
+    }
+
+    #[test]
+    fn adapter_choice_follows_bluez_order_then_power() {
+        use AdapterChoiceReason::{BluezDefault, BluezDefaultNotOn, NoAdapterOn};
+        use AdapterPower::{Blocked, Off, On};
+        let rows: &[(&[(&str, AdapterPower)], Option<(usize, AdapterChoiceReason)>)] = &[
+            (&[], None),
+            (&[("hci0", On)], Some((0, BluezDefault))),
+            (&[("hci2", On), ("hci0", On)], Some((0, BluezDefault))),
+            (&[("hci0", On), ("hci2", On)], Some((0, BluezDefault))),
+            (&[("hci0", Off), ("hci2", On)], Some((1, BluezDefaultNotOn))),
+            (&[("hci0", Blocked), ("hci2", On)], Some((1, BluezDefaultNotOn))),
+            (&[("hci0", Blocked), ("hci1", Off), ("hci2", On), ("hci3", On)], Some((2, BluezDefaultNotOn))),
+            (&[("hci0", Off), ("hci2", Off)], Some((0, NoAdapterOn))),
+            (&[("hci0", Blocked), ("hci2", Off)], Some((1, NoAdapterOn))),
+            (&[("hci0", Blocked), ("hci2", Blocked)], Some((0, NoAdapterOn))),
+        ];
+        for (adapters, expected) in rows {
+            let candidates: Vec<_> = adapters.iter().map(|(name, power)| candidate(name, *power)).collect();
+            assert_eq!(choose_adapter(&candidates), *expected, "candidates {adapters:?}");
+        }
+        let bluefin = [candidate("hci2", On), candidate("hci0", On)];
+        let (index, _) = choose_adapter(&bluefin).expect("an adapter is chosen");
+        assert_eq!(bluefin[index].name, "hci2");
+    }
+
+    #[test]
+    fn adapter_power_reads_powered_then_power_state() {
+        assert_eq!(adapter_power(true, Some("on")), AdapterPower::On);
+        assert_eq!(adapter_power(true, None), AdapterPower::On);
+        assert_eq!(adapter_power(true, Some("on-disabling")), AdapterPower::On);
+        assert_eq!(adapter_power(false, Some("off")), AdapterPower::Off);
+        assert_eq!(adapter_power(false, None), AdapterPower::Off);
+        assert_eq!(adapter_power(false, Some("off-enabling")), AdapterPower::Off);
+        assert_eq!(adapter_power(false, Some("off-blocked")), AdapterPower::Blocked);
+    }
+
+    #[test]
+    fn adapter_candidates_keep_order_and_skip_non_adapters() {
+        use dbus::arg::{RefArg, Variant};
+        fn props(entries: Vec<(&str, Box<dyn RefArg>)>) -> PropMap {
+            entries.into_iter().map(|(key, value)| (key.to_owned(), Variant(value))).collect()
+        }
+        fn interfaces(entries: Vec<(&str, PropMap)>) -> HashMap<String, PropMap> {
+            entries.into_iter().map(|(name, props)| (name.to_owned(), props)).collect()
+        }
+        let objects = vec![
+            ("/org/bluez".to_owned(), interfaces(vec![("org.bluez.AgentManager1", PropMap::new())])),
+            (
+                "/org/bluez/hci2".to_owned(),
+                interfaces(vec![(
+                    ADAPTER,
+                    props(vec![
+                        ("Address", Box::new("00:E0:43:61:95:58".to_owned())),
+                        ("Powered", Box::new(true)),
+                        ("PowerState", Box::new("on".to_owned())),
+                    ]),
+                )]),
+            ),
+            (
+                "/org/bluez/hci2/dev_AA_BB_CC_DD_EE_FF".to_owned(),
+                interfaces(vec![("org.bluez.Device1", PropMap::new())]),
+            ),
+            (
+                "/org/bluez/hci0".to_owned(),
+                interfaces(vec![(
+                    ADAPTER,
+                    props(vec![
+                        ("Powered", Box::new(false)),
+                        ("PowerState", Box::new("off-blocked".to_owned())),
+                    ]),
+                )]),
+            ),
+        ];
+        assert_eq!(
+            adapter_candidates(objects),
+            [
+                AdapterCandidate {
+                    name: "hci2".into(),
+                    address: "00:E0:43:61:95:58".into(),
+                    power: AdapterPower::On,
+                },
+                AdapterCandidate { name: "hci0".into(), address: String::new(), power: AdapterPower::Blocked },
+            ],
+        );
     }
 
     #[test]

@@ -1584,6 +1584,38 @@ void main() {
       expect(backend.routerReleases, 1);
     });
 
+    test('a route started from the car or by Siri is a drive, whatever way of travel the phone was last left on', () async {
+      // The car screens and Siri show no way-of-travel row and write the time as plain minutes: on Bike, 4 miles read about 30 min.
+      final modes = <String>[];
+      backend.onRoute = (to, mode, from) async {
+        modes.add(mode);
+        return MapRoute.fromJson(routeJson);
+      };
+      location.publish(fixAt(42.5, -113.8));
+      for (final left in ['bike', 'walk', 'offroad_foot', 'offroad_4w']) {
+        modes.clear();
+        await nav.setMode(left);
+        await fromCar('navigateTo', {'lat': 42.5, 'lon': -113.5, 'query': 'Hospital', 'start': false});
+        expect(modes, ['drive'], reason: 'Siri / Android Auto navigate request, last left on $left');
+        expect(nav.mode, 'drive');
+        nav.cancelDirections();
+        await nav.setMode(left);
+        backend.onSearch = (q, {near, meaning}) async =>
+            MapSearchResponse(query: q, kind: 'text', meaning: 'off', results: [_place('place:9', 'Home Depot')]);
+        final shown = (await fromCar('search', {'query': 'home'})) as List;
+        modes.clear();
+        expect(await fromCar('directions', {'id': (shown.last as Map)['id']}), isTrue);
+        await settle();
+        expect(modes, ['drive'], reason: 'a place picked on the car screen, last left on $left');
+        nav.cancelDirections();
+      }
+      // The phone's own screens keep using the way of travel shown on them.
+      modes.clear();
+      await nav.setMode('bike');
+      await nav.openDirections(MapPlace.pin(42.5, -113.5, name: 'Hospital'));
+      expect(modes, ['bike']);
+    });
+
     test('saved places come first when searching by their name; a tap picks that place for directions', () async {
       backend.saved.add(('Home', 42.6, -113.7));
       backend.onSearch = (q, {near, meaning}) async =>
