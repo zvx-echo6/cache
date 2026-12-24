@@ -64,10 +64,10 @@ Future<void> openIncomingFile(
 }) async {
   final messenger = ScaffoldMessenger.of(context);
   // A file opened after another replaces the earlier file's line (its Undo is for that file only while it shows).
-  messenger.hideCurrentSnackBar();
+  messenger.removeCurrentSnackBar();
   void say(String text) {
     messenger
-      ..hideCurrentSnackBar()
+      ..removeCurrentSnackBar()
       ..showSnackBar(SnackBar(content: Text(text)));
   }
 
@@ -86,6 +86,7 @@ Future<void> openIncomingFile(
       } on FileSystemException {
         return say(kCantOpenFile);
       }
+      if (!context.mounted) return;
       switch (kind) {
         case null:
           say(kCantOpenFile);
@@ -169,7 +170,7 @@ Future<void> _importNote(
     text = utf8.decode(await File(file.path).readAsBytes());
   } on FormatException {
     messenger
-      ..hideCurrentSnackBar()
+      ..removeCurrentSnackBar()
       ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
     return;
   }
@@ -211,7 +212,7 @@ Future<void> _importNote(
   if (!context.mounted) return;
   final title = (entry.title ?? '').trim();
   messenger
-    ..hideCurrentSnackBar()
+    ..removeCurrentSnackBar()
     ..showSnackBar(importedBar(
       context,
       messenger,
