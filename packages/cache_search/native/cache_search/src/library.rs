@@ -33,6 +33,10 @@ pub type Shard = ReadOnlyEdgeShard<MmapFile>;
 pub const HNSW_EF: usize = 512;
 /// How many payloads are sampled to guess settings.
 const GUESS_SAMPLE: usize = 20;
+/// The most full-coverage passages whose text is read to measure how close the query words sit (best body BM25 first).
+const PROXIMITY_CANDIDATES: usize = 60;
+/// The bytes of a passage's text scanned for the words' nearness.
+const PROXIMITY_SCAN_BYTES: usize = 16 * 1024;
 /// The size past which Qdrant Edge gives a segment's vectors an HNSW graph when the shard is optimized, in KB (Edge's default
 /// `indexing_threshold`, which the library builders use). A segment below it is searched by reading its vectors, which is fast.
 pub const INDEXING_THRESHOLD_KB: u64 = 10_000;
@@ -1295,7 +1299,7 @@ impl LibSlot {
                     .into_iter()
                     .map(|h| {
                         let (body_match, hit) = match measured.remove(&h.point_id) {
-                            Some((body_match, hit)) => (body_match, Some(hit)),
+                            Some((body_match, hit)) => (body_match, hit),
                             None => (Default::default(), None),
                         };
                         LibKwHit { address: addr(&h.point_id), point_id: h.point_id, raw: h.raw, coverage: Some(h.coverage), body_match, hit }
@@ -1309,7 +1313,7 @@ impl LibSlot {
 
     fn measure_passage_proximity(
         &self, mut proximity: libindex::PassageProximity, hits: &[libindex::KwHit], snippet_chars: usize,
-    ) -> HashMap<String, (libindex::PassageMatch, LibHit)> {
+    ) -> HashMap<String, (libindex::PassageMatch, Option<LibHit>)> {
         let best = hits.iter().filter_map(|h| h.body_raw).fold(0.0, f32::max);
         if best <= 0.0 {
             return HashMap::new();
@@ -1318,9 +1322,13 @@ impl LibSlot {
         // BM25 divides by passage length, so a long passage (a scanned book is one piece) that holds the words side by side
         // scores a small fraction of a short page that merely mentions both, and a cutoff on that fraction would drop it
         // before its proximity is ever read. The words' nearness decides below how much of the match counts.
-        let candidates: HashMap<PointId, (f32, f32)> = hits.iter().filter_map(|h| {
-            let rel = h.body_raw? / best;
-            Some((h.point_id.parse().ok()?, (h.raw, rel)))
+        // The cost is bounded: only the PROXIMITY_CANDIDATES best by body BM25 (ties by point id, so the cut never depends on
+        // arrival order) are read, and only the first PROXIMITY_SCAN_BYTES of each text are scanned for the words.
+        let mut ranked: Vec<_> = hits.iter().filter_map(|h| Some((h.body_raw?, h))).collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.point_id.cmp(&b.1.point_id)));
+        ranked.truncate(PROXIMITY_CANDIDATES);
+        let candidates: HashMap<PointId, (f32, f32)> = ranked.into_iter().filter_map(|(body_raw, h)| {
+            Some((h.point_id.parse().ok()?, (h.raw, body_raw / best)))
         }).collect();
         if candidates.is_empty() {
             return HashMap::new();
@@ -1336,13 +1344,16 @@ impl LibSlot {
                 return None;
             }
             let (raw, rel) = candidates[&rec.id];
-            let proximity = proximity.measure(&self.settings.main_text(payload)?);
+            let text = self.settings.main_text(payload)?;
+            let proximity = proximity.measure(index::cap_bytes(&text, PROXIMITY_SCAN_BYTES));
             // Words side by side in the query's order (proximity 1) are a full match whatever the passage length does to
             // BM25; each word further apart weighs the match down quickly (squared), and a scattered passage keeps only its
             // BM25 share scaled by that nearness, as before.
             let relevance = (f64::from(rel) * proximity).max(proximity * proximity);
             let body_match = libindex::PassageMatch { relevance, proximity };
-            let hit = self.make_hit(&rec.id, raw, payload, snippet_chars);
+            // The hit (title, snippet) is built only for a passage whose words were found in the query's order; any other
+            // is read again if it is ever shown.
+            let hit = (proximity > 0.0).then(|| self.make_hit(&rec.id, raw, payload, snippet_chars));
             Some((rec.id.to_string(), (body_match, hit)))
         }).collect()
     }
