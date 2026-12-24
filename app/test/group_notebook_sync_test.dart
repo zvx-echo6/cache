@@ -53,6 +53,27 @@ void main() {
     expect(b.entries[arrived['id']]!['notebook_id'], arrivedId);
   });
 
+  test('renaming an empty notebook reaches the other device without any entry', () async {
+    final quiet = a.book('Quiet');
+    await a.pass();
+    await b.pass();
+    await a.pass();
+    final arrivedId = b.books.keys.singleWhere((id) => b.books[id]!['def']['name'] == 'Quiet');
+    expect(b.entries, isEmpty);
+    a.advance();
+    a.rename(quiet, 'Quiet Ridge');
+    await a.pass();
+    await b.pass();
+    expect(b.books[arrivedId]!['def']['name'], 'Quiet Ridge');
+    expect(b.entries, isEmpty);
+    // The later name wins when the other device renames it back.
+    b.advance(1000);
+    b.rename(Notebook.fromJson(b.books[arrivedId]!), 'Quiet Valley');
+    await b.pass();
+    await a.pass();
+    expect(a.books[quiet.id]!['def']['name'], 'Quiet Valley');
+  });
+
   test('different local IDs reconcile only through prior linked entries and retain UUID aliases', () async {
     final left = a.book('Camp');
     final right = b.book('Old camp title');
