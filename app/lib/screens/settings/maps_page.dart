@@ -72,6 +72,7 @@ class _MapsPageState extends State<MapsPage> {
     return ListenableBuilder(
       listenable: Listenable.merge([maps, ?regions, ?widget.deps.carVoice, if (widget.deps.hub.weather.roads != null) widget.deps.hub.weather]),
       builder: (context, _) {
+        final inventoryReady = maps.engine.inventoryReady || maps.engine.inventoryFailed;
         final layers = maps.catalogueLayers;
         final on = layers.where((l) => maps.isOn(l.id)).length;
         final local = regions?.local ?? const <LocalRegion>[];
@@ -86,7 +87,8 @@ class _MapsPageState extends State<MapsPage> {
             SettingsGroup(
               label: 'Regions',
               rows: [
-                if (regions != null && !regions.initialized)
+                // The engine serves tiles before it has read which areas are downloaded: until then the list is empty, which is not "none".
+                if (regions != null && (!regions.initialized || !inventoryReady))
                   const SettingsRow(
                     key: ValueKey('regions-loading'),
                     title: 'Checking downloaded maps',
@@ -106,7 +108,7 @@ class _MapsPageState extends State<MapsPage> {
                       },
                       onTap: () => openAreaPage(context, maps, a.id),
                     ),
-                  if (regions.initialized)
+                  if (regions.initialized && inventoryReady)
                     SettingsRow(
                       key: const ValueKey('regions-row'),
                       icon: Icons.add_location_alt_outlined,

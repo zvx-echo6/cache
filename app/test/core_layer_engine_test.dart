@@ -105,6 +105,23 @@ void main() {
     expect(after.where((call) => '$call'.startsWith('list:')), hasLength(1));
   });
 
+  test('a failed inventory read is reported, tells listeners, and the next read tries again', () async {
+    final failCore = await SearchCore.open(const [], extra: {'test_definitions': true, 'test_fail_list_once': true}, native: makeLayersNative);
+    final e = CoreLayerEngine(openCore: () async => failCore, layersConfig: () => {}, connected: () async => false);
+    addTearDown(failCore.close);
+    addTearDown(e.dispose);
+    await e.start();
+    var notified = 0;
+    e.addListener(() => notified++);
+    await expectLater(e.loadInventory(), throwsA(anything));
+    expect(e.inventoryReady, isFalse, reason: 'a missing area is not known to be absent after a failed read');
+    expect(e.inventoryFailed, isTrue);
+    expect(notified, greaterThan(0));
+    await e.loadInventory();
+    expect(e.inventoryReady, isTrue);
+    expect(e.inventoryFailed, isFalse);
+  });
+
   test('the estimate is the plan: it steps down to the detail that fits the source, and shows what is already here', () async {
     final e = await engine.estimate('basemap', home);
     expect(e.allowed, isTrue);

@@ -44,6 +44,27 @@ class TestLayerEngine extends LayerEngine {
   final List<DownloadedArea> _areas = [];
   int _next = 0;
 
+  /// True pretends the downloaded-area inventory has not been read yet (the engine is up and serving tiles, the area list is empty).
+  bool inventoryPending = false;
+
+  @override
+  bool get inventoryReady => !inventoryPending && ready;
+
+  bool _inventoryFailed = false;
+
+  @override
+  bool get inventoryFailed => _inventoryFailed;
+
+  void failInventory() {
+    _inventoryFailed = true;
+    notifyListeners();
+  }
+
+  void finishInventory() {
+    inventoryPending = false;
+    notifyListeners();
+  }
+
   set online(bool v) {
     _online = v;
     notifyListeners();
