@@ -3422,6 +3422,28 @@ void main() {
       expect(file, contains('cache_template: starters/starter.from_the_future@3'), reason: 'and so does the line, for a build that knows it');
     });
 
+    test('a Contacts notebook sent to a build that does not know the template id is kept: a notes notebook, no value dropped', () async {
+      final a = _Rig(SyncKind.share), b = _Rig(SyncKind.share);
+      await a.journal();
+      await b.journal();
+      final t = builtInTemplates().byId('contacts')!;
+      final la = await a.nb.saveNotebook(template: t.template, def: t.def.copyWith(name: 'People'), templateRef: t.ref, map: false);
+      final phone = la.def.fields.firstWhere((f) => f.label == 'Phone').fid!;
+      await a.nb.saveEntry(notebookId: la.id, occurredAt: '2026-10-25T16:12:00-06:00', title: 'Sam Rivera', body: 'Neighbour.', values: {phone: 'front desk line'});
+      await a.engine.run();
+      for (final e in a.folder.text.entries) {
+        if (e.key.split('/').any((c) => c.startsWith('.'))) continue; // a hidden file never leaves the device
+        b.folder.text[e.key] = e.value.replaceFirst('templates/contacts@1', 'templates/not_known_here@1');
+      }
+      await b.engine.run();
+      final lb = b.nb.notebooks.firstWhere((n) => n.name == 'People');
+      expect(lb.template, 'notes');
+      expect((await b.nb.entries(lb.id)).single.title, 'Sam Rivera');
+      final file = b.folder.text.values.firstWhere((v) => v.contains('Neighbour.'));
+      expect(file, contains('front desk line'), reason: 'the value stays in the file');
+      expect(file, contains('cache_template: templates/not_known_here@1'));
+    });
+
     test('a notebook with its own fields (not from a template) arrives as before, and the person\'s own vault gets no template line', () async {
       final a = _Rig(SyncKind.share), vault = _Rig(SyncKind.obsidian);
       await a.journal();
