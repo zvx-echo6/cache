@@ -770,6 +770,27 @@ void main() {
     await r.dir.delete(recursive: true);
   });
 
+  test('Sync now never says Up to date beside a device that is Not reachable or was not reached', () async {
+    final r = await _rig();
+    final s = r.make();
+    await s.setUp();
+    await s.setShared(r.kind('models'), true);
+    r.sync.peers.addAll([
+      {'id': 'p1', 'name': 'Desk', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'connected'},
+      {'id': 'p2', 'name': 'Shed', 'linked': 1, 'link': {'mode': 'match'}, 'connection_state': 'unreachable'},
+    ]);
+    await s.refresh();
+    String result(Map<String, String> contacts) => s.syncResult(reply: _round(contacts), working: 'Syncing');
+    expect(result({'p1': 'answered', 'p2': 'answered'}), 'Sync requested · 1 device not reachable',
+        reason: 'the card says Not reachable');
+    r.sync.peers.last['connection_state'] = 'connected';
+    await s.refresh();
+    expect(result({'p1': 'answered'}), 'Sync requested', reason: 'a device in scope was not in the round');
+    expect(result({'p1': 'answered', 'p2': 'answered'}), 'Up to date');
+    s.dispose();
+    await r.dir.delete(recursive: true);
+  });
+
   test('Sync now distinguishes unreachable devices from skipped rounds and work failures', () async {
     final r = await _rig();
     final s = r.make();

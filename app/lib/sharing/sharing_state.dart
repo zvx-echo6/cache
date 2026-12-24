@@ -1351,7 +1351,17 @@ class SharingState extends ChangeNotifier {
     if (unfinished) return unreachable == 0 ? 'Sync requested' : 'Sync requested · $unavailable';
     if (unreachable > 0) return pending.any(scoped.contains) ? '$working · $unavailable' : unavailable;
     if (pending.any(scoped.contains)) return working;
-    return contacts.isNotEmpty && contacts.every((contact) => contact == 'answered') ? 'Up to date' : 'Sync requested';
+    // "Up to date" needs every device that should be in sync reached in this round and not shown as Not reachable on its card.
+    final inScope = [
+      for (final p in devices)
+        if (shares.any((sh) => scoped.contains(sh['id']) && (sh['with'] is! List || (sh['with'] as List).contains(mode(p))))) p,
+    ];
+    final cardUnreachable = inScope.where((p) => p['connection_state'] == 'unreachable').length;
+    if (cardUnreachable > 0) {
+      return 'Sync requested · $cardUnreachable device${cardUnreachable == 1 ? '' : 's'} not reachable';
+    }
+    final missed = inScope.any((p) => (round['contacts'] as Map)[p['id']] != 'answered');
+    return contacts.isNotEmpty && !missed && contacts.every((contact) => contact == 'answered') ? 'Up to date' : 'Sync requested';
   }
 
   /// Switches one kind on or off: every folder of it. Switching it on shares every item (a private one stays as it is); off
