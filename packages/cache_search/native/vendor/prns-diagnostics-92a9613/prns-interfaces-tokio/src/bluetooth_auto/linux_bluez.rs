@@ -120,9 +120,57 @@ impl BluezWatch {
     }
 }
 
+/// Whether introspection XML lists `method` on `interface`. BlueZ hides its
+/// experimental methods (such as `Adapter1.ConnectDevice`) unless bluetoothd
+/// runs with experimental features enabled.
+fn introspection_has_method(xml: &str, interface: &str, method: &str) -> bool {
+    let Some(start) = xml.find(&format!("<interface name=\"{interface}\"")) else {
+        return false;
+    };
+    let section = &xml[start..];
+    let section = section.find("</interface>").map_or(section, |end| &section[..end]);
+    section.contains(&format!("<method name=\"{method}\""))
+}
+
+/// Asks BlueZ whether the adapter object exposes `Adapter1.ConnectDevice`.
+pub(super) async fn adapter_has_connect_device(adapter_name: &str) -> bool {
+    let Ok((io, connection)) = dbus_tokio::connection::new_system_sync() else {
+        return false;
+    };
+    let io = tokio::spawn(async move {
+        let _ = io.await;
+    });
+    let path = format!("/org/bluez/{adapter_name}");
+    let proxy = Proxy::new(BLUEZ, path, CALL_TIMEOUT, connection.as_ref());
+    let reply: Result<(String,), Error> =
+        proxy.method_call("org.freedesktop.DBus.Introspectable", "Introspect", ()).await;
+    io.abort();
+    reply.is_ok_and(|(xml,)| introspection_has_method(&xml, ADAPTER, "ConnectDevice"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STOCK_ADAPTER_XML: &str = r#"<node>
+  <interface name="org.freedesktop.DBus.Introspectable"><method name="Introspect"/></interface>
+  <interface name="org.bluez.Adapter1">
+    <method name="StartDiscovery"/>
+    <method name="RemoveDevice"><arg name="device" type="o" direction="in"/></method>
+  </interface>
+  <interface name="org.bluez.GattManager1"><method name="ConnectDevice"/></interface>
+</node>"#;
+
+    #[test]
+    fn connect_device_is_detected_only_on_the_adapter_interface() {
+        assert!(!introspection_has_method(STOCK_ADAPTER_XML, ADAPTER, "ConnectDevice"));
+        let experimental = STOCK_ADAPTER_XML.replace(
+            "<method name=\"StartDiscovery\"/>",
+            "<method name=\"StartDiscovery\"/><method name=\"ConnectDevice\"><arg name=\"properties\" type=\"a{sv}\"/></method>",
+        );
+        assert!(introspection_has_method(&experimental, ADAPTER, "ConnectDevice"));
+        assert!(!introspection_has_method("<node/>", ADAPTER, "ConnectDevice"));
+    }
 
     #[test]
     fn owner_loss_only_matches_the_daemon_this_session_opened_with() {

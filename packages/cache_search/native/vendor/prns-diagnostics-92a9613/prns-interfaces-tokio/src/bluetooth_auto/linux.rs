@@ -48,8 +48,8 @@ use bluez::{AdvertisementHandle, BluezEvent, BluezWatch};
 #[path = "linux_peer_lifecycle.rs"]
 mod peer_lifecycle;
 use peer_lifecycle::{
-    may_remove_device, ActiveLinkGenerations, DeviceRetention, LinkClosure,
-    PeerConnections, ServiceEvidence,
+    may_release_device, may_remove_device, ActiveLinkGenerations, DeviceRetention, DeviceUsers,
+    DialBackoff, LinkClosure, PeerConnections, ServiceEvidence,
 };
 
 const L2CAP_SDU_LEN: usize = STREAM_FRAME_PREFIX_LEN + BLE_HW_MTU;
@@ -58,9 +58,6 @@ const GATT_FRAGMENT_PAYLOAD: usize = 180;
 const GATT_REASSEMBLY_CAP: usize = 600;
 const GATT_HALF_OPEN_TIMEOUT: Duration = super::runtime::HANDSHAKE_TIMEOUT;
 const DEVICE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
-
-const SCAN_STOP_POLL: Duration = Duration::from_millis(20);
-const SCAN_STOP_ATTEMPTS: usize = 25;
 
 const RESWEEP_INTERVAL: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +79,33 @@ const PRNS_DEVICE_NAME: &str = "Prns";
 fn log_adapter_action(action: &str, reason: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "cache-log: bluetooth: {action} reason={reason}");
+}
+
+/// Names the BlueZ error (kind and message) or the local failure behind a dial.
+fn describe_dial_error(error: &BluerError) -> String {
+    match error {
+        BluerError::DeviceNotDiscovered => "device not discovered; ConnectDevice unavailable".to_owned(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn dial_failure_line(target: Address, error: &BluerError, retry_in: Duration) -> String {
+    format!(
+        "dial failed target={target} error={} retry_in={}s",
+        describe_dial_error(error),
+        retry_in.as_secs()
+    )
+}
+
+/// Dial failures go to cache.log through the same stderr path as adapter
+/// actions: the crate's `log` feature is off, so `warn!` is compiled out.
+fn log_dial_failure(target: Address, error: &BluerError, retry_in: Duration) {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "cache-log: bluetooth: {}",
+        dial_failure_line(target, error, retry_in)
+    );
 }
 
 struct ResweepSchedule {
@@ -193,6 +217,7 @@ pub enum BluerError {
     NotUpgraded,
     FrameTooLarge,
     DialTimeout,
+    DeviceNotDiscovered,
     L2capTimeout,
     GattNotificationsEnded,
     GattWriteChannelEnded,
@@ -703,6 +728,7 @@ pub struct BluerBackend {
     rejecting: HashSet<Address>,
     connecting: HashSet<Address>,
     active_links: ActiveLinkGenerations<Address>,
+    dial_backoff: DialBackoff<Address>,
     connects: FuturesUnordered<ConnectFuture>,
     pending: HashMap<Address, PendingHalves>,
     scan_enabled: bool,
@@ -777,6 +803,7 @@ impl BluerBackend {
             rejecting: HashSet::new(),
             connecting: HashSet::new(),
             active_links: ActiveLinkGenerations::new(),
+            dial_backoff: DialBackoff::new(),
             connects: FuturesUnordered::new(),
             pending: HashMap::new(),
             scan_enabled: false,
@@ -1104,6 +1131,7 @@ impl BluerBackend {
         self.radio = RadioState::default();
         self.power_on = None;
         self.active_links.clear();
+        self.dial_backoff.clear();
         self.stop_radio_resources(reason);
         self.state.health.retire(reason);
     }
@@ -1164,6 +1192,16 @@ impl BluerBackend {
     fn end_physical_connection(&mut self, address: Address) {
         self.state.peer_left(address);
         self.clear_inbound_state(address);
+    }
+
+    /// A GATT session on this address is still being set up or has data halves
+    /// waiting, so the physical connection is in use.
+    fn gatt_session_in_progress(&self, address: Address) -> bool {
+        self.pending.contains_key(&address)
+            || self.pending_columba.contains_key(&address)
+            || self.pending_data.contains_key(&address)
+            || self.awaiting_data_reader.contains_key(&address)
+            || self.awaiting_data_writer.contains_key(&address)
     }
 
     fn clear_inbound_state(&mut self, address: Address) {
@@ -1300,6 +1338,7 @@ impl BluerBackend {
             PeerProtocol::Columba => None,
         };
         self.active_links.activate(address);
+        self.dial_backoff.succeeded(address);
         GattAdmission::Ready(Box::new(AcceptedLink {
             peer_protocol: protocol,
             reader,
@@ -1441,15 +1480,6 @@ async fn next_inbound_setup_expiration(connections: &PeerConnections<{ BluerBack
     }
 }
 
-async fn await_scan_stopped(adapter: &Adapter) {
-    for _ in 0..SCAN_STOP_ATTEMPTS {
-        if matches!(adapter.is_discovering().await, Ok(false)) {
-            return;
-        }
-        tokio::time::sleep(SCAN_STOP_POLL).await;
-    }
-}
-
 fn spawn_l2cap_acceptor(
     listener: Arc<SeqPacketListener>,
     router: Arc<std::sync::Mutex<AcceptRouter<SeqPacket>>>,
@@ -1581,19 +1611,66 @@ async fn recover_owned_device(adapter: &Adapter, address: Address, reason: &'sta
     }).await.map_err(|_| BluerError::DeviceCleanupTimeout)?
 }
 
+/// The BlueZ operations an outbound dial chooses between.
+trait DialSteps {
+    type Handle;
+    /// An `org.bluez.Device1` object exists for the target (it does after discovery).
+    async fn device_exists(&mut self) -> bool;
+    /// The adapter introspects `Adapter1.ConnectDevice` (experimental in BlueZ).
+    async fn adapter_has_connect_device(&mut self) -> bool;
+    async fn device_connect(&mut self) -> Result<Self::Handle, BluerError>;
+    async fn adapter_connect_device(&mut self) -> Result<Self::Handle, BluerError>;
+}
+
+/// Dials with `Device1.Connect()` on the discovered device. `ConnectDevice` is
+/// only a fallback for a missing device object on a bluetoothd that offers it.
+/// The peer is never removed first: that would delete the object the dial needs.
+async fn establish_connection<S: DialSteps>(steps: &mut S) -> Result<S::Handle, BluerError> {
+    if steps.device_exists().await {
+        return steps.device_connect().await;
+    }
+    if steps.adapter_has_connect_device().await {
+        return steps.adapter_connect_device().await;
+    }
+    Err(BluerError::DeviceNotDiscovered)
+}
+
+struct BluerDial<'a> {
+    adapter: &'a Adapter,
+    target: Address,
+}
+
+impl DialSteps for BluerDial<'_> {
+    type Handle = Device;
+
+    async fn device_exists(&mut self) -> bool {
+        self.adapter
+            .device_addresses()
+            .await
+            .is_ok_and(|known| known.contains(&self.target))
+    }
+
+    async fn adapter_has_connect_device(&mut self) -> bool {
+        bluez::adapter_has_connect_device(self.adapter.name()).await
+    }
+
+    async fn device_connect(&mut self) -> Result<Device, BluerError> {
+        let device = self.adapter.device(self.target)?;
+        device.connect().await?;
+        Ok(device)
+    }
+
+    async fn adapter_connect_device(&mut self) -> Result<Device, BluerError> {
+        // Without a Device1 the address type is unknown; Cache peers advertise
+        // from resolvable private (random) addresses.
+        Ok(self.adapter.connect_device(self.target, AddressType::LeRandom).await?)
+    }
+}
+
 async fn connect_link(adapter: Adapter, target: Address) -> Result<BluerLink, BluerError> {
-    let discovered = adapter.device(target)?;
-    let peer_address_type = discovered.address_type().await?;
-    crate::diagnostic_log::debug!("bluetooth: dialing {target} over LE ({peer_address_type:?})");
-    let _ = recover_owned_device(&adapter, target, "prepare outbound dial").await;
-    await_scan_stopped(&adapter).await;
-    let device = match adapter.connect_device(target, peer_address_type).await {
-        Ok(device) => device,
-        Err(error) => {
-            crate::diagnostic_log::warn!("bluetooth: LE connect to {target} failed: {error}");
-            return Err(error.into());
-        }
-    };
+    crate::diagnostic_log::debug!("bluetooth: dialing {target} over LE");
+    let device = establish_connection(&mut BluerDial { adapter: &adapter, target }).await?;
+    let peer_address_type = device.address_type().await.unwrap_or(AddressType::LeRandom);
     let native_control = find_characteristic(&device, uuid_of(NATIVE_CONTROL_UUID)).await?;
     let (peer_protocol, control, notify, data, data_notify, peer_identity) = if let Some(control) =
         native_control
@@ -2045,6 +2122,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                     match result {
                         Ok(link) => {
                             self.active_links.activate(target);
+                            self.dial_backoff.succeeded(target);
                             let peer_rssi = self.peer_rssi(target).await;
                             return BleEvent::LinkReady {
                                 link,
@@ -2053,9 +2131,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             };
                         }
                         Err(error) => {
-                            crate::diagnostic_log::warn!(
-                                "bluetooth: dial to {target} failed: {error:?}"
-                            );
+                            let wait = self.dial_backoff.failed(target, Instant::now());
+                            log_dial_failure(target, &error, wait);
                             // A successful inbound link may have arrived while
                             // this outbound attempt was waiting. Its ownership
                             // wins over the failed attempt's cleanup.
@@ -2095,8 +2172,10 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
         if self.connecting.contains(&target) {
             return DialOutcome::Started;
         }
-        self.discovery = None;
-        self.discovery_health.retry_at = None;
+        if !self.dial_backoff.ready(target, Instant::now()) {
+            return DialOutcome::Busy;
+        }
+        // Discovery keeps running: BlueZ pauses scanning itself while it connects.
         self.connecting.insert(target);
         let adapter = self.adapter.clone();
         self.connects.push(Box::pin(async move {
@@ -2122,6 +2201,16 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
             }
             LinkClosure::Untracked if !was_connecting && !self.state.connections.contains(target.0) => return,
             _ => {}
+        }
+        let others = DeviceUsers {
+            active_link: self.active_links.contains(target),
+            gatt_session: self.gatt_session_in_progress(target),
+        };
+        if !may_release_device(LinkClosure::LastActiveGeneration, others) {
+            crate::diagnostic_log::debug!(
+                "bluetooth: {target} link closed; device kept for its remaining link or GATT session"
+            );
+            return;
         }
         self.end_physical_connection(target);
         if self.radio.powered {
@@ -3131,6 +3220,86 @@ mod tests {
         ));
         assert!(!links.contains(address));
         assert!(matches!(links.close(address), LinkClosure::Untracked));
+    }
+
+    /// Records every BlueZ call a dial makes. There is deliberately no method
+    /// for RemoveDevice: the dial path cannot call it.
+    struct FakeDial {
+        device_exists: bool,
+        connect_device_available: bool,
+        calls: Vec<&'static str>,
+        fail_connect: bool,
+    }
+
+    impl FakeDial {
+        fn new(device_exists: bool, connect_device_available: bool) -> Self {
+            Self { device_exists, connect_device_available, calls: Vec::new(), fail_connect: false }
+        }
+    }
+
+    impl DialSteps for FakeDial {
+        type Handle = &'static str;
+        async fn device_exists(&mut self) -> bool {
+            self.calls.push("device_exists");
+            self.device_exists
+        }
+        async fn adapter_has_connect_device(&mut self) -> bool {
+            self.calls.push("introspect ConnectDevice");
+            self.connect_device_available
+        }
+        async fn device_connect(&mut self) -> Result<&'static str, BluerError> {
+            self.calls.push("Device1.Connect");
+            if self.fail_connect { Err(BluerError::DialTimeout) } else { Ok("device1") }
+        }
+        async fn adapter_connect_device(&mut self) -> Result<&'static str, BluerError> {
+            self.calls.push("Adapter1.ConnectDevice");
+            Ok("adapter")
+        }
+    }
+
+    #[tokio::test]
+    async fn dialing_uses_device1_connect_when_the_object_exists_and_never_removes_it() {
+        let mut dial = FakeDial::new(true, true);
+        assert_eq!(establish_connection(&mut dial).await.unwrap(), "device1");
+        assert_eq!(dial.calls, ["device_exists", "Device1.Connect"]);
+        assert!(!dial.calls.iter().any(|call| call.contains("Remove") || call.contains("ConnectDevice")));
+    }
+
+    #[tokio::test]
+    async fn a_device1_connect_error_is_returned_without_trying_connect_device() {
+        let mut dial = FakeDial::new(true, true);
+        dial.fail_connect = true;
+        assert!(matches!(establish_connection(&mut dial).await, Err(BluerError::DialTimeout)));
+        assert_eq!(dial.calls, ["device_exists", "Device1.Connect"]);
+    }
+
+    #[tokio::test]
+    async fn connect_device_is_a_fallback_only_when_the_device_is_missing_and_it_is_introspected() {
+        let mut dial = FakeDial::new(false, true);
+        assert_eq!(establish_connection(&mut dial).await.unwrap(), "adapter");
+        assert_eq!(dial.calls, ["device_exists", "introspect ConnectDevice", "Adapter1.ConnectDevice"]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_device_without_connect_device_is_a_clear_error() {
+        let mut dial = FakeDial::new(false, false);
+        let error = establish_connection(&mut dial).await.unwrap_err();
+        assert!(matches!(error, BluerError::DeviceNotDiscovered));
+        assert_eq!(describe_dial_error(&error), "device not discovered; ConnectDevice unavailable");
+        assert_eq!(dial.calls, ["device_exists", "introspect ConnectDevice"]);
+    }
+
+    #[test]
+    fn dial_failures_name_the_target_and_the_error() {
+        let target = Address::new([0x5B, 0x94, 0x71, 0x61, 0xE6, 0xD3]);
+        let line = dial_failure_line(target, &BluerError::DialTimeout, Duration::from_secs(15));
+        assert_eq!(line, "dial failed target=5B:94:71:61:E6:D3 error=DialTimeout retry_in=15s");
+        let bluez = BluerError::Bluez(bluer::Error {
+            kind: bluer::ErrorKind::Failed,
+            message: "le-connection-abort-by-local".into(),
+        });
+        let line = dial_failure_line(target, &bluez, Duration::from_secs(5));
+        assert!(line.contains("le-connection-abort-by-local") && line.contains("5B:94:71:61:E6:D3"));
     }
 
     #[test]
