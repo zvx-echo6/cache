@@ -292,7 +292,9 @@ impl Beat {
         let previous = self.last.map_or(0, |last| (unix_time(last.t) * 1000).max(last.order));
         if p.ordering_time() <= previous || p.ordering_time() < self.min_order {
             // Reserve the preceding whole-second value for the older peer's coordinate-free notice.
-            p.order = (now.saturating_add(1) * 1000 + 1).max(previous + 1).max(self.min_order);
+            // The fix time (or the last one sent) can run ahead of the device clock, so the reserved second follows the latest of them.
+            let base = now.max(unix_time(p.t)).max(self.last.map_or(0, |last| unix_time(last.t)));
+            p.order = (base.saturating_add(1) * 1000 + 1).max(previous + 1).max(self.min_order);
         }
     }
 }
@@ -927,5 +929,22 @@ mod tests {
         let out = b.run(&mut t, &inp(ShareState::Sharing, Some(fix), NOW + 22));
         assert!(out.iter().any(|(to, r)| *to == tg(7) && r[0].tag == tg(0) && r[0].pos.fix() == Some((fix.lat, fix.lon))), "{out:?}");
         assert_eq!(b.owed().count(), 0);
+    }
+
+    #[test]
+    fn a_downgrade_with_a_fix_ahead_of_the_clock_reserves_a_second_after_the_fix() {
+        let mut t = Table::new(tg(0), [tg(0), tg(1)]);
+        let mut b = Beat::new(0);
+        let fix = Fix { lat: 436_000_000, lon: -1_162_000_000, accuracy: 12 };
+        let taken = NOW + 5; // the GPS clock runs ahead of the device clock
+        let first = b.run(&mut t, &Inputs { fix: Some((fix, taken)), ..inp(ShareState::Sharing, None, NOW) });
+        assert_eq!(first[0].1[0].pos.precision, Precision::Exact);
+        let out = b.run(&mut t, &Inputs { precision: Precision::Approx, fix: Some((fix, taken)), ..inp(ShareState::Sharing, None, NOW + 1) });
+        let p = out[0].1[0].pos;
+        assert_eq!(unix_time(p.t), taken, "t stays the reading time");
+        assert!(b.last.unwrap().legacy_hides_exact);
+        // The coordinate-free notice for older peers is dated order / 1000 whole seconds: strictly after the exact record's second.
+        assert!(p.order / 1000 > taken, "notice second {} must follow the fix second {taken}", p.order / 1000);
+        assert!(p.order >= taken * 1000 && p.ordering_time() > taken * 1000);
     }
 }
