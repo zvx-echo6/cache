@@ -93,7 +93,9 @@ import 'settings/maps_page.dart';
 import 'settings/more_modules_page.dart' show AskModule;
 import 'settings/notifications_page.dart';
 import 'settings/own_source_pages.dart' show OwnSourceFormPage;
+import '../sharing/file_inbox.dart';
 import '../sharing/link_inbox.dart';
+import '../sharing/open_in_cache.dart';
 import '../sharing/link_url.dart';
 import '../nav/open_maps.dart';
 import 'settings/sharing_page.dart';
@@ -530,6 +532,8 @@ class _ShellState extends State<Shell> {
     unawaited(_startDiscover());
     // The shell exists only after unlock. Let it claim group invites before Sharing handles device links.
     linkInbox.addListener(_openIncomingLink);
+    fileInbox.addListener(_openIncomingFiles);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _openIncomingFiles());
     widget.hub.openShareItem = _shareItemOpener;
     WidgetsBinding.instance.addPostFrameCallback((_) => _openIncomingLink());
     // A tap on a guidance notification (Android): the Maps tab, with guidance on it.
@@ -569,6 +573,37 @@ class _ShellState extends State<Shell> {
     final book = deps.notebook.notebooks.where((n) => NotebookSync.folderNameOf(n) == item.path).firstOrNull;
     if (book == null) return null;
     return () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => NotebookScreen(deps: deps, notebookId: book.id)));
+  }
+
+  bool _openingFiles = false;
+
+  /// Files other apps opened in Cache (GPX, KML, Markdown), one after the other: each is imported with the importers the app has,
+  /// and its snackbar offers Show and Undo. The shell exists only after unlock, so a file waits for the unlock.
+  Future<void> _openIncomingFiles() async {
+    if (_openingFiles || !mounted) return;
+    _openingFiles = true;
+    try {
+      while (mounted) {
+        final file = fileInbox.take();
+        if (file == null) break;
+        final deps = widget.notebooks;
+        if (deps == null) {
+          _say(kCantOpenFile);
+          continue;
+        }
+        await openIncomingFile(
+          context,
+          file,
+          nb: deps.notebook,
+          now: deps.now,
+          onShowList: _openNotebookOverMap,
+          onOpenTrack: _openEntry,
+          onOpenEntry: _openEntry,
+        );
+      }
+    } finally {
+      _openingFiles = false;
+    }
   }
 
   void _openIncomingLink() {
@@ -731,6 +766,7 @@ class _ShellState extends State<Shell> {
     _roadEvents?.dispose();
     if (pdfIndexShared?.say == _sayIfMounted) pdfIndexShared?.say = null;
     linkInbox.removeListener(_openIncomingLink);
+    fileInbox.removeListener(_openIncomingFiles);
     openMapsInbox.removeListener(_openMapsFromNotification);
     if (widget.hub.openShareItem == _shareItemOpener) widget.hub.openShareItem = null;
     widget.maps.removeListener(_onMaps);

@@ -1,0 +1,226 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+
+import '../notebook/notebook_model.dart';
+import '../notebook/notebook_state.dart';
+import '../notebook/notebook_text.dart';
+import '../notebook/sync/formats.dart';
+import '../notebook/templates.dart';
+import '../screens/notebooks/places_screen.dart' show importPlacesInto;
+import 'file_inbox.dart';
+import 'imported_bar.dart';
+
+/// What Cache does with a file another app opened in it. One value per kind; a new kind (a contact card, say) is one more value
+/// here, one more line in [incomingKindOf] and one more case in [openIncomingFile]'s switch.
+enum IncomingKind {
+  /// A GPX file: tracks (`trk`) become tracks, waypoints become places.
+  gpx,
+
+  /// A KML or KMZ file: its points become places.
+  kml,
+
+  /// A Markdown note: one new entry in the Notes notebook.
+  markdown,
+}
+
+const String kCantOpenFile = "Cache can't open this file.";
+
+/// The kind of file [name] is, by its extension; a name with no known extension is told by what the file starts with ([head], the
+/// first bytes). Null: Cache does not know the file. A file format check, not a reading of what a person wrote.
+IncomingKind? incomingKindOf(String name, List<int> head) {
+  final dot = name.lastIndexOf('.');
+  final ext = dot < 0 ? '' : name.substring(dot + 1).toLowerCase();
+  switch (ext) {
+    case 'gpx':
+      return IncomingKind.gpx;
+    case 'kml' || 'kmz':
+      return IncomingKind.kml;
+    case 'md' || 'markdown':
+      return IncomingKind.markdown;
+  }
+  if (ext.isNotEmpty) return null;
+  final start = latin1.decode(head.take(1024).toList(), allowInvalid: true).toLowerCase();
+  if (start.contains('<gpx')) return IncomingKind.gpx;
+  if (start.contains('<kml')) return IncomingKind.kml;
+  return null;
+}
+
+/// Opens a file that came in from another app: imports it with Cache's own importers and says what happened in a snackbar, with
+/// Show and Undo. A file Cache does not know or cannot read gets "Cache can't open this file." and nothing else; no dialog.
+///
+/// [templates] gives the notebook templates (for making the Notes notebook); [onShowList] opens a notebook, [onOpenTrack] a track,
+/// [onOpenEntry] an entry.
+Future<void> openIncomingFile(
+  BuildContext context,
+  IncomingFile file, {
+  required NotebookState nb,
+  required DateTime Function() now,
+  Future<Templates> Function()? templates,
+  void Function(String notebookId)? onShowList,
+  ValueChanged<NbEntry>? onOpenTrack,
+  ValueChanged<NbEntry>? onOpenEntry,
+}) async {
+  final messenger = ScaffoldMessenger.of(context);
+  // A file opened after another replaces the earlier file's line (its Undo is for that file only while it shows).
+  messenger.hideCurrentSnackBar();
+  void say(String text) {
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  try {
+    if (file.path.isEmpty) return say(kCantOpenFile);
+    final copy = File(file.path);
+    try {
+      IncomingKind? kind;
+      try {
+        final f = await copy.open();
+        try {
+          kind = incomingKindOf(file.name, await f.read(1024));
+        } finally {
+          await f.close();
+        }
+      } on FileSystemException {
+        return say(kCantOpenFile);
+      }
+      switch (kind) {
+        case null:
+          say(kCantOpenFile);
+        case IncomingKind.gpx || IncomingKind.kml:
+          await _importPlaces(context, file, nb: nb, now: now, onShowList: onShowList, onOpenTrack: onOpenTrack);
+        case IncomingKind.markdown:
+          await _importNote(context, messenger, file, nb: nb, now: now, templates: templates ?? loadTemplates, onOpenEntry: onOpenEntry);
+      }
+    } finally {
+      // The copy has been read; the phone's cache folder does not keep it.
+      try {
+        if (await copy.exists()) await copy.parent.delete(recursive: true);
+      } on FileSystemException {
+        // Left for the phone to clear.
+      }
+    }
+  } catch (_) {
+    say(kCantOpenFile);
+  }
+}
+
+/// GPX or KML: the "Add from a file" importer (importPlacesInto), into the saved places notebook as the map's own "Add from a file"
+/// does. Undo removes the places, tracks and notebooks this file added.
+Future<void> _importPlaces(
+  BuildContext context,
+  IncomingFile file, {
+  required NotebookState nb,
+  required DateTime Function() now,
+  void Function(String notebookId)? onShowList,
+  ValueChanged<NbEntry>? onOpenTrack,
+}) async {
+  final target = nb.notebooks.where((n) => n.savedPlaces).firstOrNull?.id;
+  Set<String> booksBefore = {}, entriesBefore = {};
+  await importPlacesInto(
+    context,
+    nb,
+    notebookId: target,
+    now: now,
+    onOpen: onShowList,
+    onOpenTrack: onOpenTrack,
+    failText: kCantOpenFile,
+    pick: (use) async {
+      booksBefore = {for (final n in nb.notebooks) n.id};
+      entriesBefore = target == null ? {} : {for (final e in await nb.entries(target)) e.id};
+      return use(file.path, file.name);
+    },
+    undoFor: (r) async {
+      final newBooks = {for (final n in nb.notebooks) if (!booksBefore.contains(n.id)) n.id};
+      final newEntries = <String>{
+        if (target != null) for (final e in await nb.entries(target)) if (!entriesBefore.contains(e.id)) e.id,
+        ...?(r['track_ids'] as List?)?.whereType<String>(),
+      };
+      if (newBooks.isEmpty && newEntries.isEmpty) return null;
+      return () async {
+        // A notebook this file made goes whole; entries it added to a notebook that was already there go one by one.
+        for (final id in newBooks) {
+          await nb.deleteNotebookPermanently(id);
+        }
+        for (final id in newEntries) {
+          if (await nb.entry(id) case final e? when !newBooks.contains(e.notebookId)) await nb.deleteEntryPermanently(id);
+        }
+      };
+    },
+  );
+}
+
+/// Markdown: one new, ordinary entry in the Notes notebook (made, named "Notes", when there is none). The note is read with the
+/// Obsidian reader for its title, date, place and text, but it is a new entry with a new id: no id, notebook or sync mark in the
+/// file is taken over, so it is editable and not tied to an Obsidian folder.
+Future<void> _importNote(
+  BuildContext context,
+  ScaffoldMessengerState messenger,
+  IncomingFile file, {
+  required NotebookState nb,
+  required DateTime Function() now,
+  required Future<Templates> Function() templates,
+  ValueChanged<NbEntry>? onOpenEntry,
+}) async {
+  final String text;
+  try {
+    text = utf8.decode(await File(file.path).readAsBytes());
+  } on FormatException {
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
+    return;
+  }
+  final stem = file.name.contains('.') ? file.name.substring(0, file.name.lastIndexOf('.')) : file.name;
+  final at = now();
+  final fallbackWhen = wallTime(isoLocal(at));
+  final doc = parseObsidian(text.startsWith('\uFEFF') ? text.substring(1) : text,
+          fallbackId: '', fallbackNotebook: 'Notes', fieldProps: const {}, fallbackWhen: fallbackWhen, fallbackTitle: stem) ??
+      // Front matter that cannot be read: the whole text is the note's text.
+      EntryDoc(id: '', notebook: 'Notes', when: fallbackWhen, title: stem, body: text.trim());
+
+  var madeBook = false;
+  Notebook? book = nb.notebooks.where((n) => n.template == 'notes' && n.groupOrigin == null).firstOrNull;
+  if (book == null) {
+    final notes = (await templates()).byId('notes');
+    if (notes == null) throw StateError('no notes template');
+    var name = 'Notes';
+    for (var i = 2; nb.nameTaken(name); i++) {
+      name = 'Notes $i';
+    }
+    book = await nb.saveNotebook(
+      template: notes.template,
+      def: NotebookDef(name: name, fields: notes.def.fields, sort: notes.def.sort, quickAdd: notes.def.quickAdd, meta: notes.def.meta),
+      private: false,
+      map: false,
+      templateRef: notes.ref,
+    );
+    madeBook = true;
+  }
+  final home = book;
+  final entry = await nb.saveEntry(
+    notebookId: home.id,
+    occurredAt: withOffset(doc.when, offsetOf(null, now: at)),
+    title: doc.title,
+    body: doc.body,
+    place: doc.place,
+    private: doc.private,
+  );
+  if (!context.mounted) return;
+  final title = (entry.title ?? '').trim();
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(importedBar(
+      context,
+      messenger,
+      message: title.isEmpty ? 'Added a note to ${home.name}.' : 'Added "$title" to ${home.name}.',
+      onShow: onOpenEntry == null ? null : () => onOpenEntry(entry),
+      onUndo: () async {
+        await nb.deleteEntryPermanently(entry.id);
+        // The Notes notebook this note made goes with it, unless something else has been written in it since.
+        if (madeBook && (await nb.entries(home.id)).isEmpty) await nb.deleteNotebookPermanently(home.id);
+      },
+    ));
+}

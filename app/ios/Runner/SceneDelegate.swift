@@ -18,6 +18,11 @@ final class LinkBridge {
   }
 
   func receive(_ url: URL) {
+    // A file another app opened in Cache (GPX, KML, Markdown): not a link, it goes the file route.
+    if url.isFileURL {
+      FileBridge.shared.receive(url)
+      return
+    }
     let link = url.absoluteString
     guard url.scheme?.lowercased() == "cachelink" || link.hasPrefix("https://cached.info/join#") else { return }
     pending = link
@@ -35,6 +40,52 @@ final class LinkBridge {
           url.absoluteString.hasPrefix("https://cached.info/join#")
     else { return }
     receive(url)
+  }
+}
+
+/// Files other apps opened in Cache ("Open in Cache"), held until Dart takes them and also pushed to a running Dart on the
+/// co.cache/file channel (lib/sharing/file_inbox.dart). The file is copied into the app's temp folder while the security scope is
+/// open, so Dart reads an ordinary path. Each entry is ["name": file name, "path": copy's path or "" when it could not be read].
+final class FileBridge {
+  static let shared = FileBridge()
+  private var pending: [[String: String]] = []
+  var channel: FlutterMethodChannel?
+
+  func take() -> [[String: String]] {
+    let held = pending
+    pending = []
+    return held
+  }
+
+  func receive(_ url: URL) {
+    let name = Self.safeName(url.lastPathComponent)
+    var path = ""
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+    do {
+      let folder = FileManager.default.temporaryDirectory
+        .appendingPathComponent("incoming", isDirectory: true)
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      let copy = folder.appendingPathComponent(name)
+      try FileManager.default.copyItem(at: url, to: copy)
+      path = copy.path
+    } catch {
+      os_log("An incoming file could not be copied", type: .error)
+    }
+    let item = ["name": name, "path": path]
+    pending.append(item)
+    channel?.invokeMethod("opened", arguments: item) { [weak self] reply in
+      // Delivered when Dart answered; otherwise (Dart not listening yet) it stays for take().
+      if reply is FlutterError { return }
+      if let o = reply as AnyObject?, o === (FlutterMethodNotImplemented as AnyObject) { return }
+      self?.pending.removeAll { $0["path"] == path && $0["name"] == name }
+    }
+  }
+
+  private static func safeName(_ raw: String) -> String {
+    let cleaned = String(raw.map { $0.isLetter || $0.isNumber || ".-_ ".contains($0) ? $0 : "_" }.prefix(100))
+    return cleaned.isEmpty ? "file" : cleaned
   }
 }
 

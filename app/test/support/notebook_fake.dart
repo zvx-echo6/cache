@@ -192,9 +192,28 @@ class FakeNotebookBackend implements NotebookBackend {
     return n;
   }
 
+  /// How many tracks the next `import` reads (they go to a "Tracks" notebook, made when there is none), the paths it was called
+  /// with, and whether it fails as the core does for a file it cannot read.
+  int importTracks = 0;
+  final List<String> importPaths = [];
+  bool importFails = false;
+
   Map<String, dynamic> _import(Map<String, dynamic> a) {
+    importPaths.add(a['path'] as String);
+    if (importFails) throw const CacheSearchException('bad_json', 'not a places file');
+    final r = _importPlaces(a);
+    if (importTracks == 0) return r;
+    final book = notebooks.where((n) => n['tracks_book'] == true).firstOrNull ??
+        (_save({'template': 'places', 'def': {'name': 'Tracks', 'due_every': null, 'shape': {'sort': 'recent'}, 'fields': []}})..['tracks_book'] = true);
+    final ids = [
+      for (var i = 0; i < importTracks; i++) _saveEntry({'notebook_id': book['id'], 'occurred_at': a['now'], 'title': 'Track ${++_ids}'})['id'],
+    ];
+    return {...r, 'tracks': importTracks, 'track_ids': ids, 'tracks_notebook_id': book['id']};
+  }
+
+  Map<String, dynamic> _importPlaces(Map<String, dynamic> a) {
     final shapes = importLines + importAreas;
-    if (importPoints.isEmpty && shapes > 0 && a['notebook_id'] == null) {
+    if (importPoints.isEmpty && (shapes > 0 || importTracks > 0) && a['notebook_id'] == null) {
       return {'notebook': null, 'places': 0, 'lines': importLines, 'areas': importAreas, 'skipped': 0, 'layer': importLayer};
     }
     final id = a['notebook_id'] as String? ??

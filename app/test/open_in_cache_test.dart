@@ -1,0 +1,417 @@
+// "Open in Cache": a GPX, KML or Markdown file another app opens in Cache. Routing by file type, Undo, the message for a file Cache
+// does not know, and the inbox that carries the file from the phone to the app. The Kotlin and Swift that copy the file are not
+// tested here (they need a phone).
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cache/notebook/notebook_model.dart';
+import 'package:cache/notebook/notebook_state.dart';
+import 'package:cache/notebook/templates.dart';
+import 'package:cache/sharing/file_inbox.dart';
+import 'package:cache/sharing/open_in_cache.dart';
+import 'package:cache/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'support/notebook_fake.dart';
+
+final DateTime _now = DateTime(2026, 12, 24, 10, 0);
+
+Templates _templates() => Templates.parse(File('assets/notebook/templates.json').readAsStringSync(), File('assets/notebook/starters.json').readAsStringSync());
+
+class _Rig {
+  _Rig() : store = FakeNotebookBackend() {
+    nb = fakeNotebook(store);
+  }
+
+  final FakeNotebookBackend store;
+  late final NotebookState nb;
+  final List<String> shownLists = [];
+  final List<NbEntry> shownTracks = [];
+  final List<NbEntry> shownEntries = [];
+  final List<Directory> temp = [];
+  late BuildContext context;
+
+  Future<void> pump(WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1080, 2400);
+    tester.view.devicePixelRatio = 3;
+    addTearDown(tester.view.reset);
+    await nb.start();
+    await tester.pumpWidget(MaterialApp(
+      theme: buildTheme(CacheThemeId.dark),
+      home: Scaffold(body: Builder(builder: (c) {
+        context = c;
+        return const SizedBox();
+      })),
+    ));
+  }
+
+  /// A file with this [name] and [content] opened in Cache; returns once the snackbar is up.
+  Future<File> open(WidgetTester tester, String name, Object content) async {
+    final dir = Directory.systemTemp.createTempSync('open-in-cache-test');
+    temp.add(dir);
+    addTearDown(() => dir.existsSync() ? dir.deleteSync(recursive: true) : null);
+    final file = File('${dir.path}/$name');
+    content is List<int> ? file.writeAsBytesSync(content) : file.writeAsStringSync('$content');
+    await openAt(tester, IncomingFile(name: name, path: file.path));
+    return file;
+  }
+
+  Future<void> openAt(WidgetTester tester, IncomingFile f) async {
+    await tester.runAsync(() => openIncomingFile(
+          context,
+          f,
+          nb: nb,
+          now: () => _now,
+          templates: () async => _templates(),
+          onShowList: shownLists.add,
+          onOpenTrack: shownTracks.add,
+          onOpenEntry: shownEntries.add,
+        ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 500));
+  }
+
+  Future<void> tap(WidgetTester tester, String key) async {
+    await tester.tap(find.byKey(ValueKey(key)));
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 30)));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 500));
+  }
+
+  Notebook? bookNamed(String name) => nb.notebooks.where((n) => n.name == name).firstOrNull;
+  Future<List<NbEntry>> entriesOf(String id) => nb.entries(id);
+}
+
+const _gpxTrack = '<?xml version="1.0"?><gpx version="1.1"><trk><name>Loop</name><trkseg><trkpt lat="43.6" lon="-116.2"/></trkseg></trk></gpx>';
+const _gpxWaypoints = '<?xml version="1.0"?><gpx version="1.1"><wpt lat="42.1" lon="-114.1"><name>Spring</name></wpt></gpx>';
+const _kml = '<?xml version="1.0"?><kml><Document><Placemark><name>Camp</name><Point><coordinates>-114.1,42.1</coordinates></Point></Placemark></Document></kml>';
+
+void main() {
+  group('which kind of file', () {
+    test('by extension, in any case', () {
+      expect(incomingKindOf('Loop.GPX', const []), IncomingKind.gpx);
+      expect(incomingKindOf('camp.kml', const []), IncomingKind.kml);
+      expect(incomingKindOf('camp.kmz', const []), IncomingKind.kml);
+      expect(incomingKindOf('note.md', const []), IncomingKind.markdown);
+      expect(incomingKindOf('note.markdown', const []), IncomingKind.markdown);
+    });
+
+    test('a name with no extension is told by what the file starts with', () {
+      expect(incomingKindOf('download', utf8.encode(_gpxTrack)), IncomingKind.gpx);
+      expect(incomingKindOf('download', utf8.encode(_kml)), IncomingKind.kml);
+      expect(incomingKindOf('download', utf8.encode('hello')), isNull);
+    });
+
+    test('any other extension is not known, whatever is inside', () {
+      expect(incomingKindOf('photo.jpg', utf8.encode(_gpxTrack)), isNull);
+      expect(incomingKindOf('card.vcf', const []), isNull);
+    });
+  });
+
+  group('GPX and KML go through the "Add from a file" importer', () {
+    testWidgets('a GPX with a track imports as a track: Show opens the track', (tester) async {
+      final r = _Rig();
+      r.store.importTracks = 1;
+      await r.pump(tester);
+      await r.open(tester, 'loop.gpx', _gpxTrack);
+      expect(r.store.importPaths.single, endsWith('/loop.gpx'));
+      expect(r.store.calls, isNot(contains('repeaters_import')));
+      expect(find.text('Added 1 track to Tracks.'), findsOneWidget);
+      final tracks = r.bookNamed('Tracks')!;
+      expect(tracks.tracksBook, isTrue);
+      expect((await r.entriesOf(tracks.id)), hasLength(1));
+      await r.tap(tester, 'imported-show');
+      expect(r.shownTracks.map((e) => e.notebookId), [tracks.id]);
+    });
+
+    testWidgets('a GPX with waypoints imports as places: Show opens the list', (tester) async {
+      final r = _Rig();
+      r.store.importPoints = [
+        {'name': 'Spring', 'lat': 42.1, 'lon': -114.1, 'notes': null},
+      ];
+      await r.pump(tester);
+      await r.open(tester, 'water.gpx', _gpxWaypoints);
+      expect(find.textContaining('1 place added to'), findsOneWidget);
+      final book = r.nb.notebooks.firstWhere((n) => n.template == 'places');
+      expect((await r.entriesOf(book.id)).single.title, 'Spring');
+      await r.tap(tester, 'imported-show');
+      expect(r.shownLists, [book.id]);
+    });
+
+    testWidgets('a GPX with a track and waypoints brings both', (tester) async {
+      final r = _Rig();
+      r.store.importTracks = 2;
+      r.store.importPoints = [
+        {'name': 'Spring', 'lat': 42.1, 'lon': -114.1, 'notes': null},
+      ];
+      await r.pump(tester);
+      await r.open(tester, 'both.gpx', _gpxTrack);
+      expect(find.textContaining('1 place added'), findsOneWidget);
+      expect(find.textContaining('Added 2 tracks to Tracks'), findsOneWidget);
+    });
+
+    testWidgets('a KML imports its points as places, into the saved places notebook when there is one', (tester) async {
+      final r = _Rig();
+      r.store.importPoints = [
+        {'name': 'Camp', 'lat': 42.1, 'lon': -114.1, 'notes': null},
+      ];
+      await r.pump(tester);
+      final mine = await r.nb.ensureSavedPlaces();
+      await r.open(tester, 'camp.kml', _kml);
+      expect(r.store.importPaths.single, endsWith('/camp.kml'));
+      expect((await r.entriesOf(mine.id)).map((e) => e.title), ['Camp']);
+    });
+
+    testWidgets('Undo removes the notebook the file made', (tester) async {
+      final r = _Rig();
+      r.store.importPoints = [
+        {'name': 'Camp', 'lat': 42.1, 'lon': -114.1, 'notes': null},
+      ];
+      await r.pump(tester);
+      final before = r.nb.notebooks.length;
+      await r.open(tester, 'camp.kml', _kml);
+      expect(r.nb.notebooks.length, before + 1);
+      await r.tap(tester, 'imported-undo');
+      expect(r.nb.notebooks.length, before);
+      expect(find.text('Removed what was added.'), findsOneWidget);
+    });
+
+    testWidgets('Undo removes only the places the file added to an existing notebook', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      final mine = await r.nb.ensureSavedPlaces();
+      await r.nb.saveEntry(notebookId: mine.id, occurredAt: '2026-12-01T10:00:00-07:00', title: 'Home', place: const NbPlace(lat: 1, lon: 2));
+      r.store.importPoints = [
+        {'name': 'Camp', 'lat': 42.1, 'lon': -114.1, 'notes': null},
+        {'name': 'Spring', 'lat': 42.2, 'lon': -114.2, 'notes': null},
+      ];
+      await r.open(tester, 'camp.kml', _kml);
+      expect((await r.entriesOf(mine.id)).map((e) => e.title), unorderedEquals(['Home', 'Camp', 'Spring']));
+      await r.tap(tester, 'imported-undo');
+      expect((await r.entriesOf(mine.id)).map((e) => e.title), ['Home']);
+    });
+
+    testWidgets('Undo removes the tracks the file added, and the Tracks notebook it made', (tester) async {
+      final r = _Rig();
+      r.store.importTracks = 2;
+      await r.pump(tester);
+      await r.open(tester, 'loop.gpx', _gpxTrack);
+      expect(r.bookNamed('Tracks'), isNotNull);
+      await r.tap(tester, 'imported-undo');
+      expect(r.bookNamed('Tracks'), isNull);
+    });
+
+    testWidgets('Undo keeps tracks that were there already', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      r.store.importTracks = 1;
+      await r.open(tester, 'one.gpx', _gpxTrack);
+      final tracks = r.bookNamed('Tracks')!;
+      r.store.importTracks = 1;
+      await r.open(tester, 'two.gpx', _gpxTrack);
+      expect(await r.entriesOf(tracks.id), hasLength(2));
+      await r.tap(tester, 'imported-undo');
+      expect(await r.entriesOf(tracks.id), hasLength(1), reason: 'the first file stays');
+    });
+
+    testWidgets('a file the importer cannot read says so, with no dialog', (tester) async {
+      final r = _Rig();
+      r.store.importFails = true;
+      await r.pump(tester);
+      await r.open(tester, 'broken.gpx', 'not xml');
+      expect(find.text("Cache can't open this file."), findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
+    });
+  });
+
+  group('Markdown goes into the Notes notebook as an ordinary entry', () {
+    testWidgets('with no Notes notebook one is made, named Notes, from the notes template', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      expect(r.nb.notebooks.where((n) => n.template == 'notes'), isEmpty);
+      await r.open(tester, 'Packing list.md', 'Tent\n\nStove\n');
+      final notes = r.bookNamed('Notes')!;
+      expect(notes.template, 'notes');
+      final e = (await r.entriesOf(notes.id)).single;
+      expect(e.title, 'Packing list', reason: 'the file name when the note has no title');
+      expect(e.body, 'Tent\n\nStove');
+      expect(find.textContaining('Added "Packing list" to Notes.'), findsOneWidget);
+    });
+
+    testWidgets('an existing Notes notebook is used, not a second one', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'a.md', 'one');
+      await r.open(tester, 'b.md', 'two');
+      final books = r.nb.notebooks.where((n) => n.template == 'notes').toList();
+      expect(books, hasLength(1));
+      expect(await r.entriesOf(books.single.id), hasLength(2));
+    });
+
+    testWidgets('the entry has a fresh id and is an ordinary one: the file\'s cache_id and notebook are not taken over', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'from-obsidian.md', '---\ncache_id: abc123\nnotebook: Journal\ntitle: Stove check\ndate: 2026-11-02\n---\nGas is low.\n');
+      final notes = r.bookNamed('Notes')!;
+      final e = (await r.entriesOf(notes.id)).single;
+      expect(e.id, isNot('abc123'));
+      expect(e.notebookId, notes.id, reason: 'not the Journal the file names');
+      expect(e.title, 'Stove check');
+      expect(e.body, 'Gas is low.');
+      expect(e.occurredAt, startsWith('2026-11-02'));
+      // saved by the plain entry call: no held Obsidian edit, no sync lines
+      final saves = r.store.calls.where((c) => c == 'entry_save');
+      expect(saves, hasLength(1));
+      // opening the same file again is a second, separate entry with another id
+      await r.open(tester, 'from-obsidian.md', '---\ncache_id: abc123\ntitle: Stove check\n---\nGas is low.\n');
+      final ids = (await r.entriesOf(notes.id)).map((x) => x.id).toSet();
+      expect(ids, hasLength(2));
+    });
+
+    testWidgets('Show opens the entry', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'n.md', '# Heading\n\ntext');
+      await r.tap(tester, 'imported-show');
+      expect(r.shownEntries.single.title, 'n');
+    });
+
+    testWidgets('Undo removes the entry and the Notes notebook it made', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'n.md', 'text');
+      expect(r.bookNamed('Notes'), isNotNull);
+      await r.tap(tester, 'imported-undo');
+      expect(r.bookNamed('Notes'), isNull);
+    });
+
+    testWidgets('Undo from an existing Notes notebook removes only the new entry', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'first.md', 'one');
+      final notes = r.bookNamed('Notes')!;
+      await r.open(tester, 'second.md', 'two');
+      await r.tap(tester, 'imported-undo');
+      expect((await r.entriesOf(notes.id)).map((e) => e.title), ['first']);
+    });
+
+    testWidgets('a note with a damaged header is kept as plain text', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'odd.md', '---\nnever closed\n\ntext');
+      final e = (await r.entriesOf(r.bookNamed('Notes')!.id)).single;
+      expect(e.title, 'odd');
+      expect(e.body, contains('never closed'));
+    });
+
+    testWidgets('a file that is not text says so', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.open(tester, 'bad.md', [0xff, 0xfe, 0xfd, 0x00, 0x80]);
+      expect(find.text("Cache can't open this file."), findsOneWidget);
+      expect(r.bookNamed('Notes'), isNull);
+    });
+  });
+
+  group('a file Cache does not know', () {
+    testWidgets('says "Cache can\'t open this file." and imports nothing; no dialog', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      final before = r.store.calls.length;
+      await r.open(tester, 'photo.jpg', [1, 2, 3]);
+      expect(find.text("Cache can't open this file."), findsOneWidget);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(r.store.calls.length, before);
+    });
+
+    testWidgets('a file the phone could not copy (empty path) says the same', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.openAt(tester, const IncomingFile(name: 'loop.gpx', path: ''));
+      expect(find.text("Cache can't open this file."), findsOneWidget);
+    });
+
+    testWidgets('a file that is gone says the same', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      await r.openAt(tester, const IncomingFile(name: 'loop.gpx', path: '/nonexistent/loop.gpx'));
+      expect(find.text("Cache can't open this file."), findsOneWidget);
+    });
+
+    testWidgets('the copy in the cache folder is removed after it is read', (tester) async {
+      final r = _Rig();
+      await r.pump(tester);
+      final f = await r.open(tester, 'x.txt', 'hi');
+      expect(f.existsSync(), isFalse);
+    });
+  });
+
+  group('the inbox', () {
+    const ch = MethodChannel('co.cache/file-test');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    tearDown(() => messenger.setMockMethodCallHandler(ch, null));
+
+    Future<void> push(Object? args) => messenger.handlePlatformMessage(ch.name, const StandardMethodCodec().encodeMethodCall(MethodCall('opened', args)), (_) {});
+
+    test('cold start: files the app was opened with are taken once at start', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      var taken = 0;
+      messenger.setMockMethodCallHandler(ch, (call) async {
+        if (call.method == 'take') {
+          return taken++ == 0
+              ? [
+                  {'name': 'a.gpx', 'path': '/c/1/a.gpx'},
+                  {'name': 'b.md', 'path': '/c/2/b.md'},
+                ]
+              : <Object?>[];
+        }
+        return null;
+      });
+      final inbox = FileInbox(channel: ch);
+      await inbox.start();
+      expect(inbox.pending, hasLength(2));
+      expect(inbox.take(), const IncomingFile(name: 'a.gpx', path: '/c/1/a.gpx'));
+      expect(inbox.take(), const IncomingFile(name: 'b.md', path: '/c/2/b.md'));
+      expect(inbox.take(), isNull, reason: 'handed over once');
+    });
+
+    test('warm start: a file pushed while running is held and listeners are told', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      messenger.setMockMethodCallHandler(ch, (call) async => call.method == 'take' ? <Object?>[] : null);
+      final inbox = FileInbox(channel: ch);
+      var told = 0;
+      inbox.addListener(() => told++);
+      await inbox.start();
+      expect(inbox.pending, isEmpty);
+      await push({'name': 'a.kml', 'path': '/c/1/a.kml'});
+      expect(told, 1);
+      expect(inbox.take()?.name, 'a.kml');
+      await push({'name': 'unreadable.gpx', 'path': ''});
+      expect(inbox.take(), const IncomingFile(name: 'unreadable.gpx', path: ''));
+    });
+
+    test('the same file arriving twice (both native paths firing) is kept once; something that is not a file is ignored', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      messenger.setMockMethodCallHandler(ch, (call) async => call.method == 'take' ? <Object?>[] : null);
+      final inbox = FileInbox(channel: ch);
+      await inbox.start();
+      await push({'name': 'a.gpx', 'path': '/c/1/a.gpx'});
+      await push({'name': 'a.gpx', 'path': '/c/1/a.gpx'});
+      await push('cachelink:x');
+      expect(inbox.pending, hasLength(1));
+    });
+
+    test('with no native side nothing happens', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final inbox = FileInbox(channel: const MethodChannel('co.cache/none'));
+      await inbox.start();
+      expect(inbox.pending, isEmpty);
+    });
+  });
+}

@@ -89,6 +89,44 @@
                 <data android:scheme="https"/>
                 <data android:host="cached.info" android:path="/join"/>
             </intent-filter>
+            <!-- "Open in Cache": GPX, KML and Markdown files that other apps open with Cache. MainActivity copies the file's bytes
+                 into the app's cache folder (no storage permission needed) and hands the name and path to Dart on the co.cache/file
+                 channel. Files by their type: -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:mimeType="application/gpx+xml"/>
+                <data android:mimeType="application/vnd.google-earth.kml+xml"/>
+                <data android:mimeType="text/markdown"/>
+                <data android:mimeType="text/x-markdown"/>
+            </intent-filter>
+            <!-- Files a sender gives no useful type (a generic binary type, or plain text for Markdown): by the file name. The host
+                 element is what makes the path patterns count. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:host="*"/>
+                <data android:mimeType="application/octet-stream"/>
+                <data android:pathPattern=".*\\.gpx"/>
+                <data android:pathPattern=".*\\.kml"/>
+                <data android:pathPattern=".*\\.md"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:host="*"/>
+                <data android:mimeType="text/plain"/>
+                <data android:pathPattern=".*\\.md"/>
+            </intent-filter>
         </activity>
         <service
             android:name=".location.SharedLocationService"
