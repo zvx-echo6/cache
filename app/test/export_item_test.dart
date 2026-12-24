@@ -152,7 +152,7 @@ void main() {
 
       Future<void> exportFrom(Notebook book, NbEntry entry) async {
         shared = null;
-        await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: EntryEditor(notebook: nb, book: book, places: PlaceChoices.none, entry: entry)));
+        await tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: EntryEditor(key: ValueKey(entry.id), notebook: nb, book: book, places: PlaceChoices.none, entry: entry)));
         await settle(tester);
         await tester.tap(find.byKey(const ValueKey('editor-menu')));
         await tester.pumpAndSettle();
