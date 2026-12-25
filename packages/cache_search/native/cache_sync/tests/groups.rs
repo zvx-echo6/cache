@@ -505,7 +505,7 @@ fn a_code_is_refused_at_the_day_boundary() {
 }
 
 #[test]
-fn three_wrong_secrets_end_a_code_even_for_the_right_one_after() {
+fn three_wrong_secrets_shut_that_device_out_even_for_the_right_one_after() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, d, g, _hub) = admin_and_stranger(tmp.path());
     let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
@@ -514,7 +514,7 @@ fn three_wrong_secrets_end_a_code_even_for_the_right_one_after() {
         let e = d.call("group_join_code", &json!({"code": bad})).expect_err("a wrong secret is refused");
         assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
     }
-    assert_eq!(call(&a, "test_group_state", json!({}))["code"], false, "the code is dead");
+    assert_eq!(call(&a, "test_group_state", json!({}))["code"], true, "the code stays live for other devices");
     let e = d.call("group_join_code", &json!({"code": code})).expect_err("the right secret is too late");
     assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
     assert!(group_of(&d, &g).is_none());
