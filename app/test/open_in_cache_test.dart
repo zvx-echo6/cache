@@ -9,6 +9,7 @@ import 'package:cache/notebook/notebook_model.dart';
 import 'package:cache/notebook/notebook_state.dart';
 import 'package:cache/notebook/templates.dart';
 import 'package:cache/sharing/file_inbox.dart';
+import 'package:cache/sharing/imported_bar.dart' show rootMessengerKey;
 import 'package:cache/sharing/open_in_cache.dart';
 import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
@@ -22,7 +23,7 @@ final DateTime _now = DateTime(2026, 12, 24, 10, 0);
 Templates _templates() => Templates.parse(File('assets/notebook/templates.json').readAsStringSync(), File('assets/notebook/starters.json').readAsStringSync());
 
 class _Rig {
-  _Rig() : store = FakeNotebookBackend() {
+  _Rig([FakeNotebookBackend? backend]) : store = backend ?? FakeNotebookBackend() {
     nb = fakeNotebook(store);
   }
 
@@ -478,4 +479,94 @@ void main() {
       expect(inbox.pending, isEmpty);
     });
   });
+
+  // The screen that began the import is replaced while the import runs (the phone's second window, a rebuilt app): its own
+  // messenger is gone when the line is due, so the line goes to the app's own messenger instead of throwing.
+  group('the screen is gone when the import finishes', () {
+    Future<_Rig> start(WidgetTester tester, ValueNotifier<bool> up, {_SlowStore? store}) async {
+      final r = _Rig(store);
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      await r.nb.start();
+      await tester.pumpWidget(MaterialApp(
+        scaffoldMessengerKey: rootMessengerKey,
+        theme: buildTheme(CacheThemeId.dark),
+        home: ValueListenableBuilder<bool>(
+          valueListenable: up,
+          builder: (_, on, _) => on
+              ? ScaffoldMessenger(
+                  child: Scaffold(body: Builder(builder: (c) {
+                    r.context = c;
+                    return const SizedBox();
+                  })))
+              : const Scaffold(body: SizedBox()),
+        ),
+      ));
+      return r;
+    }
+
+    Future<void> openThenDrop(WidgetTester tester, _Rig r, ValueNotifier<bool> up, String name, String content, {bool inStore = false}) async {
+      final dir = Directory.systemTemp.createTempSync('open-in-cache-test');
+      addTearDown(() => dir.existsSync() ? dir.deleteSync(recursive: true) : null);
+      final file = File('${dir.path}/$name')..writeAsStringSync(content);
+      Future<void> drop() async {
+        up.value = false;
+        await tester.pump();
+      }
+
+      if (inStore) (r.store as _SlowStore).beforeImport = drop;
+      await tester.runAsync(() => openIncomingFile(
+            r.context,
+            IncomingFile(name: name, path: file.path),
+            nb: r.nb,
+            now: () => _now,
+            templates: () async {
+              if (!inStore) await drop();
+              return _templates();
+            },
+            onShowList: r.shownLists.add,
+            onOpenEntry: r.shownEntries.add,
+          ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    testWidgets('a KML: the places are added and the line shows', (tester) async {
+      final up = ValueNotifier(true);
+      final store = _SlowStore()..importPoints = [{'name': 'Camp', 'lat': 42.1, 'lon': -114.1, 'notes': null}];
+      final r = await start(tester, up, store: store);
+      await openThenDrop(tester, r, up, 'camp.kml', _kml, inStore: true);
+      expect(find.byKey(const ValueKey('imported-bar')), findsOneWidget);
+      expect(find.textContaining('1 place added to'), findsOneWidget);
+    });
+
+    testWidgets('a Markdown note: the entry is added and the line shows', (tester) async {
+      final up = ValueNotifier(true);
+      final r = await start(tester, up);
+      await openThenDrop(tester, r, up, 'trip.md', 'Water at the spring.');
+      expect(find.byKey(const ValueKey('imported-bar')), findsOneWidget);
+      expect(find.textContaining('Added "trip" to'), findsOneWidget);
+    });
+
+    testWidgets('a vCard: the contact is added and the line shows', (tester) async {
+      final up = ValueNotifier(true);
+      final r = await start(tester, up);
+      await openThenDrop(tester, r, up, 'ann.vcf', 'BEGIN:VCARD\nVERSION:3.0\nFN:Ann Lee\nEND:VCARD\n');
+      expect(find.byKey(const ValueKey('imported-bar')), findsOneWidget);
+      expect(find.textContaining('Added "Ann Lee" to'), findsOneWidget);
+    });
+  });
+}
+
+/// A notebook backend that can stop at the import, so a test can change the screen while the import runs.
+class _SlowStore extends FakeNotebookBackend {
+  Future<void> Function()? beforeImport;
+
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    if (op == 'import') await beforeImport?.call();
+    return super.call(op, args);
+  }
 }

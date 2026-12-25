@@ -9,6 +9,7 @@ import '../notebook/notebook_text.dart';
 import '../notebook/sync/formats.dart';
 import '../notebook/templates.dart';
 import '../notebook/vcard.dart';
+import '../platform/app_log.dart' show logError;
 import '../screens/notebooks/places_screen.dart' show importPlacesInto;
 import 'file_inbox.dart';
 import 'imported_bar.dart';
@@ -72,10 +73,18 @@ Future<void> openIncomingFile(
   final messenger = ScaffoldMessenger.of(context);
   // A file opened after another replaces the earlier file's line (its Undo is for that file only while it shows).
   messenger.removeCurrentSnackBar();
+  // The screen that began this may be gone by the time a line is due (the phone can replace it while the file is read), and a
+  // gone messenger throws; the line goes to a messenger that is live now. A line that cannot be shown is logged, never thrown.
   void say(String text) {
-    messenger
-      ..removeCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
+    final m = liveMessenger(messenger);
+    if (m == null) return logError('Open in Cache: no screen to show a line on');
+    try {
+      m
+        ..removeCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(text)));
+    } catch (e, s) {
+      logError('Open in Cache: could not show a line', error: e, stack: s);
+    }
   }
 
   try {
@@ -112,7 +121,8 @@ Future<void> openIncomingFile(
         // Left for the phone to clear.
       }
     }
-  } catch (_) {
+  } catch (e, s) {
+    logError('Open in Cache failed', error: e, stack: s, detail: file.name);
     say(kCantOpenFile);
   }
 }
@@ -178,8 +188,8 @@ Future<void> _importNote(
   try {
     text = utf8.decode(await File(file.path).readAsBytes());
   } on FormatException {
-    messenger
-      ..removeCurrentSnackBar()
+    liveMessenger(messenger)
+      ?..removeCurrentSnackBar()
       ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
     return;
   }
@@ -200,13 +210,14 @@ Future<void> _importNote(
     place: doc.place,
     private: doc.private,
   );
-  if (!context.mounted) return;
+  final m = liveMessenger(messenger);
+  if (m == null) return;
   final title = (entry.title ?? '').trim();
-  messenger
+  m
     ..removeCurrentSnackBar()
     ..showSnackBar(importedBar(
-      context,
-      messenger,
+      context.mounted ? context : m.context,
+      m,
       message: title.isEmpty ? 'Added a note to ${home.name}.' : 'Added "$title" to ${home.name}.',
       onShow: onOpenEntry == null ? null : () => onOpenEntry(entry),
       onUndo: () async {
@@ -253,15 +264,15 @@ Future<void> _importContacts(
   try {
     text = utf8.decode(await File(file.path).readAsBytes());
   } on FormatException {
-    messenger
-      ..removeCurrentSnackBar()
+    liveMessenger(messenger)
+      ?..removeCurrentSnackBar()
       ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
     return;
   }
   final cards = [for (final c in parseVCards(text.startsWith('\uFEFF') ? text.substring(1) : text)) if (!c.isEmpty) c];
   if (cards.isEmpty) {
-    messenger
-      ..removeCurrentSnackBar()
+    liveMessenger(messenger)
+      ?..removeCurrentSnackBar()
       ..showSnackBar(const SnackBar(content: Text(kCantOpenFile)));
     return;
   }
@@ -273,13 +284,14 @@ Future<void> _importContacts(
     final e = await nb.saveEntry(notebookId: home.id, occurredAt: occurredAt, title: parts.title.isEmpty ? null : parts.title, body: parts.body, values: parts.values);
     ids.add(e.id);
   }
-  if (!context.mounted) return;
+  final m = liveMessenger(messenger);
+  if (m == null) return;
   final named = cards.first.name.trim();
-  messenger
+  m
     ..removeCurrentSnackBar()
     ..showSnackBar(importedBar(
-      context,
-      messenger,
+      context.mounted ? context : m.context,
+      m,
       message: cards.length == 1
           ? (named.isEmpty ? 'Added 1 contact to ${home.name}.' : 'Added "$named" to ${home.name}.')
           : 'Added ${cards.length} contacts to ${home.name}.',

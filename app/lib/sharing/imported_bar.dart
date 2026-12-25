@@ -45,3 +45,14 @@ SnackBar importedBar(
     ),
   );
 }
+
+/// The app's own ScaffoldMessenger (set on the MaterialApp). It outlives any one screen, so a message still has somewhere to show
+/// when the screen that began the work has been rebuilt or replaced while the work ran.
+final GlobalKey<ScaffoldMessengerState> rootMessengerKey = GlobalKey<ScaffoldMessengerState>();
+
+/// A messenger that is live now: [first] when it still is, otherwise the app's own; null when neither is.
+ScaffoldMessengerState? liveMessenger(ScaffoldMessengerState first) {
+  if (first.mounted) return first;
+  final root = rootMessengerKey.currentState;
+  return root != null && root.mounted ? root : null;
+}

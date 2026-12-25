@@ -149,6 +149,7 @@ import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
 import 'sharing/file_inbox.dart';
+import 'sharing/imported_bar.dart' show rootMessengerKey;
 import 'sharing/link_inbox.dart';
 import 'sharing/group_place_references.dart';
 import 'nav/open_maps.dart';
@@ -2367,6 +2368,7 @@ class _CacheAppState extends State<CacheApp> {
         final released = StartupCover.canRelease(themeRead: _themeRead, layoutRead: _layoutReadForLaunch, pinRead: pinRead);
         return MaterialApp(
           navigatorKey: _navKey,
+          scaffoldMessengerKey: rootMessengerKey,
           navigatorObservers: [pagePushWatcher, rootModalObserver],
           title: 'Cache',
           debugShowCheckedModeBanner: false,
