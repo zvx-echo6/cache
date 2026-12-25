@@ -1,5 +1,8 @@
 """Gemini tie-breaker: evaluate rule, routing, pricing, caps, review gate and the abandon flag (offline)."""
 
+import contextlib
+import csv
+import io
 import tempfile
 import threading
 import unittest
@@ -8,13 +11,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import batch
 import gemini
 import generate
 import haiku
 import spend
 from batch import BatchHTTPError, digest, strict_json
 from spend import GEMINI, HAIKU, BatchLedger, BatchPricing, ReservationStop, Stop, encode
-from test_batch import rows
+from test_batch import FakeBatch, boise, rows
+from test_live import TEST_BEARER, reply as live_reply, request_rows
 from test_haiku import work
 
 STAGE = "cal/gemini"
@@ -306,6 +311,83 @@ class GeminiTest(unittest.TestCase):
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["previous_source_sha256"], a18["source_sha256"])
         self.assertNotIn("gemini.py", updates[0]["previous_source_sha256"])
+
+
+
+    def test_cli_sends_only_undecided_names_to_gemini_and_packs_them(self):
+        feed = self.root / "na-feed.json"
+        out = self.root / "decisions.jsonl"
+        items = rows(4)
+        items[0].update(unit="phrase", kind="place", coverage=[[47946, "road"], [47946, "place"]])
+        feed.write_text(encode(items), encoding="utf-8")
+        args = [
+            "generate.py", "--mode", "batch", "--items", str(feed), "--out", str(out),
+            "--ledger", str(self.path), "--loopback-port", "1", "--gemini-loopback-port", "2",
+            "--gemini-review-approval", str(self.approval),
+        ]
+        openai = FakeBatch()
+        choices = {"Boise 0": "bˈɔɪsi", "Boise 1": "bˈʊsi", "Boise 2": None, "Boise 3": "bad"}
+        calls = []
+
+        class FakeGemini:
+            def generate(self, body):
+                calls.append(body)
+                public = strict_json(body["contents"][0]["parts"][0]["text"])
+                ipa = choices[public["name"]]
+                if ipa == "bad":
+                    return reply(None, text='{"choice":"foreign"}')
+                return reply(pick(body, ipa) if ipa else None)
+
+        def invoke(code):
+            with patch.object(generate.sys, "argv", args), \
+                    patch.object(generate, "BatchAPI", return_value=openai), \
+                    patch.object(generate, "stdin_key", return_value=TEST_BEARER), \
+                    patch.object(gemini, "GeminiAPI", return_value=FakeGemini()), \
+                    patch.object(gemini, "key_from_environment", side_effect=AssertionError("live credential")), \
+                    patch.object(batch.BatchSession, "now", return_value=boise(10)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(generate.main(), code)
+
+        def sol(request):
+            return live_reply(request["body"], [
+                {"id": row["id"], "decision": "read", "ipa": "bˈʊsi", "context_dependent": False}
+                for row in request_rows(request["body"])
+            ])
+
+        def judge(request):
+            return live_reply(request["body"], [
+                {"id": row["id"], "choice": next(key for key, ipa in row["candidates"].items() if ipa == "bˈɔɪsi")}
+                for row in request_rows(request["body"])
+            ])
+
+        invoke(0)
+        for job, script in (("batch_0", None), ("batch_1", sol), ("batch_2", judge)):
+            request, = openai.requests(job)
+            openai.complete(job, script)
+            invoke(5 if job == "batch_2" else 0)
+        # The judge pass finishes and the same session runs Gemini: it stops at the review gate (exit 5).
+        invoke(5)
+        review = [strict_json(line) for line in self.path.read_bytes().splitlines()
+                  if b'"event":"gemini_review"' in line][0]
+        sheet = self.path.with_name(f"{self.path.name}.{review['batch_id']}.review.csv")
+        with sheet.open(newline="", encoding="utf-8") as stream:
+            self.assertEqual({row["outcome"] for row in csv.DictReader(stream)}, {"confirmed", "different_choice",
+                                                                                 "abstained", "invalid_output"})
+        sent = len(calls)
+        self.assertEqual(sent, 4)
+        invoke(5)
+        self.assertEqual(len(calls), sent)
+        self.approval.write_text(encode({"batch_id": review["batch_id"], "sha256": review["sha256"]}),
+                                 encoding="utf-8")
+        invoke(0)
+        self.assertEqual(len(calls), sent)
+        record, = strict_json(self.path.with_name(self.path.name + ".haiku-corroboration.json").read_bytes())["records"]
+        self.assertEqual((record["id"], record["provider"], record["model"]), ("test-0", "google", GEMINI))
+        manifest = strict_json(self.path.with_name(self.path.name + ".manifest.json").read_bytes())
+        self.assertEqual((manifest["gemini_confirmed"], manifest["gemini_review_approved"]), (1, True))
+        notes = [strict_json(line) for line in self.path.read_bytes().splitlines()
+                 if b'"event":"haiku_complete"' in line]
+        self.assertEqual([note["tie_breaker"] for note in notes], ["gemini"])
 
 
 if __name__ == "__main__":

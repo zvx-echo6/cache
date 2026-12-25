@@ -791,7 +791,7 @@ def finish_batch_session(ledger, out_path, items, selection):
         ledger_hash = hashlib.file_digest(source, "sha256").hexdigest()
     with out_path.open("rb") as source:
         decisions_hash = hashlib.file_digest(source, "sha256").hexdigest()
-    if "haiku_review" in ledger.notes:
+    if "haiku_review" in ledger.notes or "gemini_review" in ledger.notes:
         evidence = {
             "items_sha256": feed_hash, "ledger_sha256": ledger_hash, "records": list(confirmed.values()),
         }
@@ -1028,7 +1028,7 @@ def batch_live(args):
                     haiku.review_gate(ledger, approved_path)
                 raise
             haiku.review_gate(ledger, approved_path)
-            if haiku_enabled:
+            if haiku_enabled and not gemini_enabled:
                 def submit_haiku():
                     if any(job["pilot"] for job in ledger.pending_batches.values()):
                         raise BatchPaused("Awaiting the Haiku review batch.")
