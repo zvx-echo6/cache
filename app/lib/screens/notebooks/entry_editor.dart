@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import '../../browse/web/file_drop_zone.dart';
 import '../../browse/web/local_files.dart' show LocalFile;
 import '../../layout/adaptive.dart' show ReadingWidth;
+import '../../notebook/export_item.dart';
 import '../../notebook/markdown_text.dart';
 import '../../notebook/media.dart';
 import '../../notebook/open_attached.dart';
@@ -268,6 +269,24 @@ class _EntryEditorState extends State<EntryEditor> {
     }
   }
 
+  /// Export: the entry as it is on screen, as a file (a vCard for a contact, a GPX waypoint for a saved place, else Markdown),
+  /// handed to the share sheet.
+  void _export() {
+    final messenger = ScaffoldMessenger.of(context);
+    final base = widget.entry!;
+    final entry = NbEntry(
+      id: base.id,
+      notebookId: base.notebookId,
+      occurredAt: _occurredAt ?? base.occurredAt,
+      title: _title.text.trim().isEmpty ? null : _title.text.trim(),
+      body: _text.text,
+      values: {..._values},
+      place: _place,
+      private: _private,
+    );
+    runExport(context, () => exportEntry(entry, widget.book), onFail: (m) => messenger.showSnackBar(SnackBar(content: Text(m))));
+  }
+
   @override
   Widget build(BuildContext context) {
     final k = context.t;
@@ -297,9 +316,11 @@ class _EntryEditorState extends State<EntryEditor> {
                 onSelected: (v) => switch (v) {
                   'stop' => _stopSyncing(),
                   'map' => _place == null ? null : widget.onShowOnMap?.call(_place!),
+                  'export' => _export(),
                   _ => _delete(),
                 },
                 itemBuilder: (_) => [
+                  const PopupMenuItem(key: ValueKey('editor-export'), value: 'export', child: Text('Export')),
                   if (widget.onShowOnMap != null && _place != null) const PopupMenuItem(key: ValueKey('editor-show-on-map'), value: 'map', child: Text('Show on map')),
                   if (_id != null && widget.connections?.importedFrom(_id!) != null)
                     const PopupMenuItem(key: ValueKey('editor-stop-sync'), value: 'stop', child: Text('Stop syncing this note')),

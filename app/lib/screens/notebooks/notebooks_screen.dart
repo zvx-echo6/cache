@@ -29,6 +29,7 @@ IconData templateIcon(String icon) => switch (icon) {
       'diamond' => Icons.diamond_outlined,
       'square' => Icons.square_outlined,
       'triangle' => Icons.change_history,
+      'contact' => Icons.contact_page_outlined,
       _ => Icons.circle_outlined,
     };
 
