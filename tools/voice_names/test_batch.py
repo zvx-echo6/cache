@@ -734,7 +734,7 @@ class BatchTest(unittest.TestCase):
             ("full/judge", SOL, (8_500_000,), ["judge"]),
             ("full/judge", SOL, (21_400_000,), ["held_reserve", "judge"]),
             ("full/judge", SOL, (22_000_000,), ["overall", "held_reserve", "judge"]),
-            ("full/tie-breaker", HAIKU, (14_000_000,), ["tie-breaker", "anthropic"]),
+            ("full/tie-breaker", HAIKU, (18_000_000,), ["tie-breaker", "anthropic"]),
         ]
         with self.ledger() as ledger:
             for stage, model, limits, exceeded in cases:
@@ -772,10 +772,11 @@ class BatchTest(unittest.TestCase):
             self.assertIn("held_reserve", self.events("stop")[-1]["limits"])
             self.assertEqual(ledger.stage_spend["judge"], reserve)
 
-    def old_judge_ledger(self, judge):
-        allowances = dict(spend.STAGE_ALLOWANCES, judge=judge)
+    def old_judge_ledger(self, judge, tie_breaker=3.5):
+        allowances = dict(spend.STAGE_ALLOWANCES, judge=judge) | {"tie-breaker": tie_breaker}
         old = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "old"}}
-        with patch.object(spend, "STAGE_ALLOWANCES", allowances), BatchLedger(self.path, old, self.pricing) as ledger:
+        with (patch.object(spend, "STAGE_ALLOWANCES", allowances), patch.object(spend, "ANTHROPIC_USD", tie_breaker),
+              BatchLedger(self.path, old, self.pricing) as ledger):
             ledger.reserve_batch("old", "full/judge", [{
                 "body": {"model": SOL, "max_output_tokens": 100_000},
                 "custom_id": "request-0", "ids": ["test-0"]}], "old-budget")
@@ -791,6 +792,7 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.spent, spent)
             self.assertEqual(ledger.stage_spend["judge"], spent)
             self.assertEqual(ledger.active_contract["allowances_usd"]["judge"], 42)
+            self.assertEqual(ledger.active_contract["allowances_usd"]["tie-breaker"], 4.5)
         updates = self.events("source_update")
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["budget"]["allowances_usd"]["judge"], 42)
@@ -798,11 +800,41 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.spent, spent)
         self.assertEqual(len(self.events("source_update")), 1)
 
+    def test_ledger_on_the_recorded_42_and_3_50_budget_resumes_on_the_4_50_budget(self):
+        spent = self.old_judge_ledger(42, 3.5)
+        self.assertEqual((spend.STAGE_ALLOWANCES["tie-breaker"], spend.ANTHROPIC_USD), (4.5, 4.5))
+        with self.reopen_new() as ledger:
+            self.assertEqual(ledger.spent, spent)
+            self.assertEqual(ledger.active_contract["allowances_usd"],
+                             {"blind": 71, "judge": 42, "tie-breaker": 4.5})
+            self.assertEqual(ledger.active_contract["anthropic_cap_usd"], 4.5)
+        updates = self.events("source_update")
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["budget"]["anthropic_cap_usd"], 4.5)
+        with self.reopen_new() as ledger:
+            self.assertEqual(ledger.spent, spent)
+        self.assertEqual(len(self.events("source_update")), 1)
+
+    def test_a_ledger_that_moved_36_to_42_replays_and_then_moves_to_4_50(self):
+        # The live ledger's own history: a 36 budget, then the recorded move to 42, then this move.
+        spent = self.old_judge_ledger(36, 3.5)
+        a16 = dict(spend.STAGE_ALLOWANCES, judge=42) | {"tie-breaker": 3.5}
+        mid = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "mid"}}
+        with (patch.object(spend, "STAGE_ALLOWANCES", a16), patch.object(spend, "ANTHROPIC_USD", 3.5),
+              BatchLedger(self.path, mid, self.pricing, resume_sources=({"spend.py": "old"},)) as ledger):
+            self.assertEqual(ledger.active_contract["allowances_usd"]["judge"], 42)
+        new = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "new"}}
+        with BatchLedger(self.path, new, self.pricing,
+                         resume_sources=({"spend.py": "old"}, {"spend.py": "mid"})) as ledger:
+            self.assertEqual(ledger.spent, spent)
+            self.assertEqual(ledger.active_contract["anthropic_cap_usd"], 4.5)
+        self.assertEqual(len(self.events("source_update")), 2)
+
     def test_a_budget_that_is_neither_current_nor_the_recorded_prior_is_refused(self):
-        for judge in (33, 40, 50):
-            with self.subTest(judge=judge):
+        for judge, tie_breaker in ((33, 3.5), (40, 3.5), (50, 3.5), (42, 4.0), (42, 5.0)):
+            with self.subTest(judge=judge, tie_breaker=tie_breaker):
                 self.setUp()
-                self.old_judge_ledger(judge)
+                self.old_judge_ledger(judge, tie_breaker)
                 with self.assertRaisesRegex(Stop, "does not match"):
                     with self.reopen_new():
                         self.fail("an unapproved budget reopened the ledger")
@@ -815,6 +847,59 @@ class BatchTest(unittest.TestCase):
             with self.assertRaisesRegex(Stop, "does not match"):
                 with self.reopen_new():
                     self.fail("a lower budget reopened the ledger")
+
+    def test_a_lower_tie_breaker_budget_does_not_replace_the_recorded_42_and_3_50_budget(self):
+        self.old_judge_ledger(42, 3.5)
+        lower = dict(spend.STAGE_ALLOWANCES) | {"tie-breaker": 3.0}
+        with patch.object(spend, "STAGE_ALLOWANCES", lower):
+            with self.assertRaisesRegex(Stop, "does not match"):
+                with self.reopen_new():
+                    self.fail("a lower budget reopened the ledger")
+
+    def test_tie_breaker_trend_between_3_50_and_4_50_passes_but_107_still_refuses(self):
+        items = rows(2)
+        sample_ids = {items[0]["id"]}
+        self.assertEqual(spend.STAGE_ALLOWANCES["tie-breaker"], 4.5)
+        self.assertEqual((spend.OVERALL_USD, spend.HELD_USD), (110, 3))
+
+        def forecast_for(blind, judge, tie_breaker):
+            totals = {"blind": blind, "judge": judge, "tie-breaker": tie_breaker}
+
+            def forecast(ledger, *_):
+                stages = {
+                    stage: {"cap_nusd": int(cap * NANODOLLARS), "accounted_nusd": ledger.stage_spend[stage],
+                            "trend_remaining_nusd": totals[stage] - ledger.stage_spend[stage],
+                            "high_remaining_nusd": totals[stage] - ledger.stage_spend[stage]}
+                    for stage, cap in ledger.contract["allowances_usd"].items()
+                }
+                total = sum(totals.values())
+                return {"dispatch_cap_nusd": ledger.dispatch_cap, "trend_total_nusd": total,
+                        "high_total_nusd": total, "stages": stages}, {"luna": ["test-1"]}, []
+            return forecast
+
+        for name, totals, limits in (
+            # Haiku trend $3.57 is over the old $3.50 allowance and under the new $4.50. Total $93.57.
+            ("tie-breaker 3.57", (60e9, 30e9, 3.57e9), []),
+            ("tie-breaker 4.60", (60e9, 30e9, 4.6e9), ["tie-breaker"]),
+            # Every stage is inside its allowance, but the total $107.6 is over the $107 dispatch cap.
+            ("total 107.6", (68e9, 36e9, 3.6e9), ["dispatch"]),
+        ):
+            with self.subTest(name):
+                self.path = self.root / f"run-{name}.jsonl"
+                self.api = FakeBatch()
+                with self.ledger() as ledger:
+                    self.make_calibrated_fixture(ledger, items[:1])
+                    with patch("pipeline.batch_projection", forecast_for(*(int(v) for v in totals))):
+                        if limits:
+                            with self.assertRaises(Stop) as stopped:
+                                check_batch_projection(ledger, items, sample_ids, calibrated=True)
+                            self.assertEqual(stopped.exception.code, 3)
+                            self.assertEqual(ledger.cap_stop["trend_limits"], limits)
+                        else:
+                            check_batch_projection(ledger, items, sample_ids, calibrated=True)
+                            self.assertIsNone(ledger.cap_stop)
+                            ledger.require_dispatch()
+                self.assertEqual(len(self.events("projection_stop")), 1 if limits else 0)
 
     def test_haiku_stage_spend_and_held_reserve_survive_reopen(self):
         spec = {"body": {"model": HAIKU, "max_tokens": 100}, "custom_id": "haiku-1", "ids": ["test-0"]}
@@ -833,12 +918,12 @@ class BatchTest(unittest.TestCase):
             # This request fits on its own. The previous session's receipt
             # leaves insufficient headroom when the ledger is reopened.
             second = spec | {
-                "body": spec["body"] | {"max_tokens": 13_998_320},
+                "body": spec["body"] | {"max_tokens": 17_998_320},
                 "custom_id": "haiku-2", "ids": ["test-1"],
             }
             reserved = ledger.reservation("full/tie-breaker", "anthropic", second, 2)["reserve_nusd"]
-            self.assertLess(reserved, 3_500_000_000)
-            self.assertGreater(reserved + actual, 3_500_000_000)
+            self.assertLess(reserved, 4_500_000_000)
+            self.assertGreater(reserved + actual, 4_500_000_000)
             with self.assertRaisesRegex(Stop, "tie-breaker, anthropic"):
                 ledger.reserve_tiebreak("full/tie-breaker", second)
             with self.assertRaisesRegex(Stop, "short-context"):
@@ -1006,7 +1091,8 @@ class BatchTest(unittest.TestCase):
                     return {"dispatch_cap_nusd": ledger.dispatch_cap, "trend_total_nusd": trend,
                             "high_total_nusd": trend, "stages": stages}, {"luna": ["test-1"]}, []
 
-                with patch.multiple("spend", OVERALL_USD=100, HELD_USD=6, STAGE_ALLOWANCES=old_allowances):
+                with patch.multiple("spend", OVERALL_USD=100, HELD_USD=6, STAGE_ALLOWANCES=old_allowances,
+                                    ANTHROPIC_USD=3.5):
                     with BatchLedger(self.path, old_contract, self.pricing) as ledger:
                         self.make_calibrated_fixture(ledger, items[:1])
                         spend = ledger.spent

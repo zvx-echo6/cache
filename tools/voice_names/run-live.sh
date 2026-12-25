@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run one Batch session (any hour) using the same feed, ledger and output paths each time.
 # Batch uses the fixed $110 overall cap, including a $3 held reserve ($107 dispatch).
-# Stage caps are $71 blind, $36 judge and $3.50 Haiku.
+# Stage caps are $71 blind, $42 judge and $4.50 Haiku.
 # Each session collects finished jobs and fills up to 10 slots. Use --max-in-flight 1..10
 # to match the account's per-model queued-input limit.
 # Supply --na-feed /path/to/na-feed.json, --ledger and --out.

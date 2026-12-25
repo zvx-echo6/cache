@@ -26,7 +26,7 @@ PICODOLLARS_PER_NANODOLLAR = 1000
 FRAMING_TOKENS = 4096
 BOISE = ZoneInfo("America/Boise")
 BATCH_MODELS = {"luna": LUNA, "sol": SOL, "judge": SOL, "tie-breaker": HAIKU}
-STAGE_ALLOWANCES = {"blind": 71, "judge": 42, "tie-breaker": 3.5}
+STAGE_ALLOWANCES = {"blind": 71, "judge": 42, "tie-breaker": 4.5}
 STAGE_CAP_NUSD = {stage: int(cap * NANODOLLARS) for stage, cap in STAGE_ALLOWANCES.items()}
 OVERALL_USD = 110
 HELD_USD = 3
@@ -34,6 +34,8 @@ HELD_USD = 3
 # may move to the current budget with a recorded source update.
 PRIOR_BUDGETS = (
     {"allowances_usd": {"blind": 71, "judge": 36, "tie-breaker": 3.5}, "anthropic_cap_usd": 3.5,
+     "held_reserve_usd": 3, "overall_cap_usd": 110},
+    {"allowances_usd": {"blind": 71, "judge": 42, "tie-breaker": 3.5}, "anthropic_cap_usd": 3.5,
      "held_reserve_usd": 3, "overall_cap_usd": 110},
 )
 MAX_IN_FLIGHT = 10
