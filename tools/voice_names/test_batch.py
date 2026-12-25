@@ -806,7 +806,7 @@ class BatchTest(unittest.TestCase):
         with self.reopen_new() as ledger:
             self.assertEqual(ledger.spent, spent)
             self.assertEqual(ledger.active_contract["allowances_usd"],
-                             {"blind": 71, "judge": 42, "tie-breaker": 4.5, "gemini": 2.0})
+                             {"blind": 71, "judge": 42, "tie-breaker": 4.5, "gemini": 4.0})
             self.assertEqual(ledger.active_contract["anthropic_cap_usd"], 4.5)
         updates = self.events("source_update")
         self.assertEqual(len(updates), 1)

@@ -211,7 +211,7 @@ class GeminiTest(unittest.TestCase):
 
     def test_default_review_limit_is_200(self):
         self.assertEqual(spend.GEMINI_REVIEW_LIMIT, 200)
-        self.assertEqual(spend.STAGE_ALLOWANCES["gemini"], 2.0)
+        self.assertEqual(spend.STAGE_ALLOWANCES["gemini"], 4.0)
         self.assertEqual((spend.OVERALL_USD, spend.HELD_USD, spend.STAGE_ALLOWANCES["tie-breaker"]), (110, 3, 4.5))
 
     def test_cap_refusal_before_any_request_is_sent(self):
@@ -281,12 +281,12 @@ class GeminiTest(unittest.TestCase):
                            "input_limit": 1, "output_limit": 1})
         new = {"items_sha256": "fixture", "source_sha256": {"spend.py": "new"}}
         with BatchLedger(self.path, new, self.pricing, resume_sources=({"spend.py": "old"},)) as ledger:
-            self.assertEqual(ledger.active_contract["allowances_usd"]["gemini"], 2.0)
+            self.assertEqual(ledger.active_contract["allowances_usd"]["gemini"], 4.0)
             self.assertEqual(ledger.active_contract["anthropic_cap_usd"], 4.5)
         updates = [strict_json(line) for line in self.path.read_bytes().splitlines()
                    if strict_json(line)["event"] == "source_update"]
         self.assertEqual(len(updates), 1)
-        self.assertEqual(updates[0]["budget"]["allowances_usd"]["gemini"], 2.0)
+        self.assertEqual(updates[0]["budget"]["allowances_usd"]["gemini"], 4.0)
 
 
 
@@ -304,7 +304,7 @@ class GeminiTest(unittest.TestCase):
             pass
         for _ in range(2):
             with generate.open_batch_ledger(self.path, contract, self.pricing) as ledger:
-                self.assertEqual(ledger.active_contract["allowances_usd"]["gemini"], 2.0)
+                self.assertEqual(ledger.active_contract["allowances_usd"]["gemini"], 4.0)
                 self.assertEqual(ledger.active_contract["source_sha256"], contract["source_sha256"])
         updates = [strict_json(line) for line in self.path.read_bytes().splitlines()
                    if strict_json(line)["event"] == "source_update"]
