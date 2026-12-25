@@ -9,6 +9,7 @@ import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import '../../chat/answer_markdown.dart' show answerStyle;
 import '../../layout/layout_state.dart';
 import '../../notebook/markdown_text.dart';
+import '../../notebook/export_item.dart';
 import '../../notebook/map_icons.dart';
 import '../../notebook/media.dart';
 import '../../notebook/notebook_map.dart' show PinLook;
@@ -588,6 +589,15 @@ class PlaceView extends StatelessWidget {
                     if (r == 'deleted' && context.mounted) Navigator.of(context).pop();
                   },
                 ),
+                if (p != null)
+                  PopupMenuButton<String>(
+                    key: const ValueKey('place-menu'),
+                    onSelected: (_) {
+                      final messenger = ScaffoldMessenger.of(context);
+                      runExport(context, () => exportPlace(e), onFail: (m) => messenger.showSnackBar(SnackBar(content: Text(m))));
+                    },
+                    itemBuilder: (_) => const [PopupMenuItem(key: ValueKey('place-export'), value: 'export', child: Text('Export'))],
+                  ),
               ],
             ),
             body: LayoutBuilder(builder: (context, cts) => ListView(
