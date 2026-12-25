@@ -316,7 +316,7 @@ mod strike_tests {
         // No live code for that group.
         let elsewhere = msg(ask(&codes, &f, &a, Some(Anchor::Group([1; 16])), true));
         // The requester's own strikes are used up.
-        ask(&codes, &f, &a, Some(code.anchor()), false).unwrap_err();
+        assert!(ask(&codes, &f, &a, Some(code.anchor()), false).is_err());
         let third = msg(ask(&codes, &f, &a, Some(code.anchor()), false));
         let blocked = msg(ask(&codes, &f, &a, Some(code.anchor()), true));
         // The code is dropped by the cap.
