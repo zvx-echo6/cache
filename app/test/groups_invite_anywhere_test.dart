@@ -77,4 +77,15 @@ void main() {
     expect(find.text('Some other page'), findsOneWidget);
     await g.dispose(tester);
   });
+
+  testWidgets('an invite whose group is held back until the inviter taps shows the words and no group name', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.invites.add({..._invite(), 'group': '', 'name': '', 'members': 0});
+    await g.start(tester);
+    await _open(tester, g);
+    expect(find.text('Matt\'s Pixel invites you to a group'), findsOneWidget);
+    expect(find.text('maple · river · lamp'), findsOneWidget);
+    expect(find.text('Join'), findsOneWidget);
+    await g.dispose(tester);
+  });
 }

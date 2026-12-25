@@ -176,3 +176,95 @@ async fn ephemeral_listener_receipts_stay_owned_until_node_stop() {
     }
     a.stop(); b.stop();
 }
+
+// ---- group invites: the group's details wait for the inviter's tap on the words ----
+
+use cache_rns::{InviteInfo, InviteReady, PairPageMode};
+use std::sync::Mutex;
+
+/// A handler that keeps every finished group invite exchange it is told of.
+#[derive(Default)]
+struct Capture(Mutex<Vec<InviteReady>>);
+
+impl Handler for Capture {
+    fn request(&self, _asker: Asker, _path: &str, _body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+        Box::pin(async { bail!("no") })
+    }
+    fn notify(&self, _from: PublicKey, _body: Vec<u8>) {}
+    fn group_invite_ready(&self, ready: InviteReady) {
+        self.0.lock().unwrap().push(ready);
+    }
+}
+
+async fn capturing(iface: Iface) -> (Arc<RnsNode>, Arc<Capture>) {
+    let cfg = Config {
+        device: SecretKey::generate(),
+        interfaces: vec![iface],
+        peers: vec![],
+        wifi_group: None,
+        paths: vec![],
+        open_paths: vec![],
+        max_bytes: 1024 * 1024,
+        blobs: None,
+        pair_local_tcp: true, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
+    };
+    let seen = Arc::new(Capture::default());
+    (Arc::new(RnsNode::start(cfg, seen.clone()).await.unwrap()), seen)
+}
+
+fn the_invite() -> InviteInfo {
+    InviteInfo { id: "ab".repeat(16), group: "cd".repeat(16), roster: "ef".repeat(32), name: "Family".into(), members: 3, from: "Desk".into() }
+}
+
+/// A (the inviter, listening) and B (the invited device) with their group invitation pages open and B in A's list; A then invites B.
+async fn invite_over_nearby(older_inviter: bool, older_joiner: bool) -> (Arc<RnsNode>, Arc<RnsNode>, Arc<Capture>, Arc<Capture>) {
+    let (a, seen_a) = capturing(Iface::TcpListen("127.0.0.1:0".into())).await;
+    let port = a.tcp_listen_addresses()[0].port();
+    let (b, seen_b) = capturing(Iface::TcpConnect(format!("127.0.0.1:{port}"))).await;
+    a.nearby().act_as_older_cache(older_inviter, false);
+    b.nearby().act_as_older_cache(false, older_joiner);
+    a.pair_open_scoped(me("Desk", "computer"), PairPageMode::GroupInvites).await.unwrap();
+    b.pair_open_scoped(me("Phone", "phone"), PairPageMode::GroupInvites).await.unwrap();
+    until("A to list B", 30, || a.pair_list().iter().any(|d| d.name.as_deref() == Some("Phone"))).await;
+    let id = a.pair_list().into_iter().find(|d| d.name.as_deref() == Some("Phone")).unwrap().id;
+    a.pair_invite(&id, me("Desk", "computer"), the_invite()).await.unwrap();
+    (a, b, seen_a, seen_b)
+}
+
+/// The invited device is told nothing about the group by the Nearby exchange: not its id, roster hash, name, size or the inviter's
+/// name. The inviter holds all of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_invited_device_learns_no_group_details_from_the_exchange() {
+    let (a, b, seen_a, seen_b) = invite_over_nearby(false, false).await;
+    until("both to hold the words", 30, || !seen_a.0.lock().unwrap().is_empty() && !seen_b.0.lock().unwrap().is_empty()).await;
+    let (inviter, invited) = (seen_a.0.lock().unwrap()[0].clone(), seen_b.0.lock().unwrap()[0].clone());
+    assert!(inviter.inviter && !invited.inviter);
+    assert_eq!(inviter.info, the_invite());
+    assert_eq!(inviter.words, invited.words, "both show the same three words");
+    assert_eq!(invited.info, InviteInfo { id: the_invite().id, ..InviteInfo::default() }, "only the invite's own id");
+    a.stop();
+    b.stop();
+}
+
+/// An older Cache answers a group invite whose start it does not know with a plain `busy`: the inviter says the other device must
+/// update, rather than "busy".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_joiner_that_cannot_take_the_new_start_is_told_to_update() {
+    let (a, b, _, seen_b) = invite_over_nearby(false, true).await;
+    until("A to say why", 30, || a.pair_status().state == "dropped").await;
+    let s = a.pair_status();
+    assert_eq!(s.reason, Some("update"), "{s:?}");
+    assert!(seen_b.0.lock().unwrap().is_empty(), "nothing was exchanged");
+    a.stop();
+    b.stop();
+}
+
+/// An older inviter still sends the details with its start: a new invited device takes them as it always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_joiner_still_takes_an_older_inviters_details() {
+    let (a, b, seen_a, seen_b) = invite_over_nearby(true, false).await;
+    until("both to hold the words", 30, || !seen_a.0.lock().unwrap().is_empty() && !seen_b.0.lock().unwrap().is_empty()).await;
+    assert_eq!(seen_b.0.lock().unwrap()[0].info, the_invite());
+    a.stop();
+    b.stop();
+}

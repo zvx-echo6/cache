@@ -512,7 +512,7 @@ fn three_wrong_secrets_end_a_code_even_for_the_right_one_after() {
     let bad = wrong_code(&code);
     for _ in 0..3 {
         let e = d.call("group_join_code", &json!({"code": bad})).expect_err("a wrong secret is refused");
-        assert!(format!("{e:#}").contains("not right"), "{e:#}");
+        assert!(format!("{e:#}").contains("not being shown any more"), "{e:#}");
     }
     assert_eq!(call(&a, "test_group_state", json!({}))["code"], false, "the code is dead");
     let e = d.call("group_join_code", &json!({"code": code})).expect_err("the right secret is too late");
@@ -636,7 +636,7 @@ fn live_codes_restart_and_replacing_one_group_keeps_the_other() {
     let joiner = at("Joiner");
     let other = at("Other");
     let err = joiner.call("group_join_code", &json!({"code": old["code"], "anchor": old["anchor"]})).unwrap_err();
-    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
     assert_eq!(join_by(&joiner, &host, family_code["code"].as_str().unwrap())["group"], family);
     assert_eq!(join_by(&other, &host, club_code["code"].as_str().unwrap())["group"], club);
     host.close();
@@ -659,12 +659,12 @@ fn strikes_survive_restart_and_retire_only_the_invite_they_target() {
     let wrong = json!({"code": bad, "anchor": family_code["anchor"]});
     for _ in 0..2 {
         let err = joiner.call("group_join_code", &wrong).unwrap_err();
-        assert!(format!("{err:#}").contains("not right"), "{err:#}");
+        assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
     }
     host.close();
     let host = at("Host");
     let err = joiner.call("group_join_code", &wrong).unwrap_err();
-    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
     let err = joiner.call("group_join_code", &json!({"code": family_code["code"], "anchor": family_code["anchor"]})).unwrap_err();
     assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
     assert_eq!(join_by(&joiner, &host, club_code["code"].as_str().unwrap())["group"], club);
@@ -715,7 +715,7 @@ fn groups_off_retires_codes_and_restart_cannot_restore_them() {
     let stale = std::fs::read(&file).unwrap();
     let wrong = wrong_code(invite["code"].as_str().unwrap());
     let error = joiner.call("group_join_code", &json!({"code": wrong, "wait_secs": 15})).unwrap_err();
-    assert!(format!("{error:#}").contains("not right"), "{error:#}");
+    assert!(format!("{error:#}").contains("not being shown any more"), "{error:#}");
     call(&host, "groups_set_enabled", json!({"on": false}));
     let announcements = code_announcement_count(&host);
     assert!(announcements > 0);
@@ -752,7 +752,7 @@ fn a_new_roster_without_inviter_admin_retires_its_saved_code() {
     let invite = call(&host, "group_invite_code", json!({"group": group}));
     let wrong = wrong_code(invite["code"].as_str().unwrap());
     let error = joiner.call("group_join_code", &json!({"code": wrong, "wait_secs": 15})).unwrap_err();
-    assert!(format!("{error:#}").contains("not right"), "{error:#}");
+    assert!(format!("{error:#}").contains("not being shown any more"), "{error:#}");
     host.close();
 
     // Install a signed successor roster, as if another branch had won. There is no demotion button.
@@ -893,7 +893,9 @@ fn a_nearby_invite_shows_the_same_words_and_joins_after_the_inviters_tap() {
     assert_eq!(got.len(), 1);
     let i = &got[0];
     assert_eq!(i["words"], json!(words), "both phones show the same three words");
-    assert_eq!((i["name"].as_str(), i["members"].as_u64(), i["from"].as_str(), i["invite"].as_str()), (Some("Family"), Some(1), Some("Desk"), Some(invite.as_str())));
+    // Before the inviter taps on the words the invited device knows only who invites (the name the Nearby exchange gave) and the words:
+    // not the group, its name or its size.
+    assert_eq!((i["name"].as_str(), i["members"].as_u64(), i["group"].as_str(), i["from"].as_str(), i["invite"].as_str()), (Some(""), Some(0), Some(""), Some("Desk"), Some(invite.as_str())));
     println!("RESULT nearby_words {words:?}");
     // Nothing was linked by it.
     assert!(call(&a, "status", json!({}))["peers"].as_array().unwrap().is_empty());
@@ -908,6 +910,7 @@ fn a_nearby_invite_shows_the_same_words_and_joins_after_the_inviters_tap() {
         call(&a, "group_invite_confirm", json!({"invite": invite}));
         let done = join.join().unwrap();
         assert_eq!(done["group"], g.as_str());
+        assert_eq!(done["already_member"], false);
     });
     assert_eq!(group_of(&d, &g).unwrap()["members"], 2);
     wait("A holds both", 30, || group_of(&a, &g).is_some_and(|x| x["members"] == 2));
@@ -4219,7 +4222,7 @@ fn a_join_through_an_invite_link_takes_only_the_group_and_history_the_link_names
     let e = at("Easel");
     std::thread::sleep(std::time::Duration::from_secs(3));
     let err = ask(&e, &work_code, &club_anchor).expect_err("another group than the link names");
-    assert!(format!("{err:#}").contains("not right"), "{err:#}");
+    assert!(format!("{err:#}").contains("not being shown any more"), "{err:#}");
     assert!(group_of(&e, &work).is_none() && group_of(&e, &club).is_none());
 
     // The original anchor survives later changes. F also remembers it across a restart while A approves.
