@@ -224,3 +224,112 @@ mod tests {
         assert_eq!(std::fs::read_to_string(tmp.path().join("verify/group-codes.json")).unwrap(), "[]");
     }
 }
+
+#[cfg(test)]
+mod strike_tests {
+    use super::*;
+    use cache_groups::{GroupState, Roster};
+    use cache_store::keys::SecretKey;
+
+    const GROUP: GroupId = [9; 16];
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        me: SecretKey,
+        groups: Saved,
+        roster: Hash,
+    }
+
+    fn fixture() -> Fixture {
+        let me = SecretKey::generate();
+        let first = Roster::create(GROUP, "Family", &me, [0; 64], 1);
+        let roster = first.hash();
+        let groups = Saved { groups: vec![GroupState::new(first).unwrap()], ..Saved::default() };
+        Fixture { dir: tempfile::tempdir().unwrap(), me, groups, roster }
+    }
+
+    impl Fixture {
+        fn open(&self) -> Codes {
+            Codes::open(self.dir.path(), &self.groups, self.me.public(), 1)
+        }
+
+        fn file(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("group-codes.json")).unwrap()
+        }
+    }
+
+    /// One proof from `who`: `right` says whether the secret it sent is the real one.
+    fn ask(codes: &Codes, f: &Fixture, who: &SecretKey, anchor: Option<Anchor>, right: bool) -> Result<Code> {
+        let _ = who;
+        codes.authorize(anchor, &f.groups, 2, |_| right)
+    }
+
+    fn msg(r: Result<Code>) -> String {
+        format!("{:#}", r.err().expect("refused"))
+    }
+
+    #[test]
+    fn three_wrong_proofs_from_one_stranger_do_not_kill_a_code_another_device_uses() {
+        let f = fixture();
+        let codes = f.open();
+        let code = codes.issue(GROUP, f.roster, 1).unwrap();
+        let (stranger, friend) = (SecretKey::generate(), SecretKey::generate());
+        for _ in 0..3 {
+            assert!(ask(&codes, &f, &stranger, Some(code.anchor()), false).is_err());
+        }
+        // The stranger is out: even the right proof from it is refused, and the proof is never checked.
+        assert!(ask(&codes, &f, &stranger, Some(code.anchor()), true).is_err());
+        // The strikes are on disk before any reply: a restart keeps them.
+        drop(codes);
+        let codes = f.open();
+        assert!(ask(&codes, &f, &stranger, Some(code.anchor()), true).is_err());
+        // Another device, with the right proof, is let in.
+        assert_eq!(ask(&codes, &f, &friend, Some(code.anchor()), true).unwrap().secret, code.secret);
+    }
+
+    #[test]
+    fn the_total_cap_of_ten_wrong_proofs_still_drops_the_code() {
+        let f = fixture();
+        let codes = f.open();
+        let code = codes.issue(GROUP, f.roster, 1).unwrap();
+        let ids: Vec<SecretKey> = (0..5).map(|_| SecretKey::generate()).collect();
+        // Nine wrong proofs from three identities (three each): the code is still live for a fourth.
+        for who in &ids[..3] {
+            for _ in 0..3 {
+                assert!(ask(&codes, &f, who, Some(code.anchor()), false).is_err());
+            }
+        }
+        assert!(f.file().contains("secret"), "still saved after nine: {}", f.file());
+        // The tenth, from a new identity, drops it for everyone.
+        assert!(ask(&codes, &f, &ids[3], Some(code.anchor()), false).is_err());
+        assert_eq!(f.file(), "[]");
+        assert!(ask(&codes, &f, &ids[4], Some(code.anchor()), true).is_err());
+    }
+
+    #[test]
+    fn every_refusal_that_is_not_the_full_link_case_reads_the_same() {
+        let f = fixture();
+        let codes = f.open();
+        let code = codes.issue(GROUP, f.roster, 1).unwrap();
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let wrong = msg(ask(&codes, &f, &a, Some(code.anchor()), false));
+        // No live code for that group.
+        let elsewhere = msg(ask(&codes, &f, &a, Some(Anchor::Group([1; 16])), true));
+        // The requester's own strikes are used up.
+        ask(&codes, &f, &a, Some(code.anchor()), false).unwrap_err();
+        let third = msg(ask(&codes, &f, &a, Some(code.anchor()), false));
+        let blocked = msg(ask(&codes, &f, &a, Some(code.anchor()), true));
+        // The code is dropped by the cap.
+        for _ in 0..3 {
+            let _ = ask(&codes, &f, &b, Some(code.anchor()), false);
+        }
+        for _ in 0..4 {
+            let _ = ask(&codes, &f, &SecretKey::generate(), Some(code.anchor()), false);
+        }
+        let dropped = msg(ask(&codes, &f, &SecretKey::generate(), Some(code.anchor()), true));
+        let none = msg(ask(&codes, &f, &SecretKey::generate(), None, true));
+        for other in [&elsewhere, &third, &blocked, &dropped, &none] {
+            assert_eq!(&wrong, other);
+        }
+    }
+}

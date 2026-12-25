@@ -524,6 +524,56 @@ fn three_wrong_secrets_end_a_code_even_for_the_right_one_after() {
 }
 
 #[test]
+fn unsigned_junk_requests_cost_no_strike() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, d, g, _hub) = admin_and_stranger(tmp.path());
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let bad = wrong_code(&code);
+    // An older Cache's unsigned request, with a wrong proof, again and again: refused before any code is looked at.
+    std::fs::write(tmp.path().join("d/group-join-unsigned"), "").unwrap();
+    for _ in 0..4 {
+        let e = d.call("group_join_code", &json!({"code": bad})).expect_err("an unsigned request is refused");
+        assert!(format!("{e:#}").contains("Update Cache on this device to join this group"), "{e:#}");
+    }
+    assert_eq!(call(&a, "test_group_state", json!({}))["code"], true, "the code is still live");
+    std::fs::remove_file(tmp.path().join("d/group-join-unsigned")).unwrap();
+    join_by(&d, &a, &code);
+    assert_eq!(group_of(&d, &g).unwrap()["members"], 2);
+    a.close();
+    d.close();
+}
+
+#[test]
+fn three_wrong_proofs_from_one_stranger_leave_the_code_for_another_device() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = common::free_port();
+    let _hub = common::rnsd::server(port, None);
+    let at = |name: &str| engine_on(&tmp.path().join(name), name, format!("127.0.0.1:{port}"));
+    let (a, stranger, friend) = (at("Desk"), at("Stranger"), at("Friend"));
+    let g = call(&a, "group_create", json!({"name": "Family"}))["group"].as_str().unwrap().to_string();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let code = call(&a, "group_invite_code", json!({"group": g}))["code"].as_str().unwrap().to_string();
+    let bad = wrong_code(&code);
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        let e = stranger.call("group_join_code", &json!({"code": bad})).expect_err("a wrong secret is refused");
+        said.push(format!("{e:#}"));
+    }
+    // Once the stranger is out, even the right secret from it is refused, in the same words.
+    let e = stranger.call("group_join_code", &json!({"code": code})).expect_err("the stranger is out");
+    said.push(format!("{e:#}"));
+    assert!(said.iter().all(|s| s == &said[0]), "{said:?}");
+    assert_eq!(call(&a, "test_group_state", json!({}))["code"], true, "the code is still live");
+    // The friend, a different device, joins with the right code.
+    join_by(&friend, &a, &code);
+    assert_eq!(group_of(&friend, &g).unwrap()["members"], 2);
+    assert!(group_of(&stranger, &g).is_none());
+    for x in [a, stranger, friend] {
+        x.close();
+    }
+}
+
+#[test]
 fn two_wrong_secrets_do_not_end_a_code() {
     let tmp = tempfile::tempdir().unwrap();
     let (a, d, g, _hub) = admin_and_stranger(tmp.path());
