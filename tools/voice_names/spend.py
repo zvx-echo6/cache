@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 LUNA = "gpt-6-luna"
 SOL = "gpt-6.2-sol"
 HAIKU = "claude-haiku-5-5"
+GEMINI = "gemini-3.1-flash-lite"
 
 # Nanodollars per token: uncached input, cached input, output.
 RATES = {LUNA: (100, 10, 500), SOL: (2000, 100, 10000)}
@@ -26,7 +27,7 @@ PICODOLLARS_PER_NANODOLLAR = 1000
 FRAMING_TOKENS = 4096
 BOISE = ZoneInfo("America/Boise")
 BATCH_MODELS = {"luna": LUNA, "sol": SOL, "judge": SOL, "tie-breaker": HAIKU}
-STAGE_ALLOWANCES = {"blind": 71, "judge": 42, "tie-breaker": 4.5}
+STAGE_ALLOWANCES = {"blind": 71, "judge": 42, "tie-breaker": 4.5, "gemini": 2.0}
 STAGE_CAP_NUSD = {stage: int(cap * NANODOLLARS) for stage, cap in STAGE_ALLOWANCES.items()}
 OVERALL_USD = 110
 HELD_USD = 3
@@ -37,9 +38,15 @@ PRIOR_BUDGETS = (
      "held_reserve_usd": 3, "overall_cap_usd": 110},
     {"allowances_usd": {"blind": 71, "judge": 42, "tie-breaker": 3.5}, "anthropic_cap_usd": 3.5,
      "held_reserve_usd": 3, "overall_cap_usd": 110},
+    {"allowances_usd": {"blind": 71, "judge": 42, "tie-breaker": 4.5}, "anthropic_cap_usd": 4.5,
+     "held_reserve_usd": 3, "overall_cap_usd": 110},
 )
 MAX_IN_FLIGHT = 10
 ANTHROPIC_USD = STAGE_ALLOWANCES["tie-breaker"]
+GEMINI_USD = STAGE_ALLOWANCES["gemini"]
+GEMINI_REVIEW_LIMIT = 200
+# Tie-break provider by stage suffix. Gemini is not an OpenAI-style Batch stage.
+TIEBREAK_PROVIDERS = {"tie-breaker": "anthropic", "gemini": "google"}
 REQUEST_ATTEMPTS = 2
 HAIKU_REVIEW_LIMIT = 200
 HAIKU_REVIEW_STOP = 5
@@ -148,12 +155,14 @@ class BatchPricing:
         ]:
             raise ValueError("unexpected pricing columns")
         self.rates = {}
+        self.gemini_record = json.loads(Path(__file__).with_name("gemini-pricing.json").read_bytes())
         for provider, models in (
             ("openai", (LUNA, SOL)),
             ("anthropic", (HAIKU,)),
+            ("google", (GEMINI,)),
         ):
-            source = record[provider]
-            if source["tier"] != "batch" or not source["url"] or not source["date_read"]:
+            source = (self.gemini_record if provider == "google" else record)[provider]
+            if source["tier"] != ("standard" if provider == "google" else "batch") or not source["url"] or not source["date_read"]:
                 raise ValueError("missing official pricing provenance")
             for model in models:
                 for context in ("short", "long"):
@@ -165,6 +174,8 @@ class BatchPricing:
                     self.rates[provider, model, context] = rates
 
     def rate(self, provider, model, input_tokens=0):
+        if provider == "google":
+            return self.rates[provider, model, "short"]
         bound = self.record[provider]["short_context_max_input"]
         return self.rates[provider, model, "short" if input_tokens <= bound else "long"]
 
@@ -190,6 +201,14 @@ class BatchPricing:
                     or tokens(usage.get("total_tokens", input_total + output)) != input_total + output
                     or reasoning > output):
                 raise ValueError("inconsistent usage details")
+        elif provider == "google":
+            # The Gemini client normalises usageMetadata: output_tokens is candidates plus thoughts.
+            input_total = tokens(usage["input_tokens"])
+            cached = tokens(usage.get("cached_tokens", 0))
+            short = long = 0
+            reasoning = tokens(usage.get("thinking_tokens", 0))
+            if cached > input_total or reasoning > output:
+                raise ValueError("inconsistent Gemini usage")
         else:
             if (usage.get("service_tier") not in (None, "standard", "batch")
                     or usage.get("inference_geo") not in (None, "global")
@@ -450,7 +469,7 @@ class BatchLedger(Ledger):
         self.pricing = pricing
         self.dispatch_cap = (OVERALL_USD - HELD_USD) * NANODOLLARS
         self.stage_spend = dict.fromkeys(STAGE_ALLOWANCES, 0)
-        self.provider_spend = dict.fromkeys(("openai", "anthropic"), 0)
+        self.provider_spend = dict.fromkeys(("openai", "anthropic", "google"), 0)
         self.pending_batches = {}
         self.max_in_flight = max_in_flight
         self.collected_batches = 0
@@ -570,7 +589,7 @@ class BatchLedger(Ledger):
         super().apply(event)
         if kind == "response" and event["usage"] is not None:
             self.actual_pusd += event["usage"]["cost_pusd"]
-        self.stage_spend[request["allowance"]] += delta
+        self.stage_spend[request["allowance"]] = self.stage_spend.get(request["allowance"], 0) + delta
         self.provider_spend[request["provider"]] += delta
 
     @property
@@ -616,8 +635,8 @@ class BatchLedger(Ledger):
 
     def reservation(self, stage, provider, spec, attempt):
         suffix = stage.rsplit("/", 1)[-1]
-        model = BATCH_MODELS[suffix]
-        if (provider == "anthropic") != (suffix == "tie-breaker") or spec["body"]["model"] != model:
+        model = GEMINI if suffix == "gemini" else BATCH_MODELS[suffix]
+        if provider != TIEBREAK_PROVIDERS.get(suffix, "openai") or spec["body"].get("model", model) != model:
             raise Stop("provider or model does not match the budgeted stage")
         allowance = "blind" if suffix in ("luna", "sol") else suffix
         body = spec["body"]
@@ -628,7 +647,8 @@ class BatchLedger(Ledger):
             body.get("inference_geo") not in (None, "global") or body.get("speed") not in (None, "standard")
         ):
             raise Stop("Haiku requires the recorded global pricing")
-        output_limit = tokens(body["max_tokens" if provider == "anthropic" else "max_output_tokens"])
+        output_limit = tokens(body["generationConfig"]["maxOutputTokens"] if provider == "google"
+                              else body["max_tokens" if provider == "anthropic" else "max_output_tokens"])
         input_limit = len(encode(body).encode()) + FRAMING_TOKENS
         if provider == "anthropic" and input_limit >= self.pricing.record[provider]["short_context_max_input"]:
             raise Stop(f"Haiku request for {spec['ids'][0]} exceeds the short-context input bound.")
@@ -663,11 +683,12 @@ class BatchLedger(Ledger):
             exceeded.append("held_reserve")
         for stage, cap in STAGE_CAP_NUSD.items():
             added = sum(request["reserve_nusd"] for request in requests if request["allowance"] == stage)
-            if self.stage_spend[stage] + added > cap:
+            if self.stage_spend.get(stage, 0) + added > cap:
                 exceeded.append(stage)
-        added = sum(request["reserve_nusd"] for request in requests if request["provider"] == "anthropic")
-        if self.provider_spend["anthropic"] + added > STAGE_CAP_NUSD["tie-breaker"]:
-            exceeded.append("anthropic")
+        for provider, stage in (("anthropic", "tie-breaker"), ("google", "gemini")):
+            added = sum(request["reserve_nusd"] for request in requests if request["provider"] == provider)
+            if self.provider_spend[provider] + added > STAGE_CAP_NUSD[stage]:
+                exceeded.append(provider)
         if exceeded:
             event = {
                 "event": "stop", "reason": "request_cap", "limits": exceeded,
@@ -723,6 +744,35 @@ class BatchLedger(Ledger):
         review = self.notes.get("haiku_review")
         return not (review and review["has_results"] and self.haiku_review_approved())
 
+    def gemini_review_approved(self):
+        review = self.notes.get("gemini_review")
+        approval = self.notes.get("gemini_review_approved")
+        return bool(review and approval and all(approval[key] == review[key] for key in ("batch_id", "sha256")))
+
+    def gemini_pilot(self):
+        """True until a review sheet with results has been approved."""
+        review = self.notes.get("gemini_review")
+        return not (review and review["has_results"] and self.gemini_review_approved())
+
+    def abandon_rejected_batch(self, key, at):
+        """Record an operator-reviewed abandonment of one Batch whose create the provider rejected.
+
+        Only a job that has a create intent and no batch_submitted may be abandoned. Nothing was created
+        at the provider, so every request is returned unbilled and its items can be worked again.
+        """
+        batch = self.pending_batches.get(key)
+        if batch is None:
+            raise Stop(f"Batch job {key} is not pending in this ledger.", 2)
+        if "batch_submitted" in batch or "batch_create_intent" not in batch:
+            raise Stop("Only a created-intent job with no submission can be abandoned.", 2)
+        self.append({"event": "batch_abandoned_rejected", "key": key, "at": at, "provider": batch["provider"]})
+        self.append({
+            "event": "batch_terminal", "key": key, "batch": None, "files": {},
+            "responses": [self.receipt(request, None, None, [], "cancelled_unfinished")
+                          for request in batch["requests"]],
+            "cancelled_unfinished_ids": [item_id for request in batch["requests"] for item_id in request["ids"]],
+        })
+
     def reserve_batch(self, key, stage, specs, file_sha256, *, provider="openai", save_input=None):
         with self.lock:
             if len(self.pending_batches) >= self.max_in_flight:
@@ -762,9 +812,9 @@ class BatchLedger(Ledger):
             "cancelled_unfinished_ids": [item_id for request in batch["requests"] for item_id in request["ids"]],
         })
 
-    def reserve_tiebreak(self, stage, spec):
+    def reserve_tiebreak(self, stage, spec, provider="anthropic"):
         with self.lock:
-            request = self.reservation(stage, "anthropic", spec, len(self.attempts) + 1)
+            request = self.reservation(stage, provider, spec, len(self.attempts) + 1)
             self.enforce_budget([request])
             self.append(request)
             return self.attempts[request["attempt"]]

@@ -10,7 +10,7 @@ from batch import BatchPaused
 from ipa import canonical, to_joe
 from language_context import LANGUAGES, flags_for, metadata
 from spend import (
-    BATCH_MODELS, NANODOLLARS, PICODOLLARS_PER_NANODOLLAR, STAGE_CAP_NUSD, Stop, encode, usd,
+    BATCH_MODELS, GEMINI, NANODOLLARS, PICODOLLARS_PER_NANODOLLAR, STAGE_CAP_NUSD, Stop, encode, usd,
 )
 
 CALIBRATION_SIZE = 250
@@ -429,12 +429,12 @@ def batch_receipt_rates(ledger, strata):
 
 
 def fallback_rate(ledger, stage, unit):
-    if stage == "tie-breaker":
-        provider, quantities = "anthropic", (118.58, 28.43)
+    if stage in ("tie-breaker", "gemini"):
+        provider, quantities = ("google" if stage == "gemini" else "anthropic"), (118.58, 28.43)
     else:
         provider = "openai"
         quantities = IDAHO_TOKEN_FALLBACK[unit][BATCH_STAGES.index(stage)]
-    rates = ledger.pricing.rate(provider, BATCH_MODELS[stage])
+    rates = ledger.pricing.rate(provider, GEMINI if stage == "gemini" else BATCH_MODELS[stage])
     return sum(Fraction(str(quantity)) * rate for quantity, rate in zip(quantities, (rates[0], rates[2])))
 
 
@@ -446,6 +446,7 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
         (phase, stage): ledger.stage_progress(f"{phase}/{stage}", forecast=True)
         for phase in ("cal", "full") for stage in BATCH_STAGES
     }
+    gemini_states = {phase: ledger.stage_progress(f"{phase}/gemini", forecast=True) for phase in ("cal", "full")}
     counts = defaultdict(Counter)
     remaining = defaultdict(list)
     held = set()
@@ -491,10 +492,14 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
         if (needs_corroboration(row, reads["luna"], reads["sol"], choices, reads["judge"])
                 and tiebreak_slots(row, published, protected)):
             count["tie_eligible"] += 1
-            if reads["tie-breaker"] is None:
-                if "tie-breaker" in ready:
-                    remaining["tie-breaker"].append(item_id)
-                    count["tie-breaker"] += 1
+            gemini, gemini_blocked = gemini_states[phase]
+            if reads["tie-breaker"] is None and item_id in gemini:
+                if not gemini[item_id].get("confirmed"):
+                    held.add(item_id)
+            elif reads["tie-breaker"] is None:
+                if item_id not in gemini_blocked:
+                    remaining["gemini"].append(item_id)
+                    count["gemini"] += 1
                 else:
                     held.add(item_id)
             elif not reads["tie-breaker"].get("confirmed"):
@@ -504,7 +509,7 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
     reserves = ledger.in_flight_reserves()
     accounted = ledger.spent - sum(reserves.values())
     stage_totals = {
-        stage: {"cap_nusd": cap, "accounted_nusd": ledger.stage_spend[stage] - reserves[stage],
+        stage: {"cap_nusd": cap, "accounted_nusd": ledger.stage_spend.get(stage, 0) - reserves[stage],
                 "trend_remaining_nusd": 0, "high_remaining_nusd": 0}
         for stage, cap in STAGE_CAP_NUSD.items()
     }
@@ -524,9 +529,10 @@ def batch_projection(ledger, items, sample_ids, published=None, protected=None):
             "luna": (count["luna"], count["luna"]),
             "sol": (count["sol"], count["sol"]),
             "judge": (count["judge"] + unknown * judge_rate, count["judge"] + unknown * judge_high),
-            "tie-breaker": (
-                count["tie-breaker"] + (count["judge"] + unknown * judge_rate) * tie_rate,
-                count["tie-breaker"] + count["judge"] * (1 if unit == "locality" else tie_rate)
+            "tie-breaker": (0, 0),
+            "gemini": (
+                count["gemini"] + (count["judge"] + unknown * judge_rate) * tie_rate,
+                count["gemini"] + count["judge"] * (1 if unit == "locality" else tie_rate)
                 + unknown * tie_high,
             ),
         }
@@ -773,7 +779,7 @@ def language_counts(ledger, items, stored, confirmed):
             row["luna_results"] += item_id in by_role["luna"]
             row["sol_results"] += item_id in by_role["sol"]
             row["judge_results"] += item_id in by_role["judge"]
-            row["haiku_results"] += item_id in by_role["tie-breaker"]
+            row["haiku_results"] += item_id in by_role["tie-breaker"] or item_id in by_role["gemini"]
             row["haiku_confirmed"] += item_id in confirmed
             row["stored"] += item_id in stored
     return counts

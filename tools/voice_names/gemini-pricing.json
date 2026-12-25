@@ -1,0 +1,17 @@
+{
+  "currency": "USD",
+  "unit": "million_tokens",
+  "google": {
+    "url": "https://ai.google.dev/gemini-api/docs/pricing (served at https://aistudio.google.com/docs/pricing)",
+    "date_read": "2026-12-24",
+    "tier": "standard",
+    "note": "Synchronous generateContent at Standard rates. No context-length tiers for this model. Explicit caching is not supported, so cache writes are priced as ordinary input. The output rate covers thinking tokens.",
+    "models": {
+      "gemini-3.1-flash-lite": {
+        "short": ["0.25", "0.025", "1.50", "0.25", "0.25"],
+        "long": ["0.25", "0.025", "1.50", "0.25", "0.25"]
+      }
+    }
+  },
+  "rate_order": ["input", "cached_input", "output", "cache_write_short_ttl", "cache_write_long_ttl"]
+}

@@ -113,8 +113,13 @@ def evaluate(request, message, batch_id):
     if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
             or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str)):
         return result
+    return decide(context, content[0]["text"], result)
+
+
+def decide(context, text, result):
+    """Shared tie-break rule: strict JSON choice, mapped and checked against the blind reads."""
     try:
-        output = strict_json(content[0]["text"])
+        output = strict_json(text)
     except (ValueError, RecursionError):
         return result
     if not isinstance(output, dict) or set(output) != {"choice"}:
@@ -334,7 +339,7 @@ def corroborations(ledger):
     for request in ledger.attempts.values():
         context = request.get("tiebreak")
         receipt = request.get("response")
-        if not (context and receipt and not receipt["accounting_stop"]):
+        if not (context and receipt and not receipt["accounting_stop"] and request.get("provider") == "anthropic"):
             continue
         for result in receipt["results"]:
             if not result["confirmed"]:

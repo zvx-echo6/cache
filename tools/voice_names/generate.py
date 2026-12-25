@@ -17,6 +17,7 @@ from batch import (
     BATCH_GROUPING, BatchAPI, BatchPaused, BatchSession, NoRedirect, admin_region, collect_pending, digest,
     replace_file, strict_json,
 )
+import gemini
 import haiku
 from ipa import to_joe
 from language_context import FIELDS as LANGUAGE_FIELDS, flags_for, metadata, validate as validate_languages
@@ -652,6 +653,17 @@ PRE_TIEBREAK_CAP_SOURCE = {
     "spend.py": "820d8b004bb8dac1d47c8acd61ab0db433589ed554a39fa13028f4808c282f9a",
     "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
 }
+# dcb1186b (A18): the live ledger source before the Gemini tie-breaker. batch.py, language_context.py and
+# na_feed.py are unchanged since then; haiku.py changed (provider filter in corroborations).
+PRE_GEMINI_SOURCE = {
+    "generate.py": "fa1f64a00c27e1f698b2779c6377f575447ae6991acd5467d08cf7f87b9c164b",
+    "pipeline.py": "9c53c312f12920b70df71b4d9cfa03d5752fb0c49bdee1a71735230b0ce0fb58",
+    "spend.py": "d4d1dce39c2cf179f7fe6f67351cebe769346412cadc8f6dc0fc1ba8f895bd47",
+    "ipa.py": "1e63a02e7634f819d4dd730c33591d23f43b57285f72c0fd21cf1acfa1c9cef1",
+    "haiku.py": "2fcfbbe91e1e93fdd72e377482b83899ff93f2c17f2cd03e9bf958efc5f2c9cd",
+}
+# The one rejected Anthropic Batch create (HTTP 400, never created at the provider, nothing charged).
+ABANDONABLE_REJECTED_BATCH = "043990f06151ff7d9dcf5a7a57ac00221294c1de644df4e4cb2dc7274653f98b"
 LEDGER_PREDECESSORS = (
     PRE_CANONICAL_SOURCE, PRE_SELECTION_SOURCE, PRE_CAP_RAISE_SOURCE, PRE_PARALLEL_SOURCE, PRE_QUEUE_RETRY_SOURCE,
     PRE_WINDOW_EXTENSION_SOURCE, PRE_ALL_DAY_SOURCE, PRE_CANCEL_23H_SOURCE, PRE_JUDGE_CAP_SOURCE,
@@ -768,7 +780,7 @@ def live(args):
 
 
 def finish_batch_session(ledger, out_path, items, selection):
-    confirmed = haiku.corroborations(ledger)
+    confirmed = haiku.corroborations(ledger) | gemini.corroborations(ledger)
     stored = save_decisions(out_path, ledger, items, selection, confirmed, accept_without_baseline=True)
     summary = ledger.summary()
     languages = language_counts(ledger, items, stored, confirmed)
@@ -791,6 +803,8 @@ def finish_batch_session(ledger, out_path, items, selection):
         "language_counts": languages or {}, "haiku_confirmed": len(confirmed),
         "language_context_by_id": {item["id"]: metadata(item) for item in items if flags_for(item)},
         "haiku_review_approved": ledger.haiku_review_approved(),
+        "gemini_confirmed": len(gemini.corroborations(ledger)),
+        "gemini_review_approved": ledger.gemini_review_approved(),
         "published_first": ledger.contract["published_first"],
         "published_sha256": ledger.contract.get("published_sha256"),
     }
@@ -814,7 +828,7 @@ def batch_contract(raw_items, args):
         haiku_api_version=haiku.API_VERSION,
         published_first=args.published_readings is not None,
     )
-    for name in ("batch.py", "haiku.py", "language_context.py", "na_feed.py"):
+    for name in ("batch.py", "haiku.py", "gemini.py", "language_context.py", "na_feed.py"):
         contract["source_sha256"][name] = digest(pathlib.Path(__file__).with_name(name).read_bytes())
     return contract
 
@@ -848,7 +862,8 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
                         sources | a13_transport | PRE_ALL_DAY_SOURCE,
                         sources | a14_transport | PRE_CANCEL_23H_SOURCE,
                         sources | a15_transport | PRE_JUDGE_CAP_SOURCE,
-                        sources | a16_transport | PRE_TIEBREAK_CAP_SOURCE),
+                        sources | a16_transport | PRE_TIEBREAK_CAP_SOURCE,
+                        {name: value for name, value in sources.items() if name != "gemini.py"} | PRE_GEMINI_SOURCE),
     )
 
 
@@ -910,6 +925,11 @@ def batch_live(args):
     if approved_path.resolve() in (items_path, ledger_path, out_path):
         raise Stop("The Haiku approval file must use a separate path.", 2)
     haiku_enabled = bool(args.haiku_key_env or args.haiku_loopback_port)
+    gemini_enabled = bool(args.gemini_key_env or args.gemini_loopback_port)
+    gemini_approved_path = (args.gemini_review_approval
+                            or ledger_path.with_name(ledger_path.name + ".gemini-approval.json"))
+    if gemini_approved_path.resolve() in (items_path, ledger_path, out_path, approved_path.resolve()):
+        raise Stop("The Gemini approval file must use a separate path.", 2)
     with open_batch_ledger(ledger_path, contract, pricing,
                            max_in_flight=args.max_in_flight or MAX_IN_FLIGHT) as ledger:
         session = BatchSession(
@@ -946,6 +966,11 @@ def batch_live(args):
                 raise BatchPaused("Awaiting the single job authorized by this cap resume.")
 
         try:
+            if args.abandon_rejected_batch:
+                # Operator-reviewed: the one Anthropic create the provider rejected (HTTP 400, never created, no charge).
+                if args.abandon_rejected_batch != ABANDONABLE_REJECTED_BATCH:
+                    raise Stop("Only the recorded rejected Anthropic Batch create can be abandoned.", 2)
+                ledger.abandon_rejected_batch(args.abandon_rejected_batch, session.now().isoformat())
             if args.clear_closeout_overdue:
                 # Reviewed by the operator: only unblocks dispatch; pricing, results and reservations are untouched.
                 ledger.review_closeout_overdue(args.clear_closeout_overdue, session.now().isoformat())
@@ -1009,6 +1034,29 @@ def batch_live(args):
                 if "haiku_complete" not in ledger.notes:
                     ledger.append({"event": "haiku_complete", "confirmed": len(haiku.corroborations(ledger))})
                 print("OpenAI and Haiku passes finished.", flush=True)
+            elif gemini_enabled:
+                if ledger.pending_batches:
+                    raise BatchPaused("Collect the pending Batch jobs before the Gemini tie-breaker.")
+                if collect_only:
+                    raise BatchPaused("Collection finished. The Gemini tie-breaker has work ready to submit.")
+                key = ("gemini-loopback-fixture-key" if args.gemini_loopback_port is not None
+                       else gemini.key_from_environment(args.gemini_key_env))
+                runner = gemini.GeminiSession(
+                    ledger, gemini.GeminiAPI(key, args.gemini_loopback_port),
+                )
+                stages = list(gemini.gemini_work(ledger, tiebreak_work(ledger, items, selection)))
+                for stage, work in stages:
+                    if work:
+                        runner.run(stage, work, gemini_approved_path)
+                gemini.review_gate(ledger, gemini_approved_path)
+                if all(row["item"]["id"] in accepted.keys() | blocked
+                       for stage, work in stages for accepted, blocked in [ledger.stage_progress(stage)]
+                       for row in work):
+                    if "haiku_complete" not in ledger.notes:
+                        # Tie-breaking is finished: Haiku decided its share, Gemini the rest.
+                        ledger.append({"event": "haiku_complete", "tie_breaker": "gemini",
+                                       "confirmed": len(haiku.corroborations(ledger) | gemini.corroborations(ledger))})
+                    print("OpenAI, Haiku and Gemini passes finished.", flush=True)
             else:
                 print("OpenAI passes finished. See the ledger for held IDs and tie-breaker work.", flush=True)
         except BatchPaused as pause:
@@ -1065,11 +1113,20 @@ def main():
     parser.add_argument("--haiku-reconcile-batch-id",
                         help="terminal Anthropic batch ID to verify after an ambiguous create outcome")
     parser.add_argument("--haiku-loopback-port", type=int, help="test only, Anthropic fixture on 127.0.0.1")
+    parser.add_argument("--gemini-key-env", metavar="VARIABLE_NAME",
+                        help="name of the operator-supplied Gemini API key environment variable (GEMINI_API_KEY)")
+    parser.add_argument("--gemini-review-approval", type=pathlib.Path,
+                        help="JSON approval with the reviewed Gemini batch_id and review sheet sha256")
+    parser.add_argument("--gemini-loopback-port", type=int, help="test only, Gemini fixture on 127.0.0.1")
+    parser.add_argument("--abandon-rejected-batch", metavar="BATCH_KEY",
+                        help="record the one rejected Anthropic Batch create as abandoned at no charge")
     args = parser.parse_args()
     try:
         if args.mode != "batch" and (
             args.collect_and_cancel or args.resume_cap_stop or args.clear_closeout_overdue or args.published_readings or args.kokoro_tokens or args.haiku_key_env
             or args.haiku_review_approval or args.haiku_reconcile_batch_id or args.haiku_loopback_port is not None
+            or args.gemini_key_env or args.gemini_review_approval or args.gemini_loopback_port is not None
+            or args.abandon_rejected_batch
             or args.max_in_flight is not None
         ):
             raise Stop("Published-first input and Batch closeout require --mode batch.", 2)
@@ -1081,6 +1138,12 @@ def main():
             args.loopback_port is None or not 1 <= args.haiku_loopback_port <= 65535
         ):
             raise Stop("Haiku loopback requires the OpenAI loopback and a port from 1 to 65535.", 2)
+        if args.gemini_loopback_port is not None and (
+            args.loopback_port is None or not 1 <= args.gemini_loopback_port <= 65535
+        ):
+            raise Stop("Gemini loopback requires the OpenAI loopback and a port from 1 to 65535.", 2)
+        if args.gemini_key_env and args.loopback_port is not None and args.gemini_loopback_port is None:
+            raise Stop("An OpenAI loopback run can use only a Gemini loopback transport.", 2)
         if args.haiku_key_env and args.loopback_port is not None and args.haiku_loopback_port is None:
             raise Stop("An OpenAI loopback run can use only a Haiku loopback transport.", 2)
         return run(args)

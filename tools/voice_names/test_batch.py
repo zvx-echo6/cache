@@ -773,7 +773,7 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.stage_spend["judge"], reserve)
 
     def old_judge_ledger(self, judge, tie_breaker=3.5):
-        allowances = dict(spend.STAGE_ALLOWANCES, judge=judge) | {"tie-breaker": tie_breaker}
+        allowances = {k: v for k, v in spend.STAGE_ALLOWANCES.items() if k != "gemini"} | {"judge": judge, "tie-breaker": tie_breaker}
         old = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "old"}}
         with (patch.object(spend, "STAGE_ALLOWANCES", allowances), patch.object(spend, "ANTHROPIC_USD", tie_breaker),
               BatchLedger(self.path, old, self.pricing) as ledger):
@@ -806,7 +806,7 @@ class BatchTest(unittest.TestCase):
         with self.reopen_new() as ledger:
             self.assertEqual(ledger.spent, spent)
             self.assertEqual(ledger.active_contract["allowances_usd"],
-                             {"blind": 71, "judge": 42, "tie-breaker": 4.5})
+                             {"blind": 71, "judge": 42, "tie-breaker": 4.5, "gemini": 2.0})
             self.assertEqual(ledger.active_contract["anthropic_cap_usd"], 4.5)
         updates = self.events("source_update")
         self.assertEqual(len(updates), 1)
@@ -818,7 +818,7 @@ class BatchTest(unittest.TestCase):
     def test_a_ledger_that_moved_36_to_42_replays_and_then_moves_to_4_50(self):
         # The live ledger's own history: a 36 budget, then the recorded move to 42, then this move.
         spent = self.old_judge_ledger(36, 3.5)
-        a16 = dict(spend.STAGE_ALLOWANCES, judge=42) | {"tie-breaker": 3.5}
+        a16 = {k: v for k, v in spend.STAGE_ALLOWANCES.items() if k != "gemini"} | {"judge": 42, "tie-breaker": 3.5}
         mid = {"items_sha256": "test-fixed-slate", "source_sha256": {"spend.py": "mid"}}
         with (patch.object(spend, "STAGE_ALLOWANCES", a16), patch.object(spend, "ANTHROPIC_USD", 3.5),
               BatchLedger(self.path, mid, self.pricing, resume_sources=({"spend.py": "old"},)) as ledger):
@@ -863,11 +863,11 @@ class BatchTest(unittest.TestCase):
         self.assertEqual((spend.OVERALL_USD, spend.HELD_USD), (110, 3))
 
         def forecast_for(blind, judge, tie_breaker):
-            totals = {"blind": blind, "judge": judge, "tie-breaker": tie_breaker}
+            totals = {"blind": blind, "judge": judge, "tie-breaker": tie_breaker, "gemini": 0}
 
             def forecast(ledger, *_):
                 stages = {
-                    stage: {"cap_nusd": int(cap * NANODOLLARS), "accounted_nusd": ledger.stage_spend[stage],
+                    stage: {"cap_nusd": int(cap * NANODOLLARS), "accounted_nusd": ledger.stage_spend.get(stage, 0),
                             "trend_remaining_nusd": totals[stage] - ledger.stage_spend[stage],
                             "high_remaining_nusd": totals[stage] - ledger.stage_spend[stage]}
                     for stage, cap in ledger.contract["allowances_usd"].items()
@@ -1080,10 +1080,10 @@ class BatchTest(unittest.TestCase):
 
                 def forecast(ledger, *_):
                     totals = {"blind": blind, "judge": trend - blind - NANODOLLARS,
-                              "tie-breaker": NANODOLLARS}
+                              "tie-breaker": NANODOLLARS, "gemini": 0}
                     stages = {
                         stage: {"cap_nusd": int(cap * NANODOLLARS),
-                                "accounted_nusd": ledger.stage_spend[stage],
+                                "accounted_nusd": ledger.stage_spend.get(stage, 0),
                                 "trend_remaining_nusd": totals[stage] - ledger.stage_spend[stage],
                                 "high_remaining_nusd": totals[stage] - ledger.stage_spend[stage]}
                         for stage, cap in ledger.contract["allowances_usd"].items()
@@ -1152,7 +1152,7 @@ class BatchTest(unittest.TestCase):
             self.assertEqual(ledger.dispatch_cap, 107 * NANODOLLARS)
             self.assertLess(stats["trend_total_nusd"], ledger.dispatch_cap)
             self.assertGreater(stats["high_total_nusd"], ledger.dispatch_cap)
-            self.assertGreater(stats["strata"]["word/25+"]["tie-breaker"]["high_remaining_nusd"], 0)
+            self.assertGreater(stats["strata"]["word/25+"]["gemini"]["high_remaining_nusd"], 0)
 
     def test_cli_batches_blind_and_judge_leaves_haiku_for_review(self):
         feed = self.root / "na-feed.json"
@@ -1204,7 +1204,7 @@ class BatchTest(unittest.TestCase):
         self.api.complete("batch_2", judge)
         invoke("--collect-only")
         completion, = self.events("openai_complete")
-        self.assertEqual(set(completion["remaining_ids_by_stage"]["tie-breaker"]), {"test-0", "test-1"})
+        self.assertEqual(set(completion["remaining_ids_by_stage"]["gemini"]), {"test-0", "test-1"})
         self.assertEqual(completion["providers_usd"]["anthropic"], "0.000000000")
         for line in out.read_bytes().splitlines():
             self.assertEqual(strict_json(line)["status"], "keep_joe")
