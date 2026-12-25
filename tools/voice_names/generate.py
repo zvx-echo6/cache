@@ -833,8 +833,17 @@ def batch_contract(raw_items, args):
     return contract
 
 
+def pre_gemini(sources):
+    """Source hashes as a ledger written before gemini.py existed recorded them."""
+    return {name: value for name, value in sources.items() if name != "gemini.py"}
+
+
 def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
     sources = contract["source_sha256"]
+    # Ledgers written before the Gemini tie-breaker never hashed gemini.py and saw the older haiku.py.
+    before = pre_gemini(sources) | {
+        "haiku.py": PRE_GEMINI_SOURCE["haiku.py"],
+    }
     # Migrate only the normal current transport, never a caller-supplied source replacement.
     prior_transport = {
         name: old for name, old in PRE_PARALLEL_TRANSPORT.items()
@@ -855,15 +864,15 @@ def open_batch_ledger(path, contract, pricing, *, max_in_flight=MAX_IN_FLIGHT):
         a13_transport["batch.py"] = "777e99350ac467758b98b01db886966ab3cfa472d59c2a6030a8b5d6882b1a9a"
     return BatchLedger(
         path, contract, pricing, max_in_flight=max_in_flight,
-        budget_predecessor=sources | prior_transport | PRE_CAP_RAISE_SOURCE,
-        resume_sources=(sources | prior_transport | PRE_PARALLEL_SOURCE,
-                        sources | a12_transport | PRE_QUEUE_RETRY_SOURCE,
-                        sources | a12b_transport | PRE_WINDOW_EXTENSION_SOURCE,
-                        sources | a13_transport | PRE_ALL_DAY_SOURCE,
-                        sources | a14_transport | PRE_CANCEL_23H_SOURCE,
-                        sources | a15_transport | PRE_JUDGE_CAP_SOURCE,
-                        sources | a16_transport | PRE_TIEBREAK_CAP_SOURCE,
-                        {name: value for name, value in sources.items() if name != "gemini.py"} | PRE_GEMINI_SOURCE),
+        budget_predecessor=before | prior_transport | PRE_CAP_RAISE_SOURCE,
+        resume_sources=(before | prior_transport | PRE_PARALLEL_SOURCE,
+                        before | a12_transport | PRE_QUEUE_RETRY_SOURCE,
+                        before | a12b_transport | PRE_WINDOW_EXTENSION_SOURCE,
+                        before | a13_transport | PRE_ALL_DAY_SOURCE,
+                        before | a14_transport | PRE_CANCEL_23H_SOURCE,
+                        before | a15_transport | PRE_JUDGE_CAP_SOURCE,
+                        before | a16_transport | PRE_TIEBREAK_CAP_SOURCE,
+                        before | PRE_GEMINI_SOURCE),
     )
 
 

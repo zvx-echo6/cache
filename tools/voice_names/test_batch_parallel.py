@@ -217,7 +217,7 @@ class ParallelBatchTest(unittest.TestCase):
 
     def test_a11_ledger_with_one_provider_job_opens_and_collects(self):
         predecessor = self.contract | {
-            "source_sha256": (self.contract["source_sha256"] | generate.PRE_PARALLEL_TRANSPORT
+            "source_sha256": (generate.pre_gemini(self.contract["source_sha256"]) | generate.PRE_PARALLEL_TRANSPORT
                               | generate.PRE_PARALLEL_SOURCE),
         }
         with BatchLedger(self.path, predecessor, self.pricing, max_in_flight=1) as old:
@@ -237,7 +237,7 @@ class ParallelBatchTest(unittest.TestCase):
         self.assertEqual(len(self.api.jobs), 1)
 
     def test_a12_migration_event_replays_before_opening_the_new_source(self):
-        a11 = self.contract["source_sha256"] | generate.PRE_PARALLEL_TRANSPORT | generate.PRE_PARALLEL_SOURCE
+        a11 = generate.pre_gemini(self.contract["source_sha256"]) | generate.PRE_PARALLEL_TRANSPORT | generate.PRE_PARALLEL_SOURCE
         a12 = a11 | generate.PRE_QUEUE_RETRY_SOURCE | {
             "batch.py": "77ea41e6de4ba71f18cfc26fd40befccf7d59f63f8da2e8e136abd3fb942e6fc",
         }

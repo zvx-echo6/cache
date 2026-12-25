@@ -5,6 +5,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import gemini
@@ -281,6 +282,30 @@ class GeminiTest(unittest.TestCase):
                    if strict_json(line)["event"] == "source_update"]
         self.assertEqual(len(updates), 1)
         self.assertEqual(updates[0]["budget"]["allowances_usd"]["gemini"], 2.0)
+
+
+
+    def test_the_a18_ledger_opens_through_the_real_chain_with_one_budget_update(self):
+        feed = self.root / "na-feed.json"
+        feed.write_text(encode(rows(2)), encoding="utf-8")
+        contract = generate.batch_contract(feed.read_bytes(), SimpleNamespace(
+            batch_size=50, max_output_tokens=128, batch_requests=100,
+            loopback_port=None, published_readings=None,
+        ))
+        # The source hashes the live ledger recorded in its last source_update (dcb1186b).
+        a18 = contract | {"source_sha256": generate.pre_gemini(contract["source_sha256"]) | generate.PRE_GEMINI_SOURCE}
+        before = {k: v for k, v in spend.STAGE_ALLOWANCES.items() if k != "gemini"}
+        with patch.object(spend, "STAGE_ALLOWANCES", before), BatchLedger(self.path, a18, self.pricing):
+            pass
+        for _ in range(2):
+            with generate.open_batch_ledger(self.path, contract, self.pricing) as ledger:
+                self.assertEqual(ledger.active_contract["allowances_usd"]["gemini"], 2.0)
+                self.assertEqual(ledger.active_contract["source_sha256"], contract["source_sha256"])
+        updates = [strict_json(line) for line in self.path.read_bytes().splitlines()
+                   if strict_json(line)["event"] == "source_update"]
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0]["previous_source_sha256"], a18["source_sha256"])
+        self.assertNotIn("gemini.py", updates[0]["previous_source_sha256"])
 
 
 if __name__ == "__main__":

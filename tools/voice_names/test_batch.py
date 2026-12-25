@@ -1065,7 +1065,7 @@ class BatchTest(unittest.TestCase):
             loopback_port=None, published_readings=None,
         ))
         old_contract = contract | {
-            "source_sha256": (contract["source_sha256"] | generate.PRE_PARALLEL_TRANSPORT
+            "source_sha256": (generate.pre_gemini(contract["source_sha256"]) | generate.PRE_PARALLEL_TRANSPORT
                               | generate.PRE_CAP_RAISE_SOURCE),
         }
         for trend, blind, limits in (
