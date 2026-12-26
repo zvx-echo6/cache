@@ -21,6 +21,8 @@ from-track, that no to-track is the from-track, that a track with a blocking car
 CAR_REVIEW_PASSED is "true" (every store build carries Android Auto), and that the notes are 1 to 500 characters. It puts the
 release on each to-track as an upload does, prints every track before and in the edit, and commits, then reads the to-tracks
 back. With --dry-run the edit is deleted and nothing is committed.
+A release that is still a draft on the from-track, promoted with status "completed", is also rolled out on the from-track in the
+same edit (same name, versionCode and notes), and the from-track is read back with the to-tracks; any other status is refused.
 The store listing is not touched. Any API error fails the run, and the edit is deleted when a step fails, so nothing half-done
 is left on Play. Standard library and openssl only: nothing to install.
 """
@@ -230,7 +232,9 @@ def promote(play: Play, code: int, from_track: str, to_tracks: list, notes: str,
         if len(source) != 1:
             raise PlayError(f"track {from_track} has {len(source)} releases with versionCode {code}, not exactly one")
         source = source[0]
-        if source.get("status") != "completed":
+        # A draft on the from-track with status completed is rolled out there too, in the same edit as the to-tracks.
+        roll_out_source = source.get("status") == "draft" and status == "completed"
+        if source.get("status") != "completed" and not roll_out_source:
             raise PlayError(f"the release of versionCode {code} on {from_track} is {source.get('status')}, not completed")
         blocked = [t for t in to_tracks if t in CAR_BLOCKING]
         if blocked and not car_review_passed:
@@ -249,7 +253,8 @@ def promote(play: Play, code: int, from_track: str, to_tracks: list, notes: str,
         for t in sorted(before):
             print(f"track {t} before: {describe(before[t])}")
         inedit = dict(before)
-        for t in to_tracks:
+        put_tracks = ([from_track] if roll_out_source else []) + to_tracks
+        for t in put_tracks:
             tr = play.call("PUT", f"/edits/{edit}/tracks/{t}", {"track": t, "releases": releases_for(before[t], release, status)})
             inedit[t] = tr.get("releases", [])
             problem = track_problem(inedit[t], code, status)
@@ -266,7 +271,7 @@ def promote(play: Play, code: int, from_track: str, to_tracks: list, notes: str,
     except BaseException:
         play.delete_edit(edit)
         raise
-    verify(play, code, to_tracks, status)
+    verify(play, code, put_tracks, status)
 
 
 def verify(play: Play, code: int, tracks: list, status: str):

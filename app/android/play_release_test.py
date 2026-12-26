@@ -200,6 +200,34 @@ class PromoteTests(unittest.TestCase):
         self.assertEqual(play.committed, PROMO)
         self.assertEqual(play.edits, {})
 
+    def test_draft_source_completed_rolls_out_on_from_track_and_to_tracks(self):
+        play = promo_play()
+        play.committed["internal"][0]["status"] = "draft"
+        self.run_promote(play, to=("alpha", "beta"), car=True)
+        want = [{"name": "1.1.0 (31)", "versionCodes": ["31"], "status": "completed",
+                 "releaseNotes": [{"language": "en-US", "text": "carried"}]}]
+        for t in ("internal", "alpha", "beta"):
+            self.assertEqual(play.committed[t], want)
+        self.assertEqual(play.edits, {})
+
+    def test_draft_source_dry_run_commits_nothing(self):
+        play = promo_play()
+        play.committed["internal"][0]["status"] = "draft"
+        before = copy.deepcopy(play.committed)
+        self.run_promote(play, dry=True)
+        self.assertEqual(play.committed, before)
+        self.assertEqual(play.edits, {})
+
+    def test_halted_source_is_still_refused(self):
+        play = promo_play()
+        play.committed["internal"][0]["status"] = "halted"
+        before = copy.deepcopy(play.committed)
+        with self.assertRaises(pr.PlayError) as e:
+            self.run_promote(play)
+        self.assertIn("is halted, not completed", str(e.exception))
+        self.assertEqual(play.committed, before)
+        self.assertEqual(play.edits, {})
+
     def test_draft_status_keeps_live_releases(self):
         play = promo_play()
         self.run_promote(play, status="draft")

@@ -3,7 +3,8 @@
 # no to track is from_track, that open testing and production are only named once Google's Android Auto car review has passed
 # (every store build carries Android Auto), and that the notes are 1 to 500 characters (empty = the en-US notes of the release
 # on from_track are carried over). It puts the release on each to track, prints every track before and in the edit, and commits,
-# then reads the to tracks back. With dry_run (on by default) the edit is deleted and nothing is committed.
+# then reads the to tracks back. With dry_run (on by default) the edit is deleted and nothing is committed. A release that is
+# still a draft on from_track is also rolled out (completed) on from_track in the same edit when the status is completed.
 # PLAY_SERVICE_ACCOUNT_JSON is the Google Play Developer API service account. Every input goes in through env, never into the
 # script text.
 name: Android Play promote
