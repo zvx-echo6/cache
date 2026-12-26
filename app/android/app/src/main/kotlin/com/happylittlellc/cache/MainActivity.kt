@@ -289,6 +289,8 @@ class MainActivity : FlutterActivity() {
     private var routeSnapshot: RouteSnapshot? = null
     private var pending: MethodChannel.Result? = null
     private var pendingNotifications: MethodChannel.Result? = null
+    // The answer owed for "backgroundLocation": the system page for "Allow all the time" is open until the person comes back.
+    private var pendingBackgroundLocation: MethodChannel.Result? = null
     private var pendingLock: MethodChannel.Result? = null
 
     // Recent Android versions let the user switch network access (INTERNET) off, and an app updated from a build
@@ -403,6 +405,23 @@ class MainActivity : FlutterActivity() {
                             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_CODE_NOTIFICATIONS)
                         }
                     }
+                    // "Allow all the time" (lib/settings/location_access.dart). On Android 11 (SDK 30) and later a background permission
+                    // asked together with the foreground ones is dropped, so it is asked ALONE, after foreground location is granted;
+                    // Android then shows its settings page and answers when the person returns. Below SDK 30 the old combined request
+                    // in Dart is right: "unsupported".
+                    "backgroundLocation" -> {
+                        if (Build.VERSION.SDK_INT < 30) {
+                            result.success("unsupported")
+                        } else if (backgroundLocationGranted()) {
+                            result.success("granted")
+                        } else if (!foregroundLocationGranted() || pendingBackgroundLocation != null) {
+                            result.success("denied")
+                        } else {
+                            pendingBackgroundLocation = result
+                            FgsAddArm.noteInternalLaunch()
+                            requestPermissions(arrayOf(Manifest.permission.ACCESS_BACKGROUND_LOCATION), REQUEST_CODE_BACKGROUND_LOCATION)
+                        }
+                    }
                     // Where the permission stands, without asking (lib/nav/notification_access.dart): the Groups screens explain
                     // notifications first only when the system would still ask.
                     "notificationStatus" -> result.success(
@@ -459,6 +478,8 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/device_lock").setMethodCallHandler(null)
         pendingLock?.success("cancelled")
         pendingLock = null
+        pendingBackgroundLocation?.success("denied")
+        pendingBackgroundLocation = null
         FgsAddArm.detach(flutterEngine.dartExecutor.binaryMessenger)
         CprBeat.detach(this, flutterEngine.dartExecutor.binaryMessenger)
         routeSnapshot?.dispose()
@@ -513,6 +534,13 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun backgroundLocationGranted() =
+        checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED
+
+    private fun foregroundLocationGranted() =
+        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+
     private fun notificationsGranted() =
         checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
 
@@ -524,6 +552,10 @@ class MainActivity : FlutterActivity() {
         if (code == REQUEST_CODE) {
             pending?.success(granted())
             pending = null
+        }
+        if (code == REQUEST_CODE_BACKGROUND_LOCATION) {
+            pendingBackgroundLocation?.success(if (backgroundLocationGranted()) "granted" else "denied")
+            pendingBackgroundLocation = null
         }
         if (code == REQUEST_CODE_NOTIFICATIONS) {
             pendingNotifications?.success(Build.VERSION.SDK_INT < 33 || notificationsGranted())
@@ -538,5 +570,6 @@ class MainActivity : FlutterActivity() {
         private const val NOTIFY_PREFS = "cache_notifications"
         private const val NOTIFY_ASKED = "asked"
         private const val REQUEST_CODE_LOCK = 4212
+        private const val REQUEST_CODE_BACKGROUND_LOCATION = 4213
     }
 }

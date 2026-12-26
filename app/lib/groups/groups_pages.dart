@@ -684,6 +684,8 @@ class _GroupPageState extends State<GroupPage> {
     if (wantsAlways && await probe.read() == LocationAccess.whileUsing && mounted) await probe.upgrade();
     final always = await probe.read() == LocationAccess.always;
     if (mounted) setState(() => _always = always);
+    // Said once, in plain words; the question is not asked again by itself.
+    if (wantsAlways && !always && mounted) say(context, kAlwaysDeclined);
     return wantsAlways && always;
   }
 

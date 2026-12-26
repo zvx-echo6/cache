@@ -723,6 +723,27 @@ void _extra() {
 }
 
 void _always() {
+  testWidgets('the switch stays off and says so when "Allow all the time" is declined', (tester) async {
+    final g = await GroupsRig.create(tester);
+    g.fake.add('g1', 'Family', who: family());
+    final access = FakeAccess(LocationAccess.whileUsing);
+    final loc = LocationService(source: RigPositionSource(), settingsDirOverride: g.r.dir);
+    await g.start(tester, makeEnv: (c) => GroupsEnv(groups: c, location: loc, access: access, ios: false));
+    await show(tester, g, GroupPage(env: g.env, groupId: 'g1'));
+    await tapKey(tester, g, 'share-switch');
+    await tapKey(tester, g, 'explainer-while-open');
+    await g.settle(tester, ms: 120);
+    await tapKey(tester, g, 'background-switch');
+    await tapKey(tester, g, 'explainer-continue');
+    await g.settle(tester, ms: 120);
+    expect(access.upgrades, 1);
+    expect(tester.widget<Switch>(find.byKey(const ValueKey('background-switch'))).value, isFalse);
+    expect(g.fake.argsOf['group_set_location']!.last, containsPair('background', false));
+    expect(find.text(kAlwaysDeclined), findsOneWidget);
+    loc.dispose();
+    await g.dispose(tester);
+  });
+
   testWidgets('starting sharing asks once and saves the choice, upgrading permission only when needed', (tester) async {
     for (final (keepSharing, alreadyAlways, grantAlways) in [
       (true, false, true),

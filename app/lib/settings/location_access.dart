@@ -1,4 +1,7 @@
+import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
+
+import '../platform.dart' as plat;
 
 /// How far the person has let Cache use the phone's position.
 enum LocationAccess {
@@ -26,10 +29,40 @@ abstract class LocationAccessProbe {
 }
 
 class GeolocatorAccessProbe implements LocationAccessProbe {
+  GeolocatorAccessProbe({
+    MethodChannel? channel,
+    bool? android,
+    Future<LocationPermission> Function()? check,
+    Future<LocationPermission> Function()? requestCombined,
+  })  : _channel = channel ?? const MethodChannel('co.cache/network_access'),
+        _android = android ?? plat.isAndroid,
+        _check = check ?? Geolocator.checkPermission,
+        _requestCombined = requestCombined ?? Geolocator.requestPermission;
+
+  /// MainActivity's permission channel: it asks for "all the time" on Android 11 and later.
+  final MethodChannel _channel;
+  final bool _android;
+  final Future<LocationPermission> Function() _check;
+  final Future<LocationPermission> Function() _requestCombined;
+
+  /// Android 11 (SDK 30) and later drop a background permission that is requested together with the foreground ones ("background
+  /// permissions must be requested alone after foreground permissions are already granted"), so MainActivity asks for it alone, and
+  /// Android shows its "Allow all the time" page. It answers "granted", "denied", or "unsupported" below SDK 30, where the old
+  /// combined request is still right (as it is on iPhone).
   @override
   Future<LocationAccess> upgrade() async {
     try {
-      if (await read() == LocationAccess.whileUsing) await Geolocator.requestPermission();
+      if (await read() == LocationAccess.whileUsing) {
+        var combined = true;
+        if (_android) {
+          try {
+            combined = await _channel.invokeMethod<String>('backgroundLocation') == 'unsupported';
+          } on MissingPluginException {
+            combined = true;
+          }
+        }
+        if (combined) await _requestCombined();
+      }
     } catch (_) {}
     return read();
   }
@@ -37,7 +70,7 @@ class GeolocatorAccessProbe implements LocationAccessProbe {
   @override
   Future<LocationAccess> read() async {
     try {
-      return switch (await Geolocator.checkPermission()) {
+      return switch (await _check()) {
         LocationPermission.always => LocationAccess.always,
         LocationPermission.whileInUse => LocationAccess.whileUsing,
         LocationPermission.deniedForever => LocationAccess.blocked,
@@ -48,3 +81,6 @@ class GeolocatorAccessProbe implements LocationAccessProbe {
     }
   }
 }
+
+/// Said when the person goes on to the phone's "Allow all the time" step and does not allow it: the switch stays off.
+const String kAlwaysDeclined = 'Allow all the time was not chosen, so sharing works only while Cache is open.';
