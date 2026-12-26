@@ -33,3 +33,5 @@ tempfile = "3"
 serde_json.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 bytes = "1"
+# Only for the Ed25519-to-X25519 key tests (src/keys.rs); the same pin cache_rns uses, already in Cargo.lock.
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }

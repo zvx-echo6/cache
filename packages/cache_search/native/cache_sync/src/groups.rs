@@ -26,6 +26,9 @@
 //!   ([`crate::transport::Transport::group_set_members`]) whenever the rosters change.
 
 mod codes;
+// Step 1 of group-only links: circle secrets and rotating advert codes. Nothing calls them until step 2 wires them in.
+#[allow(dead_code)]
+pub(crate) mod meet;
 mod join_pages;
 mod notebooks;
 pub(crate) mod preferences;

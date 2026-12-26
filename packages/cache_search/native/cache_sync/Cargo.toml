@@ -30,6 +30,8 @@ anyhow = "1"
 data-encoding = "2.11"
 fs4 = "=1.1.0"
 blake3 = "1.8"
+# The X25519 exchange between two devices' keys (groups/meet.rs); the same pin cache_rns uses, already in Cargo.lock.
+x25519-dalek = { version = "=3.0.0", features = ["static_secrets"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 rand = "0.9"
 libc = "0.2"

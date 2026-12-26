@@ -1216,6 +1216,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -1249,6 +1250,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "x25519-dalek",
 ]
 
 [[package]]
