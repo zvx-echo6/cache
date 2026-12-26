@@ -446,6 +446,13 @@ private final class GuidanceSpeech: NSObject, AVSpeechSynthesizerDelegate {
     link.setMethodCallHandler { call, result in
       if call.method == "take" { result(LinkBridge.shared.take()) } else { result(FlutterMethodNotImplemented) }
     }
+    // A GPX, KML or Markdown file opened in Cache from another app (see FileBridge in SceneDelegate.swift). Set where the engine is
+    // made, like the link channel.
+    let file = FlutterMethodChannel(name: "co.cache/file", binaryMessenger: messenger)
+    FileBridge.shared.channel = file
+    file.setMethodCallHandler { call, result in
+      if call.method == "take" { result(FileBridge.shared.take()) } else { result(FlutterMethodNotImplemented) }
+    }
     // Notebooks > Connections: a folder the person picks for Obsidian or Logseq, kept as a security-scoped bookmark.
     let folders = FlutterMethodChannel(name: "co.cache/folders", binaryMessenger: messenger)
     let access = folderAccess

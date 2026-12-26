@@ -7,7 +7,10 @@ import android.app.KeyguardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.Context
+import android.net.Uri
 import android.net.wifi.WifiManager
+import android.provider.OpenableColumns
+import java.io.File
 import android.os.Bundle
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -73,6 +76,91 @@ class MainActivity : FlutterActivity() {
         })
     }
 
+    // A GPX, KML or Markdown file another app opened with Cache ("Open in Cache": an ACTION_VIEW with a content: or file: data URI).
+    // The bytes are read here (a content: URI needs no storage permission) into a copy in the app's cache folder, and Dart gets the
+    // name and the copy's path on the co.cache/file channel: held until Dart takes them (a cold start) and also pushed to a running
+    // Dart. A file that cannot be read goes on with an empty path, so Dart can say so.
+    private var fileChannel: MethodChannel? = null
+    private val pendingFiles = ArrayList<HashMap<String, String>>()
+
+    private fun readFile(i: Intent?) {
+        if (i == null || i.action != Intent.ACTION_VIEW) return
+        if ((i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val uri = i.data ?: return
+        val scheme = uri.scheme?.lowercase() ?: return
+        if (scheme != "content" && scheme != "file") return
+        val mime = i.type ?: contentResolver.getType(uri)
+        val name = incomingName(uri, mime)
+        val item = hashMapOf("name" to name, "path" to (copyIncoming(uri, name)?.absolutePath ?: ""))
+        // Cleared so a re-created activity does not deliver the same file again.
+        i.data = null
+        pendingFiles.add(item)
+        fileChannel?.invokeMethod("opened", item, object : MethodChannel.Result {
+            override fun success(result: Any?) { pendingFiles.remove(item) }
+            override fun error(code: String, message: String?, details: Any?) {}
+            override fun notImplemented() {}
+        })
+    }
+
+    // The file's name as the sender gives it (or the URI's last part), safe to use as a file name, with an extension the Dart side
+    // can route on when the name has none and the type says what it is.
+    private fun incomingName(uri: Uri, mime: String?): String {
+        var raw: String? = null
+        if (uri.scheme == "content") {
+            try {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) raw = c.getString(0)
+                }
+            } catch (e: Exception) {}
+        }
+        var name = (raw ?: uri.lastPathSegment ?: "file").substringAfterLast('/')
+        name = name.map { if (it.isLetterOrDigit() || it == '.' || it == '-' || it == '_' || it == ' ') it else '_' }.joinToString("").take(100)
+        if (name.isEmpty()) name = "file"
+        if (!name.contains('.')) {
+            name += when (mime) {
+                "application/gpx+xml" -> ".gpx"
+                "application/vnd.google-earth.kml+xml" -> ".kml"
+                "text/markdown", "text/x-markdown" -> ".md"
+                else -> ""
+            }
+        }
+        return name
+    }
+
+    private fun copyIncoming(uri: Uri, name: String): File? {
+        try {
+            // A file: URI that points into this app's own private folders is never read (another app could aim it there).
+            if (uri.scheme == "file") {
+                val target = File(uri.path ?: return null).canonicalPath
+                if (target.startsWith(File(applicationInfo.dataDir).canonicalPath) || target.startsWith("/data/")) return null
+            }
+            val root = File(cacheDir, "incoming")
+            // Copies left by earlier opens (Dart removes its own after it imports) are cleared after a day.
+            root.listFiles()?.forEach { if (System.currentTimeMillis() - it.lastModified() > 24L * 3600 * 1000) it.deleteRecursively() }
+            val folder = File(root, System.nanoTime().toString())
+            if (!folder.mkdirs()) return null
+            val copy = File(folder, name)
+            val limit = 64L * 1024 * 1024
+            val input = contentResolver.openInputStream(uri) ?: return null
+            input.use { src ->
+                copy.outputStream().use { dst ->
+                    val buf = ByteArray(64 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val n = src.read(buf)
+                        if (n < 0) break
+                        total += n
+                        if (total > limit) { folder.deleteRecursively(); return null }
+                        dst.write(buf, 0, n)
+                    }
+                }
+            }
+            return copy
+        } catch (e: Exception) {
+            return null
+        }
+    }
+
     // A tap on a guidance notification (OpenMaps.kt): the Maps tab. Held until Dart takes it (a cold start) and also pushed to a
     // running Dart on the co.cache/open channel (lib/nav/open_maps.dart).
     private var openChannel: MethodChannel? = null
@@ -114,6 +202,7 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         readBenchExtras(intent)
         readLink(intent)
+        readFile(intent)
         readOpen(intent)
     }
 
@@ -124,6 +213,7 @@ class MainActivity : FlutterActivity() {
         super.onCreate(savedInstanceState)
         readBenchExtras(intent)
         readLink(intent)
+        readFile(intent)
         readOpen(intent)
         // Observe, but do not consume, the insets Flutter needs for safe areas and text input.
         ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
@@ -213,6 +303,18 @@ class MainActivity : FlutterActivity() {
                         val link = pendingLink
                         pendingLink = null
                         result.success(link)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+        fileChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "co.cache/file").also {
+            it.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "take" -> {
+                        val held = ArrayList(pendingFiles)
+                        pendingFiles.clear()
+                        result.success(held)
                     }
                     else -> result.notImplemented()
                 }

@@ -26,6 +26,8 @@ import '../../tracks/track_map.dart';
 import '../../tracks/track_model.dart';
 import '../../tracks/track_strip.dart';
 import '../../weather/place_alerts.dart';
+import '../../platform/app_log.dart' show logError;
+import '../../sharing/imported_bar.dart';
 import '../delete_feedback.dart';
 import 'field_inputs.dart';
 import 'icon_picker.dart';
@@ -1282,6 +1284,8 @@ Future<void> importPlacesInto(BuildContext context, NotebookState nb, {
   String? notebookId, required DateTime Function() now, void Function(String notebookId)? onOpen,
   ValueChanged<NbEntry>? onOpenTrack,
   Future<Map<String, dynamic>?> Function(Future<Map<String, dynamic>> Function(String path, String name) use)? pick,
+  Future<Future<void> Function()?> Function(Map<String, dynamic> result)? undoFor,
+  String? failText,
 }) async {
   final messenger = ScaffoldMessenger.of(context);
   try {
@@ -1316,11 +1320,21 @@ Future<void> importPlacesInto(BuildContext context, NotebookState nb, {
       final target = trackOnly ? tracksId : n + updated + shapes > 0 ? nbId : null;
       if (target != null && onOpen != null) open = () => onOpen(target);
     }
-    messenger.showSnackBar(SnackBar(
+    // A file opened in Cache from another app: Show and Undo (what exactly came in is the caller's to know).
+    final undo = undoFor == null ? null : await undoFor(r);
+    // The screen that began the import may be gone by now; the line goes to a messenger that is live (null: none, nothing to show on).
+    final live = liveMessenger(messenger);
+    if (live == null) return;
+    if (undo != null) {
+      live.showSnackBar(importedBar(context.mounted ? context : live.context, live, message: message, onShow: open, onUndo: undo));
+      return;
+    }
+    live.showSnackBar(SnackBar(
       content: Text(message),
       action: open == null ? null : SnackBarAction(label: 'Open', onPressed: open),
     ));
-  } catch (e) {
-    messenger.showSnackBar(SnackBar(content: Text('Could not read the file: ${e is CacheSearchException ? e.message : e}')));
+  } catch (e, s) {
+    logError('Add from a file failed', error: e, stack: s);
+    liveMessenger(messenger)?.showSnackBar(SnackBar(content: Text(failText ?? 'Could not read the file: ${e is CacheSearchException ? e.message : e}')));
   }
 }

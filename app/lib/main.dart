@@ -148,6 +148,8 @@ import 'platform/fresh_auth.dart' show confirmServerPassword;
 import 'settings/location_access.dart';
 import 'groups/groups_location_feed.dart';
 import 'groups/groups_map_state.dart';
+import 'sharing/file_inbox.dart';
+import 'sharing/imported_bar.dart' show rootMessengerKey;
 import 'sharing/link_inbox.dart';
 import 'sharing/group_place_references.dart';
 import 'nav/open_maps.dart';
@@ -234,6 +236,9 @@ void main() {
   if (plat.isAndroid || plat.isIOS) backgroundReady = Workmanager().initialize(cacheBackgroundDispatcher);
   // A cachelink: link the app was opened with, or that arrives while it runs (the native side holds it; see LinkInbox).
   unawaited(linkInbox.start());
+  // A GPX, KML or Markdown file opened in Cache from another app (copied by the native side; see FileInbox).
+  unawaited(fileInbox.start());
+  fileInbox.listenForScreen();
   // A tap on one of Android's guidance notifications: the Maps tab (the native side holds it; see OpenMapsInbox).
   unawaited(openMapsInbox.start());
   runApp(const CacheApp());
@@ -2364,6 +2369,7 @@ class _CacheAppState extends State<CacheApp> {
         final released = StartupCover.canRelease(themeRead: _themeRead, layoutRead: _layoutReadForLaunch, pinRead: pinRead);
         return MaterialApp(
           navigatorKey: _navKey,
+          scaffoldMessengerKey: rootMessengerKey,
           navigatorObservers: [pagePushWatcher, rootModalObserver],
           title: 'Cache',
           debugShowCheckedModeBanner: false,
