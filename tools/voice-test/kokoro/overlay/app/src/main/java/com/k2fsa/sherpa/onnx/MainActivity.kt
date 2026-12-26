@@ -65,7 +65,7 @@ class MainActivity : Activity() {
                 PrintWriter(logFile, Charsets.UTF_8.name()).use { log ->
                     try {
                         PrintWriter(csvFile, Charsets.UTF_8.name()).use { csv ->
-                            csv.println(CSV_FIELDS)
+                            csv.println(if (request.hasExtra("mode")) START_DELAY_FIELDS else CSV_FIELDS)
                             runSession(request, id, csv, log)
                             check(!csv.checkError()) { "Could not write CSV" }
                         }
@@ -87,6 +87,19 @@ class MainActivity : Activity() {
     }
 
     private fun runSession(request: Intent, id: String, csv: PrintWriter, log: PrintWriter) {
+        request.getStringExtra("mode")?.let { mode ->
+            // Start delay arms (whole, pieces, prepare): Kokoro v1.0 fp32 only.
+            val startArm = Arm.entries.single { it.key == request.getStringExtra("arm") }
+            val startThreads = request.getIntExtra("threads", 4)
+            require(startArm == Arm.V1_FP32 && startThreads in listOf(1, 2, 4))
+            val models = File(timingRoot(), "models")
+            runStartDelay(
+                id, mode, startThreads, request.getIntExtra("cold_index", 1), request.getIntExtra("warm_passes", 3),
+                request.getStringExtra("phrases"), startArm.config(models, startThreads), startArm.sid,
+                JSONObject(File(models, "fixtures.json").readText()), csv, log::event,
+            )
+            return
+        }
         val arm = Arm.entries.single { it.key == request.getStringExtra("arm") }
         val threads = request.getIntExtra("threads", 2)
         val runs = request.getIntExtra("runs", 20)

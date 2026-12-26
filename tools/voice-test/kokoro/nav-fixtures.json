@@ -1,0 +1,51 @@
+{
+  "nav-main-street": {
+    "text": "In 400 feet, turn left onto Main Street.",
+    "english_numbers": [{"digits": "400", "start": 3, "end": 6, "spoken": "four hundred"}],
+    "kokoro_v1": {"text": "In four hundred feet, turn left onto Main Street.", "overrides": []},
+    "kokoro_v019": {"text": "In four hundred feet, turn left onto Main Street.", "overrides": []},
+    "joe_sentences": []
+  },
+  "nav-interstate-84": {
+    "text": "Continue on Interstate 84 East for 12 miles, then take exit 54 toward Mountain Home.",
+    "english_numbers": [
+      {"digits": "84", "start": 23, "end": 25, "spoken": "eighty four"},
+      {"digits": "12", "start": 35, "end": 37, "spoken": "twelve"},
+      {"digits": "54", "start": 60, "end": 62, "spoken": "fifty four"}
+    ],
+    "kokoro_v1": {"text": "Continue on Interstate eighty four East for twelve miles, then take exit fifty four toward Mountain Home.", "overrides": []},
+    "kokoro_v019": {"text": "Continue on Interstate eighty four East for twelve miles, then take exit fifty four toward Mountain Home.", "overrides": []},
+    "joe_sentences": []
+  },
+  "nav-roundabout": {
+    "text": "At the roundabout, take the second exit onto Broadway Avenue, then keep right.",
+    "english_numbers": [],
+    "kokoro_v1": {"text": "At the roundabout, take the second exit onto Broadway Avenue, then keep right.", "overrides": []},
+    "kokoro_v019": {"text": "At the roundabout, take the second exit onto Broadway Avenue, then keep right.", "overrides": []},
+    "joe_sentences": []
+  },
+  "nav-turn-right": {
+    "text": "Turn right.",
+    "english_numbers": [],
+    "kokoro_v1": {"text": "Turn right.", "overrides": []},
+    "kokoro_v019": {"text": "Turn right.", "overrides": []},
+    "joe_sentences": []
+  },
+  "nav-arrived": {
+    "text": "You have arrived at your destination, on the left.",
+    "english_numbers": [],
+    "kokoro_v1": {"text": "You have arrived at your destination, on the left.", "overrides": []},
+    "kokoro_v019": {"text": "You have arrived at your destination, on the left.", "overrides": []},
+    "joe_sentences": []
+  },
+  "nav-us-20": {
+    "text": "In half a mile, keep left to stay on US Highway 20, then turn right onto Warm Springs Avenue.",
+    "english_numbers": [
+      {"digits": "US", "start": 37, "end": 39, "spoken": "U S"},
+      {"digits": "20", "start": 48, "end": 50, "spoken": "twenty"}
+    ],
+    "kokoro_v1": {"text": "In half a mile, keep left to stay on U S Highway twenty, then turn right onto Warm Springs Avenue.", "overrides": []},
+    "kokoro_v019": {"text": "In half a mile, keep left to stay on U S Highway twenty, then turn right onto Warm Springs Avenue.", "overrides": []},
+    "joe_sentences": []
+  }
+}
