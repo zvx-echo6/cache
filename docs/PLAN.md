@@ -162,7 +162,7 @@ Each step ends with something usable on a phone. Riskiest first. Updated 2026-10
 
 Added 2026-12-26 at the owner's request. Planned only. No work starts until the owner says go, and it has no release slot yet.
 
-**Goal.** Someone with a stock iPhone, iPad or Android phone, who has never installed Cache, joins a Cache Wi-Fi hotspot run by a Raspberry Pi or Linux server with no internet. They install Cache to the Home Screen as a web app (PWA), download the offline content they choose, and leave. From then on Cache works on its own: hundreds of miles away, after the app is closed, and after the phone restarts. The server plays no part after the download.
+**Goal.** Someone with a stock iPhone, iPad or Android phone, who has never installed Cache, connects to any running copy of Cache that offers its emergency deployment option, over Wi-Fi or a hotspot with no internet. That host can be an Android phone or iPhone running a hotspot, or a Linux device such as a Raspberry Pi. Every Cache install can be the place people connect to. Android visitors install the full app straight from the host (APK). iPhone and iPad visitors install Cache to the Home Screen as a web app (PWA). Either way they download the offline content they choose, and leave. From then on Cache works on its own: hundreds of miles away, after the app is closed, and after the phone restarts. The server plays no part after the download.
 
 **Scenario.**
 1. Join the hotspot.
@@ -207,7 +207,20 @@ There is no internet at any point.
 
 Every feature is labelled as either running on the phone or needing a server, a radio gateway or the internet.
 
-**Distribution mode on the Linux and Pi server.** An optional public mode, kept separate from the existing authenticated interface. It provides:
+**Emergency deployment mode on every Cache install.** Every copy of Cache can switch on an optional public mode and become a distribution point: the Linux and Pi server, Android, iPhone and iPad, and the desktop versions.
+- What each visitor gets:
+  - **Android visitors get the full native app**: the host serves the Cache APK for direct install (sideloading), with simple steps for allowing installs from the browser. The PWA stays as a fallback where sideloading is blocked.
+  - **iPhone and iPad visitors get the PWA**, because iOS allows no app install outside the App Store.
+- Any host can serve both. An Android host carries its own APK. An iPhone or Linux host carries the APK as a package so it can hand it to Android visitors. The APK is signed with the normal release key, so the copy is checked before install.
+- Each host also serves the content packages it already holds, from the same catalogue format.
+- Where the platform allows, it runs its own hotspot or uses the current Wi-Fi.
+- To research per platform:
+  - running a local web server and hotspot on Android, including in the background and on battery;
+  - what iOS allows (a server only while Cache is open in the foreground, Personal Hotspot limits);
+  - how many clients a phone can serve at once.
+- The mode is off by default, and it shows clearly while it is on.
+
+The mode is kept separate from any existing authenticated interface. It provides:
 - an onboarding page with a QR code and per-platform install steps;
 - the PWA itself;
 - a content catalogue with descriptions, versions and sizes, plus integrity manifests;
