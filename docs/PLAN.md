@@ -158,6 +158,102 @@ Each step ends with something usable on a phone. Riskiest first. Updated 2026-10
 - Whether sparse query vectors (for example bge-m3's sparse vectors) can be made on the device through llama.cpp; if not, libraries are searched with dense vectors only (step 2).
 - Tantivy index build time and size on a phone for a large library (millions of points), and whether building it on a computer and copying it over should be offered (step 4).
 
+## Planned: standalone offline web app from a local server (not started)
+
+Added 2026-12-26 at the owner's request. Planned only. No work starts until the owner says go, and it has no release slot yet.
+
+**Goal.** Someone with a stock iPhone, iPad or Android phone, who has never installed Cache, joins a Cache Wi-Fi hotspot run by a Raspberry Pi or Linux server with no internet. They install Cache to the Home Screen as a web app (PWA), download the offline content they choose, and leave. From then on Cache works on its own: hundreds of miles away, after the app is closed, and after the phone restarts. The server plays no part after the download.
+
+**Scenario.**
+1. Join the hotspot.
+2. Scan a QR code or open the local site.
+3. Install to the Home Screen.
+4. Open the installed app.
+5. Choose content packages.
+6. Download them.
+7. Cache checks that everything it needs is stored on the phone.
+8. Cache says it is safe to disconnect.
+9. The person leaves.
+
+There is no internet at any point.
+
+**Architecture.**
+- A new deployment target, the standalone PWA. It sits alongside native Android, native iOS, the Linux server with browser client, and the Raspberry Pi server.
+- Today's browser client hands much of its work to the Linux host: the API, the Dart helper and the native core. The standalone PWA runs the supported features inside the browser instead.
+- It reuses the existing Flutter code, branding, themes, logic and data formats, with platform abstractions where needed. It is not a separate app.
+- Native and Linux features must not get worse.
+
+**The web app itself.**
+- Installable, opens standalone, with Cache's icons, themes and phone and tablet layouts.
+- A complete offline shell with its own service worker. The Flutter runtime, fonts, icons, JavaScript and WASM are all hosted locally: no CDN, no required network calls, no login, no telemetry.
+- Cold starts offline after the browser is killed and after a reboot.
+- Missing capabilities handled gracefully.
+- Versioned updates that keep downloaded content.
+- Flutter's default web build is not assumed to be enough offline.
+
+**Storage on the phone.**
+- Evaluate Cache Storage, IndexedDB, OPFS, WebAssembly, Web Workers, and the StorageManager persistence and quota APIs.
+- Packages of several gigabytes where the browser allows.
+- Space estimate, a persistent-storage request, and low-space warnings.
+- Downloads: chunked, resumable, using HTTP Range, checked with SHA-256, recovering from interruptions, with bounded memory (a large archive is never loaded whole into RAM).
+- Packages: switched in atomically, removable one at a time, versioned. Evicted data is detected and recovered.
+- Export and re-import through the Files app, evaluated as a backup.
+- No promise of permanent storage where the operating system can't guarantee it.
+
+**Features, in priority order.** Every current feature is checked for whether it can run in the browser alone.
+1. Shell, library browsing, local full-text search, PDF, EPUB and text reading, first aid, notebooks, bookmarks, download and storage management, preparedness guides.
+2. Kiwix ZIMs (Wikipedia, Wikivoyage), offline vector maps and downloaded regions, GPS, saved places, offline place search, offline routing where feasible, and downloaded audio and video. Look at Kiwix JS, libzim WASM, SQLite WASM, MapLibre and PMTiles. Prefer today's package formats; where the browser can't read them, the server prepares browser-ready packages.
+3. Local LLM (WebGPU or WASM), document question answering, offline embeddings, peer-to-peer exchange, local messaging, and Reticulum gateways when one is in reach. Each is investigated separately and none blocks priority 1.
+
+Every feature is labelled as either running on the phone or needing a server, a radio gateway or the internet.
+
+**Distribution mode on the Linux and Pi server.** An optional public mode, kept separate from the existing authenticated interface. It provides:
+- an onboarding page with a QR code and per-platform install steps;
+- the PWA itself;
+- a content catalogue with descriptions, versions and sizes, plus integrity manifests;
+- resumable downloads for many clients at once, with bandwidth limits;
+- admin control over what is published;
+- working with no WAN at all.
+
+Only explicitly published packages are served. Private notebooks, chats, credentials, personal libraries and admin APIs are never exposed.
+
+**HTTPS: the hard problem.** Service workers need a secure context, and the phone has never seen this network. Plain HTTP, self-signed certificates and clicking through warnings are not assumed to work. Trust certificates are never installed silently, and device security is never weakened. Options to research:
+- a publicly trusted certificate issued before the outage;
+- local DNS pointing an owned domain at the server;
+- the certificate expiring during a long outage;
+- how phones validate certificates offline;
+- optional, explicit local trust;
+- iOS and Android differences;
+- captive-portal browser limits;
+- no external DNS or NTP.
+
+The outcome is the most practical answer for short outages and for years offline, with the limits written down honestly.
+
+**Onboarding.** For a non-technical person in an emergency, six steps: install, open from the Home Screen, choose content, download, verify, ready to disconnect.
+- On iOS, Safari and Home Screen apps keep separate storage, so big downloads run inside the installed app.
+- A clear offline-readiness indicator. It shows ready only after checking the shell, the runtime, the chosen packages and the local indexes.
+- A way to test offline before leaving.
+
+**Acceptance.** The main test:
+1. Start with a stock device that has never had Cache, and a server cut off from the internet.
+2. Join its Wi-Fi, install the PWA and download packages.
+3. Turn off Wi-Fi and cellular, kill the app, and reopen it. Search and read documents, open maps where supported, and create and read notebook entries.
+4. Restart the device and repeat step 3.
+5. Reconnect and update a package without losing user data.
+
+Also tested: interrupted downloads, insufficient storage, corrupted packages, storage eviction, the server vanishing mid-download, app updates, several clients at once, long offline periods, certificate expiry, and no external network calls. Full iOS acceptance needs a physical iPhone and iPad. Automated browser results are reported separately from device checks.
+
+**First deliverable when it starts.** An assessment covering:
+- browser dependencies;
+- a feature compatibility matrix;
+- the recommended architecture;
+- the storage and data-format strategy;
+- the HTTPS and onboarding strategy;
+- phases;
+- limits and risks.
+
+Then a vertical slice: install, package download, local search, reading, and a fully disconnected cold start. After that, the remaining feasible phases.
+
 ## Open questions
 
 - Which E2B variant (huihui-ai or TrevorJS) becomes the recommended model: decided by the quiz.
