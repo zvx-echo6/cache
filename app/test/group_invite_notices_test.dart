@@ -186,4 +186,16 @@ void main() {
     expect(groupInviteFromPayload('group-invite:'), isNull);
     expect(groupInviteFromPayload(null), isNull);
   });
+
+  testWidgets('an invite whose group is held back until the inviter taps names no group', (tester) async {
+    final g = await GroupsRig.create(tester);
+    await g.start(tester);
+    final sink = _Sink();
+    final n = GroupInviteNotices(groups: g.groups, sink: sink, inBackground: () => true);
+    await _arrive(tester, g, {..._invite(g), 'group': '', 'name': '', 'members': 0});
+    expect(sink.shown.single['title'], 'Matt\'s Pixel invited you to a group');
+    expect(sink.shown.single['body'], 'Open Cache to join.');
+    n.dispose();
+    await g.dispose(tester);
+  });
 }

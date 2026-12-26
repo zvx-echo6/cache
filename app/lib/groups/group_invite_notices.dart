@@ -17,7 +17,7 @@ abstract class GroupInviteSink {
 /// The notification title and body for [invite], in the words the invite prompt uses for the names.
 ({String title, String body}) groupInviteNoticeText(GroupInvite invite) {
   final from = invite.from.isEmpty ? 'A device' : invite.from;
-  return (title: '$from invited you to a group', body: '${invite.name}. Open Cache to join.');
+  return (title: '$from invited you to a group', body: invite.name.isEmpty ? 'Open Cache to join.' : '${invite.name}. Open Cache to join.');
 }
 
 /// Tells the person about a Nearby group invite while Cache is in the background (Android). The invite is the one

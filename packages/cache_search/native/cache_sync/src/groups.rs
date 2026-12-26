@@ -192,7 +192,12 @@ fn tag_of_chars(s: &str) -> Option<u32> {
 /// Group codes and Nearby exchanges have independent lifetimes.
 const CODE_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
 const NEARBY_INVITE_WINDOW_MS: u64 = 15 * 60 * 1000;
+/// Wrong proofs one requesting device may send for one invite or code.
 const INVITE_STRIKES: u8 = 3;
+/// Wrong proofs in all, from any devices, before a code is dropped (its secret is only 24 bits).
+const CODE_STRIKES: u8 = 10;
+/// The one reply to any code that is wrong, not live, dropped or already tried out by that device.
+const CODE_REFUSED: &str = "that code is not being shown any more";
 /// While a code is live, the device announces itself at creation, again after each of these waits (seconds: a joiner that starts
 /// listening a moment later, or a relay that is slow to pass it on, still hears one soon), and then every [`CODE_ANNOUNCE_SECS`].
 const CODE_ANNOUNCE_EARLY: [u64; 3] = [5, 10, 15];
@@ -992,6 +997,21 @@ struct JoinReq {
     pages: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     join_page: Option<join_pages::JoinPage>,
+    /// A Nearby invite whose details were held back until the inviter confirmed the words: asks for them (the group, its roster hash,
+    /// its name and size) in place of joining. Read only after the invite's proof checked and the inviter's tap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    details: bool,
+}
+
+/// What the inviter tells an invited device once it tapped on the three words: the group the invite is for.
+#[derive(Deserialize)]
+struct InviteDetails {
+    group: String,
+    roster: String,
+    name: String,
+    members: u32,
+    #[serde(default)]
+    from: String,
 }
 
 /// What the signature of a withdrawal covers: a fixed prefix, the host's destination, the device and the request id.
@@ -1297,7 +1317,7 @@ pub(crate) fn call(e: &SyncEngine, method: &str, args: &Value) -> Result<Value> 
             let dest = args.get("dest").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("dest is required"))?.to_string();
             let req = args.get("request").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("request is required"))?.to_string();
             let i2 = inner.clone();
-            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false, None, None).await })?;
+            let reply = e.rt.block_on(async move { i2.join_request(&dest, [0; 32], None, false, Some(&req), false, None, None, false).await })?;
             Ok(serde_json::from_slice(&reply).unwrap_or_else(|_| json!({"bytes": reply.len()})))
         }
         "group_make_admin" => make_admin(inner, args),
@@ -2481,6 +2501,9 @@ fn invite_nearby(e: &SyncEngine, args: &Value) -> Result<Value> {
         }
         let st = inner.net.nearby_state();
         if st["state"] == "dropped" {
+            if st["reason"] == "update" {
+                bail!("That phone needs to update Cache to join a group");
+            }
             bail!("the invite did not go through ({})", st["reason"].as_str().unwrap_or("dropped"));
         }
         if start.elapsed() > std::time::Duration::from_secs(45) {
@@ -2522,15 +2545,17 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     let id = args.get("invite").and_then(|v| v.as_str()).ok_or_else(|| anyhow!("invite is required"))?.to_string();
     let join = args.get("join").and_then(|v| v.as_bool()).ok_or_else(|| anyhow!("join is required"))?;
     let now = inner.code_now();
-    let (admin_dest, key, anchor) = {
+    let (admin_dest, key, anchor, held_back) = {
         let mut v = inner.groups.invites_in.lock().unwrap();
         v.retain(|i| now < i.expires_ms);
         let i = v.iter().find(|i| i.id == id).ok_or_else(|| anyhow!("that invite is not there any more"))?;
-        (i.admin_dest.clone(), i.key, Anchor::of_invite(&i.group, &i.roster))
+        // A Nearby invite whose details wait for the inviter's tap on the words has no group yet (see `join_serve`, `details`).
+        let held_back = i.group.is_empty() && !i.linked;
+        (i.admin_dest.clone(), i.key, if held_back { Ok(None) } else { Anchor::of_invite(&i.group, &i.roster).map(Some) }, held_back)
     };
     // A join is checked against what the invite named; an invite whose group or roster hash does not read is refused (declining it
     // needs neither).
-    let anchor = if join { Some(anchor?) } else { None };
+    let mut anchor: Option<Anchor> = if join { anchor? } else { None };
     // Join, for a group this device holds already: said so, and nothing is asked; the invite is done with.
     if let Some((g, n)) = anchor.and_then(|a| a.group()).filter(|_| join).and_then(|g| inner.admit_held(&g).map(|n| (g, n))) {
         inner.groups.invites_in.lock().unwrap().retain(|i| i.id != id);
@@ -2544,7 +2569,7 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
         inner.groups.bump();
         let (i2, id2) = (inner.clone(), id);
         inner.runtime.spawn(async move {
-            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false, None, None).await;
+            let _ = i2.join_request(&admin_dest, invite_mac_key(&key), Some(&id2), true, None, false, None, None, false).await;
         });
         return Ok(json!({"ok": true}));
     }
@@ -2555,7 +2580,33 @@ fn answer(e: &SyncEngine, args: &Value) -> Result<Value> {
     let got = e.rt.block_on(async move {
         let start = std::time::Instant::now();
         loop {
-            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false, anchor, None).await?;
+            let ask_details = held_back && anchor.is_none();
+            let reply = i2.join_request(&dest2, invite_mac_key(&key), Some(&id2), false, None, false, anchor, None, ask_details).await?;
+            if ask_details {
+                // The inviter tapped: it gives the group now. What it named is what the join is checked against, as for any invite.
+                if let Some(d) = serde_json::from_slice::<Value>(&reply).ok().and_then(|v| v.get("details").cloned()) {
+                    let info: InviteDetails = serde_json::from_value(d).map_err(|_| anyhow!("not an invite"))?;
+                    let a = Anchor::of_invite(&info.group, &info.roster)?;
+                    if info.name.len() > NAME_MAX || info.from.len() > NAME_MAX {
+                        bail!("not an invite");
+                    }
+                    {
+                        let mut v = i2.groups.invites_in.lock().unwrap();
+                        if let Some(i) = v.iter_mut().find(|i| i.id == id2) {
+                            (i.group, i.roster, i.name, i.members) = (info.group, info.roster, info.name, info.members);
+                            if !info.from.is_empty() {
+                                i.from = info.from;
+                            }
+                        }
+                    }
+                    i2.groups.bump();
+                    if let Some((g, n)) = a.group().and_then(|g| i2.admit_held(&g).map(|n| (g, n))) {
+                        break Ok::<Value, anyhow::Error>(json!({"ok": true, "group": hex(&g), "already_member": true, "admission": n}));
+                    }
+                    anchor = Some(a);
+                    continue;
+                }
+            }
             if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
                 if let Some(req) = v.get("request").and_then(|x| x.as_str()) {
                     let group_name = v.get("group_name").and_then(|x| x.as_str()).unwrap_or_default().to_string();
@@ -2758,7 +2809,7 @@ impl Inner {
     /// Asks the admin at `dest_hex` (an open path) to take this device in, or to drop an invite.
     /// With `withdraw` (and `request`): withdraws that request instead (a host that does not know withdrawals reads it as a poll).
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool, anchor: Option<Anchor>, name: Option<&str>) -> Result<Vec<u8>> {
+    pub(super) async fn join_request(self: &Arc<Self>, dest_hex: &str, mac_key: [u8; 32], invite: Option<&str>, decline: bool, request: Option<&str>, withdraw: bool, anchor: Option<Anchor>, name: Option<&str>, details: bool) -> Result<Vec<u8>> {
         let dest = rns_dest_bytes(dest_hex).ok_or_else(|| anyhow!("bad destination"))?;
         let rid = self.group_rid()?;
         let vouch = self.device.sign(&rid).to_bytes();
@@ -2781,7 +2832,7 @@ impl Inner {
         });
         #[cfg(feature = "test-hooks")]
         let consent = consent.filter(|_| !self.dir.join("group-join-no-consent").exists());
-        let req = JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw, consent, anchor: anchor.map(|a| a.text()), pages: true, join_page: None };
+        let req = JoinReq { dev: dev.to_string(), rid: hex(&rid), vouch: hex(&vouch), name, proof, invite: invite.map(String::from), decline, request: request.map(String::from), sig, withdraw, consent, anchor: anchor.map(|a| a.text()), pages: true, join_page: None, details };
         let bytes = self.net.group_open_request(dest_hex, PATH_GROUP_JOIN, serde_json::to_vec(&req)?).await?;
         self.complete_join_reply(dest_hex, req, bytes).await
     }
@@ -2796,7 +2847,7 @@ impl Inner {
             let heard: Vec<String> = self.net.group_heard(&prefix).into_iter().filter(|d| my_dest.as_deref() != Some(d.as_str())).collect();
             let todo: Vec<&String> = heard.iter().filter(|d| !refused.contains(*d)).collect();
             for dest in todo {
-                match self.join_request(dest, key, None, false, None, false, anchor, name).await {
+                match self.join_request(dest, key, None, false, None, false, anchor, name, false).await {
                     Ok(reply) => {
                         // "Wait": the members are asked; this device is polled for an answer in the background.
                         if let Some(v) = serde_json::from_slice::<Value>(&reply).ok().filter(|v| v.get("wait") == Some(&json!(true))) {
@@ -2914,14 +2965,30 @@ impl Inner {
             if !outs[pos].confirmed {
                 return Ok(br#"{"wait":true}"#.to_vec());
             }
+            if req.details {
+                // The inviter tapped on the words: now the invited device is told which group this is (held back until now). Nothing is
+                // joined by this reply; the device asks again, with what it was told as its anchor.
+                let (gid, roster) = (outs[pos].group, outs[pos].roster);
+                drop(outs);
+                let my_name = self.saved.lock().unwrap().name.clone();
+                let saved = self.groups.saved.lock().unwrap();
+                let g = saved.get(&gid).ok_or_else(|| anyhow!("no such group"))?;
+                let head = g.chain.head();
+                let roster = roster.unwrap_or_else(|| head.hash());
+                return Ok(serde_json::to_vec(&json!({"details": {"group": hex(&gid), "roster": hex(&roster), "name": head.name, "members": head.members.len(), "from": my_name}}))?);
+            }
             let out = &outs[pos];
             (out.group, out.roster.map(|roster| Anchor::Full { group: out.group, roster }))
         } else {
             if req.decline {
                 bail!("not an invite");
             }
+            // An unsigned request is refused before any code is looked at: it names a device it cannot prove, so it must cost no strike.
+            if !signed {
+                bail!(UPDATE_TO_JOIN);
+            }
             let saved = self.groups.saved.lock().unwrap();
-            let c = self.groups.codes.authorize(requested_anchor, &saved, now, |secret| right(&code_mac_key(secret)))?;
+            let c = self.groups.codes.authorize(requested_anchor, &saved, now, &dev, |secret| right(&code_mac_key(secret)))?;
             (c.group, Some(c.anchor()))
         };
         // Joining is for the device itself to ask: an unsigned request (an older Cache) could never be given the group, so it is refused
@@ -3024,8 +3091,8 @@ impl Inner {
     /// A Nearby invite's exchange finished: the inviter keeps what it needs to check the join; the invited device lists the invite.
     pub(crate) fn invite_ready(&self, r: GroupInviteReady) {
         let expires = self.code_now() + NEARBY_INVITE_WINDOW_MS;
-        let Ok(group) = unhex::<16>(&r.group) else { return };
         if r.inviter {
+            let Ok(group) = unhex::<16>(&r.group) else { return };
             let Ok(invitee) = r.peer.parse::<PublicKey>() else { return };
             let mut outs = self.groups.invites_out.lock().unwrap();
             outs.retain(|o| o.id != r.id);
@@ -3038,7 +3105,7 @@ impl Inner {
             let mut v = self.groups.invites_in.lock().unwrap();
             v.retain(|i| now < i.expires_ms && i.id != r.id);
             self.groups.bump();
-            v.push(InviteIn { id: r.id, group: r.group, roster: r.roster, name: r.name, members: r.members, from: r.from, words: r.words, admin_dest: r.peer_dest, key: r.key, expires_ms: expires, linked: false });
+            v.push(InviteIn { id: r.id, group: r.group, roster: r.roster, name: r.name, members: r.members, from: if r.from.is_empty() { r.peer_name } else { r.from }, words: r.words, admin_dest: r.peer_dest, key: r.key, expires_ms: expires, linked: false });
             while v.len() > INVITES_IN_MAX {
                 v.remove(0);
             }
