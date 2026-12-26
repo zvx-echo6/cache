@@ -33,8 +33,11 @@ use personal_rns::routing::links::LinkId;
 use personal_rns::routing::request_handlers::{RequestPathHash, RequestPolicy};
 use tokio::sync::mpsc;
 
-/// What a Nearby group invite tells the invited device (never a secret): the invite's id, the group, and who invites.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// What a Nearby group invite tells the invited device (never a secret): the invite's id, the group, and who invites. The inviter keeps
+/// all of it; it goes to the other device only after the inviter confirmed the three words (see `Nearby::invite`), so a device that is
+/// not the one the person meant never learns the group. From this version the start message carries the id alone (`invite_hidden`),
+/// and the invited device holds the rest empty until then.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InviteInfo {
     /// A random id (32 hex characters) the inviter made for this invite.
     pub id: String,
@@ -193,6 +196,8 @@ enum Reason {
     Timeout,
     Mismatch,
     Busy,
+    /// The other device is an older Cache that cannot take a group invite whose details wait for the words.
+    Update,
 }
 
 impl Reason {
@@ -202,6 +207,7 @@ impl Reason {
             Reason::Timeout => "timeout",
             Reason::Mismatch => "mismatch",
             Reason::Busy => "busy",
+            Reason::Update => "update",
         }
     }
 }
@@ -321,6 +327,8 @@ pub struct Nearby {
     peers_dest: Arc<Mutex<Vec<DestinationHash>>>,
     base: Instant,
     skew: AtomicU64,
+    /// For tests: this node acts as an older Cache in a group invite ([`Nearby::act_as_older_cache`]).
+    older: AtomicU64,
     inner: Mutex<Inner>,
 }
 
@@ -347,6 +355,7 @@ impl Nearby {
             peers_dest,
             base: Instant::now(),
             skew: AtomicU64::new(0),
+            older: AtomicU64::new(0),
             inner: Mutex::new(Inner {
                 next_free: 0,
                 page: None,
@@ -370,6 +379,12 @@ impl Nearby {
     /// Moves this node's clock forward (tests only: the 60 second and one minute waits).
     pub fn skew_clock(&self, ms: u64) {
         self.skew.fetch_add(ms, Ordering::Relaxed);
+    }
+
+    /// Tests only: this node acts as an older Cache in a group invite. `inviter`: it sends the group's details in the start message, as
+    /// before. `joiner`: it does not know the hidden start, so a group invite start gets the plain `busy` it always got.
+    pub fn act_as_older_cache(&self, inviter: bool, joiner: bool) {
+        self.older.store(inviter as u64 | (joiner as u64) << 1, Ordering::Relaxed);
     }
 
     /// The pool's destinations (tests).
@@ -675,23 +690,33 @@ impl Nearby {
             return;
         }
         // Three refused or unanswered requests: new ones are turned away for a minute, and say so.
+        let body = serde_json::from_slice::<serde_json::Value>(&data).ok();
         if !i.guard.allow(now) || i.session.is_some() {
-            let _ = self.handle.respond_bytes(token, b"busy");
+            let hidden = body.as_ref().is_some_and(|v| v.get("invite_hidden").is_some()) && self.older.load(Ordering::Relaxed) & 2 == 0;
+            let _ = self.handle.respond_bytes(token, if hidden { b"busy2" } else { b"busy" });
             return;
         }
-        let body = serde_json::from_slice::<serde_json::Value>(&data).ok();
         let kind = body
             .as_ref()
             .and_then(|v| v.get("kind").and_then(|k| k.as_str().map(|s| s.to_string())))
             .filter(|k| matches!(k.as_str(), "phone" | "tablet" | "computer"));
-        let invite = body.as_ref().and_then(|v| v.get("invite")).and_then(|v| serde_json::from_value::<InviteInfo>(v.clone()).ok()).filter(|v| {
+        // An older inviter sends the group's details here (`invite`), as it always did: taken as they are. This version sends the invite's
+        // id alone (`invite_hidden`) and gives the details only after the inviter confirmed the words.
+        let full = body.as_ref().and_then(|v| v.get("invite")).and_then(|v| serde_json::from_value::<InviteInfo>(v.clone()).ok()).filter(|v| {
             v.id.len() == 32 && v.group.len() == 32 && (v.roster.is_empty() || v.roster.len() == 64) && v.name.len() <= 256 && v.from.len() <= 256
         });
+        let older_joiner = self.older.load(Ordering::Relaxed) & 2 != 0;
+        let hidden = body.as_ref().and_then(|v| v.get("invite_hidden")).and_then(|v| v.get("id")).and_then(|v| v.as_str()).filter(|id| id.len() == 32 && !older_joiner);
+        let asked_hidden = hidden.is_some();
+        let invite = full.or_else(|| hidden.map(|id| InviteInfo { id: id.to_string(), ..InviteInfo::default() }));
+        // A busy answer to a hidden start reads `busy2`: an older Cache, which does not know the hidden start, answers `busy` to it, and
+        // the inviter takes that to mean "update Cache".
+        let busy: &[u8] = if asked_hidden { b"busy2" } else { b"busy" };
         let page = i.page.as_mut().unwrap();
         if (page.mode == PairPageMode::GroupInvites && invite.is_none())
             || (page.mode == PairPageMode::SingleLink && (page.used || invite.is_some()))
         {
-            let _ = self.handle.respond_bytes(token, b"busy");
+            let _ = self.handle.respond_bytes(token, busy);
             return;
         }
         page.used = true;
@@ -1092,7 +1117,13 @@ impl Nearby {
             }
         }
         let invite = self.inner.lock().unwrap().session.as_ref().filter(|s| s.gen == gen).and_then(|s| s.invite.clone());
-        let body = serde_json::json!({"kind": me.kind, "invite": invite}).to_string();
+        // Only the invite's id goes before the words are checked; the group's details stay here ([`InviteInfo`]).
+        let older_inviter = self.older.load(Ordering::Relaxed) & 1 != 0;
+        let body = match &invite {
+            Some(info) if !older_inviter => serde_json::json!({"kind": me.kind, "invite_hidden": {"id": info.id}}),
+            _ => serde_json::json!({"kind": me.kind, "invite": invite}),
+        }
+        .to_string();
         let r = tokio::time::timeout(
             ASK_WAIT + Duration::from_secs(1),
             self.handle.request_with_response_timeout(link, RequestPathHash::of(START_PATH), body.as_bytes(), exact(ASK_WAIT)),
@@ -1107,6 +1138,9 @@ impl Nearby {
         };
         match reply.as_deref() {
             Some(b"ok") => {}
+            Some(b"busy2") => return fail(&self, Reason::Busy),
+            // An invite answered with the plain `busy`: an older Cache, which does not know the hidden start.
+            Some(b"busy") if invite.is_some() => return fail(&self, Reason::Update),
             Some(b"busy") => return fail(&self, Reason::Busy),
             _ => return fail(&self, Reason::Timeout),
         }

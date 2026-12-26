@@ -1,6 +1,6 @@
 //! Live group codes are local credentials. Save replacement, expiry and strike changes under one lock.
 
-use super::{code_tag, Anchor, CODE_WINDOW_MS, INVITE_STRIKES};
+use super::{code_tag, Anchor, CODE_REFUSED, CODE_STRIKES, CODE_WINDOW_MS, INVITE_STRIKES};
 use anyhow::{anyhow, bail, Result};
 use cache_groups::{roster::Hash, GroupId, Saved};
 use cache_store::keys::PublicKey;
@@ -16,7 +16,11 @@ pub(super) struct Code {
     pub secret: [u8; 3],
     pub expires_ms: u64,
     pub gen: u64,
+    /// Wrong proofs in all, from anyone ([`CODE_STRIKES`] drops the code).
     strikes: u8,
+    /// Wrong proofs per requester (the verified device key), at most [`INVITE_STRIKES`] each.
+    #[serde(default)]
+    by: Vec<([u8; 32], u8)>,
 }
 
 impl Code {
@@ -29,7 +33,7 @@ impl Code {
     }
 
     fn live_at(&self, now: u64) -> bool {
-        now < self.expires_ms && self.strikes < INVITE_STRIKES
+        now < self.expires_ms && self.strikes < CODE_STRIKES
     }
 
     fn matches_anchor(&self, anchor: Option<Anchor>) -> bool {
@@ -115,7 +119,7 @@ impl Codes {
             }
         };
         let gen = live.generation.checked_add(1).ok_or_else(|| anyhow!("group invite generation is exhausted"))?;
-        let code = Code { group, roster, secret, expires_ms: now + CODE_WINDOW_MS, gen, strikes: 0 };
+        let code = Code { group, roster, secret, expires_ms: now + CODE_WINDOW_MS, gen, strikes: 0, by: Vec::new() };
         let mut next = live.codes.clone();
         next.retain(|other| other.group != group && other.live_at(now));
         next.push(code.clone());
@@ -163,31 +167,41 @@ impl Codes {
         self.retain(&mut self.live.lock().unwrap(), |code| code.group != group)
     }
 
-    pub fn authorize(&self, anchor: Option<Anchor>, groups: &Saved, now: u64, check: impl Fn(&[u8; 3]) -> bool) -> Result<Code> {
+    /// One proof for a code, from the device `requester` (already verified as the signer of the request). Strikes are kept per requester
+    /// (at most [`INVITE_STRIKES`] wrong proofs from one device) and in total ([`CODE_STRIKES`], so new identities cannot buy
+    /// unlimited guesses); both are saved before any reply. Every refusal reads the same ([`CODE_REFUSED`]) except a proof with no
+    /// anchor that matches several codes, which costs nothing.
+    pub fn authorize(&self, anchor: Option<Anchor>, groups: &Saved, now: u64, requester: &PublicKey, check: impl Fn(&[u8; 3]) -> bool) -> Result<Code> {
         if groups.sharing_off() {
-            bail!("that code is not being shown any more");
+            bail!(CODE_REFUSED);
         }
         let mut live = self.live.lock().unwrap();
         self.retain(&mut live, |code| self.eligible(code, groups, now))?;
         let mut next = live.codes.clone();
         let mut candidates = next.iter_mut().filter(|code| code.matches_anchor(anchor));
-        let code = candidates.next().ok_or_else(|| anyhow!("that code is not being shown any more"))?;
+        let code = candidates.next().ok_or_else(|| anyhow!(CODE_REFUSED))?;
         if candidates.next().is_some() {
             bail!("this code matches more than one group; use the full invite link");
         }
-        let matched = if check(&code.secret) {
-            Some(code.clone())
-        } else {
-            code.strikes += 1;
-            None
-        };
-        if matched.is_none() {
-            next.retain(|code| code.live_at(now));
+        let who = *requester.as_bytes();
+        let spent = code.by.iter().find(|(dev, _)| *dev == who).map_or(0, |(_, n)| *n);
+        if spent >= INVITE_STRIKES {
+            // This device used its tries: its proof is not even looked at.
+            bail!(CODE_REFUSED);
         }
+        if check(&code.secret) {
+            return Ok(code.clone());
+        }
+        code.strikes += 1;
+        match code.by.iter_mut().find(|(dev, _)| *dev == who) {
+            Some((_, n)) => *n += 1,
+            None => code.by.push((who, 1)),
+        }
+        next.retain(|code| code.live_at(now));
         // A disk failure gives the same temporary error for either proof result.
         self.write(&next)?;
         live.codes = next;
-        matched.ok_or_else(|| anyhow!("that code is not right"))
+        bail!(CODE_REFUSED)
     }
 }
 
@@ -218,9 +232,117 @@ mod tests {
         assert!(announcing.announcing(before.gen, &groups, 1));
         groups.groups[0].push_roster(demoted).unwrap();
         assert!(!announcing.announcing(before.gen, &groups, 2));
-        assert!(verifying.authorize(Some(proof.anchor()), &groups, 2, |_| {
+        assert!(verifying.authorize(Some(proof.anchor()), &groups, 2, &other.public(), |_| {
             panic!("a demoted inviter must not check a proof");
         }).is_err());
         assert_eq!(std::fs::read_to_string(tmp.path().join("verify/group-codes.json")).unwrap(), "[]");
+    }
+}
+
+#[cfg(test)]
+mod strike_tests {
+    use super::*;
+    use cache_groups::{GroupState, Roster};
+    use cache_store::keys::SecretKey;
+
+    const GROUP: GroupId = [9; 16];
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        me: SecretKey,
+        groups: Saved,
+        roster: Hash,
+    }
+
+    fn fixture() -> Fixture {
+        let me = SecretKey::generate();
+        let first = Roster::create(GROUP, "Family", &me, [0; 64], 1);
+        let roster = first.hash();
+        let groups = Saved { groups: vec![GroupState::new(first).unwrap()], ..Saved::default() };
+        Fixture { dir: tempfile::tempdir().unwrap(), me, groups, roster }
+    }
+
+    impl Fixture {
+        fn open(&self) -> Codes {
+            Codes::open(self.dir.path(), &self.groups, self.me.public(), 1)
+        }
+
+        fn file(&self) -> String {
+            std::fs::read_to_string(self.dir.path().join("group-codes.json")).unwrap()
+        }
+    }
+
+    /// One proof from `who`: `right` says whether the secret it sent is the real one.
+    fn ask(codes: &Codes, f: &Fixture, who: &SecretKey, anchor: Option<Anchor>, right: bool) -> Result<Code> {
+        codes.authorize(anchor, &f.groups, 2, &who.public(), |_| right)
+    }
+
+    fn msg(r: Result<Code>) -> String {
+        format!("{:#}", r.err().expect("refused"))
+    }
+
+    #[test]
+    fn three_wrong_proofs_from_one_stranger_do_not_kill_a_code_another_device_uses() {
+        let f = fixture();
+        let codes = f.open();
+        let code = codes.issue(GROUP, f.roster, 1).unwrap();
+        let (stranger, friend) = (SecretKey::generate(), SecretKey::generate());
+        for _ in 0..3 {
+            assert!(ask(&codes, &f, &stranger, Some(code.anchor()), false).is_err());
+        }
+        // The stranger is out: even the right proof from it is refused, and the proof is never checked.
+        assert!(ask(&codes, &f, &stranger, Some(code.anchor()), true).is_err());
+        // The strikes are on disk before any reply: a restart keeps them.
+        drop(codes);
+        let codes = f.open();
+        assert!(ask(&codes, &f, &stranger, Some(code.anchor()), true).is_err());
+        // Another device, with the right proof, is let in.
+        assert_eq!(ask(&codes, &f, &friend, Some(code.anchor()), true).unwrap().secret, code.secret);
+    }
+
+    #[test]
+    fn the_total_cap_of_ten_wrong_proofs_still_drops_the_code() {
+        let f = fixture();
+        let codes = f.open();
+        let code = codes.issue(GROUP, f.roster, 1).unwrap();
+        let ids: Vec<SecretKey> = (0..5).map(|_| SecretKey::generate()).collect();
+        // Nine wrong proofs from three identities (three each): the code is still live for a fourth.
+        for who in &ids[..3] {
+            for _ in 0..3 {
+                assert!(ask(&codes, &f, who, Some(code.anchor()), false).is_err());
+            }
+        }
+        assert!(f.file().contains("secret"), "still saved after nine: {}", f.file());
+        // The tenth, from a new identity, drops it for everyone.
+        assert!(ask(&codes, &f, &ids[3], Some(code.anchor()), false).is_err());
+        assert_eq!(f.file(), "[]");
+        assert!(ask(&codes, &f, &ids[4], Some(code.anchor()), true).is_err());
+    }
+
+    #[test]
+    fn every_refusal_that_is_not_the_full_link_case_reads_the_same() {
+        let f = fixture();
+        let codes = f.open();
+        let code = codes.issue(GROUP, f.roster, 1).unwrap();
+        let (a, b) = (SecretKey::generate(), SecretKey::generate());
+        let wrong = msg(ask(&codes, &f, &a, Some(code.anchor()), false));
+        // No live code for that group.
+        let elsewhere = msg(ask(&codes, &f, &a, Some(Anchor::Group([1; 16])), true));
+        // The requester's own strikes are used up.
+        assert!(ask(&codes, &f, &a, Some(code.anchor()), false).is_err());
+        let third = msg(ask(&codes, &f, &a, Some(code.anchor()), false));
+        let blocked = msg(ask(&codes, &f, &a, Some(code.anchor()), true));
+        // The code is dropped by the cap.
+        for _ in 0..3 {
+            let _ = ask(&codes, &f, &b, Some(code.anchor()), false);
+        }
+        for _ in 0..4 {
+            let _ = ask(&codes, &f, &SecretKey::generate(), Some(code.anchor()), false);
+        }
+        let dropped = msg(ask(&codes, &f, &SecretKey::generate(), Some(code.anchor()), true));
+        let none = msg(ask(&codes, &f, &SecretKey::generate(), None, true));
+        for other in [&elsewhere, &third, &blocked, &dropped, &none] {
+            assert_eq!(&wrong, other);
+        }
     }
 }
