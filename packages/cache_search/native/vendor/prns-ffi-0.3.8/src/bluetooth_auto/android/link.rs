@@ -39,6 +39,7 @@ pub struct AndroidBleLink {
     pub(super) conn_id: u32,
     pub(super) close_guard: Arc<LinkCloseGuard>,
     pub(super) address: BleAddress,
+    pub(super) meet_code: Option<[u8; 4]>, // cache: group-only-links
     pub(super) peer_protocol: PeerProtocol,
     pub(super) peer_identity: Option<BleIdentity>,
     pub(super) control_in: Receiver<Vec<u8>>,
@@ -79,6 +80,11 @@ impl BleLink for AndroidBleLink {
 
     fn address(&self) -> BleAddress {
         self.address
+    }
+
+    // cache: group-only-links. The code the advert showed when this link was dialled.
+    fn meet_code(&self) -> Option<[u8; 4]> {
+        self.meet_code
     }
 
     #[cfg_attr(feature="cache-diagnostics",tracing::instrument(target="cache::diagnostics",name="android_io",skip_all,fields(operationCode=4u64,objectKindCode=5u64,objectGeneration=self.close_guard.diagnostic_object)))]

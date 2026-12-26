@@ -86,12 +86,19 @@ impl AndroidSession {
         bridge.set_connector_observer(node.connector_observer());
         let identity = identity(device);
         bridge.set_local_identity(identity);
+        // cache: group-only-links. The session shares the node's circles with the bridge (which filters scan results and builds the
+        // advert) and with the supervisor (which checks every greeting). The circles are set by the engine ([`RnsNode::set_circles`]),
+        // normally before this session attaches; until they are set nothing is advertised and no scan result is dialled.
+        let meet = node.meet_handle();
+        bridge.set_meet_handle(meet.clone());
+        bridge.set_circle_uuid_prefix(cache_store::meet::circle_uuid_prefix());
         let supervisor = BluetoothAuto::<_, { AndroidBleBackend::MAX_PEERS }>::new(
             AndroidBleBackend::new(bridge.clone()), identity, Endpoint::Android(AndroidHost::Android),
             LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
         );
         let status = supervisor.status();
         status.set_connector_observer(node.connector_observer());
+        status.set_meet_handle(meet); // cache: group-only-links
         #[cfg(feature="internal-acceptance")]
         let fault=crate::internal_fault::FaultGate::new(crate::internal_fault::Kind::Bluetooth);
         #[cfg(feature="internal-acceptance")]
@@ -315,6 +322,58 @@ mod tests {
         assert_eq!(old_identity, new_identity, "restarting the same device keeps its discovery identity");
         assert!(android_bridge(old_handle).is_none(), "old native callbacks stay closed after the new session starts");
         drop(second);
+        node.stop();
+    }
+
+    // cache: group-only-links. An Android session shares the node's real circles with its bridge: it advertises the circle UUID and a
+    // scan response of codes (never the public Prns UUID), dials only a scan record that shows one of its codes, and greets with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_android_session_advertises_and_dials_only_by_circle_codes() {
+        use cache_store::meet::{circle_uuid, circle_uuid_prefix, code, group_circle_secret, window};
+        fn record(uuid: [u8; 16], mfr: &[u8]) -> Vec<u8> {
+            let mut little = uuid;
+            little.reverse();
+            let mut out = vec![2, 0x01, 0x06, 17, 0x07];
+            out.extend_from_slice(&little);
+            out.extend_from_slice(&[u8::try_from(3 + mfr.len()).unwrap(), 0xff, 0xff, 0xff]);
+            out.extend_from_slice(mfr);
+            out
+        }
+        let key = SecretKey::generate();
+        let node = RnsNode::start(Config {
+            device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
+        }, Arc::new(NoRequests)).await.unwrap();
+        let session = AndroidSession::attach(&node, &key).unwrap();
+        let bridge = android_bridge(session.handle()).unwrap();
+        let mut buf = [0u8; 64];
+        // No circles yet: nothing is advertised and nothing is dialled.
+        let secret = group_circle_secret(&[5; 32]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mine = code(&secret, window(now));
+        assert_eq!(bridge.advertisement(&mut buf), 0);
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 1], None, &record(circle_uuid(mine), &[4])));
+        // With a group: the main advert's UUID is the circle UUID with the current code, and the scan response lists it.
+        node.set_circles(&[(crate::CircleId::Group([1; 16]), secret)]);
+        let n = bridge.advertisement(&mut buf);
+        assert_eq!(n, 16 + 1 + 1 + 1 + 5, "one circle: no second code");
+        assert_eq!(&buf[..16], &circle_uuid(mine)[..]);
+        assert_eq!((buf[16], buf[17], buf[18], buf[19]), (1, 4, 5, 4));
+        assert_eq!(&buf[20..n], &mine[..]);
+        let mut prefix = [0u8; 12];
+        assert_eq!(bridge.circle_uuid_prefix(&mut prefix), 12);
+        assert_eq!(prefix, circle_uuid_prefix());
+        // A member's code (in the UUID, or in manufacturer data) is dialled; a stranger's, and the public Prns advert, are not.
+        let stranger = code(&group_circle_secret(&[6; 32]), window(now));
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 2], None, &record(circle_uuid(stranger), &[4])));
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 2], None, &record([0x37; 16], &[3, 0])));
+        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 3], None, &record(circle_uuid(stranger), &[&[4u8][..], &stranger[..], &mine[..]].concat())));
+        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 4], None, &record(circle_uuid(mine), &[4])));
+        // Two windows ago is no longer a member's code.
+        let stale = code(&secret, window(now) - 2);
+        assert_ne!(stale, mine);
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 5], None, &record(circle_uuid(stale), &[4])));
+        drop(session);
         node.stop();
     }
 

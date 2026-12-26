@@ -471,6 +471,7 @@ mod tests {
         }
 
         let (release, mut released) = oneshot::channel();
+        // cache: group-only-links (the manufacturer-data argument)
         let mut objects = advertisement_objects(Uuid::nil(), vec![0x03, 0x00], ":1.4".into(), release);
         let mut call = |sender: Option<&str>| {
             let mut message = Message::new_method_call(BLUEZ, ADV_PATH, "org.bluez.LEAdvertisement1", "Release")
@@ -504,6 +505,7 @@ fn advertisement_objects(uuid: Uuid, manufacturer_data: Vec<u8>, owner: String, 
         interface.property::<String, _>("Type").get(|_, _| Ok("peripheral".to_owned()));
         interface.property::<Vec<String>, _>("ServiceUUIDs").get(move |_, _| Ok(vec![uuid.to_string()]));
         interface.property::<std::collections::HashMap<u16, dbus::arg::Variant<Vec<u8>>>, _>("ManufacturerData")
+            // cache: group-only-links (the manufacturer data is a parameter)
             .get(move |_, _| Ok([(0xffff, dbus::arg::Variant(manufacturer_data.clone()))].into_iter().collect()));
         interface.property::<bool, _>("Discoverable").get(|_, _| Ok(true));
         interface.property::<u32, _>("MinInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MIN_MS));

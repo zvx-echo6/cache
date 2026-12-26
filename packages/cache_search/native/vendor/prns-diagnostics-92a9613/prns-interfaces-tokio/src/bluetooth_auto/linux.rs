@@ -423,6 +423,7 @@ fn columba_tx_characteristic(
     }
 }
 
+// cache: group-only-links (the `meet` parameter)
 fn columba_identity_characteristic(identity: BleIdentity, meet: MeetHandle) -> Characteristic {
     Characteristic {
         uuid: uuid_of(COLUMBA_IDENTITY_UUID),
@@ -1001,9 +1002,9 @@ impl BluerBackend {
             registration_retry_at: None,
             l2cap_retry_at: None,
             blocked,
-            meet: MeetHandle::new(),
-            meet_seen: std::sync::Mutex::new(HashMap::new()),
-            advertised: None,
+            meet: MeetHandle::new(),                           // cache: group-only-links
+            meet_seen: std::sync::Mutex::new(HashMap::new()),  // cache: group-only-links
+            advertised: None,                                  // cache: group-only-links
         };
         for address in backend.adapter.device_addresses().await? {
             let _ = backend.observe_device(address).await;
@@ -1073,7 +1074,8 @@ impl BluerBackend {
         self.advertises_prns_service(address).await
     }
 
-    /// The public Prns advert of a stock Prns or Columba node (what every dial used to go by).
+    /// The public Prns advert of a stock Prns or Columba node (what every dial used to go by). cache: group-only-links (split out of
+    /// `advertises_our_service`).
     async fn advertises_prns_service(&self, address: Address) -> bool {
         let Ok(device) = self.adapter.device(address) else {
             return false;
@@ -1198,7 +1200,7 @@ impl BluerBackend {
         if self.state.application.is_none() {
             if self.gatt_registration.is_none() {
                 self.gatt_registration = Some(GattTask::spawn(register_gatt_with_timeout(Self::register_gatt(
-                    self.adapter.name().to_owned(), self.identity, self.meet.clone(), self.gatt_reason,
+                    self.adapter.name().to_owned(), self.identity, self.meet.clone() /* cache: group-only-links */, self.gatt_reason,
                 ))));
             }
             return;
@@ -1220,7 +1222,7 @@ impl BluerBackend {
             match AdvertisementHandle::register(&self.bluez, uuid_of(BLE_SERVICE_UUID), advert.as_ref(), self.advertisement_reason).await {
                 Ok(advertisement) => {
                     self.state.advertisement_registered(advertisement);
-                    self.advertised = advert;
+                    self.advertised = advert; // cache: group-only-links
                 }
                 Err(error) => {
                     self.state.health.note(ControlPlane::Advertising, Err("BlueZ advertising unavailable; retrying"));
@@ -1267,7 +1269,7 @@ impl BluerBackend {
                     native_characteristic(uuid_of(NATIVE_DATA_UUID), data_handle),
                     columba_rx_characteristic(uuid_of(COLUMBA_RX_UUID), columba_rx_handle),
                     columba_tx_characteristic(uuid_of(COLUMBA_TX_UUID), columba_tx_handle),
-                    columba_identity_characteristic(identity, meet),
+                    columba_identity_characteristic(identity, meet), // cache: group-only-links
                 ],
                 control_handle: service_handle,
                 ..Default::default()

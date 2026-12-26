@@ -61,7 +61,11 @@ fn ip_permission_is_independent_of_the_local_sync_session() {
     assert!(cache_rns::bluetooth::android_bridge(first).is_none());
 }
 
+// cache: group-only-links. This test pairs two strangers (no shared circle) over a virtual Bluetooth link. The Android session now
+// enforces circles, so a stranger's dial is refused at the greeting by design; the Nearby invite exception (step 5) lets two
+// open Nearby pages link, and this test is to be re-enabled then.
 #[test]
+#[ignore = "strangers cannot link over Bluetooth until the Nearby invite exception (group-only-links step 5)"]
 fn linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied() {
     use std::time::{Duration, Instant};
     use cache_rns::bluetooth::{android_bridge, AndroidBleIngressAdmission};

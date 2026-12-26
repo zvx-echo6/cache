@@ -612,3 +612,123 @@ fn l2cap_ingress_blocks_until_bounded_capacity_returns() {
     assert!(done_rx.recv_timeout(Duration::from_secs(1)).unwrap());
     blocked.join().unwrap();
 }
+
+// cache: group-only-links. The Android bridge's circle filter, advert and scan response.
+mod group_only_links {
+    use super::super::meet::tests::{record, StubMeet};
+    use super::super::meet::ADVERT_BLOB_MAX;
+    use super::AndroidBleBridge;
+    use prns_core::interfaces::bluetooth_auto::{
+        encode_meet_scan_response, BleAddress, BleBackend, BleEvent, BleLink, Meet, MeetHandle, MEET_ADVERT_VERSION,
+    };
+    use std::time::Duration;
+
+    fn bridge_with(circles: &[u8]) -> AndroidBleBridge {
+        let bridge = AndroidBleBridge::new();
+        let handle = MeetHandle::new();
+        handle.set(StubMeet::new(circles));
+        bridge.set_meet_handle(handle);
+        bridge
+    }
+
+    fn main_advert(circle: u8) -> Vec<u8> {
+        record(&[StubMeet::uuid(circle)], &[(0xffff, [&[MEET_ADVERT_VERSION][..], &StubMeet::code(circle)[..]].concat())])
+    }
+
+    #[test]
+    fn the_bridge_produces_the_main_advert_and_the_scan_response() {
+        let bridge = bridge_with(&[1, 2, 3]);
+        let mut blob = [0u8; ADVERT_BLOB_MAX];
+        let n = bridge.advertisement(&mut blob);
+        // uuid | main payload (version, second code) | scan-response payload (version, every code)
+        let mut want = StubMeet::uuid(1).to_vec();
+        want.push(5);
+        want.extend_from_slice(&[MEET_ADVERT_VERSION, 2, 2, 2, 2]);
+        want.push(13);
+        want.push(MEET_ADVERT_VERSION);
+        for circle in 1u8..=3 {
+            want.extend_from_slice(&StubMeet::code(circle));
+        }
+        assert_eq!(&blob[..n], &want[..]);
+        // It is the core scan-response encoder's body, and the public Prns service UUID is not in it.
+        let mut scan = [0u8; 31];
+        let scan_len = encode_meet_scan_response(&mut scan, &StubMeet::new(&[1, 2, 3]).advertised().unwrap()).unwrap();
+        assert_eq!(&scan[4..scan_len], &blob[n - 13..n]);
+        assert!(!blob[..n].windows(4).any(|w| w == [0x37, 0x14, 0x5b, 0x00]));
+        // Six at most go in the scan response.
+        let many = bridge_with(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let n = many.advertisement(&mut blob);
+        assert_eq!(blob[16 + 1 + 5], 25);
+        assert_eq!(n, 16 + 1 + 5 + 1 + 25);
+        // Not set, or no circles: nothing is advertised.
+        assert_eq!(AndroidBleBridge::new().advertisement(&mut blob), 0);
+        assert_eq!(bridge_with(&[]).advertisement(&mut blob), 0);
+        // A buffer that is too small gets nothing.
+        assert_eq!(bridge.advertisement(&mut [0u8; 8]), 0);
+        // The identity a GATT client reads is the window's rotating one, not the stable one.
+        bridge.set_local_identity(prns_core::interfaces::bluetooth_auto::BleIdentity::new([0x11; 16]));
+        let mut identity = [0u8; 16];
+        assert_eq!(bridge.local_identity(&mut identity), 16);
+        assert_eq!(identity, [0x55; 16]);
+        let plain = AndroidBleBridge::new();
+        plain.set_local_identity(prns_core::interfaces::bluetooth_auto::BleIdentity::new([0x11; 16]));
+        assert_eq!(plain.local_identity(&mut identity), 16);
+        assert_eq!(identity, [0x11; 16]);
+    }
+
+    #[test]
+    fn the_circle_uuid_prefix_reaches_the_scan_filter() {
+        let bridge = AndroidBleBridge::new();
+        let mut out = [0u8; 16];
+        assert_eq!(bridge.circle_uuid_prefix(&mut out), 12);
+        assert_eq!(&out[..12], &[0u8; 12]);
+        bridge.set_circle_uuid_prefix([0xca; 12]);
+        assert_eq!(bridge.circle_uuid_prefix(&mut out), 12);
+        assert_eq!(&out[..12], &[0xca; 12]);
+        assert_eq!(bridge.circle_uuid_prefix(&mut [0u8; 4]), 0);
+    }
+
+    #[tokio::test]
+    async fn a_result_without_a_matching_code_is_not_dialled_and_a_matching_one_is() {
+        let bridge = bridge_with(&[1, 2]);
+        let mut backend = super::super::AndroidBleBackend::new(bridge.clone());
+        let stranger = [2, 0, 0, 0, 0, 1];
+        let member = [2, 0, 0, 0, 0, 2];
+        // A stranger's code, the public Prns advert and no code at all: nothing is queued, so nothing is dialled.
+        assert!(!bridge.sighting_record(stranger, Some(-50), &main_advert(99)));
+        assert!(!bridge.sighting_record(stranger, Some(-50), &record(&[[0x37; 16]], &[(0xffff, vec![3, 0])])));
+        assert!(!bridge.sighting_record(stranger, Some(-50), &record(&[], &[])));
+        let silent = tokio::time::timeout(Duration::from_millis(100), backend.next_event()).await;
+        assert!(silent.is_err(), "a stranger is never reported to the policy");
+        // A member's code in the main advert's UUID, or in a scan response's manufacturer data: queued.
+        assert!(bridge.sighting_record(member, Some(-60), &main_advert(2)));
+        match tokio::time::timeout(Duration::from_secs(1), backend.next_event()).await.unwrap() {
+            BleEvent::Sighting { address, rssi } => assert_eq!((*address.octets(), rssi), (member, Some(-60))),
+            _ => panic!("expected the member's sighting"),
+        }
+        let in_response = record(&[StubMeet::uuid(99)], &[(0xffff, [&[MEET_ADVERT_VERSION][..], &StubMeet::code(99)[..], &StubMeet::code(1)[..]].concat())]);
+        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 3], None, &in_response));
+        // The dial then goes out, and the link it brings up greets with the code that admitted it.
+        assert!(matches!(backend.dial(BleAddress::new(member)).await, prns_core::interfaces::bluetooth_auto::DialOutcome::Started));
+        let mut next = [0u8; 6];
+        assert!(bridge.next_dial(&mut next));
+        assert_eq!(next, member);
+        assert!(bridge.link_up(5, member, None, true));
+        let link = loop {
+            match tokio::time::timeout(Duration::from_secs(1), backend.next_event()).await.unwrap() {
+                BleEvent::LinkReady { link, .. } => break link,
+                BleEvent::Sighting { .. } => continue,
+                _ => panic!("expected the dialled link"),
+            }
+        };
+        assert_eq!(link.meet_code(), Some(StubMeet::code(2)));
+        // An accepted link has no code, and a stranger's address has none to keep.
+        assert!(bridge.link_up(6, [2, 0, 0, 0, 0, 9], None, false));
+        match tokio::time::timeout(Duration::from_secs(1), backend.next_event()).await.unwrap() {
+            BleEvent::Inbound(link) => assert_eq!(link.meet_code(), None),
+            _ => panic!("expected the inbound link"),
+        }
+        // With no circles set at all, nothing is queued either.
+        assert!(!AndroidBleBridge::new().sighting_record(member, None, &main_advert(2)));
+    }
+}

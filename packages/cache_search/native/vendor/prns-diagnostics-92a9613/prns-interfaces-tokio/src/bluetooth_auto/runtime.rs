@@ -929,7 +929,7 @@ where
                     address,
                     origin,
                     outcome,
-                    local_identity,
+                    local_identity, // cache: group-only-links
                 }) => {
                     if outcome.is_ok() {
                         // A replacement may finish its handshake while the old member's actual
@@ -1233,10 +1233,11 @@ async fn run_handshake_task<L: BleLink>(
         address,
         origin,
         outcome,
-        local_identity,
+        local_identity, // cache: group-only-links
     }
 }
 
+// cache: group-only-links (the plain greeting is now a wrapper of `drive_handshake_meet`, used by tests)
 #[cfg(test)]
 async fn drive_handshake<L: BleLink>(
     link: &mut L,
@@ -1247,6 +1248,7 @@ async fn drive_handshake<L: BleLink>(
     drive_handshake_meet(link, role, local, measured_rssi, None).await
 }
 
+// cache: group-only-links
 async fn drive_handshake_meet<L: BleLink>(
     link: &mut L,
     role: HandshakeRole,
@@ -1629,12 +1631,13 @@ mod tests {
             self.address
         }
 
+        // cache: group-only-links (tests)
         fn meet_code(&self) -> Option<[u8; 4]> {
             self.code
         }
 
         async fn control_send(&mut self, msg: &Control) -> Result<(), Closed> {
-            self.sent.lock().unwrap().push(*msg);
+            self.sent.lock().unwrap().push(*msg); // cache: group-only-links (tests)
             self.control_tx.send(*msg).await.map_err(|_| Closed)
         }
 
@@ -1751,8 +1754,8 @@ mod tests {
             control_rx: ctl_b_rx,
             data_tx: dat_a_tx,
             data_rx: dat_b_rx,
-            code: None,
-            sent: Arc::default(),
+            code: None,            // cache: group-only-links (tests)
+            sent: Arc::default(),  // cache: group-only-links (tests)
         };
         let b = LoopbackLink {
             address: addr_a,
@@ -1760,8 +1763,8 @@ mod tests {
             control_rx: ctl_a_rx,
             data_tx: dat_b_tx,
             data_rx: dat_a_rx,
-            code: None,
-            sent: Arc::default(),
+            code: None,            // cache: group-only-links (tests)
+            sent: Arc::default(),  // cache: group-only-links (tests)
         };
         (a, b)
     }
@@ -2476,7 +2479,7 @@ mod tests {
         let (incoming,control_rx)=mpsc::channel(8);let (control_tx,welcomes)=mpsc::channel(8);
         let (data,data_rx)=mpsc::channel(8);let(data_tx,_outbound)=mpsc::channel(8);
         incoming.try_send(Control::Hello{identity:BleIdentity::new([2;16]),endpoint:android(),capabilities:LinkCapabilities{l2cap:None,link_mtu:512},peer_rssi:None,discovery_groups:contract::PeerDiscoveryGroups::LegacyReticulum}).unwrap();
-        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx,code:None,sent:Arc::default()},gate,received,retirement:None},welcomes,data)
+        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx,code:None,sent:Arc::default()},gate,received,retirement:None},welcomes,data) // cache: group-only-links (tests: code, sent)
     }
 
     #[tokio::test]

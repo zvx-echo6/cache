@@ -95,6 +95,9 @@ class BleLink(
     @Volatile
     private var advertisingWanted = false
 
+    /** cache: group-only-links. The advert bytes (from Rust) the current advertisement was started with. */
+    private var advertisedBytes: ByteArray? = null
+
     @Volatile
     private var scanningWanted = false
 
@@ -228,12 +231,16 @@ class BleLink(
                 return
             }
             val octets = parseMac(device.address) ?: return
-            if (!shouldDial(octets, result)) {
+            if (!shouldDial(octets)) {
                 return
             }
+            // cache: group-only-links. Rust reads the raw scan record (main advert and, when the stack merged it, the scan
+            // response) and queues the sighting only if it shows a code of one of our circles; nothing is dialled otherwise.
+            val record = result.scanRecord?.bytes ?: return
             val direct = ByteBuffer.allocateDirect(6)
             direct.put(octets)
-            NativeBridge.nativeBleSighting(direct, result.rssi)
+            val recordBuffer = CircleAdvert.recordBuffer(record)
+            NativeBridge.nativeBleSightingRecord(direct, result.rssi, recordBuffer, recordBuffer.remaining())
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -244,7 +251,7 @@ class BleLink(
     private fun newAdvertiseCallback(attempt: BleStartRetry.Attempt) = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
             if (advertisingStarts.started(attempt)) {
-                Log.i(TAG, "advertising $PRNS_SERVICE mode=${settingsInEffect.mode}")
+                Log.i(TAG, "advertising circle codes mode=${settingsInEffect.mode}")
             }
         }
 
@@ -714,7 +721,10 @@ class BleLink(
         }
         val adapter = adapter ?: return
         if (scanningWanted) startScan(adapter)
-        if (advertisingWanted && gattServer != null) startAdvertise(adapter)
+        if (advertisingWanted && gattServer != null) {
+            refreshAdvertisement() // cache: group-only-links
+            startAdvertise(adapter)
+        }
     }
 
     @Synchronized
@@ -1715,7 +1725,9 @@ class BleLink(
         val scanner = adapter.bluetoothLeScanner ?: return
         val attempt = scanStarts.begin(nowMillis()) ?: return
         val callback = newScanCallback(attempt)
-        val filters = listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(PRNS_SERVICE)).build())
+        // cache: group-only-links. No filter on the public Prns UUID any more: a Cache circle UUID (fixed prefix) or the version-4
+        // manufacturer data. Rust decides on the code.
+        val filters = CircleAdvert.scanFilterSpecs(circleUuidPrefix()).map(::platformFilter)
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
             .build()
@@ -1725,7 +1737,7 @@ class BleLink(
             scanner.startScan(filters, settings, callback)
             // Android reports start failure asynchronously; there is no scan-start success callback.
             if (scanStarts.started(attempt)) {
-                Log.i(TAG, "scanning for service $PRNS_SERVICE")
+                Log.i(TAG, "scanning for circle adverts (${filters.size} filters)")
             }
         } catch (e: SecurityException) {
             Log.w(TAG, "scan permission denied: $e")
@@ -1739,12 +1751,68 @@ class BleLink(
         }
     }
 
+    private fun platformFilter(spec: ScanFilterSpec): ScanFilter {
+        val builder = ScanFilter.Builder()
+        val uuid = spec.serviceUuid
+        val uuidMask = spec.serviceUuidMask
+        if (uuid != null && uuidMask != null) {
+            builder.setServiceUuid(ParcelUuid(uuid), ParcelUuid(uuidMask))
+        }
+        val id = spec.manufacturerId
+        val data = spec.manufacturerData
+        val mask = spec.manufacturerMask
+        if (id != null && data != null && mask != null) {
+            builder.setManufacturerData(id, data, mask)
+        }
+        return builder.build()
+    }
+
+    /** The fixed 12-byte Cache circle UUID prefix, from Rust (an empty array if it is not available). */
+    private fun circleUuidPrefix(): ByteArray {
+        val direct = ByteBuffer.allocateDirect(CircleAdvert.PREFIX_LEN)
+        if (NativeBridge.nativeBleCircleUuidPrefix(direct) != CircleAdvert.PREFIX_LEN) return ByteArray(0)
+        val out = ByteArray(CircleAdvert.PREFIX_LEN)
+        direct.position(0)
+        direct.get(out)
+        return out
+    }
+
+    /** The advert Rust wants broadcast now, as raw bytes, or null when there is nothing to advertise (no circles). */
+    private fun circleAdvertBytes(): ByteArray? {
+        val direct = ByteBuffer.allocateDirect(CircleAdvert.ADVERT_BUFFER)
+        val n = NativeBridge.nativeBleAdvertisement(direct)
+        if (n <= 0 || n > CircleAdvert.ADVERT_BUFFER) return null
+        val out = ByteArray(n)
+        direct.position(0)
+        direct.get(out)
+        return out
+    }
+
+    /**
+     * cache: group-only-links. Rust turns the code window and the circle list into new advert bytes; this worker asks about once a
+     * second and restarts the advert when they changed. Nothing is advertised while there are no circles.
+     */
+    @Synchronized
+    private fun refreshAdvertisement() {
+        if (advertiser == null) return
+        val bytes = circleAdvertBytes()
+        if (bytes == null || !bytes.contentEquals(advertisedBytes)) {
+            Log.i(TAG, "circle advert changed; restarting the advertisement")
+            stopAdvertise()
+        }
+    }
+
     @Synchronized
     private fun startAdvertise(adapter: BluetoothAdapter) {
         if (!running || !radioActive || !advertisingWanted || advertiser != null) {
             return
         }
         val advertiser = adapter.bluetoothLeAdvertiser ?: return
+        // cache: group-only-links. The advert is Rust's: the primary circle UUID as the service UUID, a second code in the
+        // manufacturer data, and every code in the scan response. The public Prns UUID is never advertised, and with no circles
+        // nothing is.
+        val bytes = circleAdvertBytes() ?: return
+        val circle = CircleAdvert.parse(bytes, bytes.size) ?: return
         val attempt = advertisingStarts.begin(nowMillis()) ?: return
         val callback = newAdvertiseCallback(attempt)
         val settings = AdvertiseSettings.Builder()
@@ -1754,16 +1822,18 @@ class BleLink(
             .build()
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
-            .addServiceUuid(ParcelUuid(PRNS_SERVICE))
-            .addManufacturerData(
-                PRNS_ROLE_COMPANY_ID,
-                byteArrayOf(PRNS_ROLE_VERSION, PRNS_ROLE_DUAL_MODE),
-            )
+            .addServiceUuid(ParcelUuid(circle.uuid))
+            .addManufacturerData(CircleAdvert.COMPANY_ID, circle.mainData)
+            .build()
+        val scanResponse = AdvertiseData.Builder()
+            .setIncludeDeviceName(false)
+            .addManufacturerData(CircleAdvert.COMPANY_ID, circle.scanResponseData)
             .build()
         try {
             this.advertiser = advertiser
             advertiseCallback = callback
-            advertiser.startAdvertising(settings, data, callback)
+            advertisedBytes = bytes
+            advertiser.startAdvertising(settings, data, scanResponse, callback)
         } catch (e: SecurityException) {
             Log.w(TAG, "advertise permission denied: $e")
             advertiseFailed(attempt, callback, ADVERTISE_PERMISSION_DENIED)
@@ -1885,16 +1955,10 @@ class BleLink(
     }
 
     @SuppressLint("HardwareIds")
-    private fun shouldDial(peerAddress: ByteArray, result: ScanResult): Boolean {
-        val capabilities = result.scanRecord
-            ?.getManufacturerSpecificData(PRNS_ROLE_COMPANY_ID)
-        if (capabilities != null &&
-            capabilities.size >= 2 &&
-            capabilities[0] >= PRNS_ROLE_VERSION &&
-            capabilities[1].toInt() and PRNS_ROLE_PERIPHERAL_ONLY.toInt() != 0
-        ) {
-            return true
-        }
+    // cache: group-only-links. Only the address tie-break is left here (the lower address dials, so two devices do not dial each
+    // other). Whether the result shows a code of one of our circles is decided in Rust, which queues no sighting otherwise, and the
+    // version-4 manufacturer data has no role flags to read.
+    private fun shouldDial(peerAddress: ByteArray): Boolean {
         val localAddress = runCatching { adapter?.address }.getOrNull()?.let(::parseMac) ?: return true
         if (localAddress.contentEquals(HIDDEN_LOCAL_ADDRESS)) {
             return true
@@ -1990,10 +2054,6 @@ class BleLink(
         private const val ATT_INSUFFICIENT_RESOURCES = 0x11
         private const val L2CAP_OPEN_RETRIES = 5
         private const val L2CAP_OPEN_RETRY_MS = 200L
-        private const val PRNS_ROLE_COMPANY_ID = 0xFFFF
-        private const val PRNS_ROLE_VERSION: Byte = 0x03
-        private const val PRNS_ROLE_DUAL_MODE: Byte = 0x00
-        private const val PRNS_ROLE_PERIPHERAL_ONLY: Byte = 0x01
         private val HIDDEN_LOCAL_ADDRESS = byteArrayOf(2, 0, 0, 0, 0, 0)
         val PRNS_SERVICE: UUID = UUID.fromString("37145b00-442d-4a94-917f-8f42c5da28e3")
         val COLUMBA_TX: UUID = UUID.fromString("37145b00-442d-4a94-917f-8f42c5da28e4")

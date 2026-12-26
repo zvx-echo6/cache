@@ -118,6 +118,9 @@ macro_rules! buffer_out {
     };
 }
 buffer_out!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleIdentity, 0, |b, bytes| b.local_identity(bytes) as jint, jint);
+// cache: group-only-links. The advert to broadcast now (0 means none) and the fixed circle UUID prefix for the scan filter.
+buffer_out!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleAdvertisement, 0, |b, bytes| b.advertisement(bytes) as jint, jint);
+buffer_out!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleCircleUuidPrefix, 0, |b, bytes| b.circle_uuid_prefix(bytes) as jint, jint);
 buffer_out!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleNextDial, 0, |b, bytes| b.next_dial(bytes).into(), jboolean);
 buffer_out!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleNextL2capOpen, 0, |b, bytes| b.next_l2cap_open(bytes).into(), jboolean);
 
@@ -149,10 +152,12 @@ frame_in!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleControlI
 frame_in!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleDataIn, data_in, jint, 2, admission);
 frame_in!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleL2capIn, l2cap_in, jboolean, 0, jboolean::from);
 
+// cache: group-only-links. A scan result is reported with its raw scan record; Rust queues it (for a dial) only when the record shows
+// a code of one of this device's circles. There is no result path without the record.
 #[no_mangle]
-pub extern "system" fn Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleSighting(mut env: JNIEnv<'_>, object: JObject<'_>, address: JByteBuffer<'_>, strength: jint) {
+pub extern "system" fn Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleSightingRecord(mut env: JNIEnv<'_>, object: JObject<'_>, address: JByteBuffer<'_>, strength: jint, record: JByteBuffer<'_>, len: jint) {
     if let (Some(b), Some(address)) = (bridge(&mut env, &object), octets(&env, &address)) {
-        b.sighting(address, rssi(strength));
+        let _ = input(&env, &record, len, |bytes| b.sighting_record(address, rssi(strength), bytes));
     }
 }
 

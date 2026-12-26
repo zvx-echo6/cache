@@ -19,7 +19,12 @@ interface BleBridge {
     fun nativeBleWaitForWork(observed: Long, timeoutMillis: Long): Long
     fun nativeBleWakePumps()
     fun nativeBleIdentity(buffer: ByteBuffer): Int
-    fun nativeBleSighting(address: ByteBuffer, rssi: Int)
+    /** A scan result with its raw scan record. Rust queues it for a dial only if the record shows a code of one of this device's circles. */
+    fun nativeBleSightingRecord(address: ByteBuffer, rssi: Int, record: ByteBuffer, len: Int)
+    /** The advert to broadcast now, in [CircleAdvert.parse] layout; 0 means advertise nothing (no circles). */
+    fun nativeBleAdvertisement(buffer: ByteBuffer): Int
+    /** The fixed 12-byte prefix of a Cache circle UUID, for the scan filter; 0 if unavailable. */
+    fun nativeBleCircleUuidPrefix(buffer: ByteBuffer): Int
     fun nativeBleDialFailed(address: ByteBuffer): Boolean
     fun nativeBleLinkUp(connId: Int, address: ByteBuffer, rssi: Int, dialed: Boolean): Boolean
     fun nativeBleColumbaLinkUp(connId: Int, address: ByteBuffer, rssi: Int, dialed: Boolean, peerIdentity: ByteBuffer): Boolean
@@ -57,7 +62,9 @@ class NativeBridge(@JvmField val handle: Long) : BleBridge {
     override external fun nativeBleWaitForWork(observed: Long, timeoutMillis: Long): Long
     override external fun nativeBleWakePumps()
     override external fun nativeBleIdentity(buffer: ByteBuffer): Int
-    override external fun nativeBleSighting(address: ByteBuffer, rssi: Int)
+    override external fun nativeBleSightingRecord(address: ByteBuffer, rssi: Int, record: ByteBuffer, len: Int)
+    override external fun nativeBleAdvertisement(buffer: ByteBuffer): Int
+    override external fun nativeBleCircleUuidPrefix(buffer: ByteBuffer): Int
     override external fun nativeBleDialFailed(address: ByteBuffer): Boolean
     override external fun nativeBleLinkUp(connId: Int, address: ByteBuffer, rssi: Int, dialed: Boolean): Boolean
     override external fun nativeBleColumbaLinkUp(connId: Int, address: ByteBuffer, rssi: Int, dialed: Boolean, peerIdentity: ByteBuffer): Boolean
