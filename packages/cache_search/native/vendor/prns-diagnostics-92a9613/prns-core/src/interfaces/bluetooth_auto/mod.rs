@@ -4,6 +4,9 @@ mod duplex;
 mod framing;
 mod handshake;
 mod identity;
+// cache: group-only-links
+#[cfg(feature = "std")]
+mod meet;
 mod policy;
 mod receive;
 
@@ -33,12 +36,19 @@ pub use handshake::{
     is_keeper, l2cap_arrangement, l2cap_plan, needs_redial, we_should_be_central, AndroidHost,
     AppleHost, BlueZHost, CloseReason, Control, ControlParseError, Endpoint, Esp32Host,
     EstablishedPeer, EstablishedTransport, Handshake, HandshakeOutcome, HandshakeReaction,
-    HandshakeRole, L2capArrangement, L2capPlan, LinkCapabilities, LocalPeer, Nrf52Host,
+    HandshakeRole, L2capArrangement, L2capPlan, LinkCapabilities, LocalPeer, MeetControl, Nrf52Host,
     PeerDiscoveryGroups, PeerProtocol, Psm, WinRtHost, CONTROL_MAX_LEN,
 };
 pub use identity::{
     decode_persisted_ble_identity, encode_persisted_ble_identity, BleAddress, BleIdentity,
     PersistedBleIdentityError, BLE_IDENTITY_LEN, GROUP_ID, PERSISTED_BLE_IDENTITY_LEN,
+};
+// cache: group-only-links
+#[cfg(feature = "std")]
+pub use meet::{
+    admit_sighting, encode_meet_advertisement, encode_meet_scan_response, meet_manufacturer_data, sighting_codes, sighting_dialable,
+    Meet, MeetAdvert, MeetCode, MeetHandle, MeetSighting, MEET_ADVERT_VERSION, MEET_CODE_LEN, MEET_MAX_SCAN_RESPONSE_CODES,
+    MEET_NONCE_LEN, MEET_PROOF_LEN, MEET_ROLE_DIALER, MEET_ROLE_LISTENER,
 };
 pub use receive::{copy_received_frame, receive_frame, BleFrameReceiveError, BleReceiveError};
 /// Canonical name for a Bluetooth LE device address.

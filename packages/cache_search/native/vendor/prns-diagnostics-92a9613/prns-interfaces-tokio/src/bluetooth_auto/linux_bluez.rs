@@ -471,7 +471,7 @@ mod tests {
         }
 
         let (release, mut released) = oneshot::channel();
-        let mut objects = advertisement_objects(Uuid::nil(), ":1.4".into(), release);
+        let mut objects = advertisement_objects(Uuid::nil(), vec![0x03, 0x00], ":1.4".into(), release);
         let mut call = |sender: Option<&str>| {
             let mut message = Message::new_method_call(BLUEZ, ADV_PATH, "org.bluez.LEAdvertisement1", "Release")
                 .expect("valid Release message");
@@ -488,7 +488,9 @@ mod tests {
     }
 }
 
-fn advertisement_objects(uuid: Uuid, owner: String, release: oneshot::Sender<()>) -> Crossroads {
+/// `manufacturer_data` is what follows company `0xFFFF`: the public advert's `03 00`, or (cache: group-only-links) the version byte and
+/// second circle code of a group-only advert.
+fn advertisement_objects(uuid: Uuid, manufacturer_data: Vec<u8>, owner: String, release: oneshot::Sender<()>) -> Crossroads {
     let mut objects = Crossroads::new();
     let token = objects.register("org.bluez.LEAdvertisement1", |interface| {
         interface.method("Release", (), (), move |context, release: &mut Option<oneshot::Sender<()>>, ()| {
@@ -502,7 +504,7 @@ fn advertisement_objects(uuid: Uuid, owner: String, release: oneshot::Sender<()>
         interface.property::<String, _>("Type").get(|_, _| Ok("peripheral".to_owned()));
         interface.property::<Vec<String>, _>("ServiceUUIDs").get(move |_, _| Ok(vec![uuid.to_string()]));
         interface.property::<std::collections::HashMap<u16, dbus::arg::Variant<Vec<u8>>>, _>("ManufacturerData")
-            .get(|_, _| Ok([(0xffff, dbus::arg::Variant(vec![0x03, 0x00]))].into_iter().collect()));
+            .get(move |_, _| Ok([(0xffff, dbus::arg::Variant(manufacturer_data.clone()))].into_iter().collect()));
         interface.property::<bool, _>("Discoverable").get(|_, _| Ok(true));
         interface.property::<u32, _>("MinInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MIN_MS));
         interface.property::<u32, _>("MaxInterval").get(|_, _| Ok(ADVERTISING_INTERVAL_MAX_MS));
@@ -523,11 +525,18 @@ impl AdvertisementHandle {
     pub async fn register(
         watch: &BluezWatch,
         uuid: Uuid,
+        meet: Option<&prns_core::interfaces::bluetooth_auto::MeetAdvert>, // cache: group-only-links
         reason: &'static str,
     ) -> Result<Self, Error> {
         let (io, connection) = dbus_tokio::connection::new_system_sync()?;
         let (release, released) = oneshot::channel();
-        let mut objects = advertisement_objects(uuid, watch.owner.clone(), release);
+        // cache: group-only-links. With circles set the advert's UUID is the primary circle UUID and its manufacturer data the
+        // version and second code, not the public Prns UUID.
+        let (uuid, manufacturer_data) = match meet {
+            Some(advert) => (Uuid::from_bytes(advert.uuid), prns_core::interfaces::bluetooth_auto::meet_manufacturer_data(advert)[2..].to_vec()),
+            None => (uuid, vec![0x03, 0x00]),
+        };
+        let mut objects = advertisement_objects(uuid, manufacturer_data, watch.owner.clone(), release);
         connection.start_receive(
             dbus::message::MatchRule::new_method_call(),
             Box::new(move |message: Message, connection| {

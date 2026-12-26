@@ -114,6 +114,12 @@ pub trait BleLink {
         || false
     }
 
+    /// cache: group-only-links. The circle code of the advert this link was dialled for, when the backend saw one (a dialer sends it in
+    /// its first greeting message). Links that were accepted, or from a backend that does not read codes, have none.
+    fn meet_code(&self) -> Option<[u8; 4]> {
+        None
+    }
+
     async fn receive_columba_peer_identity(&mut self) -> Result<BleIdentity, Self::Error> {
         core::future::pending().await
     }

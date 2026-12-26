@@ -165,6 +165,12 @@ impl<const MAX_PEERS: usize, const DIAL_TRACK: usize> ConnectionPolicy<MAX_PEERS
         }
     }
 
+    /// cache: group-only-links. Sets the identity this device showed in the greeting that is about to settle. With a rotating identity
+    /// the keeper decision must use the value the peer saw, or the two ends would decide on different pairs.
+    pub fn set_local_identity(&mut self, identity: BleIdentity) {
+        self.local_identity = identity;
+    }
+
     #[must_use]
     pub fn settled_count(&self) -> usize {
         self.settled.iter().filter(|slot| slot.is_some()).count()

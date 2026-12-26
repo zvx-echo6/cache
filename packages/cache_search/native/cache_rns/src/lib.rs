@@ -40,6 +40,8 @@ use tracing::Instrument as _;
 pub use personal_rns::prelude::DestinationHash;
 
 pub mod blobs;
+pub mod circles;
+pub use circles::{CircleId, CircleSet};
 #[cfg(feature="internal-acceptance")]
 pub mod internal_fault;
 #[cfg(feature="diagnostics")]
@@ -1295,6 +1297,8 @@ pub struct RnsNode {
     routes: Option<Arc<route_store::RouteFlusher>>,
     route_restore: route_store::RestoreReport,
     reactor: Mutex<Reactor>,
+    /// The circles the Bluetooth backends check every sighting and greeting against ([`RnsNode::set_circles`]).
+    meet: prns_core::interfaces::bluetooth_auto::MeetHandle,
 }
 
 impl RnsNode {
@@ -2393,6 +2397,7 @@ impl RnsNode {
             routes,
             route_restore,
             reactor: Mutex::new(reactor),
+            meet: prns_core::interfaces::bluetooth_auto::MeetHandle::new(),
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
@@ -3192,6 +3197,19 @@ impl RnsNode {
         for link in retired {
             let _ = self.handle.close_link(link);
         }
+    }
+
+    /// Replaces the circles of this device: each a group or a configured sync or share device, with its secret. From now on a
+    /// Bluetooth backend that has attached to this node dials only a device that advertises a code of one of them, advertises their
+    /// codes (nothing when there are none), and lets in only a device that proves it is in one. Call again whenever the groups,
+    /// their keys or the linked devices change.
+    pub fn set_circles(&self, circles: &[(CircleId, [u8; 32])]) {
+        self.meet.set(CircleSet::new(circles.iter().copied(), &self.device));
+    }
+
+    /// The circles as the Bluetooth backends read them.
+    pub fn meet_handle(&self) -> prns_core::interfaces::bluetooth_auto::MeetHandle {
+        self.meet.clone()
     }
 
     /// Devices that left a roster but must still be asked once or twice by this device (told they were removed, or handed a leave

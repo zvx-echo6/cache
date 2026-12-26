@@ -3,13 +3,13 @@
 //! A circle is a set of devices allowed to link to each other: one per group the device is in, and one per configured sync or share
 //! peer. Each circle has a 32-byte secret that only its members can compute. From it come a short code that changes every 15 minutes
 //! (shown in the Bluetooth advert), a Wi-Fi group id that changes daily, and a proof for the greeting. These are pure functions; nothing
-//! here touches Bluetooth, Wi-Fi or the node yet (step 2 wires them in).
+//! here touches Bluetooth, Wi-Fi or the node itself: `cache_rns` wires them into the Bluetooth backends (step 2).
 //!
 //! The group secret comes from the group's **current epoch** key only, so a removed member, who never gets the next key, stops matching
 //! at once and there is no grace period.
 
 use anyhow::{bail, Result};
-use cache_store::keys::{PublicKey, SecretKey};
+use crate::keys::{PublicKey, SecretKey};
 use std::collections::HashSet;
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
 
@@ -110,7 +110,25 @@ pub fn proof(secret: &[u8; 32], nonce_a: &[u8; NONCE_LEN], nonce_b: &[u8; NONCE_
 
 /// Whether `given` is the proof of this circle for these nonces and this role (compared in constant time).
 pub fn verify_proof(secret: &[u8; 32], nonce_a: &[u8; NONCE_LEN], nonce_b: &[u8; NONCE_LEN], role: u8, given: &[u8; 32]) -> bool {
-    crate::ct_eq(&proof(secret, nonce_a, nonce_b, role), given)
+    let want = proof(secret, nonce_a, nonce_b, role);
+    want.iter().zip(given).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// The code a circle UUID carries (see [`circle_uuid`]), when the UUID has the Cache circle prefix.
+pub fn circle_uuid_code(uuid: &[u8; 16]) -> Option<Code> {
+    (uuid[..12] == circle_uuid_prefix()).then(|| uuid[12..].try_into().expect("four bytes"))
+}
+
+/// The 16-byte Bluetooth identity this device shows in a window, in place of a stable one: a keyed hash of the window, keyed from the
+/// device's own secret. It changes every window, so a link can no longer be followed from one window to the next by what it sends, and
+/// it is not the same for two devices.
+pub fn rotating_identity(device_secret: &[u8; 32], window: u64) -> [u8; 16] {
+    let key = blake3::derive_key("cache meet identity v1", device_secret);
+    let mut h = blake3::Hasher::new_keyed(&key);
+    h.update(&window.to_be_bytes());
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
 }
 
 /// The circles this device is in: each an id (a group id, or a peer's key) and its secret.
@@ -176,6 +194,23 @@ impl<I: Copy + Ord> Circles<I> {
     pub fn primary(&self, now_secs: u64) -> Option<Code> {
         let (w, n) = (window(now_secs), self.list.len());
         (n > 0).then(|| code(&self.list[(w % n as u64) as usize].1, w))
+    }
+
+    /// The second code of the main advert (in its manufacturer data): the next circle after the primary's, so two circles are in the
+    /// main advert per window. None when there are fewer than two circles.
+    pub fn secondary(&self, now_secs: u64) -> Option<Code> {
+        let (w, n) = (window(now_secs), self.list.len());
+        (n > 1).then(|| code(&self.list[((w + 1) % n as u64) as usize].1, w))
+    }
+
+    /// The secret of the circle that one code (seen in an advert, or given in a greeting) belongs to, in the windows before, at and
+    /// after `now_secs`. None when no circle has it.
+    pub fn secret_for_code(&self, code_seen: &Code, now_secs: u64) -> Option<[u8; 32]> {
+        let w = window(now_secs);
+        self.list
+            .iter()
+            .find(|(_, secret)| [w.saturating_sub(1), w, w + 1].iter().any(|w| &code(secret, *w) == code_seen))
+            .map(|(_, secret)| *secret)
     }
 }
 
@@ -292,6 +327,27 @@ mod tests {
         assert_eq!(circles.advertised(T).len(), 3);
         assert!(Circles::<u8>::new([]).primary(T).is_none());
         assert!(Circles::<u8>::new([]).advertised(T).is_empty());
+    }
+
+    #[test]
+    fn secondary_secret_lookup_and_identity() {
+        let circles = Circles::new((0u8..3).map(|i| (i, group_circle_secret(&[i; 32]))));
+        let now = W * WINDOW_SECS;
+        let (p, s) = (circles.primary(now).unwrap(), circles.secondary(now).unwrap());
+        assert_ne!(p, s);
+        assert!(Circles::new([(1u8, group_circle_secret(&[1; 32]))]).secondary(now).is_none());
+        // The secret a code belongs to is found in the windows around now, and a stranger's code finds none.
+        let secret = group_circle_secret(&[1; 32]);
+        assert_eq!(circles.secret_for_code(&code(&secret, W + 1), now), Some(secret));
+        assert_eq!(circles.secret_for_code(&code(&secret, W + 2), now), None);
+        assert_eq!(circles.secret_for_code(&code(&group_circle_secret(&[9; 32]), W), now), None);
+        // A circle UUID gives its code back; another UUID gives none.
+        assert_eq!(circle_uuid_code(&circle_uuid(p)), Some(p));
+        assert_eq!(circle_uuid_code(&[7; 16]), None);
+        // The rotating identity changes with the window and is not the same for two devices.
+        assert_ne!(rotating_identity(&[1; 32], W), rotating_identity(&[1; 32], W + 1));
+        assert_ne!(rotating_identity(&[1; 32], W), rotating_identity(&[2; 32], W));
+        assert_eq!(rotating_identity(&[1; 32], W), rotating_identity(&[1; 32], W));
     }
 
     #[test]

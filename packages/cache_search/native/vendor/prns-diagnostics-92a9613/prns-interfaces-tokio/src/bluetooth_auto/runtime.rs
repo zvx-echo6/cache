@@ -353,6 +353,9 @@ struct HandshakeDone<L: BleLink> {
     address: BleAddress,
     origin: Origin,
     outcome: Result<(EstablishedPeer, L), HandshakeFailure>,
+    // cache: group-only-links
+    /// The identity this device showed in the greeting (a rotating one when circles are set).
+    local_identity: BleIdentity,
 }
 
 type HandshakeQueue<L> = FuturesUnordered<Pin<Box<dyn Future<Output = HandshakeDone<L>>>>>;
@@ -489,6 +492,8 @@ struct BluetoothAutoShared {
     applied_discovery_groups: watch::Sender<DiscoveryGroupSet>,
     discovery_group_replacement: AsyncMutex<()>,
     connector_observer:Mutex<Option<ConnectorObserver>>,
+    // cache: group-only-links
+    meet: Mutex<contract::MeetHandle>,
     #[cfg(feature="internal-acceptance")]
     data_filter:Mutex<Option<AcceptanceFilter>>,
     up: AtomicBool,
@@ -515,6 +520,7 @@ impl BluetoothAutoStatus {
                 applied_discovery_groups: applied_groups,
                 discovery_group_replacement: AsyncMutex::new(()),
                 connector_observer:Mutex::new(None),
+                meet:Mutex::new(contract::MeetHandle::new()), // cache: group-only-links
                 #[cfg(feature="internal-acceptance")]
                 data_filter:Mutex::new(None),
                 up: AtomicBool::new(false),
@@ -530,6 +536,15 @@ impl BluetoothAutoStatus {
     pub fn set_data_filter(&self,filter:AcceptanceFilter){*self.shared.data_filter.lock().unwrap()=Some(filter);}
     #[cfg(feature="internal-acceptance")]
     fn data_filter(&self)->Option<AcceptanceFilter>{self.shared.data_filter.lock().unwrap().clone()}
+    /// cache: group-only-links. The circles this interface checks every greeting against (shared with the backend that checks
+    /// sightings). While none is set on the handle, greetings are not checked.
+    pub fn meet_handle(&self) -> contract::MeetHandle {
+        self.shared.meet.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// cache: group-only-links. Uses `handle` as this interface's circles from the next greeting on.
+    pub fn set_meet_handle(&self, handle: contract::MeetHandle) {
+        *self.shared.meet.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+    }
     pub fn set_connector_observer(&self,observer:Arc<dyn Fn(std::time::Instant)+Send+Sync>){*self.shared.connector_observer.lock().unwrap()=Some(observer);}
     fn connector_changed(&self,observed:std::time::Instant){let observer=self.shared.connector_observer.lock().unwrap().clone();if let Some(observer)=observer{observer(observed);}}
     fn mark_up(&self) {
@@ -871,6 +886,7 @@ where
                             address,
                             origin,
                             peer_rssi,
+                            status.meet_handle().get(), // cache: group-only-links
                         );
                         #[cfg(feature="cache-diagnostics")]
                         let work=work.instrument(tracing::info_span!(target:"cache::diagnostics","ble_admission",operationCode=4u64,objectKindCode=8u64,objectGeneration=_diagnostic_object));
@@ -890,6 +906,7 @@ where
                             address,
                             Origin::Accepted,
                             None,
+                            status.meet_handle().get(), // cache: group-only-links
                         );
                         #[cfg(feature="cache-diagnostics")]
                         let work=work.instrument(tracing::info_span!(target:"cache::diagnostics","ble_admission",operationCode=4u64,objectKindCode=8u64,objectGeneration=_diagnostic_object));
@@ -912,6 +929,7 @@ where
                     address,
                     origin,
                     outcome,
+                    local_identity,
                 }) => {
                     if outcome.is_ok() {
                         // A replacement may finish its handshake while the old member's actual
@@ -946,6 +964,8 @@ where
                                     closed, &mut manager, &mut pending, &mut members, &mut backend,
                                 ).await;
                             }
+                            // cache: group-only-links. The keeper decision uses the identity the peer was shown.
+                            manager.set_local_identity(local_identity);
                             let settle=||manager.handle(
                                 PolicyInput::Settled {
                                     address,
@@ -1194,8 +1214,15 @@ async fn run_handshake_task<L: BleLink>(
     address: BleAddress,
     origin: Origin,
     measured_rssi: Option<i8>,
+    meet: Option<std::sync::Arc<dyn contract::Meet>>, // cache: group-only-links
 ) -> HandshakeDone<L> {
-    let outcome = drive_handshake(&mut link, role, local, measured_rssi)
+    // cache: group-only-links. With circles set, the greeting shows this window's rotating identity, never the stable one.
+    let mut local = local;
+    if let Some(meet) = &meet {
+        local.identity = BleIdentity::new(meet.identity());
+    }
+    let local_identity = local.identity;
+    let outcome = drive_handshake_meet(&mut link, role, local, measured_rssi, meet)
         .await
         .map(|established| (established, link));
     #[cfg(feature="cache-diagnostics")]
@@ -1209,16 +1236,36 @@ async fn run_handshake_task<L: BleLink>(
         address,
         origin,
         outcome,
+        local_identity,
     }
 }
 
+#[cfg(test)]
 async fn drive_handshake<L: BleLink>(
     link: &mut L,
     role: HandshakeRole,
     local: LocalPeer,
     measured_rssi: Option<i8>,
 ) -> Result<EstablishedPeer, HandshakeFailure> {
+    drive_handshake_meet(link, role, local, measured_rssi, None).await
+}
+
+async fn drive_handshake_meet<L: BleLink>(
+    link: &mut L,
+    role: HandshakeRole,
+    local: LocalPeer,
+    measured_rssi: Option<i8>,
+    meet: Option<std::sync::Arc<dyn contract::Meet>>, // cache: group-only-links
+) -> Result<EstablishedPeer, HandshakeFailure> {
     match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        // cache: group-only-links. A device with circles talks only to a device that proves it is in one: a Columba peer cannot, and
+        // a dialer with no code of ours from the advert has no circle to name.
+        if meet.is_some() && link.peer_protocol() == PeerProtocol::Columba {
+            return Err(HandshakeFailure::Aborted(CloseReason::Incompatible));
+        }
+        if meet.is_some() && role == HandshakeRole::Dialer && link.meet_code().is_none() {
+            return Err(HandshakeFailure::Aborted(CloseReason::Incompatible));
+        }
         if link.peer_protocol() == PeerProtocol::Columba {
             if !local
                 .discovery_groups
@@ -1241,7 +1288,10 @@ async fn drive_handshake<L: BleLink>(
                 peer_rssi: measured_rssi,
             });
         }
-        let (mut handshake, opening) = Handshake::begin(role, local, measured_rssi);
+        let (mut handshake, opening) = match &meet {
+            Some(meet) => Handshake::begin_meet(role, local, measured_rssi, meet.clone(), link.meet_code()), // cache: group-only-links
+            None => Handshake::begin(role, local, measured_rssi),
+        };
         if let Some(msg) = opening {
             link.control_send(&msg)
                 .await
@@ -1255,6 +1305,12 @@ async fn drive_handshake<L: BleLink>(
             let reaction = handshake.absorb(local, msg);
             if let Some(reply) = reaction.reply {
                 link.control_send(&reply)
+                    .await
+                    .map_err(|_| HandshakeFailure::ReplySend)?;
+            }
+            // cache: group-only-links. The dialer's greeting follows its confirmation at once.
+            if let Some(next) = handshake.take_queued() {
+                link.control_send(&next)
                     .await
                     .map_err(|_| HandshakeFailure::ReplySend)?;
             }
@@ -1404,6 +1460,9 @@ mod tests {
         control_rx: mpsc::Receiver<Control>,
         data_tx: mpsc::Sender<std::vec::Vec<u8>>,
         data_rx: mpsc::Receiver<std::vec::Vec<u8>>,
+        // cache: group-only-links (tests)
+        code: Option<[u8; 4]>,
+        sent: Arc<Mutex<std::vec::Vec<Control>>>,
     }
 
     struct LoopbackSource {
@@ -1566,7 +1625,12 @@ mod tests {
             self.address
         }
 
+        fn meet_code(&self) -> Option<[u8; 4]> {
+            self.code
+        }
+
         async fn control_send(&mut self, msg: &Control) -> Result<(), Closed> {
+            self.sent.lock().unwrap().push(*msg);
             self.control_tx.send(*msg).await.map_err(|_| Closed)
         }
 
@@ -1683,6 +1747,8 @@ mod tests {
             control_rx: ctl_b_rx,
             data_tx: dat_a_tx,
             data_rx: dat_b_rx,
+            code: None,
+            sent: Arc::default(),
         };
         let b = LoopbackLink {
             address: addr_a,
@@ -1690,6 +1756,8 @@ mod tests {
             control_rx: ctl_a_rx,
             data_tx: dat_b_tx,
             data_rx: dat_a_rx,
+            code: None,
+            sent: Arc::default(),
         };
         (a, b)
     }
@@ -2404,7 +2472,7 @@ mod tests {
         let (incoming,control_rx)=mpsc::channel(8);let (control_tx,welcomes)=mpsc::channel(8);
         let (data,data_rx)=mpsc::channel(8);let(data_tx,_outbound)=mpsc::channel(8);
         incoming.try_send(Control::Hello{identity:BleIdentity::new([2;16]),endpoint:android(),capabilities:LinkCapabilities{l2cap:None,link_mtu:512},peer_rssi:None,discovery_groups:contract::PeerDiscoveryGroups::LegacyReticulum}).unwrap();
-        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx},gate,received,retirement:None},welcomes,data)
+        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx,code:None,sent:Arc::default()},gate,received,retirement:None},welcomes,data)
     }
 
     #[tokio::test]
@@ -2497,4 +2565,137 @@ mod tests {
         assert!(members.is_empty());assert_eq!(closes.load(Ordering::SeqCst),1);
     }
 
+    // cache: group-only-links
+    const MEET_WINDOW: u64 = 3000;
+
+    /// Circles for tests: each circle is a secret byte, and its code in a window is the HMAC of the window under it.
+    struct StubMeet {
+        secrets: std::vec::Vec<u8>,
+        nonce: std::sync::atomic::AtomicU8,
+        identity: u8,
+    }
+
+    impl StubMeet {
+        fn new(secrets: &[u8], identity: u8) -> Arc<Self> {
+            Arc::new(Self { secrets: secrets.to_vec(), nonce: std::sync::atomic::AtomicU8::new(0x40), identity })
+        }
+        fn code_of(secret: u8, window: u64) -> [u8; 4] {
+            prns_core::crypto::hmac_sha256(&[secret], &window.to_be_bytes())[..4].try_into().unwrap()
+        }
+        fn secret_for(&self, code: &[u8; 4]) -> Option<u8> {
+            self.secrets.iter().copied().find(|s| (MEET_WINDOW - 1..=MEET_WINDOW + 1).any(|w| &Self::code_of(*s, w) == code))
+        }
+    }
+
+    impl contract::Meet for StubMeet {
+        fn uuid_code(&self, _: &[u8; 16]) -> Option<[u8; 4]> {
+            None
+        }
+        fn matching_code(&self, seen: &[[u8; 4]]) -> Option<[u8; 4]> {
+            seen.iter().copied().find(|c| self.secret_for(c).is_some())
+        }
+        fn prove(&self, code: &[u8; 4], nd: &[u8; 16], nl: &[u8; 16], role: u8) -> Option<[u8; 32]> {
+            let secret = self.secret_for(code)?;
+            let mut message = nd.to_vec();
+            message.extend_from_slice(nl);
+            message.push(role);
+            Some(prns_core::crypto::hmac_sha256(&[secret], &message))
+        }
+        fn nonce(&self) -> [u8; 16] {
+            [self.nonce.fetch_add(1, Ordering::SeqCst); 16]
+        }
+        fn identity(&self) -> [u8; 16] {
+            [self.identity; 16]
+        }
+        fn advertised(&self) -> Option<contract::MeetAdvert> {
+            None
+        }
+    }
+
+    fn meet_local(identity: u8, endpoint: Endpoint) -> LocalPeer {
+        LocalPeer {
+            identity: BleIdentity::new([identity; 16]),
+            endpoint,
+            capabilities: caps(0),
+            discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+        }
+    }
+
+    /// Runs the dialer and listener greetings over a loopback link pair, each with its own circles.
+    async fn meet_pair(
+        dialer: Arc<StubMeet>,
+        listener: Arc<StubMeet>,
+        code: Option<[u8; 4]>,
+    ) -> (HandshakeDone<LoopbackLink>, HandshakeDone<LoopbackLink>, Arc<Mutex<std::vec::Vec<Control>>>, Arc<Mutex<std::vec::Vec<Control>>>) {
+        let (mut a, b) = link_pair(BleAddress::new([0xAA; 6]), BleAddress::new([0xBB; 6]));
+        a.code = code;
+        let (sent_a, sent_b) = (a.sent.clone(), b.sent.clone());
+        let d: Arc<dyn contract::Meet> = dialer;
+        let l: Arc<dyn contract::Meet> = listener;
+        let dialer_task = run_handshake_task(a, HandshakeRole::Dialer, meet_local(1, mac()), BleAddress::new([0xBB; 6]), Origin::Dialed, None, Some(d));
+        let listener_task = run_handshake_task(b, HandshakeRole::Listener, meet_local(2, linux()), BleAddress::new([0xAA; 6]), Origin::Accepted, None, Some(l));
+        let (done_a, done_b) = tokio::join!(dialer_task, listener_task);
+        (done_a, done_b, sent_a, sent_b)
+    }
+
+    #[tokio::test]
+    async fn circle_members_link_and_the_greeting_has_no_stable_identity() {
+        let code = StubMeet::code_of(2, MEET_WINDOW);
+        let (a, b, sent_a, sent_b) =
+            meet_pair(StubMeet::new(&[1, 2], 0xA1), StubMeet::new(&[2, 3], 0xB2), Some(code)).await;
+        let (peer_a, _) = a.outcome.expect("the dialer settles");
+        let (peer_b, _) = b.outcome.expect("the listener settles");
+        // Each end knows the other by the identity of this window, never by the stable one.
+        assert_eq!(peer_a.identity, BleIdentity::new([0xB2; 16]));
+        assert_eq!(peer_b.identity, BleIdentity::new([0xA1; 16]));
+        assert_eq!(a.local_identity, BleIdentity::new([0xA1; 16]));
+        assert_eq!(b.local_identity, BleIdentity::new([0xB2; 16]));
+        // No message of either side carries the stable identity (1s or 2s) anywhere in its bytes.
+        for (sent, stable) in [(&sent_a, [1u8; 16]), (&sent_b, [2u8; 16])] {
+            let sent = sent.lock().unwrap();
+            assert!(sent.len() >= 2,"the proof messages and the greeting were sent");
+            for msg in sent.iter() {
+                let mut buf = [0u8; contract::CONTROL_MAX_LEN];
+                let n = msg.encode(&mut buf).unwrap();
+                assert!(!buf[..n].windows(16).any(|w| w == stable), "stable identity found in {msg:?}");
+            }
+        }
+        // The dialer opened with the offer, before any greeting.
+        assert!(matches!(sent_a.lock().unwrap()[0], Control::Meet(contract::MeetControl::Offer { .. })));
+        assert!(!sent_a.lock().unwrap().iter().any(|m| matches!(m, Control::Welcome { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_stranger_is_refused_by_a_member_and_is_told_nothing_about_it() {
+        // The dialer is not in the circle: it offers a code of a circle it does not hold, so it cannot prove it.
+        let stranger = StubMeet::new(&[77], 0xC3);
+        let code = StubMeet::code_of(2, MEET_WINDOW);
+        let (a, b, _, sent_b) = meet_pair(stranger.clone(), StubMeet::new(&[2], 0xB2), Some(code)).await;
+        assert!(matches!(b.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(matches!(a.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        // The member sent a nonce and a proof, and nothing that names it: no greeting.
+        assert!(sent_b.lock().unwrap().iter().all(|m| !matches!(m, Control::Welcome { .. } | Control::Hello { .. })));
+        // A code no circle of the member has is refused at the offer, before any answer.
+        let (a, b, _, sent_b) =
+            meet_pair(stranger, StubMeet::new(&[2], 0xB2), Some(StubMeet::code_of(77, MEET_WINDOW))).await;
+        assert!(matches!(b.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(matches!(a.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(sent_b.lock().unwrap().iter().all(|m| matches!(m, Control::Close { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_dialer_without_a_code_and_a_columba_peer_are_refused_when_circles_are_set() {
+        let (a, b, sent_a, _) = meet_pair(StubMeet::new(&[2], 0xA1), StubMeet::new(&[2], 0xB2), None).await;
+        assert!(matches!(a.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(sent_a.lock().unwrap().is_empty(), "nothing is sent without a code to offer");
+        // The listener, which never hears from it, ends when the link closes.
+        assert!(b.outcome.is_err());
+        let meet: Arc<dyn contract::Meet> = StubMeet::new(&[2], 0xB2);
+        let mut columba = ColumbaLink { address: BleAddress::new([3; 6]), peer_identity: Some(BleIdentity::new([5; 16])), sent_identity: None };
+        let refused = drive_handshake_meet(&mut columba, HandshakeRole::Listener, meet_local(2, linux()), None, Some(meet)).await;
+        assert_eq!(refused, Err(HandshakeFailure::Aborted(CloseReason::Incompatible)));
+        // Without circles the same Columba peer still settles as before.
+        let open = drive_handshake_meet(&mut columba, HandshakeRole::Listener, meet_local(2, linux()), None, None).await;
+        assert!(open.is_ok());
+    }
 }

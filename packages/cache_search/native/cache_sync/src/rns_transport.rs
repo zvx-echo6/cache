@@ -156,6 +156,8 @@ pub struct MultiTransport {
     last_via: Mutex<(Arc<()>,HashMap<String, Net>)>,
     /// The devices of the groups this device is in ([`Transport::group_set_members`]), kept to start the node again.
     group_members: Mutex<Vec<crate::transport::GroupMemberRow>>,
+    /// The circle secret of each group this device is in ([`Transport::group_set_circles`]), kept to start the node again.
+    group_circles: Mutex<Vec<([u8; 16], [u8; 32])>>,
     rns_files:RnsFileOwners,
     /// Devices that used to be linked (device ids), for the node to answer "not linked" to.
     former: Mutex<Vec<String>>,
@@ -230,7 +232,7 @@ impl MultiTransport {
             id, ip_allowed: std::sync::atomic::AtomicBool::new(true), metered: std::sync::atomic::AtomicBool::new(false), relay: std::sync::atomic::AtomicBool::new(true), entry_roaming: std::sync::atomic::AtomicBool::new(cfg!(any(target_os = "android", target_os = "ios"))), ingress_control: std::sync::atomic::AtomicBool::new(true), rns: RwLock::new(None), restart_gate: tokio::sync::Mutex::new(()), ip_policy_gate: tokio::sync::Mutex::new(()),
             schedule: Arc::new(Mutex::new(cache_rns::announce_policy::Schedule::default())),
             start_args: Mutex::new(None), peers: Mutex::new(peers.into_iter().collect()),
-            group_members: Mutex::default(), last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
+            group_members: Mutex::default(), group_circles: Mutex::default(), last_via: Mutex::default(), rns_files:Arc::default(), former: Mutex::default(), reach_gap_ms: AtomicU64::new(0), entries: Mutex::default(),
             entry_caps: Mutex::default(), probe_ms: AtomicU64::new(u64::MAX),
             #[cfg(any(target_os = "android", target_os = "ios", feature = "bluetooth"))]
             bluetooth: Mutex::default(),
@@ -272,6 +274,10 @@ impl MultiTransport {
         let node = Arc::new(RnsNode::start_with_schedule(cfg, Arc::new(Serving { serve }), self.schedule.clone()).await?);
         let dest = node.destination();
         node.set_former(&self.former_keys());
+        // cache: group-only-links. The circles are set before the Bluetooth backend attaches, so it never runs without them.
+        if let Some(circles) = self.circles() {
+            node.set_circles(&circles);
+        }
         node.set_entry_caps(&self.entry_caps.lock().unwrap());
         node.set_metered(self.metered.load(Ordering::Relaxed));
         if let Some(ms) = Some(self.reach_gap_ms.load(Ordering::Relaxed)).filter(|ms| *ms > 0) {
@@ -393,6 +399,28 @@ impl MultiTransport {
     fn push_peers(&self) {
         if let Some(n) = self.node() {
             n.set_peers(&self.peer_list());
+        }
+        self.push_circles();
+    }
+
+    /// The circles of this device, given to the node: one per group (the secret the engine computed from the group's current
+    /// epoch key) and one per linked device (an X25519 exchange between the two device keys, the same on both sides).
+    fn circles(&self) -> Option<Vec<(cache_rns::CircleId, [u8; 32])>> {
+        let device = self.start_args.lock().unwrap().as_ref()?.device.clone();
+        let mut circles: Vec<(cache_rns::CircleId, [u8; 32])> =
+            self.group_circles.lock().unwrap().iter().map(|(id, secret)| (cache_rns::CircleId::Group(*id), *secret)).collect();
+        for (peer, _) in self.peer_list() {
+            // A key that gives no shared secret (a point of small order) gives no circle.
+            if let Ok(secret) = cache_store::meet::peer_circle_secret(&device, &peer) {
+                circles.push((cache_rns::CircleId::Peer(*peer.as_bytes()), secret));
+            }
+        }
+        Some(circles)
+    }
+
+    fn push_circles(&self) {
+        if let (Some(n), Some(circles)) = (self.node(), self.circles()) {
+            n.set_circles(&circles);
         }
     }
 
@@ -735,6 +763,11 @@ impl Transport for MultiTransport {
         if let Some(n) = self.rns.read().unwrap().as_ref() {
             n.node.set_members(&self.member_rows());
         }
+    }
+
+    fn group_set_circles(&self, circles: Vec<([u8; 16], [u8; 32])>) {
+        *self.group_circles.lock().unwrap() = circles;
+        self.push_circles();
     }
 
     fn group_set_departing(&self, rows: Vec<crate::transport::GroupMemberRow>) {

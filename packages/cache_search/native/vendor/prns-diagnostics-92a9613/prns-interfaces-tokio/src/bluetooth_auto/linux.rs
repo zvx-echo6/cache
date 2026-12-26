@@ -37,6 +37,8 @@ use prns_core::interfaces::bluetooth_auto::{
     AdvertisingMode, BleBackend, BleEvent, BleLink, BleSink, BleSource, DialOutcome, Origin,
     RadioMode, ScanningMode,
 };
+// cache: group-only-links
+use prns_core::interfaces::bluetooth_auto::{admit_sighting, Meet, MeetAdvert, MeetHandle, MeetSighting};
 
 #[path = "linux_health.rs"]
 mod health;
@@ -421,13 +423,14 @@ fn columba_tx_characteristic(
     }
 }
 
-fn columba_identity_characteristic(identity: BleIdentity) -> Characteristic {
+fn columba_identity_characteristic(identity: BleIdentity, meet: MeetHandle) -> Characteristic {
     Characteristic {
         uuid: uuid_of(COLUMBA_IDENTITY_UUID),
         read: Some(CharacteristicRead {
             read: true,
             fun: Box::new(move |request| {
-                let identity = identity;
+                // cache: group-only-links. With circles set a reader gets this window's rotating identity, never the stable one.
+                let identity = meet.get().map_or(identity, |meet| BleIdentity::new(meet.identity()));
                 Box::pin(async move {
                     let start = usize::from(request.offset).min(identity.as_bytes().len());
                     Ok(identity.as_bytes()[start..].to_vec())
@@ -851,6 +854,14 @@ pub struct BluerBackend {
     registration_retry_at: Option<Instant>,
     l2cap_retry_at: Option<Instant>,
     blocked: Option<&'static str>,
+    // cache: group-only-links
+    /// The circles of this device. While one is set, only a device whose advert shows one of its codes is dialled, and the advert
+    /// carries circle codes instead of the public Prns UUID.
+    meet: MeetHandle,
+    /// The code each sighted address showed, for the greeting of a link dialled to it.
+    meet_seen: std::sync::Mutex<HashMap<Address, [u8; 4]>>,
+    /// The advert that is registered now.
+    advertised: Option<MeetAdvert>,
 }
 
 impl Drop for BluerBackend {
@@ -990,6 +1001,9 @@ impl BluerBackend {
             registration_retry_at: None,
             l2cap_retry_at: None,
             blocked,
+            meet: MeetHandle::new(),
+            meet_seen: std::sync::Mutex::new(HashMap::new()),
+            advertised: None,
         };
         for address in backend.adapter.device_addresses().await? {
             let _ = backend.observe_device(address).await;
@@ -1017,7 +1031,50 @@ impl BluerBackend {
         ))
     }
 
+    /// cache: group-only-links. Sets the circles. From now on only a device whose advert shows a code of one of them is dialled, and
+    /// this device advertises circle codes (nothing when it has no circles). Call before the backend runs.
+    pub fn set_meet_handle(&mut self, handle: MeetHandle) {
+        self.meet = handle;
+    }
+
+    /// cache: group-only-links. The dial rule for a sighted device when circles are set: its advert (main advert and scan response, as
+    /// BlueZ merges them) shows a code of one of our circles. The code is kept for the greeting.
+    async fn meet_admits(&self, meet: &dyn Meet, address: Address) -> bool {
+        let Ok(device) = self.adapter.device(address) else {
+            return false;
+        };
+        let uuids = device.uuids().await.ok().flatten().unwrap_or_default();
+        let manufacturer_data = device.manufacturer_data().await.ok().flatten().unwrap_or_default();
+        let sighting = MeetSighting {
+            service_uuids: uuids.iter().map(|uuid| *uuid.as_bytes()).collect(),
+            manufacturer_data: manufacturer_data.into_iter().collect(),
+        };
+        let mut seen = self.meet_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match admit_sighting(meet, &sighting) {
+            Some(code) => {
+                seen.insert(address, code);
+                true
+            }
+            None => {
+                seen.remove(&address);
+                // The Nearby exception (step 5) is asked here; until it is built it admits nothing, and a device admitted by it
+                // alone would have no code to offer, so it is not dialled either.
+                let _ = meet.nearby_exception(&sighting);
+                false
+            }
+        }
+    }
+
     async fn advertises_our_service(&self, address: Address) -> bool {
+        // cache: group-only-links
+        if let Some(meet) = self.meet.get() {
+            return self.meet_admits(&*meet, address).await;
+        }
+        self.advertises_prns_service(address).await
+    }
+
+    /// The public Prns advert of a stock Prns or Columba node (what every dial used to go by).
+    async fn advertises_prns_service(&self, address: Address) -> bool {
         let Ok(device) = self.adapter.device(address) else {
             return false;
         };
@@ -1047,7 +1104,7 @@ impl BluerBackend {
                 continue;
             };
             if !device.is_connected().await.unwrap_or(false)
-                || !self.advertises_our_service(address).await
+                || !self.advertises_prns_service(address).await // cache: group-only-links (a link from a past session is released by the public advert)
             {
                 continue;
             }
@@ -1141,15 +1198,29 @@ impl BluerBackend {
         if self.state.application.is_none() {
             if self.gatt_registration.is_none() {
                 self.gatt_registration = Some(GattTask::spawn(register_gatt_with_timeout(Self::register_gatt(
-                    self.adapter.name().to_owned(), self.identity, self.gatt_reason,
+                    self.adapter.name().to_owned(), self.identity, self.meet.clone(), self.gatt_reason,
                 ))));
             }
             return;
         }
         if advertising_allowed && self.state.advertisement.is_none() {
-            match AdvertisementHandle::register(&self.bluez, uuid_of(BLE_SERVICE_UUID), self.advertisement_reason).await {
+            // cache: group-only-links. With circles set the advert carries their codes in place of the public Prns UUID, and a
+            // device with no circles advertises nothing.
+            let advert = match self.meet.get() {
+                Some(meet) => match meet.advertised() {
+                    Some(advert) => Some(advert),
+                    None => {
+                        self.state.health.note(ControlPlane::Advertising, Ok(()));
+                        self.advertised = None;
+                        return;
+                    }
+                },
+                None => None,
+            };
+            match AdvertisementHandle::register(&self.bluez, uuid_of(BLE_SERVICE_UUID), advert.as_ref(), self.advertisement_reason).await {
                 Ok(advertisement) => {
                     self.state.advertisement_registered(advertisement);
+                    self.advertised = advert;
                 }
                 Err(error) => {
                     self.state.health.note(ControlPlane::Advertising, Err("BlueZ advertising unavailable; retrying"));
@@ -1161,6 +1232,17 @@ impl BluerBackend {
         }
     }
 
+    /// cache: group-only-links. Takes the registered advert down when the window has turned or the circles have changed, so the next
+    /// registration (in this same pass) carries the new codes.
+    fn refresh_meet_advertisement(&mut self) {
+        let Some(meet) = self.meet.get() else {
+            return;
+        };
+        if self.state.advertisement.is_some() && meet.advertised() != self.advertised {
+            self.stop_advertisement("circles or code window changed");
+        }
+    }
+
     fn retry_registration(&mut self) {
         self.registration_retry_at = Some(Instant::now() + CONTROL_PLANE_RETRY_INTERVAL);
     }
@@ -1168,6 +1250,7 @@ impl BluerBackend {
     async fn register_gatt(
         adapter_name: String,
         identity: BleIdentity,
+        meet: MeetHandle, // cache: group-only-links
         reason: &'static str,
     ) -> Result<GattServer, BluerError> {
         let (control, control_handle) = characteristic_control();
@@ -1184,7 +1267,7 @@ impl BluerBackend {
                     native_characteristic(uuid_of(NATIVE_DATA_UUID), data_handle),
                     columba_rx_characteristic(uuid_of(COLUMBA_RX_UUID), columba_rx_handle),
                     columba_tx_characteristic(uuid_of(COLUMBA_TX_UUID), columba_tx_handle),
-                    columba_identity_characteristic(identity),
+                    columba_identity_characteristic(identity, meet),
                 ],
                 control_handle: service_handle,
                 ..Default::default()
@@ -1390,7 +1473,8 @@ impl BluerBackend {
         self.adapter
             .set_discovery_filter(DiscoveryFilter {
                 transport: DiscoveryTransport::Le,
-                uuids: [uuid_of(BLE_SERVICE_UUID)].into_iter().collect(),
+                // cache: group-only-links. A group-only device never advertises the public Prns UUID, so scanning cannot filter by it.
+                uuids: if self.meet.get().is_some() { Default::default() } else { [uuid_of(BLE_SERVICE_UUID)].into_iter().collect() },
                 ..Default::default()
             })
             .await?;
@@ -1895,6 +1979,7 @@ async fn connect_link(adapter: Adapter, target: Address) -> Result<BluerLink, Bl
         peer_address_type,
         socket: None,
         _device: device,
+        meet_code: None, // cache: group-only-links (set by the backend that dialled)
     })))
 }
 
@@ -1961,6 +2046,7 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 let adapter = self.adapter.clone();
                 self.power_on = Some(Box::pin(async move { adapter.set_powered(true).await }));
             }
+            self.refresh_meet_advertisement(); // cache: group-only-links
             self.reconcile_registrations().await;
             if self.radio.powered && self.l2cap_retry_at.is_some_and(|at| Instant::now() >= at) {
                 self.start_l2cap_listener();
@@ -2277,7 +2363,11 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                 Observed::Connected(target, result) => {
                     self.connecting.remove(&target);
                     match result {
-                        Ok(link) => {
+                        Ok(mut link) => {
+                            // cache: group-only-links. The greeting offers the code this device was dialled for.
+                            if let BluerLink::Dialed(dialed) = &mut link {
+                                dialed.meet_code = self.meet_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&target).copied();
+                            }
                             self.active_links.activate(target);
                             self.dial_backoff.succeeded(target);
                             let peer_rssi = self.peer_rssi(target).await;
@@ -2417,6 +2507,14 @@ impl BleLink for BluerLink {
         }
     }
 
+    // cache: group-only-links
+    fn meet_code(&self) -> Option<[u8; 4]> {
+        match self {
+            BluerLink::Dialed(link) => link.meet_code,
+            BluerLink::Accepted(_) => None,
+        }
+    }
+
     async fn control_send(&mut self, msg: &Control) -> Result<(), BluerError> {
         match self {
             BluerLink::Dialed(link) => link.control_send(msg).await,
@@ -2475,6 +2573,8 @@ pub struct DialedLink {
     peer_address_type: AddressType,
     socket: Option<Arc<SeqPacket>>,
     _device: Device,
+    // cache: group-only-links
+    meet_code: Option<[u8; 4]>,
 }
 
 impl BleLink for DialedLink {

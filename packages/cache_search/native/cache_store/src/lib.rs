@@ -33,6 +33,7 @@
 mod error;
 mod hash;
 pub mod keys;
+pub mod meet;
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub mod old_store;
