@@ -174,6 +174,9 @@ pub(super) const CONTROL_CLOSE: u8 = 0x03;
 const CONTROL_MEET_OFFER: u8 = 0x10;
 const CONTROL_MEET_ANSWER: u8 = 0x11;
 const CONTROL_MEET_CONFIRM: u8 = 0x12;
+// cache: group-only-links. The listener's stable identity, masked for this link, sent after the proof (the dialer's rides in its confirmation).
+const CONTROL_MEET_ID: u8 = 0x13;
+const MEET_ID: usize = 16;
 const MEET_CODE: usize = 4;
 const MEET_NONCE: usize = 16;
 const MEET_PROOF: usize = 32;
@@ -431,8 +434,14 @@ pub enum MeetControl {
         nonce: [u8; MEET_NONCE],
         proof: [u8; MEET_PROOF],
     },
+    /// The dialer's proof and its stable identity, masked for this link (only a member that passed the proof can unmask it).
     Confirm {
         proof: [u8; MEET_PROOF],
+        id: [u8; MEET_ID],
+    },
+    /// The listener's stable identity, masked for this link, sent once the dialer's proof checked out.
+    Id {
+        id: [u8; MEET_ID],
     },
 }
 
@@ -453,10 +462,17 @@ impl MeetControl {
                 slot[1 + MEET_NONCE..].copy_from_slice(proof);
                 Some(slot.len())
             }
-            MeetControl::Confirm { proof } => {
-                let slot = out.get_mut(..1 + MEET_PROOF)?;
+            MeetControl::Confirm { proof, id } => {
+                let slot = out.get_mut(..1 + MEET_PROOF + MEET_ID)?;
                 slot[0] = CONTROL_MEET_CONFIRM;
-                slot[1..].copy_from_slice(proof);
+                slot[1..1 + MEET_PROOF].copy_from_slice(proof);
+                slot[1 + MEET_PROOF..].copy_from_slice(id);
+                Some(slot.len())
+            }
+            MeetControl::Id { id } => {
+                let slot = out.get_mut(..1 + MEET_ID)?;
+                slot[0] = CONTROL_MEET_ID;
+                slot[1..].copy_from_slice(id);
                 Some(slot.len())
             }
         }
@@ -473,9 +489,11 @@ impl MeetControl {
                 nonce: body[..MEET_NONCE].try_into().map_err(|_| bad)?,
                 proof: body[MEET_NONCE..].try_into().map_err(|_| bad)?,
             }),
-            CONTROL_MEET_CONFIRM if body.len() == MEET_PROOF => Ok(MeetControl::Confirm {
-                proof: body.try_into().map_err(|_| bad)?,
+            CONTROL_MEET_CONFIRM if body.len() == MEET_PROOF + MEET_ID => Ok(MeetControl::Confirm {
+                proof: body[..MEET_PROOF].try_into().map_err(|_| bad)?,
+                id: body[MEET_PROOF..].try_into().map_err(|_| bad)?,
             }),
+            CONTROL_MEET_ID if body.len() == MEET_ID => Ok(MeetControl::Id { id: body.try_into().map_err(|_| bad)? }),
             _ => Err(bad),
         }
     }
@@ -555,7 +573,7 @@ impl Control {
             }),
             CONTROL_CLOSE => Err(ControlParseError::InvalidLength),
             // cache: group-only-links
-            kind @ (CONTROL_MEET_OFFER | CONTROL_MEET_ANSWER | CONTROL_MEET_CONFIRM) => {
+            kind @ (CONTROL_MEET_OFFER | CONTROL_MEET_ANSWER | CONTROL_MEET_CONFIRM | CONTROL_MEET_ID) => {
                 MeetControl::decode(kind, body).map(Control::Meet)
             }
             unknown => Err(ControlParseError::UnknownKind(unknown)),
@@ -735,6 +753,10 @@ pub struct Handshake {
 struct MeetState {
     meet: std::sync::Arc<dyn super::meet::Meet>,
     stage: MeetStage,
+    /// This device's stable identity, which only a member that passed the proof is told (masked for the link).
+    stable: [u8; MEET_ID],
+    /// The other end's stable identity, once it has been unmasked; the handshake settles on it, not on the window's value in the greeting.
+    peer_stable: Option<BleIdentity>,
 }
 
 #[cfg(feature = "std")]
@@ -742,7 +764,9 @@ struct MeetState {
 enum MeetStage {
     /// Dialer: the offer is sent; the listener's answer is next.
     AwaitAnswer { code: [u8; MEET_CODE], nonce: [u8; MEET_NONCE] },
-    /// Dialer: confirmed; the listener's greeting is next.
+    /// Dialer: confirmed; the listener's masked stable identity is next.
+    AwaitId { code: [u8; MEET_CODE], nonce_dialer: [u8; MEET_NONCE], nonce_listener: [u8; MEET_NONCE] },
+    /// Dialer: the listener's greeting is next.
     AwaitWelcome,
     /// Listener: the dialer's offer is next.
     AwaitOffer,
@@ -752,7 +776,29 @@ enum MeetStage {
     AwaitHello,
 }
 
+// cache: group-only-links
+/// A stable identity masked or unmasked with the pad of one link (the same operation both ways).
+#[cfg(feature = "std")]
+fn xor_id(id: &[u8; MEET_ID], pad: &[u8; MEET_ID]) -> [u8; MEET_ID] {
+    let mut out = *id;
+    for (byte, mask) in out.iter_mut().zip(pad) {
+        *byte ^= mask;
+    }
+    out
+}
+
 impl Handshake {
+    // cache: group-only-links
+    /// The identity a handshake settles on: the stable one the other end sent after the circle proof, in place of the window's value
+    /// in its greeting. Without a circle proof, the greeting's own.
+    fn settled_identity(&self, greeting: BleIdentity) -> BleIdentity {
+        #[cfg(feature = "std")]
+        if let Some(stable) = self.meet.as_ref().and_then(|m| m.peer_stable) {
+            return stable;
+        }
+        greeting
+    }
+
     // cache: group-only-links
     /// Like [`Handshake::begin`], but the other end must first prove that it is in one of our circles. A dialer opens with the code it
     /// matched in the advert (`code`, which it must have), a listener waits for the dialer's. Neither end sends its identity before the
@@ -760,7 +806,7 @@ impl Handshake {
     #[cfg(feature = "std")]
     pub fn begin_meet(
         role: HandshakeRole,
-        _local: LocalPeer,
+        local: LocalPeer,
         measured_rssi: Option<i8>,
         meet: std::sync::Arc<dyn super::meet::Meet>,
         code: Option<[u8; MEET_CODE]>,
@@ -775,7 +821,7 @@ impl Handshake {
             (HandshakeRole::Listener, _) => (MeetStage::AwaitOffer, None),
         };
         (
-            Self { role, measured_rssi, queued: None, meet: Some(MeetState { meet, stage }) },
+            Self { role, measured_rssi, queued: None, meet: Some(MeetState { meet, stage, stable: *local.identity.as_bytes(), peer_stable: None }) },
             opening,
         )
     }
@@ -853,7 +899,7 @@ impl Handshake {
                         discovery_groups: PeerDiscoveryGroups::Explicit(local.discovery_groups),
                     }),
                     outcome: HandshakeOutcome::Settled(EstablishedPeer {
-                        identity,
+                        identity: self.settled_identity(identity), // cache: group-only-links
                         transport: EstablishedTransport::Native {
                             endpoint,
                             capabilities,
@@ -885,7 +931,7 @@ impl Handshake {
                 HandshakeReaction {
                     reply: None,
                     outcome: HandshakeOutcome::Settled(EstablishedPeer {
-                        identity,
+                        identity: self.settled_identity(identity), // cache: group-only-links
                         transport: EstablishedTransport::Native {
                             endpoint,
                             capabilities,
@@ -928,7 +974,12 @@ impl Handshake {
                 let Some(mine) = mine.filter(|_| proven) else {
                     return Some(self.we_close(CloseReason::Incompatible));
                 };
-                self.meet.as_mut()?.stage = MeetStage::AwaitWelcome;
+                // The proof is through: tell the listener our stable identity, masked for this link.
+                let stable = self.meet.as_ref()?.stable;
+                let Some(masked) = meet.id_pad(&code, &nonce, &nonce_listener, MEET_ROLE_DIALER).map(|pad| xor_id(&stable, &pad)) else {
+                    return Some(self.we_close(CloseReason::Incompatible));
+                };
+                self.meet.as_mut()?.stage = MeetStage::AwaitId { code, nonce_dialer: nonce, nonce_listener };
                 self.queued = Some(Control::Hello {
                     identity: local.identity,
                     endpoint: local.endpoint,
@@ -936,7 +987,17 @@ impl Handshake {
                     peer_rssi: self.measured_rssi,
                     discovery_groups: PeerDiscoveryGroups::Explicit(local.discovery_groups),
                 });
-                Some(pending(Some(Control::Meet(MeetControl::Confirm { proof: mine }))))
+                Some(pending(Some(Control::Meet(MeetControl::Confirm { proof: mine, id: masked }))))
+            }
+            // Dialer: the listener's stable identity, masked for this link (it sent it after checking our proof).
+            (MeetStage::AwaitId { code, nonce_dialer, nonce_listener }, Control::Meet(MeetControl::Id { id })) => {
+                let Some(pad) = meet.id_pad(&code, &nonce_dialer, &nonce_listener, MEET_ROLE_LISTENER) else {
+                    return Some(self.we_close(CloseReason::Incompatible));
+                };
+                let state = self.meet.as_mut()?;
+                state.peer_stable = Some(BleIdentity::new(xor_id(&id, &pad)));
+                state.stage = MeetStage::AwaitWelcome;
+                Some(pending(None))
             }
             // Listener: the dialer has offered a code. A code no circle of ours has is refused here; otherwise answer with a nonce and
             // our proof (nothing about this device is sent yet).
@@ -949,15 +1010,26 @@ impl Handshake {
                 Some(pending(Some(Control::Meet(MeetControl::Answer { nonce: nonce_listener, proof }))))
             }
             // Listener: the dialer has confirmed. A wrong proof (a copied code, a replayed offer) closes the link.
-            (MeetStage::AwaitConfirm { code, nonce_dialer, nonce_listener }, Control::Meet(MeetControl::Confirm { proof })) => {
+            (MeetStage::AwaitConfirm { code, nonce_dialer, nonce_listener }, Control::Meet(MeetControl::Confirm { proof, id })) => {
                 let proven = meet
                     .prove(&code, &nonce_dialer, &nonce_listener, MEET_ROLE_DIALER)
                     .is_some_and(|want| ct_eq(&want, &proof));
                 if !proven {
                     return Some(self.we_close(CloseReason::Incompatible));
                 }
-                self.meet.as_mut()?.stage = MeetStage::AwaitHello;
-                Some(pending(None))
+                // The dialer is proven: unmask its stable identity and send ours, masked for this link.
+                let stable = self.meet.as_ref()?.stable;
+                let pads = (
+                    meet.id_pad(&code, &nonce_dialer, &nonce_listener, MEET_ROLE_DIALER),
+                    meet.id_pad(&code, &nonce_dialer, &nonce_listener, MEET_ROLE_LISTENER),
+                );
+                let (Some(theirs), Some(ours)) = pads else {
+                    return Some(self.we_close(CloseReason::Incompatible));
+                };
+                let state = self.meet.as_mut()?;
+                state.peer_stable = Some(BleIdentity::new(xor_id(&id, &theirs)));
+                state.stage = MeetStage::AwaitHello;
+                Some(pending(Some(Control::Meet(MeetControl::Id { id: xor_id(&stable, &ours) }))))
             }
             _ => Some(self.we_close(CloseReason::Incompatible)),
         }

@@ -75,6 +75,11 @@ impl Meet for CircleSet {
         Some(meet::proof(&secret, nonce_dialer, nonce_listener, role))
     }
 
+    fn id_pad(&self, code: &MeetCode, nonce_dialer: &[u8; MEET_NONCE_LEN], nonce_listener: &[u8; MEET_NONCE_LEN], role: u8) -> Option<[u8; 16]> {
+        let secret = self.circles.secret_for_code(code, self.now())?;
+        Some(meet::id_pad(&secret, nonce_dialer, nonce_listener, role))
+    }
+
     fn nonce(&self) -> [u8; MEET_NONCE_LEN] {
         rand::random()
     }
@@ -184,7 +189,10 @@ mod tests {
         let bobs = b.advertised().unwrap();
         let code = a.matching_code(&[a.uuid_code(&bobs.uuid).unwrap()]).expect("a member dials a member");
         let (d, l, seen) = run(a.clone(), b.clone(), code);
-        assert!(matches!(d, HandshakeOutcome::Settled(_)) && matches!(l, HandshakeOutcome::Settled(_)), "the pair did not link: {d:?} {l:?}");
+        let (HandshakeOutcome::Settled(at_a), HandshakeOutcome::Settled(at_b)) = (d, l) else { panic!("the pair did not link: {d:?} {l:?}") };
+        // Each knows the other by its stable identity (here the one `local` gave begin_meet), learned after the proof.
+        assert_eq!(at_a.identity, BleIdentity::new([0x22; 16]));
+        assert_eq!(at_b.identity, BleIdentity::new([0x11; 16]));
         // Nothing identifying is sent before the proof: the first Hello or Welcome comes after both Meet proofs.
         let first_greeting = seen.iter().position(|m| matches!(m, Control::Hello { .. } | Control::Welcome { .. })).unwrap();
         assert!(seen[..first_greeting].iter().all(|m| matches!(m, Control::Meet(_))));

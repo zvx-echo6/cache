@@ -964,7 +964,7 @@ where
                                     closed, &mut manager, &mut pending, &mut members, &mut backend,
                                 ).await;
                             }
-                            // cache: group-only-links. The keeper decision uses the identity the peer was shown.
+                            // cache: group-only-links. The keeper decision uses this device's stable identity (the peer learns it after the proof).
                             manager.set_local_identity(local_identity);
                             let settle=||manager.handle(
                                 PolicyInput::Settled {
@@ -1216,11 +1216,8 @@ async fn run_handshake_task<L: BleLink>(
     measured_rssi: Option<i8>,
     meet: Option<std::sync::Arc<dyn contract::Meet>>, // cache: group-only-links
 ) -> HandshakeDone<L> {
-    // cache: group-only-links. With circles set, the greeting shows this window's rotating identity, never the stable one.
-    let mut local = local;
-    if let Some(meet) = &meet {
-        local.identity = BleIdentity::new(meet.identity());
-    }
+    // cache: group-only-links. The stable identity stays this device's own for keeper arbitration and de-duplication; the greeting
+    // shows the window's value (see `drive_handshake_meet`), and the stable one goes only to a member that passed the proof.
     let local_identity = local.identity;
     let outcome = drive_handshake_meet(&mut link, role, local, measured_rssi, meet)
         .await
@@ -1288,8 +1285,15 @@ async fn drive_handshake_meet<L: BleLink>(
                 peer_rssi: measured_rssi,
             });
         }
+        // cache: group-only-links. With circles set, the greeting shows this window's identity, never the stable one (`local` is the
+        // stable one, which the handshake keeps to send masked after the proof).
+        let stable_local = local;
+        let mut local = local;
+        if let Some(meet) = &meet {
+            local.identity = BleIdentity::new(meet.identity());
+        }
         let (mut handshake, opening) = match &meet {
-            Some(meet) => Handshake::begin_meet(role, local, measured_rssi, meet.clone(), link.meet_code()), // cache: group-only-links
+            Some(meet) => Handshake::begin_meet(role, stable_local, measured_rssi, meet.clone(), link.meet_code()), // cache: group-only-links
             None => Handshake::begin(role, local, measured_rssi),
         };
         if let Some(msg) = opening {
@@ -2601,6 +2605,14 @@ mod tests {
             message.push(role);
             Some(prns_core::crypto::hmac_sha256(&[secret], &message))
         }
+        fn id_pad(&self, code: &[u8; 4], nd: &[u8; 16], nl: &[u8; 16], role: u8) -> Option<[u8; 16]> {
+            let secret = self.secret_for(code)?;
+            let mut message = b"id".to_vec();
+            message.extend_from_slice(nd);
+            message.extend_from_slice(nl);
+            message.push(role);
+            Some(prns_core::crypto::hmac_sha256(&[secret], &message)[..16].try_into().unwrap())
+        }
         fn nonce(&self) -> [u8; 16] {
             [self.nonce.fetch_add(1, Ordering::SeqCst); 16]
         }
@@ -2645,11 +2657,20 @@ mod tests {
             meet_pair(StubMeet::new(&[1, 2], 0xA1), StubMeet::new(&[2, 3], 0xB2), Some(code)).await;
         let (peer_a, _) = a.outcome.expect("the dialer settles");
         let (peer_b, _) = b.outcome.expect("the listener settles");
-        // Each end knows the other by the identity of this window, never by the stable one.
-        assert_eq!(peer_a.identity, BleIdentity::new([0xB2; 16]));
-        assert_eq!(peer_b.identity, BleIdentity::new([0xA1; 16]));
-        assert_eq!(a.local_identity, BleIdentity::new([0xA1; 16]));
-        assert_eq!(b.local_identity, BleIdentity::new([0xB2; 16]));
+        // Each end knows the other by its stable identity, learned after the proof (so a peer is one peer in every window).
+        assert_eq!(peer_a.identity, BleIdentity::new([2; 16]));
+        assert_eq!(peer_b.identity, BleIdentity::new([1; 16]));
+        assert_eq!(a.local_identity, BleIdentity::new([1; 16]));
+        assert_eq!(b.local_identity, BleIdentity::new([2; 16]));
+        // The greeting shows the window's identity only.
+        let shown = |sent: &Arc<Mutex<std::vec::Vec<Control>>>| {
+            sent.lock().unwrap().iter().find_map(|m| match m {
+                Control::Hello { identity, .. } | Control::Welcome { identity, .. } => Some(*identity),
+                _ => None,
+            })
+        };
+        assert_eq!(shown(&sent_a), Some(BleIdentity::new([0xA1; 16])));
+        assert_eq!(shown(&sent_b), Some(BleIdentity::new([0xB2; 16])));
         // No message of either side carries the stable identity (1s or 2s) anywhere in its bytes.
         for (sent, stable) in [(&sent_a, [1u8; 16]), (&sent_b, [2u8; 16])] {
             let sent = sent.lock().unwrap();

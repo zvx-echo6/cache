@@ -108,6 +108,19 @@ pub fn proof(secret: &[u8; 32], nonce_a: &[u8; NONCE_LEN], nonce_b: &[u8; NONCE_
     *h.finalize().as_bytes()
 }
 
+/// The pad that masks a stable Bluetooth identity for one link: the first 16 bytes of a keyed hash of both nonces and the role of the
+/// end that sends the identity. XOR the identity with it to send it, and again to read it; only a member of the circle can.
+pub fn id_pad(secret: &[u8; 32], nonce_central: &[u8; NONCE_LEN], nonce_peripheral: &[u8; NONCE_LEN], role: u8) -> [u8; 16] {
+    let mut h = blake3::Hasher::new_keyed(secret);
+    h.update(b"cache meet id v1");
+    h.update(nonce_central);
+    h.update(nonce_peripheral);
+    h.update(&[role]);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
+}
+
 /// Whether `given` is the proof of this circle for these nonces and this role (compared in constant time).
 pub fn verify_proof(secret: &[u8; 32], nonce_a: &[u8; NONCE_LEN], nonce_b: &[u8; NONCE_LEN], role: u8, given: &[u8; 32]) -> bool {
     let want = proof(secret, nonce_a, nonce_b, role);
@@ -348,6 +361,12 @@ mod tests {
         assert_ne!(rotating_identity(&[1; 32], W), rotating_identity(&[1; 32], W + 1));
         assert_ne!(rotating_identity(&[1; 32], W), rotating_identity(&[2; 32], W));
         assert_eq!(rotating_identity(&[1; 32], W), rotating_identity(&[1; 32], W));
+        // The identity pad differs by circle, by nonce and by the sending role, and is the same on both ends.
+        let (na, nb) = ([2u8; NONCE_LEN], [3u8; NONCE_LEN]);
+        assert_eq!(id_pad(&secret, &na, &nb, 1), id_pad(&secret, &na, &nb, 1));
+        assert_ne!(id_pad(&secret, &na, &nb, 1), id_pad(&secret, &na, &nb, 2));
+        assert_ne!(id_pad(&secret, &na, &nb, 1), id_pad(&secret, &nb, &na, 1));
+        assert_ne!(id_pad(&secret, &na, &nb, 1), id_pad(&group_circle_secret(&[9; 32]), &na, &nb, 1));
     }
 
     #[test]

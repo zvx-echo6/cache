@@ -66,6 +66,9 @@ pub trait Meet: Send + Sync {
         nonce_listener: &[u8; MEET_NONCE_LEN],
         role: u8,
     ) -> Option<[u8; MEET_PROOF_LEN]>;
+    /// The pad that masks a stable identity for one link: 16 bytes keyed by the circle that `code` belongs to, from both nonces and the
+    /// role of the end that sends the identity. Only a member of the circle can compute it. None when no circle has that code.
+    fn id_pad(&self, code: &MeetCode, nonce_dialer: &[u8; MEET_NONCE_LEN], nonce_listener: &[u8; MEET_NONCE_LEN], role: u8) -> Option<[u8; 16]>;
     /// A fresh random nonce.
     fn nonce(&self) -> [u8; MEET_NONCE_LEN];
     /// The Bluetooth identity to show in this window, in place of a stable one.
@@ -228,6 +231,14 @@ pub(super) mod test_support {
             message.push(role);
             Some(hmac_sha256(&[secret], &message))
         }
+        fn id_pad(&self, code: &MeetCode, nc: &[u8; 16], np: &[u8; 16], role: u8) -> Option<[u8; 16]> {
+            let secret = self.secret_for(code)?;
+            let mut message = b"id".to_vec();
+            message.extend_from_slice(nc);
+            message.extend_from_slice(np);
+            message.push(role);
+            Some(hmac_sha256(&[secret], &message)[..16].try_into().unwrap())
+        }
         fn nonce(&self) -> [u8; 16] {
             [self.nonce_byte.fetch_add(1, std::sync::atomic::Ordering::SeqCst); 16]
         }
@@ -346,6 +357,9 @@ mod tests {
             }
             fn prove(&self, c: &MeetCode, a: &[u8; 16], b: &[u8; 16], r: u8) -> Option<[u8; 32]> {
                 self.0.prove(c, a, b, r)
+            }
+            fn id_pad(&self, c: &MeetCode, a: &[u8; 16], b: &[u8; 16], r: u8) -> Option<[u8; 16]> {
+                self.0.id_pad(c, a, b, r)
             }
             fn nonce(&self) -> [u8; 16] {
                 self.0.nonce()
@@ -515,7 +529,8 @@ mod tests {
             for msg in [
                 Control::Meet(MeetControl::Offer { code: [1, 2, 3, 4], nonce: [5; 16] }),
                 Control::Meet(MeetControl::Answer { nonce: [6; 16], proof: [7; 32] }),
-                Control::Meet(MeetControl::Confirm { proof: [8; 32] }),
+                Control::Meet(MeetControl::Confirm { proof: [8; 32], id: [9; 16] }),
+                Control::Meet(MeetControl::Id { id: [10; 16] }),
             ] {
                 let mut buf = [0u8; 64];
                 let n = msg.encode(&mut buf).unwrap();
@@ -524,8 +539,93 @@ mod tests {
             }
             // Without a circle proof a meet message is out of place.
             let (mut plain, _) = Handshake::begin(HandshakeRole::Listener, listener_local(), None);
-            let r = plain.absorb(listener_local(), Control::Meet(MeetControl::Confirm { proof: [0; 32] }));
+            let r = plain.absorb(listener_local(), Control::Meet(MeetControl::Confirm { proof: [0; 32], id: [0; 16] }));
             assert_eq!(r.outcome, HandshakeOutcome::Aborted(CloseReason::Incompatible));
+        }
+
+        /// A whole handshake in which each end's greeting shows the identity of one window and its stable identity is something else.
+        /// Returns what each side settled on and every message that crossed.
+        fn run_windows(
+            dialer: (Arc<TestMeet>, u8, u8),
+            listener: (Arc<TestMeet>, u8, u8),
+            code: MeetCode,
+        ) -> (HandshakeOutcome, HandshakeOutcome, Vec<Control>) {
+            // Each tuple is (circles, stable identity byte, this window's identity byte).
+            let (d_stable, d_window) = (local(dialer.1, Endpoint::BlueZ(BlueZHost::Linux)), local(dialer.2, Endpoint::BlueZ(BlueZHost::Linux)));
+            let (l_stable, l_window) = (local(listener.1, Endpoint::Android(AndroidHost::Android)), local(listener.2, Endpoint::Android(AndroidHost::Android)));
+            let (mut d, opening) = Handshake::begin_meet(HandshakeRole::Dialer, d_stable, None, dialer.0, Some(code));
+            let (mut l, _) = Handshake::begin_meet(HandshakeRole::Listener, l_stable, None, listener.0, None);
+            let (mut seen, mut to_l, mut to_d) = (Vec::new(), vec![opening.unwrap()], Vec::<Control>::new());
+            let (mut d_out, mut l_out) = (HandshakeOutcome::Pending, HandshakeOutcome::Pending);
+            for _ in 0..8 {
+                for msg in std::mem::take(&mut to_l) {
+                    seen.push(msg);
+                    let (back, outcome) = feed(&mut l, l_window, msg);
+                    to_d.extend(back);
+                    if outcome != HandshakeOutcome::Pending {
+                        l_out = outcome;
+                    }
+                }
+                for msg in std::mem::take(&mut to_d) {
+                    seen.push(msg);
+                    let (back, outcome) = feed(&mut d, d_window, msg);
+                    to_l.extend(back);
+                    if outcome != HandshakeOutcome::Pending {
+                        d_out = outcome;
+                    }
+                }
+                if to_l.is_empty() && to_d.is_empty() {
+                    break;
+                }
+            }
+            (d_out, l_out, seen)
+        }
+
+        #[test]
+        fn the_clear_greeting_has_no_stable_identity_and_the_peer_settles_on_the_stable_one() {
+            let code = TestMeet::code_of(2, W);
+            let (d, l, seen) = run_windows((TestMeet::new(&[2], W), 0x11, 0xa1), (TestMeet::new(&[2], W), 0x22, 0xb2), code);
+            let (HandshakeOutcome::Settled(at_dialer), HandshakeOutcome::Settled(at_listener)) = (d, l) else { panic!("{d:?} {l:?}") };
+            assert_eq!(at_dialer.identity, BleIdentity::new([0x22; 16]), "the dialer knows the listener by its stable identity");
+            assert_eq!(at_listener.identity, BleIdentity::new([0x11; 16]), "the listener knows the dialer by its stable identity");
+            let greetings: Vec<BleIdentity> = seen
+                .iter()
+                .filter_map(|m| match m {
+                    Control::Hello { identity, .. } | Control::Welcome { identity, .. } => Some(*identity),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(greetings, vec![BleIdentity::new([0xa1; 16]), BleIdentity::new([0xb2; 16])], "the greeting shows only the window's identity");
+            // Not one message carries either stable identity in the clear.
+            for msg in &seen {
+                let mut buf = [0u8; 128];
+                let n = msg.encode(&mut buf).unwrap();
+                for stable in [[0x11u8; 16], [0x22u8; 16]] {
+                    assert!(!buf[..n].windows(16).any(|w| w == stable), "stable identity in the clear in {msg:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn two_links_of_one_member_in_different_windows_settle_on_the_same_identity() {
+            // The same two devices meet twice; the window's identity differs between the meetings, the stable one does not.
+            let first = run_windows((TestMeet::new(&[2], W), 0x11, 0xa1), (TestMeet::new(&[2], W), 0x22, 0xb2), TestMeet::code_of(2, W));
+            let later = run_windows((TestMeet::new(&[2], W + 1), 0x11, 0xa3), (TestMeet::new(&[2], W + 1), 0x22, 0xb4), TestMeet::code_of(2, W + 1));
+            let (HandshakeOutcome::Settled(a1), HandshakeOutcome::Settled(b1)) = (first.0, first.1) else { panic!("first") };
+            let (HandshakeOutcome::Settled(a2), HandshakeOutcome::Settled(b2)) = (later.0, later.1) else { panic!("later") };
+            assert_eq!(a1.identity, a2.identity, "the policy sees one peer, so the second link is a duplicate");
+            assert_eq!(b1.identity, b2.identity);
+        }
+
+        #[test]
+        fn a_stranger_that_copied_a_code_gets_no_stable_identity() {
+            // The stranger dials with a copied code but cannot make the proof; the member sends nothing but the answer.
+            let member = TestMeet::new(&[2], W);
+            let code = TestMeet::code_of(2, W);
+            let (d, l, seen) = run_windows((TestMeet::new(&[77], W), 0x55, 0xa5), (member, 0x22, 0xb2), code);
+            assert!(matches!(d, HandshakeOutcome::Aborted(_)), "{d:?}");
+            assert!(matches!(l, HandshakeOutcome::Aborted(_) | HandshakeOutcome::Pending), "{l:?}");
+            assert!(!seen.iter().any(|m| matches!(m, Control::Meet(MeetControl::Id { .. }) | Control::Welcome { .. })));
         }
     }
 
