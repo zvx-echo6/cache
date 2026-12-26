@@ -2,6 +2,7 @@
 // does not know, and the inbox that carries the file from the phone to the app. The Kotlin and Swift that copy the file are not
 // tested here (they need a phone).
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -588,15 +589,114 @@ void main() {
       expect(find.textContaining('Added "Ann Lee" to'), findsOneWidget);
     });
   });
+
+  // A file that opens Cache from closed arrives before the notebook list has been read. Handled then, it sees no notebooks and makes
+  // new ones (a notebook named after the KML, a second "Notes"). It waits for the first load, so it behaves as it does warm.
+  group('the notebook list is still loading when the file arrives', () {
+    Future<(_Rig, Completer<void>)> start(WidgetTester tester, {required Future<void> Function(_SlowStore) seed}) async {
+      final store = _SlowStore();
+      await seed(store);
+      store.calls.clear();
+      final r = _Rig(store);
+      final gate = Completer<void>();
+      store.gateNotebooks = gate.future;
+      tester.view.physicalSize = const Size(1080, 2400);
+      tester.view.devicePixelRatio = 3;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(CacheThemeId.dark),
+        home: Scaffold(body: Builder(builder: (c) {
+          r.context = c;
+          return const SizedBox();
+        })),
+      ));
+      return (r, gate);
+    }
+
+    Future<File> fileOf(String name, String content) async {
+      final dir = Directory.systemTemp.createTempSync('open-in-cache-test');
+      addTearDown(() => dir.existsSync() ? dir.deleteSync(recursive: true) : null);
+      return File('${dir.path}/$name')..writeAsStringSync(content);
+    }
+
+    Future<void> settle(WidgetTester tester) async {
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 500));
+    }
+
+    Future<void> seedPlaces(_SlowStore s) async => s.call('saved_places');
+    Future<void> seedNotes(_SlowStore s) async =>
+        s.call('notebook_save', {'template': 'notes', 'def': {'name': 'Mesh Infrastructure', 'due_every': null, 'fields': []}});
+
+    testWidgets('a KML is not handled until the list is read, and then lands in Places, not in a new notebook', (tester) async {
+      final (r, gate) = await start(tester, seed: seedPlaces);
+      r.store.importPoints = [
+        {'name': 'Camp', 'lat': 42.1, 'lon': -114.1, 'notes': null},
+      ];
+      final file = await fileOf('camp.kml', _kml);
+      await tester.runAsync(() async {
+        final done = openIncomingFile(r.context, IncomingFile(name: 'camp.kml', path: file.path), nb: r.nb, now: () => _now, templates: () async => _templates());
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(r.store.importPaths, isEmpty, reason: 'not handled while the notebooks are still being read');
+        gate.complete();
+        await done;
+      });
+      await settle(tester);
+      final places = r.nb.notebooks.singleWhere((n) => n.savedPlaces);
+      expect((await r.entriesOf(places.id)).map((e) => e.title), ['Camp']);
+      expect(r.nb.notebooks.where((n) => n.name == 'Imported places'), isEmpty);
+      expect(find.textContaining('1 place added to'), findsOneWidget);
+    });
+
+    testWidgets('a Markdown note lands in the existing Notes-template notebook and no "Notes" is made', (tester) async {
+      final (r, gate) = await start(tester, seed: seedNotes);
+      final file = await fileOf('trip.md', 'Water at the spring.');
+      await tester.runAsync(() async {
+        final done = openIncomingFile(r.context, IncomingFile(name: 'trip.md', path: file.path), nb: r.nb, now: () => _now, templates: () async => _templates());
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+        expect(r.store.calls, isNot(contains('notebook_save')), reason: 'nothing is made before the list is read');
+        gate.complete();
+        await done;
+      });
+      await settle(tester);
+      expect(r.bookNamed('Notes'), isNull);
+      final mesh = r.bookNamed('Mesh Infrastructure')!;
+      expect((await r.entriesOf(mesh.id)).map((e) => e.title), ['trip']);
+      expect(find.textContaining('Added "trip" to Mesh Infrastructure.'), findsOneWidget);
+    });
+
+    testWidgets('a second note, after the wait, finds the same notebook and does not fail', (tester) async {
+      final (r, gate) = await start(tester, seed: seedNotes);
+      final first = await fileOf('one.md', 'One.');
+      final second = await fileOf('two.md', 'Two.');
+      await tester.runAsync(() async {
+        final a = openIncomingFile(r.context, IncomingFile(name: 'one.md', path: first.path), nb: r.nb, now: () => _now, templates: () async => _templates());
+        gate.complete();
+        await a;
+      });
+      await settle(tester);
+      await r.openAt(tester, IncomingFile(name: 'two.md', path: second.path));
+      expect(r.bookNamed('Notes'), isNull);
+      final mesh = r.bookNamed('Mesh Infrastructure')!;
+      expect((await r.entriesOf(mesh.id)).map((e) => e.title).toSet(), {'one', 'two'});
+      expect(find.text(kCantOpenFile), findsNothing);
+      expect(find.textContaining('Added "two" to Mesh Infrastructure.'), findsOneWidget);
+    });
+  });
 }
 
-/// A notebook backend that can stop at the import, so a test can change the screen while the import runs.
+/// A notebook backend that can stop at the import, so a test can change the screen while the import runs, and can hold the
+/// notebook list back, as a phone does while the app starts.
 class _SlowStore extends FakeNotebookBackend {
   Future<void> Function()? beforeImport;
+  Future<void>? gateNotebooks;
 
   @override
   Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
     if (op == 'import') await beforeImport?.call();
+    // The wait is capped, so a test that does not release the list in time fails instead of hanging.
+    if (op == 'notebooks') await gateNotebooks?.timeout(const Duration(seconds: 2), onTimeout: () {});
     return super.call(op, args);
   }
 }

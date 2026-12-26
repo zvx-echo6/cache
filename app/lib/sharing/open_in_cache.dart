@@ -91,6 +91,9 @@ Future<void> openIncomingFile(
     if (file.path.isEmpty) return say(kCantOpenFile);
     final copy = File(file.path);
     try {
+      // A file that opens Cache from closed arrives before the notebook list has been read. Handled then, it would see no notebooks
+      // and make new ones (a notebook named after the file, a second "Notes"). It waits for the first load, as a warm open never has to.
+      if (nb.loading) await nb.start();
       IncomingKind? kind;
       try {
         final f = await copy.open();
