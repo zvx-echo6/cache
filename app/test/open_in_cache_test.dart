@@ -424,6 +424,36 @@ void main() {
 
     Future<void> push(Object? args) => messenger.handlePlatformMessage(ch.name, const StandardMethodCodec().encodeMethodCall(MethodCall('opened', args)), (_) {});
 
+    // On Android the app outlives its phone screen: with the screen closed, the old interface is still built, and a file the new
+    // activity pushes arrives before the lifecycle says "resumed" and the old interface is replaced (platform/phone_screen.dart).
+    // An old interface that took the file would lose it with itself, so the file waits for the screen.
+    testWidgets('no phone screen yet: a file waits and is not handed to the interface that is about to be replaced', (tester) async {
+      final inbox = FileInbox(channel: ch);
+      addTearDown(inbox.dispose);
+      const file = IncomingFile(name: 'a.kml', path: '/c/1/a.kml');
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.detached);
+      inbox.offer(file);
+      expect(inbox.take(), isNull);
+      expect(inbox.pending, [file]);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      expect(inbox.take(), file);
+    });
+
+    testWidgets('a screen that comes after the file tells the listeners once its first frame is drawn', (tester) async {
+      final inbox = FileInbox(channel: ch)..listenForScreen();
+      addTearDown(inbox.dispose);
+      var told = 0;
+      inbox.addListener(() => told++);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.detached);
+      inbox.offer(const IncomingFile(name: 'a.kml', path: '/c/1/a.kml'));
+      expect(told, 1);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+      expect(told, 2, reason: 'a shell that was built before the screen resumed would otherwise never look again');
+      expect(inbox.take()?.name, 'a.kml');
+    });
+
     test('cold start: files the app was opened with are taken once at start', () async {
       TestWidgetsFlutterBinding.ensureInitialized();
       var taken = 0;

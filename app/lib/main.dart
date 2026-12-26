@@ -238,6 +238,7 @@ void main() {
   unawaited(linkInbox.start());
   // A GPX, KML or Markdown file opened in Cache from another app (copied by the native side; see FileInbox).
   unawaited(fileInbox.start());
+  fileInbox.listenForScreen();
   // A tap on one of Android's guidance notifications: the Maps tab (the native side holds it; see OpenMapsInbox).
   unawaited(openMapsInbox.start());
   runApp(const CacheApp());

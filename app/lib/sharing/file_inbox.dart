@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener, AppLifecycleState, WidgetsBinding;
 
 /// A file another app opened in Cache ("Open in Cache"): its [name] as the sender gave it and the [path] of a copy in the app's own
 /// cache folder. An empty [path] means the phone could not read the file.
@@ -71,8 +72,37 @@ class FileInbox extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Hands over the oldest waiting file, once; null when none waits.
-  IncomingFile? take() => _pending.isEmpty ? null : _pending.removeAt(0);
+  /// Hands over the oldest waiting file, once; null when none waits, and while no phone screen is there. On Android the app
+  /// outlives its screen (platform/phone_screen.dart): after the screen closed, the old interface is still built, and the new
+  /// activity pushes its file before the lifecycle says "resumed" and that interface is replaced. An interface that took the
+  /// file then would lose it with itself, so the file waits for the screen.
+  IncomingFile? take() {
+    if (_pending.isEmpty || _noScreen()) return null;
+    return _pending.removeAt(0);
+  }
+
+  static bool _noScreen() => WidgetsBinding.instance.lifecycleState == AppLifecycleState.detached;
+
+  AppLifecycleListener? _screen;
+
+  /// Tells the listeners again, once the first frame is drawn, when a phone screen comes to the front with files waiting: a shell
+  /// built before the screen resumed looked while it could not take, and nothing else would make it look again. (A screen that
+  /// replaces the interface builds a new shell, which looks by itself; telling it too is harmless.)
+  void listenForScreen() {
+    _screen ??= AppLifecycleListener(onResume: () {
+      if (_pending.isEmpty) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_pending.isNotEmpty) notifyListeners();
+      });
+      WidgetsBinding.instance.scheduleFrame();
+    });
+  }
+
+  @override
+  void dispose() {
+    _screen?.dispose();
+    super.dispose();
+  }
 }
 
 /// The app's inbox.
