@@ -49,6 +49,9 @@ pub use meet::{
     admit_sighting, encode_meet_advertisement, encode_meet_scan_response, meet_manufacturer_data, sighting_codes, sighting_dialable,
     Meet, MeetAdvert, MeetCode, MeetHandle, MeetSighting, MEET_ADVERT_VERSION, MEET_CODE_LEN, MEET_MAX_SCAN_RESPONSE_CODES,
     MEET_NONCE_LEN, MEET_PROOF_LEN, MEET_ROLE_DIALER, MEET_ROLE_LISTENER,
+    // cache: group-only-links (step 5, the Nearby exception)
+    meet_nearby_manufacturer_data, sighting_nearby_marker, MeetNearby, NearbyGuard, NearbyMarker, NearbyWatch, MEET_NEARBY_VERSION,
+    NEARBY_MARKER_LEN,
 };
 pub use receive::{copy_received_frame, receive_frame, BleFrameReceiveError, BleReceiveError};
 /// Canonical name for a Bluetooth LE device address.

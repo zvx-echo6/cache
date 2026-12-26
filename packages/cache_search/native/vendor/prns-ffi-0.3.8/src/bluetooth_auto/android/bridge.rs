@@ -1,5 +1,5 @@
 use portable_atomic::AtomicU64;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque}; // cache: group-only-links (HashSet)
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -229,6 +229,7 @@ pub(super) struct PendingLink {
     pub(super) rssi: Option<i8>,
     pub(super) dialed: bool,
     pub(super) meet_code: Option<[u8; 4]>, // cache: group-only-links
+    pub(super) meet_nearby: bool, // cache: group-only-links
     pub(super) peer_protocol: PeerProtocol,
     pub(super) peer_identity: Option<BleIdentity>,
     pub(super) control_in: Receiver<Vec<u8>>,
@@ -297,6 +298,8 @@ pub(super) struct Shared {
     meet: Mutex<Option<MeetHandle>>,
     circle_uuid_prefix: Mutex<[u8; 12]>,
     meet_seen: Mutex<HashMap<[u8; 6], [u8; 4]>>,
+    /// cache: group-only-links. The addresses admitted by the Nearby exception alone (no circle code).
+    nearby_seen: Mutex<HashSet<[u8; 6]>>,
 }
 
 /// cache: group-only-links. The most addresses whose code is remembered; a full table is cleared, and a device that is still in range
@@ -363,6 +366,7 @@ impl AndroidBleBridge {
                 meet: Mutex::new(None),                    // cache: group-only-links
                 circle_uuid_prefix: Mutex::new([0; 12]),   // cache: group-only-links
                 meet_seen: Mutex::new(HashMap::new()),     // cache: group-only-links
+                nearby_seen: Mutex::new(HashSet::new()),   // cache: group-only-links
             }),
         }
     }
@@ -579,13 +583,28 @@ impl AndroidBleBridge {
     /// cache: group-only-links. A scan result with its raw scan record (the main advert and, when the stack merged it, the scan
     /// response). The sighting is queued, and its code kept for the greeting, only when the record shows a code of one of our circles;
     /// otherwise it is dropped and never dialled. With no circles set, nothing is queued. Returns whether it was queued.
-    pub fn sighting_record(&self, address: [u8; 6], rssi: Option<i8>, record: &[u8]) -> bool {
+    ///
+    /// Step 5: `address_wins` is the platform's address tie-break (only one end of a pair dials). A circle-admitted sighting is queued
+    /// only when it holds; a Nearby exception sighting (no code, the Nearby UUID and a marker, our page open, our marker the lower)
+    /// ignores it, because the markers decide who dials.
+    pub fn sighting_record(&self, address: [u8; 6], rssi: Option<i8>, record: &[u8], address_wins: bool) -> bool {
         let meet = self.shared.meet.lock().ok().and_then(|slot| slot.as_ref().and_then(MeetHandle::get));
         let Some(meet) = meet else {
             return false;
         };
         let sighting = parse_scan_record(record);
         let admitted = admit_sighting(&*meet, &sighting);
+        let nearby = admitted.is_none() && meet.nearby_exception(&sighting);
+        if let Ok(mut set) = self.shared.nearby_seen.lock() {
+            if nearby {
+                if set.len() >= MEET_SEEN_CAP {
+                    set.clear();
+                }
+                set.insert(address);
+            } else {
+                set.remove(&address);
+            }
+        }
         if let Ok(mut seen) = self.shared.meet_seen.lock() {
             match admitted {
                 Some(code) => {
@@ -599,9 +618,10 @@ impl AndroidBleBridge {
                 }
             }
         }
-        if admitted.is_none() {
-            // The Nearby exception (step 5) is asked here; until it is built it admits nothing.
-            let _ = meet.nearby_exception(&sighting);
+        if admitted.is_none() && !nearby {
+            return false;
+        }
+        if admitted.is_some() && !address_wins {
             return false;
         }
         self.sighting(address, rssi);
@@ -718,6 +738,9 @@ impl AndroidBleBridge {
                 } else {
                     None
                 },
+                meet_nearby: dialed
+                    && self.shared.meet_seen.lock().ok().is_some_and(|seen| !seen.contains_key(&address))
+                    && self.shared.nearby_seen.lock().ok().is_some_and(|seen| seen.contains(&address)),
                 peer_protocol,
                 peer_identity,
                 control_in: control_rx,

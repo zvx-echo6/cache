@@ -61,14 +61,21 @@ fn ip_permission_is_independent_of_the_local_sync_session() {
     assert!(cache_rns::bluetooth::android_bridge(first).is_none());
 }
 
-// cache: group-only-links. This test pairs two strangers (no shared circle) over a virtual Bluetooth link. The Android session now
-// enforces circles, so a stranger's dial is refused at the greeting by design; the Nearby invite exception (step 5) lets two
-// open Nearby pages link, and this test is to be re-enabled then.
+// cache: group-only-links. Two fresh phones (no shared circle) pair over a virtual Bluetooth link through the Nearby invite exception:
+// with both Nearby pages open each advertises the Nearby UUID and a marker, the lower marker dials, and the greeting skips the circle
+// proof. When the pairing ends the stranger link is dropped; the two devices, now linked, meet again by their new circle's codes and
+// sync Markdown with IP denied.
 #[test]
-#[ignore = "strangers cannot link over Bluetooth until the Nearby invite exception (group-only-links step 5)"]
 fn linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied() {
     use std::time::{Duration, Instant};
-    use cache_rns::bluetooth::{android_bridge, AndroidBleIngressAdmission};
+    use cache_rns::bluetooth::{android_bridge, see_advert, AndroidBleIngressAdmission};
+    fn wait_for(what: &str, secs: u64, mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(secs), "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let tmp = tempfile::tempdir().unwrap();
     let (fa, fb) = (tmp.path().join("notes-a"), tmp.path().join("notes-b"));
     std::fs::create_dir_all(&fa).unwrap();
@@ -96,50 +103,95 @@ fn linked_engines_sync_markdown_over_virtual_gatt_with_ip_denied() {
     }
     ab.set_psm(0);
     bb.set_psm(0);
-    assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
-    assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
+    // Two strangers with no circles advertise nothing, and dial no one, until a Nearby page is open.
+    let mut blob = [0u8; 64];
+    assert_eq!((ab.advertisement(&mut blob), bb.advertisement(&mut blob)), (0, 0));
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let pump = runtime.spawn(async move {
-        let mut bytes = vec![0; 4096];
-        loop {
-            for (from, to) in [(&ab, &bb), (&bb, &ab)] {
-                let n = from.control_out(1, &mut bytes);
-                if n > 0 && to.control_in(1, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
-                    assert!(from.commit_control_out(1));
+    let pump = {
+        let (ab, bb) = (ab.clone(), bb.clone());
+        runtime.spawn(async move {
+            let mut bytes = vec![0; 4096];
+            loop {
+                for id in [1, 2] {
+                    for (from, to) in [(&ab, &bb), (&bb, &ab)] {
+                        let n = from.control_out(id, &mut bytes);
+                        if n > 0 && to.control_in(id, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
+                            assert!(from.commit_control_out(id));
+                        }
+                        let n = from.data_out(id, &mut bytes);
+                        if n > 0 && to.data_in(id, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
+                            assert!(from.commit_data_out(id));
+                        }
+                    }
                 }
-                let n = from.data_out(1, &mut bytes);
-                if n > 0 && to.data_in(1, &bytes[..n]) == AndroidBleIngressAdmission::Accepted {
-                    assert!(from.commit_data_out(1));
-                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-    });
-    let start = Instant::now();
-    while [&a, &b].iter().any(|e| e.call("bluetooth_status", &json!({})).unwrap()["peers"].as_u64().unwrap() == 0) {
-        assert!(start.elapsed() < Duration::from_secs(10), "native BLE negotiation creates both data interfaces");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        })
+    };
+    // Both Nearby pages open: each advertises the Nearby UUID and its own marker (with no circles, the main advert is the Nearby
+    // advert: uuid (16) | main_len | version 5, marker (4) | scan_len 0).
     a.call("pairing_open", &json!({"name": "BLE Desk", "kind": "computer"})).unwrap();
     b.call("pairing_open", &json!({"name": "BLE Phone", "kind": "phone"})).unwrap();
-    let start = Instant::now();
+    let marker = |bridge: &cache_rns::bluetooth::AndroidBleBridge| -> Option<[u8; 4]> {
+        let mut blob = [0u8; 64];
+        let n = bridge.advertisement(&mut blob);
+        (n == 16 + 1 + 5 + 1 && blob[16] == 5 && blob[17] == 5 && blob[22] == 0).then(|| blob[18..22].try_into().unwrap())
+    };
+    wait_for("both Nearby adverts", 10, || marker(&ab).is_some() && marker(&bb).is_some());
+    let (ma, mb) = (marker(&ab).unwrap(), marker(&bb).unwrap());
+    assert_ne!(ma, mb, "two sessions have different markers");
+    // The lower marker dials; the address tie-break plays no part.
+    let (dialer, listener) = if ma < mb { (&ab, &bb) } else { (&bb, &ab) };
+    assert!(see_advert(dialer, listener, [2, 0, 0, 0, 0, 2]), "the lower marker sees the other's Nearby advert and dials");
+    assert!(!see_advert(listener, dialer, [2, 0, 0, 0, 0, 1]), "the higher marker does not dial");
+    assert!(dialer.link_up(1, [2, 0, 0, 0, 0, 2], None, true));
+    assert!(listener.link_up(1, [2, 0, 0, 0, 0, 1], None, false));
+    wait_for("native BLE negotiation creates both data interfaces", 10, || {
+        [&a, &b].iter().all(|e| e.call("bluetooth_status", &json!({})).unwrap()["peers"].as_u64().unwrap() > 0)
+    });
+    // The Nearby pages see each other over the stranger link, and the people confirm the same three words.
+    let mut seen = Vec::new();
     for e in [&a, &b] {
-        loop {
+        wait_for("Nearby discovers the Bluetooth peer without IP", 15, || {
             let nearby = e.call("nearby_list", &json!({})).unwrap();
             let devices = nearby["devices"].as_array().unwrap();
-            if !devices.is_empty() {
-                assert!(devices.iter().all(|d| d["via"] == "bluetooth"));
-                break;
+            if devices.is_empty() {
+                return false;
             }
-            assert!(start.elapsed() < Duration::from_secs(15), "Nearby discovers the Bluetooth peer without IP");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+            assert!(devices.iter().all(|d| d["via"] == "bluetooth"));
+            seen.push(devices[0]["id"].as_str().unwrap().to_string());
+            true
+        });
     }
-    a.call("pairing_close", &json!({})).unwrap();
-    b.call("pairing_close", &json!({})).unwrap();
-    let code = a.call("link_code", &json!({})).unwrap()["code"].as_str().unwrap().to_string();
-    assert!(code.starts_with("CACHE-"));
-    b.call("link", &json!({"code": code})).unwrap();
+    let state = |e: &cache_sync::SyncEngine| e.call("nearby_state", &json!({})).unwrap()["state"].as_str().unwrap_or_default().to_string();
+    a.call("nearby_link", &json!({"id": seen[0]})).unwrap();
+    wait_for("words on both", 45, || state(&a) == "words" && state(&b) == "words");
+    a.call("nearby_answer", &json!({"ok": true})).unwrap();
+    b.call("nearby_answer", &json!({"ok": true})).unwrap();
+    wait_for("both linked", 30, || state(&a) == "linked" && state(&b) == "linked");
+    // The pairing ended, so both pages are closed: the stranger link is dropped (the platform is told to close connection 1), and
+    // neither advertises the Nearby UUID any more.
+    let (mut closed_a, mut closed_b) = (false, false);
+    wait_for("the stranger link is dropped when the pairing ends", 15, || {
+        closed_a |= ab.next_close() == Some(1);
+        closed_b |= bb.next_close() == Some(1);
+        closed_a && closed_b
+    });
+    ab.disconnected(1);
+    bb.disconnected(1);
+    // Now linked, the devices have a circle of their own: they advertise its codes and meet again by them.
+    let mut prefix = [0u8; 12];
+    assert_eq!(ab.circle_uuid_prefix(&mut prefix), 12);
+    wait_for("both advertise circle codes", 15, || {
+        let mut blob = [0u8; 64];
+        [&ab, &bb].iter().all(|b| b.advertisement(&mut blob) > 0 && blob[..12] == prefix)
+    });
+    assert!(ab.link_up(2, [2, 0, 0, 0, 0, 2], None, false));
+    assert!(see_advert(&bb, &ab, [2, 0, 0, 0, 0, 1]), "the dialer sees a code of its new circle");
+    assert!(bb.link_up(2, [2, 0, 0, 0, 0, 1], None, true));
+    wait_for("both circle links are up", 15, || {
+        [&a, &b].iter().all(|e| e.call("bluetooth_status", &json!({})).unwrap()["peers"].as_u64().unwrap() > 0)
+    });
     a.call("share_add", &json!({"id": "notebooks", "name": "Notebooks", "path": fa})).unwrap();
     b.call("share_add", &json!({"id": "notebooks", "name": "Notebooks", "path": fb})).unwrap();
     let start = Instant::now();

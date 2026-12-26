@@ -155,9 +155,9 @@ frame_in!(Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleL2capIn,
 // cache: group-only-links. A scan result is reported with its raw scan record; Rust queues it (for a dial) only when the record shows
 // a code of one of this device's circles. There is no result path without the record.
 #[no_mangle]
-pub extern "system" fn Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleSightingRecord(mut env: JNIEnv<'_>, object: JObject<'_>, address: JByteBuffer<'_>, strength: jint, record: JByteBuffer<'_>, len: jint) {
+pub extern "system" fn Java_com_happylittlellc_cache_reticulum_NativeBridge_nativeBleSightingRecord(mut env: JNIEnv<'_>, object: JObject<'_>, address: JByteBuffer<'_>, strength: jint, record: JByteBuffer<'_>, len: jint, address_wins: jboolean) {
     if let (Some(b), Some(address)) = (bridge(&mut env, &object), octets(&env, &address)) {
-        let _ = input(&env, &record, len, |bytes| b.sighting_record(address, rssi(strength), bytes));
+        let _ = input(&env, &record, len, |bytes| b.sighting_record(address, rssi(strength), bytes, address_wins != 0));
     }
 }
 

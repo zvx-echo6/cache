@@ -1,6 +1,6 @@
 use super::classification::{DataPacket, DataPacketHash};
 use super::dispatch::IngressCryptoMode;
-use super::forward::PacketToForward;
+use super::forward::{source_may_relay, PacketToForward}; // cache: group-only-links (source_may_relay)
 #[cfg(test)]
 use super::outcome::LinkRttOwed;
 use super::outcome::{IgnoreReason, IngestPacketOutcome};
@@ -351,6 +351,10 @@ impl<S: StorageLayout> EngineState<S> {
             || self.routes_via_local_client(&request.destination);
 
         if !routed_through_us && !is_local_client_transit {
+            return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
+        }
+        // cache: group-only-links. A link request that arrives on a no-transport interface is never relayed.
+        if !source_may_relay(arrival.interfaces, arrival.source_interface) {
             return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
         }
 

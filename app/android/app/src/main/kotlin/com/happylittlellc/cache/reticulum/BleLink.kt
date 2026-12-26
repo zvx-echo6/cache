@@ -231,16 +231,15 @@ class BleLink(
                 return
             }
             val octets = parseMac(device.address) ?: return
-            if (!shouldDial(octets)) {
-                return
-            }
             // cache: group-only-links. Rust reads the raw scan record (main advert and, when the stack merged it, the scan
-            // response) and queues the sighting only if it shows a code of one of our circles; nothing is dialled otherwise.
+            // response) and queues the sighting only if it shows a code of one of our circles, or is a Nearby sighting that
+            // Rust accepts; nothing is dialled otherwise. The address tie-break is passed along: it gates a circle sighting,
+            // while a Nearby sighting is decided by the markers (the lower one dials).
             val record = result.scanRecord?.bytes ?: return
             val direct = ByteBuffer.allocateDirect(6)
             direct.put(octets)
             val recordBuffer = CircleAdvert.recordBuffer(record)
-            NativeBridge.nativeBleSightingRecord(direct, result.rssi, recordBuffer, recordBuffer.remaining())
+            NativeBridge.nativeBleSightingRecord(direct, result.rssi, recordBuffer, recordBuffer.remaining(), shouldDial(octets))
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -1825,10 +1824,15 @@ class BleLink(
             .addServiceUuid(ParcelUuid(circle.uuid))
             .addManufacturerData(CircleAdvert.COMPANY_ID, circle.mainData)
             .build()
-        val scanResponse = AdvertiseData.Builder()
-            .setIncludeDeviceName(false)
-            .addManufacturerData(CircleAdvert.COMPANY_ID, circle.scanResponseData)
-            .build()
+        // cache: group-only-links (step 5). With the Nearby page open and circles set, the scan response carries the Nearby UUID
+        // and the version-5 record in place of the code list; with no circles the Nearby advert is the main advert and the scan
+        // response is empty.
+        val scanResponseBuilder = AdvertiseData.Builder().setIncludeDeviceName(false)
+        circle.scanUuid?.let { scanResponseBuilder.addServiceUuid(ParcelUuid(it)) }
+        if (circle.scanResponseData.isNotEmpty()) {
+            scanResponseBuilder.addManufacturerData(CircleAdvert.COMPANY_ID, circle.scanResponseData)
+        }
+        val scanResponse = scanResponseBuilder.build()
         try {
             this.advertiser = advertiser
             advertiseCallback = callback

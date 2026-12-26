@@ -176,6 +176,9 @@ const CONTROL_MEET_ANSWER: u8 = 0x11;
 const CONTROL_MEET_CONFIRM: u8 = 0x12;
 // cache: group-only-links. The listener's stable identity, masked for this link, sent after the proof (the dialer's rides in its confirmation).
 const CONTROL_MEET_ID: u8 = 0x13;
+// cache: group-only-links. The Nearby invite exception: a stranger link between two open Nearby pages, with no circle proof.
+const CONTROL_MEET_NEARBY: u8 = 0x14;
+const MEET_NEARBY_MARKER: usize = 4;
 const MEET_ID: usize = 16;
 const MEET_CODE: usize = 4;
 const MEET_NONCE: usize = 16;
@@ -443,6 +446,11 @@ pub enum MeetControl {
     Id {
         id: [u8; MEET_ID],
     },
+    /// The Nearby exception, in place of the circle proof: the sender's Nearby marker. The dialer sends it first; a listener whose own
+    /// page is open and whose stranger slot is free answers with its own. No stable identity is ever sent on such a link.
+    Nearby {
+        marker: [u8; MEET_NEARBY_MARKER],
+    },
 }
 
 impl MeetControl {
@@ -475,6 +483,12 @@ impl MeetControl {
                 slot[1..].copy_from_slice(id);
                 Some(slot.len())
             }
+            MeetControl::Nearby { marker } => {
+                let slot = out.get_mut(..1 + MEET_NEARBY_MARKER)?;
+                slot[0] = CONTROL_MEET_NEARBY;
+                slot[1..].copy_from_slice(marker);
+                Some(slot.len())
+            }
         }
     }
 
@@ -494,6 +508,7 @@ impl MeetControl {
                 id: body[MEET_PROOF..].try_into().map_err(|_| bad)?,
             }),
             CONTROL_MEET_ID if body.len() == MEET_ID => Ok(MeetControl::Id { id: body.try_into().map_err(|_| bad)? }),
+            CONTROL_MEET_NEARBY if body.len() == MEET_NEARBY_MARKER => Ok(MeetControl::Nearby { marker: body.try_into().map_err(|_| bad)? }),
             _ => Err(bad),
         }
     }
@@ -573,7 +588,7 @@ impl Control {
             }),
             CONTROL_CLOSE => Err(ControlParseError::InvalidLength),
             // cache: group-only-links
-            kind @ (CONTROL_MEET_OFFER | CONTROL_MEET_ANSWER | CONTROL_MEET_CONFIRM | CONTROL_MEET_ID) => {
+            kind @ (CONTROL_MEET_OFFER | CONTROL_MEET_ANSWER | CONTROL_MEET_CONFIRM | CONTROL_MEET_ID | CONTROL_MEET_NEARBY) => {
                 MeetControl::decode(kind, body).map(Control::Meet)
             }
             unknown => Err(ControlParseError::UnknownKind(unknown)),
@@ -757,11 +772,15 @@ struct MeetState {
     stable: [u8; MEET_ID],
     /// The other end's stable identity, once it has been unmasked; the handshake settles on it, not on the window's value in the greeting.
     peer_stable: Option<BleIdentity>,
+    /// The stranger-link slot, once this handshake is a Nearby exception link (it is freed when the guard drops).
+    nearby: Option<super::meet::NearbyGuard>,
 }
 
 #[cfg(feature = "std")]
 #[derive(Clone, Copy)]
 enum MeetStage {
+    /// Dialer, Nearby exception: the Nearby message is sent; the listener's is next.
+    AwaitNearby,
     /// Dialer: the offer is sent; the listener's answer is next.
     AwaitAnswer { code: [u8; MEET_CODE], nonce: [u8; MEET_NONCE] },
     /// Dialer: confirmed; the listener's masked stable identity is next.
@@ -821,9 +840,41 @@ impl Handshake {
             (HandshakeRole::Listener, _) => (MeetStage::AwaitOffer, None),
         };
         (
-            Self { role, measured_rssi, queued: None, meet: Some(MeetState { meet, stage, stable: *local.identity.as_bytes(), peer_stable: None }) },
+            Self { role, measured_rssi, queued: None, meet: Some(MeetState { meet, stage, stable: *local.identity.as_bytes(), peer_stable: None, nearby: None }) },
             opening,
         )
+    }
+
+    // cache: group-only-links
+    /// A dialer's handshake for the Nearby exception (a device with no matching circle code, both Nearby pages open). It takes the one
+    /// stranger-link slot and opens with its marker; if the page is closed or the slot is taken it closes at once. The proof is
+    /// skipped (no circle exists yet), and the stable identity is never sent, masked or not: both ends settle on the greeting's
+    /// window identity. A listener needs no special start: [`Handshake::begin_meet`] accepts the Nearby message too.
+    #[cfg(feature = "std")]
+    pub fn begin_nearby(role: HandshakeRole, local: LocalPeer, measured_rssi: Option<i8>, meet: std::sync::Arc<dyn super::meet::Meet>) -> (Self, Option<Control>) {
+        let guard = meet.nearby_claim();
+        let marker = meet.nearby_marker();
+        let (opening, nearby) = match (role, guard, marker) {
+            (HandshakeRole::Dialer, Some(guard), Some(marker)) => (Control::Meet(MeetControl::Nearby { marker }), Some(guard)),
+            _ => (Control::Close { reason: CloseReason::Incompatible }, None),
+        };
+        (
+            Self {
+                role,
+                measured_rssi,
+                queued: None,
+                meet: Some(MeetState { meet, stage: MeetStage::AwaitNearby, stable: *local.identity.as_bytes(), peer_stable: None, nearby }),
+            },
+            Some(opening),
+        )
+    }
+
+    // cache: group-only-links
+    /// The stranger-link slot this handshake holds, when it is a Nearby exception link. The caller keeps it for as long as the link
+    /// lasts; dropping it frees the slot.
+    #[cfg(feature = "std")]
+    pub fn take_nearby_guard(&mut self) -> Option<super::meet::NearbyGuard> {
+        self.meet.as_mut().and_then(|state| state.nearby.take())
     }
 
     // cache: group-only-links
@@ -965,6 +1016,33 @@ impl Handshake {
         match (stage, msg) {
             (_, Control::Close { .. }) => None,
             (MeetStage::AwaitWelcome, Control::Welcome { .. }) | (MeetStage::AwaitHello, Control::Hello { .. }) => None,
+            // Dialer, Nearby exception: the listener has answered with its own marker, so its page is open too. Follow with the usual
+            // greeting (the window identity); nothing else is sent.
+            (MeetStage::AwaitNearby, Control::Meet(MeetControl::Nearby { .. })) => {
+                if self.meet.as_ref()?.nearby.is_none() {
+                    return Some(self.we_close(CloseReason::Incompatible));
+                }
+                self.meet.as_mut()?.stage = MeetStage::AwaitWelcome;
+                self.queued = Some(Control::Hello {
+                    identity: local.identity,
+                    endpoint: local.endpoint,
+                    capabilities: local.capabilities,
+                    peer_rssi: self.measured_rssi,
+                    discovery_groups: PeerDiscoveryGroups::Explicit(local.discovery_groups),
+                });
+                Some(pending(None))
+            }
+            // Listener, Nearby exception: the dialer's page is open. Accept only if ours is open and the one stranger slot is free,
+            // and answer with our marker (no proof, no identity).
+            (MeetStage::AwaitOffer, Control::Meet(MeetControl::Nearby { .. })) => {
+                let (Some(guard), Some(marker)) = (meet.nearby_claim(), meet.nearby_marker()) else {
+                    return Some(self.we_close(CloseReason::Incompatible));
+                };
+                let state = self.meet.as_mut()?;
+                state.nearby = Some(guard);
+                state.stage = MeetStage::AwaitHello;
+                Some(pending(Some(Control::Meet(MeetControl::Nearby { marker }))))
+            }
             // Dialer: the listener has answered. Check its proof, then confirm with ours and follow with the usual greeting.
             (MeetStage::AwaitAnswer { code, nonce }, Control::Meet(MeetControl::Answer { nonce: nonce_listener, proof })) => {
                 let proven = meet

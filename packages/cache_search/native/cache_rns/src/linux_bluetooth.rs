@@ -106,10 +106,7 @@ impl LinuxSession {
         let identity = super::identity(device);
         // cache: group-only-links. A Linux device always enforces its circles: with none set it advertises nothing and links to no one,
         // until the engine gives it circles ([`crate::RnsNode::set_circles`]).
-        let meet = node.meet_handle();
-        if meet.get().is_none() {
-            meet.set(crate::CircleSet::new([], device));
-        }
+        let meet = node.meet_handle_enforcing(); // cache: group-only-links (the same call Android makes)
         let observer = node.connector_observer();
         #[cfg(feature = "internal-acceptance")]
         let fault = crate::internal_fault::FaultGate::new(crate::internal_fault::Kind::Bluetooth);

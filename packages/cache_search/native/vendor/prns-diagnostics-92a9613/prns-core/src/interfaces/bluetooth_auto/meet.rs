@@ -32,15 +32,92 @@ pub use super::advertisement::MEET_ADVERT_VERSION;
 /// One rotating code.
 pub type MeetCode = [u8; MEET_CODE_LEN];
 
+// cache: group-only-links (step 5, the Nearby invite exception)
+/// The length of a Nearby marker, in bytes.
+pub const NEARBY_MARKER_LEN: usize = 4;
+/// The version byte of a Nearby manufacturer record: `0xFFFF`, this byte, then the marker.
+pub const MEET_NEARBY_VERSION: u8 = 0x05;
+/// The random per-session marker a device shows while its Nearby page is open.
+pub type NearbyMarker = [u8; NEARBY_MARKER_LEN];
+
+// cache: group-only-links
+/// What a device adds to its advert while its Nearby page is open: the fixed Cache Nearby UUID and this session's marker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeetNearby {
+    /// The fixed Cache Nearby UUID.
+    pub uuid: [u8; 16],
+    /// The marker of this Nearby session.
+    pub marker: NearbyMarker,
+}
+
 /// What a device advertises in one window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeetAdvert {
-    /// The primary circle UUID: the 128-bit service UUID of the main advert, which carries the primary code.
+    /// The primary circle UUID: the 128-bit service UUID of the main advert, which carries the primary code. With no circles and
+    /// the Nearby page open it is the Nearby UUID (see [`MeetAdvert::nearby_only`]).
     pub uuid: [u8; 16],
     /// The second code, in the manufacturer data of the main advert (none with fewer than two circles).
     pub second: Option<MeetCode>,
     /// Every code to advertise (up to [`MEET_MAX_SCAN_RESPONSE_CODES`]), for a scan response.
     pub scan_response: Vec<MeetCode>,
+    // cache: group-only-links
+    /// Set while the Nearby page is open.
+    pub nearby: Option<MeetNearby>,
+}
+
+impl MeetAdvert {
+    // cache: group-only-links
+    /// Whether the main advert is the Nearby advert itself (the device has no circles): the Nearby UUID as its service UUID and a
+    /// `0xFFFF` record of [`MEET_NEARBY_VERSION`] and the marker.
+    pub fn nearby_only(&self) -> bool {
+        self.nearby.is_some_and(|nearby| nearby.uuid == self.uuid)
+    }
+}
+
+// cache: group-only-links
+/// A guard on the one stranger-link slot of the Nearby exception. The slot is free again when the guard is dropped.
+pub struct NearbyGuard(Arc<GuardInner>);
+
+struct GuardInner {
+    /// Whether the Nearby page this link was made for is still open.
+    open: Box<dyn Fn() -> bool + Send + Sync>,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl Drop for GuardInner {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl NearbyGuard {
+    /// A guard that calls `release` when dropped; `open` says whether the page is still open.
+    pub fn new(open: impl Fn() -> bool + Send + Sync + 'static, release: impl FnOnce() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(GuardInner { open: Box::new(open), release: Some(Box::new(release)) }))
+    }
+
+    /// A watcher that does not keep the slot taken.
+    pub fn watch(&self) -> NearbyWatch {
+        NearbyWatch(Arc::downgrade(&self.0))
+    }
+}
+
+/// Watches a stranger link's slot without holding it.
+#[derive(Clone)]
+pub struct NearbyWatch(std::sync::Weak<GuardInner>);
+
+impl NearbyWatch {
+    /// Whether the link is to be kept: the guard still exists and its Nearby page is still open.
+    pub fn keep(&self) -> bool {
+        self.0.upgrade().is_some_and(|inner| (inner.open)())
+    }
+
+    /// Whether the guard (and so the link) is gone.
+    pub fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
 }
 
 /// What a scanner saw of one device.
@@ -76,9 +153,20 @@ pub trait Meet: Send + Sync {
     /// What to advertise now; None when there are no circles (nothing is advertised then).
     fn advertised(&self) -> Option<MeetAdvert>;
     /// The hook for the Nearby invite exception (step 5): whether a device with no matching code is still to be dialled, because both
-    /// ends have their Nearby page open. Always false until that step is built.
+    /// ends have their Nearby page open (the sighting shows the Nearby UUID and a marker) and this device is the one that dials.
+    /// False by default.
     fn nearby_exception(&self, _sighting: &MeetSighting) -> bool {
         false
+    }
+    // cache: group-only-links
+    /// This session's Nearby marker, while the Nearby page is open.
+    fn nearby_marker(&self) -> Option<NearbyMarker> {
+        None
+    }
+    // cache: group-only-links
+    /// Takes the one stranger-link slot. None when the Nearby page is closed or a stranger link already holds the slot.
+    fn nearby_claim(&self) -> Option<NearbyGuard> {
+        None
     }
 }
 
@@ -122,6 +210,22 @@ pub fn sighting_codes(meet: &dyn Meet, sighting: &MeetSighting) -> Vec<MeetCode>
     out
 }
 
+// cache: group-only-links
+/// The Nearby marker a sighting shows: it must show the Nearby UUID `nearby_uuid` and a `0xFFFF` record of [`MEET_NEARBY_VERSION`]
+/// with a marker. A sighting with only one of the two shows none.
+pub fn sighting_nearby_marker(nearby_uuid: &[u8; 16], sighting: &MeetSighting) -> Option<NearbyMarker> {
+    if !sighting.service_uuids.contains(nearby_uuid) {
+        return None;
+    }
+    sighting.manufacturer_data.iter().find_map(|(company, data)| {
+        if *company != u16::from_le_bytes(EXPERIMENTAL_ROLE_COMPANY_ID) {
+            return None;
+        }
+        let (version, marker) = data.split_first()?;
+        (*version == MEET_NEARBY_VERSION).then(|| NearbyMarker::try_from(marker).ok()).flatten()
+    })
+}
+
 /// The code to send in the greeting when the sighting shows a code of one of our circles, otherwise None.
 pub fn admit_sighting(meet: &dyn Meet, sighting: &MeetSighting) -> Option<MeetCode> {
     meet.matching_code(&sighting_codes(meet, sighting))
@@ -160,6 +264,10 @@ pub fn encode_meet_advertisement(out: &mut [u8], advert: &MeetAdvert) -> Option<
 
 /// The manufacturer data of the main advert, with its company id first: `0xFFFF`, the version byte, then the second code if any.
 pub fn meet_manufacturer_data(advert: &MeetAdvert) -> Vec<u8> {
+    // cache: group-only-links. A device with no circles and its Nearby page open advertises the Nearby record instead.
+    if let (true, Some(nearby)) = (advert.nearby_only(), advert.nearby) {
+        return meet_nearby_manufacturer_data(&nearby);
+    }
     let mut mfr = vec![EXPERIMENTAL_ROLE_COMPANY_ID[0], EXPERIMENTAL_ROLE_COMPANY_ID[1], MEET_ADVERT_VERSION];
     if let Some(second) = advert.second {
         mfr.extend_from_slice(&second);
@@ -167,8 +275,38 @@ pub fn meet_manufacturer_data(advert: &MeetAdvert) -> Vec<u8> {
     mfr
 }
 
+// cache: group-only-links
+/// The Nearby manufacturer record, with its company id first: `0xFFFF`, [`MEET_NEARBY_VERSION`], then the marker (7 bytes).
+pub fn meet_nearby_manufacturer_data(nearby: &MeetNearby) -> Vec<u8> {
+    let mut mfr = vec![EXPERIMENTAL_ROLE_COMPANY_ID[0], EXPERIMENTAL_ROLE_COMPANY_ID[1], MEET_NEARBY_VERSION];
+    mfr.extend_from_slice(&nearby.marker);
+    mfr
+}
+
 /// The scan response of a group-only device: manufacturer data (`0xFFFF`, the version byte, then every code), 29 bytes with six.
+///
+/// cache: group-only-links. While the Nearby page is open and the device has circles, the scan response is the Nearby advert instead
+/// (the Nearby UUID, then the version-5 record with the marker: 27 bytes), because a scan response has no room for both it and the
+/// codes; the main advert still carries the primary code and a second one. With no circles the Nearby advert is the main advert, and
+/// there is no scan response (0 bytes).
 pub fn encode_meet_scan_response(out: &mut [u8], advert: &MeetAdvert) -> Option<usize> {
+    if let Some(nearby) = advert.nearby {
+        if advert.nearby_only() {
+            return Some(0);
+        }
+        let mut little_endian = nearby.uuid;
+        little_endian.reverse();
+        let record = meet_nearby_manufacturer_data(&nearby);
+        let end = 18 + 2 + record.len();
+        let slot = out.get_mut(..end)?;
+        slot[0] = 17;
+        slot[1] = 0x07;
+        slot[2..18].copy_from_slice(&little_endian);
+        slot[18] = u8::try_from(1 + record.len()).ok()?;
+        slot[19] = AD_MANUFACTURER_SPECIFIC;
+        slot[20..].copy_from_slice(&record);
+        return Some(end);
+    }
     let mut body = vec![EXPERIMENTAL_ROLE_COMPANY_ID[0], EXPERIMENTAL_ROLE_COMPANY_ID[1], MEET_ADVERT_VERSION];
     for code in advert.scan_response.iter().take(MEET_MAX_SCAN_RESPONSE_CODES) {
         body.extend_from_slice(code);
@@ -194,11 +332,30 @@ pub(super) mod test_support {
         pub window: u64,
         pub nonce_byte: std::sync::atomic::AtomicU8,
         pub identity: [u8; 16],
+        /// The Nearby marker while the page is open, and whether a stranger link holds the slot.
+        pub nearby: Arc<std::sync::Mutex<Option<NearbyMarker>>>,
+        pub linked: Arc<std::sync::atomic::AtomicBool>,
     }
+
+    /// The Nearby UUID the tests use.
+    pub(in super::super) const NEARBY_UUID: [u8; 16] = [0x4e; 16];
 
     impl TestMeet {
         pub fn new(secrets: &[u8], window: u64) -> Arc<Self> {
-            Arc::new(Self { secrets: secrets.to_vec(), window, nonce_byte: std::sync::atomic::AtomicU8::new(1), identity: [0x77; 16] })
+            Arc::new(Self {
+                secrets: secrets.to_vec(),
+                window,
+                nonce_byte: std::sync::atomic::AtomicU8::new(1),
+                identity: [0x77; 16],
+                nearby: Arc::default(),
+                linked: Arc::default(),
+            })
+        }
+        /// A device with its Nearby page open (the given marker).
+        pub fn with_nearby(secrets: &[u8], window: u64, marker: NearbyMarker) -> Arc<Self> {
+            let meet = Self::new(secrets, window);
+            *meet.nearby.lock().unwrap() = Some(marker);
+            meet
         }
         pub fn code_of(secret: u8, window: u64) -> MeetCode {
             hmac_sha256(&[secret], &window.to_be_bytes())[..MEET_CODE_LEN].try_into().unwrap()
@@ -247,8 +404,28 @@ pub(super) mod test_support {
         }
         fn advertised(&self) -> Option<MeetAdvert> {
             let codes: Vec<MeetCode> = self.secrets.iter().map(|s| Self::code_of(*s, self.window)).collect();
-            let primary = *codes.first()?;
-            Some(MeetAdvert { uuid: Self::uuid_of(primary), second: codes.get(1).copied(), scan_response: codes })
+            let nearby = self.nearby_marker().map(|marker| MeetNearby { uuid: NEARBY_UUID, marker });
+            let Some(primary) = codes.first().copied() else {
+                return nearby.map(|n| MeetAdvert { uuid: n.uuid, second: None, scan_response: Vec::new(), nearby: Some(n) });
+            };
+            Some(MeetAdvert { uuid: Self::uuid_of(primary), second: codes.get(1).copied(), scan_response: codes, nearby })
+        }
+        fn nearby_exception(&self, sighting: &MeetSighting) -> bool {
+            let (Some(own), Some(theirs)) = (self.nearby_marker(), sighting_nearby_marker(&NEARBY_UUID, sighting)) else {
+                return false;
+            };
+            own < theirs && !self.linked.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn nearby_marker(&self) -> Option<NearbyMarker> {
+            *self.nearby.lock().unwrap()
+        }
+        fn nearby_claim(&self) -> Option<NearbyGuard> {
+            let marker = self.nearby_marker()?;
+            if self.linked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            let (open, linked) = (Arc::clone(&self.nearby), Arc::clone(&self.linked));
+            Some(NearbyGuard::new(move || *open.lock().unwrap() == Some(marker), move || linked.store(false, std::sync::atomic::Ordering::SeqCst)))
         }
     }
 }
@@ -626,6 +803,222 @@ mod tests {
             assert!(matches!(d, HandshakeOutcome::Aborted(_)), "{d:?}");
             assert!(matches!(l, HandshakeOutcome::Aborted(_) | HandshakeOutcome::Pending), "{l:?}");
             assert!(!seen.iter().any(|m| matches!(m, Control::Meet(MeetControl::Id { .. }) | Control::Welcome { .. })));
+        }
+    }
+
+    // cache: group-only-links (step 5, the Nearby invite exception)
+    mod nearby {
+        use super::super::super::handshake::{
+            AndroidHost, BlueZHost, CloseReason, Control, Endpoint, Handshake, HandshakeOutcome, HandshakeReaction, HandshakeRole,
+            LinkCapabilities, LocalPeer, MeetControl,
+        };
+        use super::super::super::identity::BleIdentity;
+        use super::super::test_support::*;
+        use super::super::*;
+        use crate::interfaces::DiscoveryGroupSet;
+
+        const W: u64 = 2000;
+
+        fn local(identity: u8, endpoint: Endpoint) -> LocalPeer {
+            LocalPeer {
+                identity: BleIdentity::new([identity; 16]),
+                endpoint,
+                capabilities: LinkCapabilities { l2cap: None, link_mtu: 247 },
+                discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+            }
+        }
+
+        fn feed(h: &mut Handshake, l: LocalPeer, msg: Control) -> (Vec<Control>, HandshakeOutcome) {
+            let HandshakeReaction { reply, outcome } = h.absorb(l, msg);
+            let mut out: Vec<Control> = reply.into_iter().collect();
+            out.extend(h.take_queued());
+            (out, outcome)
+        }
+
+        fn shown(marker: NearbyMarker) -> MeetSighting {
+            MeetSighting {
+                service_uuids: vec![NEARBY_UUID],
+                manufacturer_data: vec![(0xffff, [&[MEET_NEARBY_VERSION][..], &marker[..]].concat())],
+            }
+        }
+
+        /// A whole Nearby handshake (the dialer sent in `to_listener`), returning how each side ended, every message seen and the guards.
+        fn run(
+            dialer: Arc<TestMeet>,
+            listener: Arc<TestMeet>,
+        ) -> (HandshakeOutcome, HandshakeOutcome, Vec<Control>, Option<NearbyGuard>, Option<NearbyGuard>) {
+            let (dl, ll) = (local(0x11, Endpoint::BlueZ(BlueZHost::Linux)), local(0x22, Endpoint::Android(AndroidHost::Android)));
+            let (mut d, opening) = Handshake::begin_nearby(HandshakeRole::Dialer, dl, None, dialer);
+            let (mut l, silent) = Handshake::begin_meet(HandshakeRole::Listener, ll, None, listener, None);
+            assert!(silent.is_none());
+            let mut to_listener = vec![opening.unwrap()];
+            let mut to_dialer: Vec<Control> = vec![];
+            let (mut d_out, mut l_out) = (HandshakeOutcome::Pending, HandshakeOutcome::Pending);
+            let mut seen = Vec::new();
+            for _ in 0..8 {
+                for msg in std::mem::take(&mut to_listener) {
+                    seen.push(msg);
+                    let (back, outcome) = feed(&mut l, ll, msg);
+                    to_dialer.extend(back);
+                    if outcome != HandshakeOutcome::Pending {
+                        l_out = outcome;
+                    }
+                }
+                for msg in std::mem::take(&mut to_dialer) {
+                    seen.push(msg);
+                    let (back, outcome) = feed(&mut d, dl, msg);
+                    to_listener.extend(back);
+                    if outcome != HandshakeOutcome::Pending {
+                        d_out = outcome;
+                    }
+                }
+                if to_listener.is_empty() && to_dialer.is_empty() {
+                    break;
+                }
+            }
+            (d_out, l_out, seen, d.take_nearby_guard(), l.take_nearby_guard())
+        }
+
+        #[test]
+        fn with_no_circles_the_nearby_advert_is_the_main_advert_and_there_is_no_scan_response() {
+            let meet = TestMeet::with_nearby(&[], W, [1, 2, 3, 4]);
+            let advert = meet.advertised().expect("a nearby-only advert");
+            assert!(advert.nearby_only());
+            let mut buf = [0u8; 31];
+            let n = encode_meet_advertisement(&mut buf, &advert).unwrap();
+            let mut uuid = NEARBY_UUID;
+            uuid.reverse();
+            let mut want = vec![2, 0x01, 0x06, 17, 0x07];
+            want.extend_from_slice(&uuid);
+            want.extend_from_slice(&[8, 0xff, 0xff, 0xff, MEET_NEARBY_VERSION, 1, 2, 3, 4]);
+            assert_eq!(&buf[..n], &want[..]);
+            assert_eq!(n, 30);
+            assert_eq!(encode_meet_scan_response(&mut buf, &advert), Some(0));
+            // Page closed: nothing at all.
+            *meet.nearby.lock().unwrap() = None;
+            assert!(meet.advertised().is_none());
+        }
+
+        #[test]
+        fn with_circles_the_nearby_advert_is_the_scan_response_and_the_codes_stay_in_the_main_advert() {
+            let meet = TestMeet::with_nearby(&[1, 2, 3], W, [9, 8, 7, 6]);
+            let advert = meet.advertised().unwrap();
+            assert!(!advert.nearby_only());
+            let mut buf = [0u8; 31];
+            let n = encode_meet_advertisement(&mut buf, &advert).unwrap();
+            assert_eq!(n, 30, "the main advert is the circle advert, unchanged");
+            assert_eq!(&buf[n - 5..n - 4], &[MEET_ADVERT_VERSION][..]);
+            let n = encode_meet_scan_response(&mut buf, &advert).unwrap();
+            let mut uuid = NEARBY_UUID;
+            uuid.reverse();
+            let mut want = vec![17, 0x07];
+            want.extend_from_slice(&uuid);
+            want.extend_from_slice(&[8, 0xff, 0xff, 0xff, MEET_NEARBY_VERSION, 9, 8, 7, 6]);
+            assert_eq!((n, &buf[..n]), (27, &want[..]));
+            // Without the page, the scan response is the code list again.
+            *meet.nearby.lock().unwrap() = None;
+            let n = encode_meet_scan_response(&mut buf, &meet.advertised().unwrap()).unwrap();
+            assert_eq!(&buf[..5], &[(1 + 3 + 12) as u8, 0xff, 0xff, 0xff, MEET_ADVERT_VERSION]);
+            assert_eq!(n, 2 + 3 + 12);
+        }
+
+        #[test]
+        fn a_sighting_shows_a_nearby_marker_only_with_both_the_uuid_and_the_record() {
+            let m = [4, 3, 2, 1];
+            assert_eq!(sighting_nearby_marker(&NEARBY_UUID, &shown(m)), Some(m));
+            let mut no_uuid = shown(m);
+            no_uuid.service_uuids.clear();
+            assert_eq!(sighting_nearby_marker(&NEARBY_UUID, &no_uuid), None);
+            let mut no_record = shown(m);
+            no_record.manufacturer_data.clear();
+            assert_eq!(sighting_nearby_marker(&NEARBY_UUID, &no_record), None);
+            let mut other_version = shown(m);
+            other_version.manufacturer_data = vec![(0xffff, [&[MEET_ADVERT_VERSION][..], &m[..]].concat())];
+            assert_eq!(sighting_nearby_marker(&NEARBY_UUID, &other_version), None);
+            let mut short = shown(m);
+            short.manufacturer_data = vec![(0xffff, vec![MEET_NEARBY_VERSION, 1, 2])];
+            assert_eq!(sighting_nearby_marker(&NEARBY_UUID, &short), None);
+            // A Nearby advert is not a circle code: the circle rule never admits it.
+            let meet = TestMeet::new(&[1], W);
+            assert_eq!(admit_sighting(&*meet, &shown(m)), None);
+        }
+
+        #[test]
+        fn only_the_lower_marker_dials_and_only_while_both_pages_are_open() {
+            let low = TestMeet::with_nearby(&[], W, [1, 0, 0, 0]);
+            let high = TestMeet::with_nearby(&[], W, [2, 0, 0, 0]);
+            let closed = TestMeet::new(&[], W);
+            assert!(sighting_dialable(&*low, &shown([2, 0, 0, 0])));
+            assert!(!sighting_dialable(&*high, &shown([1, 0, 0, 0])), "the higher marker waits to be dialled");
+            assert!(!sighting_dialable(&*low, &shown([1, 0, 0, 0])), "equal markers: nobody dials");
+            assert!(!sighting_dialable(&*closed, &shown([2, 0, 0, 0])), "our page is closed");
+            assert!(!sighting_dialable(&*low, &MeetSighting::default()), "a device that does not show Nearby is not dialled");
+            // While a stranger link holds the slot, no second one is dialled.
+            let _held = low.nearby_claim().unwrap();
+            assert!(!sighting_dialable(&*low, &shown([2, 0, 0, 0])));
+        }
+
+        #[test]
+        fn two_open_pages_link_with_no_proof_and_no_stable_identity() {
+            let (a, b) = (TestMeet::with_nearby(&[], W, [1, 0, 0, 0]), TestMeet::with_nearby(&[], W, [2, 0, 0, 0]));
+            let (d, l, seen, dg, lg) = run(a.clone(), b.clone());
+            let (HandshakeOutcome::Settled(at_d), HandshakeOutcome::Settled(at_l)) = (d, l) else { panic!("did not link: {d:?} {l:?}") };
+            // Each knows the other only by the identity in its greeting (here the one `local` gave the greeting); no stable identity went.
+            assert_eq!(at_d.identity, BleIdentity::new([0x22; 16]));
+            assert_eq!(at_l.identity, BleIdentity::new([0x11; 16]));
+            assert!(seen.iter().all(|m| !matches!(
+                m,
+                Control::Meet(MeetControl::Offer { .. } | MeetControl::Answer { .. } | MeetControl::Confirm { .. } | MeetControl::Id { .. })
+            )), "no circle proof, no masked stable identity: {seen:?}");
+            assert!(matches!(seen[0], Control::Meet(MeetControl::Nearby { marker: [1, 0, 0, 0] })));
+            assert!(matches!(seen[1], Control::Meet(MeetControl::Nearby { marker: [2, 0, 0, 0] })));
+            // Both ends hold the slot while the link lasts.
+            let (dg, lg) = (dg.expect("dialer holds the slot"), lg.expect("listener holds the slot"));
+            assert!(a.nearby_claim().is_none() && b.nearby_claim().is_none());
+            let (dw, lw) = (dg.watch(), lg.watch());
+            assert!(dw.keep() && lw.keep());
+            // The page closing ends the link's right to stay, and dropping the guard frees the slot.
+            *a.nearby.lock().unwrap() = None;
+            assert!(!dw.keep());
+            assert!(lw.keep(), "the other end's page is still open");
+            drop((dg, lg));
+            assert!(dw.gone() && lw.gone());
+            assert!(b.nearby_claim().is_some(), "the slot is free again");
+        }
+
+        #[test]
+        fn a_second_stranger_is_refused_while_one_is_linked() {
+            let a = TestMeet::with_nearby(&[], W, [1, 0, 0, 0]);
+            let b = TestMeet::with_nearby(&[], W, [2, 0, 0, 0]);
+            let (d, l, _, dg, lg) = run(a.clone(), b.clone());
+            assert!(matches!((d, l), (HandshakeOutcome::Settled(_), HandshakeOutcome::Settled(_))));
+            let _held = (dg, lg);
+            // A third device offers to link with B: B's slot is taken, so B closes the link at once.
+            let ll = local(0x22, Endpoint::Android(AndroidHost::Android));
+            let (mut again, _) = Handshake::begin_meet(HandshakeRole::Listener, ll, None, b, None);
+            let (back, outcome) = feed(&mut again, ll, Control::Meet(MeetControl::Nearby { marker: [3, 0, 0, 0] }));
+            assert_eq!(back, vec![Control::Close { reason: CloseReason::Incompatible }]);
+            assert_eq!(outcome, HandshakeOutcome::Aborted(CloseReason::Incompatible));
+            // And A, as a dialer, cannot take a second slot: it opens with a close.
+            let (_, opening) = Handshake::begin_nearby(HandshakeRole::Dialer, local(0x11, Endpoint::BlueZ(BlueZHost::Linux)), None, a);
+            assert_eq!(opening, Some(Control::Close { reason: CloseReason::Incompatible }));
+        }
+
+        #[test]
+        fn a_closed_page_refuses_the_nearby_message_and_a_circle_member_is_not_affected() {
+            let closed = TestMeet::new(&[1], W);
+            let ll = local(0x22, Endpoint::Android(AndroidHost::Android));
+            let (mut l, _) = Handshake::begin_meet(HandshakeRole::Listener, ll, None, closed, None);
+            let (back, outcome) = feed(&mut l, ll, Control::Meet(MeetControl::Nearby { marker: [3, 0, 0, 0] }));
+            assert_eq!(back, vec![Control::Close { reason: CloseReason::Incompatible }]);
+            assert_eq!(outcome, HandshakeOutcome::Aborted(CloseReason::Incompatible));
+            // A page open with circles still lets a circle member in by its proof.
+            let page = TestMeet::with_nearby(&[2], W, [1, 0, 0, 0]);
+            let dl = local(0x11, Endpoint::BlueZ(BlueZHost::Linux));
+            let (_dialer, opening) = Handshake::begin_meet(HandshakeRole::Dialer, dl, None, TestMeet::new(&[2], W), Some(TestMeet::code_of(2, W)));
+            let (mut l, _) = Handshake::begin_meet(HandshakeRole::Listener, ll, None, page, None);
+            let (back, _) = feed(&mut l, ll, opening.unwrap());
+            assert!(matches!(back[..], [Control::Meet(MeetControl::Answer { .. })]));
         }
     }
 

@@ -120,6 +120,12 @@ pub trait BleLink {
         None
     }
 
+    /// cache: group-only-links. Whether this link was dialled under the Nearby exception (its advert showed the Nearby UUID and a
+    /// marker, not a circle code). Such a dialer opens with the Nearby message instead of a circle offer.
+    fn meet_nearby(&self) -> bool {
+        false
+    }
+
     async fn receive_columba_peer_identity(&mut self) -> Result<BleIdentity, Self::Error> {
         core::future::pending().await
     }

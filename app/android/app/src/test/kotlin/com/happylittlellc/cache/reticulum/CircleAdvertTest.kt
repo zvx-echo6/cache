@@ -56,11 +56,16 @@ class CircleAdvertTest {
     @Test
     fun theScanFiltersMatchTheVersionFourManufacturerDataAndTheCircleUuidPrefix() {
         val specs = CircleAdvert.scanFilterSpecs(prefix)
-        assertEquals(2, specs.size)
-        val manufacturer = specs.single { it.manufacturerId != null }
+        assertEquals(3, specs.size)
+        val manufacturer = specs.single { it.manufacturerId != null && it.manufacturerData!![0] == CircleAdvert.VERSION }
         assertEquals(0xFFFF, manufacturer.manufacturerId)
         assertArrayEquals(byteArrayOf(0x04), manufacturer.manufacturerData)
         assertArrayEquals(byteArrayOf(0xFF.toByte()), manufacturer.manufacturerMask)
+        // The Nearby advert (version 5) passes the filter too; Rust then decides whether it is a Nearby sighting.
+        val nearby = specs.single { it.manufacturerId != null && it.manufacturerData!![0] == CircleAdvert.NEARBY_VERSION }
+        assertEquals(0xFFFF, nearby.manufacturerId)
+        assertArrayEquals(byteArrayOf(0x05), nearby.manufacturerData)
+        assertArrayEquals(byteArrayOf(0xFF.toByte()), nearby.manufacturerMask)
         val uuid = specs.single { it.serviceUuid != null }
         // A circle UUID (any code) passes the masked comparison; the public Prns service UUID does not.
         val mask = uuid.serviceUuidMask!!
@@ -77,10 +82,34 @@ class CircleAdvertTest {
     }
 
     @Test
-    fun withoutAPrefixOnlyTheManufacturerFilterIsBuilt() {
+    fun withoutAPrefixOnlyTheManufacturerFiltersAreBuilt() {
         val specs = CircleAdvert.scanFilterSpecs(ByteArray(0))
-        assertEquals(1, specs.size)
-        assertEquals(0xFFFF, specs[0].manufacturerId)
+        assertEquals(2, specs.size)
+        assertTrue(specs.all { it.manufacturerId == 0xFFFF })
+    }
+
+    @Test
+    fun theNearbyAdvertCarriesItsUuidAsATrailingScanUuidOrIsTheMainAdvert() {
+        val nearbyUuid = ByteArray(16) { 0x4e }
+        val primary = uuidBytes(byteArrayOf(1, 1, 1, 1))
+        val marker = byteArrayOf(5, 9, 8, 7, 6)
+        // Circles set, page open: the codes stay in the main advert; the scan response is the version-5 record plus the Nearby UUID.
+        val withCircles = blob(primary, byteArrayOf(4, 2, 2, 2, 2), marker) + nearbyUuid
+        val advert = CircleAdvert.parse(withCircles, withCircles.size)!!
+        assertEquals(uuidOf(nearbyUuid), advert.scanUuid)
+        assertArrayEquals(marker, advert.scanResponseData)
+        assertEquals(uuidOf(primary), advert.uuid)
+        // No circles, page open: the Nearby UUID is the advert's own UUID, the main data is the record, and nothing else follows.
+        val alone = blob(nearbyUuid, marker, ByteArray(0))
+        val bare = CircleAdvert.parse(alone, alone.size)!!
+        assertEquals(uuidOf(nearbyUuid), bare.uuid)
+        assertArrayEquals(marker, bare.mainData)
+        assertEquals(CircleAdvert.NEARBY_VERSION, bare.mainData[0])
+        assertEquals(0, bare.scanResponseData.size)
+        assertNull(bare.scanUuid)
+        // A trailing run that is not exactly one UUID is refused.
+        val torn = withCircles.copyOf(withCircles.size - 3)
+        assertNull(CircleAdvert.parse(torn, torn.size))
     }
 
     @Test

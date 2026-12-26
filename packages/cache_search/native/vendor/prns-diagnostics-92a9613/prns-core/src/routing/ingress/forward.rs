@@ -17,6 +17,15 @@ pub struct PacketToForward<'p> {
     pub fire_on: InterfaceId,
 }
 
+// cache: group-only-links. A packet that arrives on an interface that does not allow transport (`TransportCapability::NoTransport`) is
+// never relayed: not forwarded, not rebroadcast (announces included), and its path requests are not answered for other destinations.
+// An interface with no descriptor keeps the old behaviour.
+pub(super) fn source_may_relay(interfaces: AttachedInterfaces<'_>, source: InterfaceId) -> bool {
+    interfaces
+        .descriptor_for(source)
+        .is_none_or(|descriptor| descriptor.capabilities.allows_transport())
+}
+
 pub(super) struct ForwardingArrival<'i> {
     pub source_interface: InterfaceId,
     pub arrived_at: InstantMillis,
@@ -57,6 +66,10 @@ impl<S: StorageLayout> EngineState<S> {
             arrived_at,
             interfaces,
         } = arrival;
+        // cache: group-only-links
+        if !source_may_relay(interfaces, source_interface) {
+            return None;
+        }
         if header.destination_type != DestinationType::Single
             || header.packet_type != PacketType::Data
         {
@@ -211,6 +224,45 @@ mod tests {
             IngestPacketOutcome::Ignored(IgnoreReason::Duplicate),
             "a relay forwards each packet exactly once",
         );
+    }
+
+    // cache: group-only-links
+    #[test]
+    fn a_packet_that_arrives_on_a_no_transport_interface_is_never_forwarded() {
+        use crate::interfaces::{EgressCapability, TransportCapability};
+
+        let run = |no_transport: bool| {
+            let mut relay = transporting_node();
+            let mut announce = bytes_from_hex(RNS_1_4_2_RATCHETED_ANNOUNCE);
+            let _ = relay.ingest_for_test(
+                InboundPacket {
+                    arrived_at: InstantMillis(500),
+                    source_interface: InterfaceId::new([0xB2; 8]),
+                    bytes: &mut announce,
+                },
+                AttachedInterfaces::new(&transporting_interfaces()),
+            );
+            let mut source = routable_descriptor(InterfaceId::new([0xA1; 8]));
+            if no_transport {
+                source.capabilities.egress = EgressCapability::Enabled(TransportCapability::NoTransport);
+            }
+            let view = [source, routable_descriptor(InterfaceId::new([0xB2; 8]))];
+            let mut in_transport = bytes_from_hex(RNS_1_4_2_SEALED_TO_RATCHET_VIA_TRANSPORT);
+            let out = relay.ingest_for_test(
+                InboundPacket {
+                    arrived_at: InstantMillis(1_000),
+                    source_interface: InterfaceId::new([0xA1; 8]),
+                    bytes: &mut in_transport,
+                },
+                AttachedInterfaces::new(&view),
+            );
+            (
+                matches!(out, IngestPacketOutcome::Forward(_)),
+                matches!(out, IngestPacketOutcome::Ignored(IgnoreReason::NoRoute)),
+            )
+        };
+        assert_eq!(run(false), (true, false), "from a normal interface it still forwards");
+        assert_eq!(run(true), (false, true), "from a no-transport interface it is dropped");
     }
 
     #[test]

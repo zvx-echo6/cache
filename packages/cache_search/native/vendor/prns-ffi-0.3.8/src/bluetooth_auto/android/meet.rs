@@ -5,8 +5,11 @@
 //!   scan response, when the stack merged one). [`parse_scan_record`] reads its AD structures into a [`MeetSighting`], and the bridge
 //!   decides with the same `admit_sighting` as the Linux backend. Kotlin never computes or compares a code.
 //! - **The advert out.** [`encode_advert_blob`] puts the current advert in a flat layout Kotlin builds its `AdvertiseData` from:
-//!   `uuid (16, big-endian) | main_len (1) | main manufacturer payload | scan_len (1) | scan-response manufacturer payload`.
-//!   A payload is what follows the `0xFFFF` company id: the version byte, then codes. The payloads come from the core encoders.
+//!   `uuid (16, big-endian) | main_len (1) | main manufacturer payload | scan_len (1) | scan-response manufacturer payload | [nearby uuid (16)]`.
+//!   A payload is what follows the `0xFFFF` company id: the version byte, then codes (or, version 5, the Nearby marker). The payloads come
+//!   from the core encoders. The trailing Nearby UUID (cache: group-only-links, step 5) is there only when the scan response is the
+//!   Nearby advert: the platform adds it as a service UUID of the scan response. With no circles and the Nearby page open, `uuid` is the
+//!   Nearby UUID itself, the main payload is the version-5 record, and the scan response is empty.
 
 use prns_core::interfaces::bluetooth_auto::{
     encode_meet_scan_response, meet_manufacturer_data, MeetAdvert, MeetSighting,
@@ -20,7 +23,7 @@ const AD_UUID128: u8 = 0x07;
 const AD_MANUFACTURER: u8 = 0xff;
 /// The most UUIDs and manufacturer records read from one record; a longer list is not a Cache advert.
 const MAX_ENTRIES: usize = 8;
-/// The largest advert blob: 16 + 1 + 5 + 1 + 25.
+/// The largest advert blob: 16 + 1 + 5 + 1 + 25 (codes), or 16 + 1 + 5 + 1 + 5 + 16 (Nearby with circles).
 pub const ADVERT_BLOB_MAX: usize = 48;
 
 /// Reads the 128-bit service UUIDs (in their usual big-endian order) and the manufacturer data (by company id, without it) of a raw
@@ -66,9 +69,17 @@ pub fn encode_advert_blob(advert: &MeetAdvert, out: &mut [u8]) -> usize {
     let Some(scan_len) = encode_meet_scan_response(&mut scan, advert) else {
         return 0;
     };
-    // The scan response structure is `len, 0xff, company (2), payload`.
-    let (main, scan) = (&main[2..], &scan[4..scan_len]);
-    let total = 16 + 1 + main.len() + 1 + scan.len();
+    // The scan response structure is `len, 0xff, company (2), payload`. cache: group-only-links (step 5): with the Nearby page open and
+    // circles set, it is the Nearby UUID's structure (18 bytes) first, and its payload is the version-5 record; with no circles the
+    // Nearby advert is the main advert and there is no scan response.
+    let (scan_uuid, scan) = match advert.nearby {
+        Some(_) if advert.nearby_only() => (None, &scan[..0]),
+        Some(nearby) => (Some(nearby.uuid), &scan[18 + 4..scan_len]),
+        None => (None, &scan[4..scan_len]),
+    };
+    let main = &main[2..];
+    let tail = if scan_uuid.is_some() { 16 } else { 0 };
+    let total = 16 + 1 + main.len() + 1 + scan.len() + tail;
     let (Some(slot), Ok(main_len), Ok(scan_len)) = (out.get_mut(..total), u8::try_from(main.len()), u8::try_from(scan.len())) else {
         return 0;
     };
@@ -76,7 +87,10 @@ pub fn encode_advert_blob(advert: &MeetAdvert, out: &mut [u8]) -> usize {
     slot[16] = main_len;
     slot[17..17 + main.len()].copy_from_slice(main);
     slot[17 + main.len()] = scan_len;
-    slot[18 + main.len()..].copy_from_slice(scan);
+    slot[18 + main.len()..18 + main.len() + scan.len()].copy_from_slice(scan);
+    if let Some(uuid) = scan_uuid {
+        slot[18 + main.len() + scan.len()..].copy_from_slice(&uuid);
+    }
     total
 }
 
@@ -84,7 +98,8 @@ pub fn encode_advert_blob(advert: &MeetAdvert, out: &mut [u8]) -> usize {
 pub(super) mod tests {
     use super::*;
     use prns_core::interfaces::bluetooth_auto::{
-        admit_sighting, encode_meet_advertisement, Meet, MeetCode, MEET_ADVERT_VERSION, MEET_NONCE_LEN,
+        admit_sighting, encode_meet_advertisement, sighting_nearby_marker, Meet, MeetCode, MeetNearby, MEET_ADVERT_VERSION,
+        MEET_NEARBY_VERSION, MEET_NONCE_LEN,
     };
     use std::sync::Arc;
 
@@ -93,11 +108,20 @@ pub(super) mod tests {
     /// A circle set for tests: a circle is one secret byte, and its code is that byte repeated (the window does not matter here).
     pub(in super::super) struct StubMeet {
         pub circles: Vec<u8>,
+        /// cache: group-only-links (step 5). The Nearby marker while the page is open.
+        pub page: Option<[u8; 4]>,
     }
+
+    /// The Nearby UUID the tests use.
+    pub(in super::super) const NEARBY: [u8; 16] = [0x4e; 16];
 
     impl StubMeet {
         pub fn new(circles: &[u8]) -> Arc<Self> {
-            Arc::new(Self { circles: circles.to_vec() })
+            Arc::new(Self { circles: circles.to_vec(), page: None })
+        }
+        /// A device with its Nearby page open.
+        pub fn with_page(circles: &[u8], marker: [u8; 4]) -> Arc<Self> {
+            Arc::new(Self { circles: circles.to_vec(), page: Some(marker) })
         }
         pub fn code(circle: u8) -> MeetCode {
             [circle; 4]
@@ -131,11 +155,23 @@ pub(super) mod tests {
         }
         fn advertised(&self) -> Option<MeetAdvert> {
             let codes: Vec<MeetCode> = self.circles.iter().map(|c| Self::code(*c)).collect();
-            let primary = *codes.first()?;
+            let nearby = self.nearby_marker().map(|marker| MeetNearby { uuid: NEARBY, marker });
+            let Some(primary) = codes.first().copied() else {
+                return nearby.map(|n| MeetAdvert { uuid: n.uuid, second: None, scan_response: Vec::new(), nearby: Some(n) });
+            };
             let mut uuid = [0u8; 16];
             uuid[..12].copy_from_slice(&PREFIX);
             uuid[12..].copy_from_slice(&primary);
-            Some(MeetAdvert { uuid, second: codes.get(1).copied(), scan_response: codes })
+            Some(MeetAdvert { uuid, second: codes.get(1).copied(), scan_response: codes, nearby })
+        }
+        fn nearby_exception(&self, sighting: &MeetSighting) -> bool {
+            let (Some(own), Some(theirs)) = (self.nearby_marker(), sighting_nearby_marker(&NEARBY, sighting)) else {
+                return false;
+            };
+            own < theirs
+        }
+        fn nearby_marker(&self) -> Option<[u8; 4]> {
+            self.page
         }
     }
 
@@ -206,6 +242,30 @@ pub(super) mod tests {
         assert_eq!(n, 16 + 1 + 1 + 1 + 5);
         // A buffer that is too small gets nothing.
         assert_eq!(encode_advert_blob(&advert, &mut [0u8; 20]), 0);
+    }
+
+    // cache: group-only-links (step 5)
+    #[test]
+    fn the_nearby_advert_blob_has_the_marker_in_the_scan_response_or_in_the_main_advert() {
+        let mut blob = [0u8; ADVERT_BLOB_MAX];
+        // With circles the codes stay in the main advert; the scan response carries the version-5 record and the Nearby UUID.
+        let with_circles = StubMeet::with_page(&[1, 2], [9, 8, 7, 6]).advertised().unwrap();
+        let n = encode_advert_blob(&with_circles, &mut blob);
+        assert_eq!(n, 16 + 1 + 5 + 1 + 5 + 16);
+        assert_eq!(&blob[..16], &StubMeet::uuid(1));
+        assert_eq!(&blob[16..22], &[5, MEET_ADVERT_VERSION, 2, 2, 2, 2]);
+        assert_eq!(&blob[22..28], &[5, MEET_NEARBY_VERSION, 9, 8, 7, 6]);
+        assert_eq!(&blob[28..n], &NEARBY);
+        // With no circles the Nearby advert is the main advert: its UUID, the version-5 record, and nothing else.
+        let alone = StubMeet::with_page(&[], [9, 8, 7, 6]).advertised().unwrap();
+        let n = encode_advert_blob(&alone, &mut blob);
+        assert_eq!(&blob[..n], &[&NEARBY[..], &[5, MEET_NEARBY_VERSION, 9, 8, 7, 6][..], &[0u8][..]].concat()[..]);
+        // The record parses back as a Nearby sighting, and as no circle code.
+        let seen = parse_scan_record(&record(&[NEARBY], &[(0xffff, vec![MEET_NEARBY_VERSION, 9, 8, 7, 6])]));
+        assert_eq!(sighting_nearby_marker(&NEARBY, &seen), Some([9, 8, 7, 6]));
+        assert_eq!(admit_sighting(&*StubMeet::new(&[1]), &seen), None);
+        // No page: no advert without circles.
+        assert!(StubMeet::new(&[]).advertised().is_none());
     }
 
     #[test]

@@ -535,7 +535,16 @@ impl AdvertisementHandle {
         // cache: group-only-links. With circles set the advert's UUID is the primary circle UUID and its manufacturer data the
         // version and second code, not the public Prns UUID.
         let (uuid, manufacturer_data) = match meet {
-            Some(advert) => (Uuid::from_bytes(advert.uuid), prns_core::interfaces::bluetooth_auto::meet_manufacturer_data(advert)[2..].to_vec()),
+            // cache: group-only-links (step 5). While the Nearby page is open BlueZ advertises the Nearby advert (the Nearby UUID and
+            // the version-5 record with the marker) instead: this advertiser has no scan response, so the circle advert waits for the
+            // page to close (at most 15 minutes).
+            Some(advert) => match advert.nearby {
+                Some(nearby) => (
+                    Uuid::from_bytes(nearby.uuid),
+                    prns_core::interfaces::bluetooth_auto::meet_nearby_manufacturer_data(&nearby)[2..].to_vec(),
+                ),
+                None => (Uuid::from_bytes(advert.uuid), prns_core::interfaces::bluetooth_auto::meet_manufacturer_data(advert)[2..].to_vec()),
+            },
             None => (uuid, vec![0x03, 0x00]),
         };
         let mut objects = advertisement_objects(uuid, manufacturer_data, watch.owner.clone(), release);

@@ -86,6 +86,15 @@ pub fn circle_uuid(code: Code) -> [u8; 16] {
     out
 }
 
+/// The fixed Cache Nearby UUID: the first 16 bytes of `blake3("cache nearby uuid v1")`. A device advertises it, with a one-session
+/// marker, only while its Nearby page is open (the Nearby invite exception).
+pub fn nearby_uuid() -> [u8; 16] {
+    let d = blake3::hash(b"cache nearby uuid v1");
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d.as_bytes()[..16]);
+    out
+}
+
 /// The 16-byte Wi-Fi discovery group id of a circle on one day (see [`day`]); it changes daily, so a stranger on the same network never
 /// shares a group.
 pub fn wifi_group_id(secret: &[u8; 32], day: u64) -> [u8; 16] {
@@ -380,5 +389,13 @@ mod tests {
         assert!(!verify_proof(&secret, &other, &nb, 1, &p));
         assert!(!verify_proof(&secret, &na, &nb, 2, &p));
         assert!(!verify_proof(&group_circle_secret(&[2; 32]), &na, &nb, 1, &p));
+    }
+
+    #[test]
+    fn the_nearby_uuid_is_fixed_and_is_not_a_circle_uuid() {
+        let want = blake3::hash(b"cache nearby uuid v1");
+        assert_eq!(&nearby_uuid()[..], &want.as_bytes()[..16]);
+        // A scanner never reads it as a circle UUID (its first 12 bytes are not the circle prefix).
+        assert_eq!(circle_uuid_code(&nearby_uuid()), None);
     }
 }

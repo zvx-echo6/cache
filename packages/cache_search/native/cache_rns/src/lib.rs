@@ -41,7 +41,7 @@ pub use personal_rns::prelude::DestinationHash;
 
 pub mod blobs;
 pub mod circles;
-pub use circles::{CircleId, CircleSet};
+pub use circles::{CircleId, CircleSet, NearbyState};
 #[cfg(feature="internal-acceptance")]
 pub mod internal_fault;
 #[cfg(feature="diagnostics")]
@@ -1299,6 +1299,8 @@ pub struct RnsNode {
     reactor: Mutex<Reactor>,
     /// The circles the Bluetooth backends check every sighting and greeting against ([`RnsNode::set_circles`]).
     meet: prns_core::interfaces::bluetooth_auto::MeetHandle,
+    /// cache: group-only-links (step 5). The Nearby page's marker and the one stranger-link slot, kept across [`RnsNode::set_circles`].
+    nearby_state: Arc<NearbyState>,
 }
 
 impl RnsNode {
@@ -1752,7 +1754,9 @@ impl RnsNode {
 
         let peers_dest: Arc<Mutex<Vec<DestinationHash>>> =
             Arc::new(Mutex::new(cfg.peers.iter().filter_map(|(_, d)| *d).collect()));
+        let nearby_state = NearbyState::new(); // cache: group-only-links
         let nearby = nearby::Nearby::new(
+            nearby_state.clone(),
             handle.clone(),
             cfg.device.clone(),
             me,
@@ -2398,6 +2402,7 @@ impl RnsNode {
             route_restore,
             reactor: Mutex::new(reactor),
             meet: prns_core::interfaces::bluetooth_auto::MeetHandle::new(),
+            nearby_state,
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
@@ -3204,7 +3209,17 @@ impl RnsNode {
     /// codes (nothing when there are none), and lets in only a device that proves it is in one. Call again whenever the groups,
     /// their keys or the linked devices change.
     pub fn set_circles(&self, circles: &[(CircleId, [u8; 32])]) {
-        self.meet.set(CircleSet::new(circles.iter().copied(), &self.device));
+        self.meet.set(CircleSet::new_with_nearby(circles.iter().copied(), &self.device, self.nearby_state.clone()));
+    }
+
+    /// The circles as a Bluetooth session that attaches reads them, enforcing from the start (cache: group-only-links): when none are
+    /// set yet, an empty set is set, so the device advertises nothing and links to no one, except through the Nearby exception
+    /// while its Nearby page is open. Linux and Android both attach through this.
+    pub fn meet_handle_enforcing(&self) -> prns_core::interfaces::bluetooth_auto::MeetHandle {
+        if self.meet.get().is_none() {
+            self.meet.set(CircleSet::new_with_nearby([], &self.device, self.nearby_state.clone()));
+        }
+        self.meet.clone()
     }
 
     /// The circles as the Bluetooth backends read them.

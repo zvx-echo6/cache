@@ -17,6 +17,11 @@ internal class CircleAdvert(
     val mainData: ByteArray,
     /** Manufacturer data (without the company id) of the scan response: the version byte, then up to six codes. */
     val scanResponseData: ByteArray,
+    /**
+     * The Nearby invite UUID (step 5), a service UUID of the scan response, present only while the Nearby page is open and
+     * circles are set; then [scanResponseData] is the version-5 record (the Nearby marker). Null otherwise.
+     */
+    val scanUuid: UUID? = null,
 ) {
     companion object {
         /** The company id of the advert's manufacturer data. */
@@ -24,6 +29,9 @@ internal class CircleAdvert(
 
         /** The advert version byte of a group-only advert. */
         const val VERSION: Byte = 0x04
+
+        /** The advert version byte of the Nearby advert (the Nearby marker follows). */
+        const val NEARBY_VERSION: Byte = 0x05
 
         /** Room for the largest advert Rust writes: 16 + 1 + 5 + 1 + 25 bytes. */
         const val ADVERT_BUFFER = 64
@@ -45,18 +53,26 @@ internal class CircleAdvert(
             val scanLenAt = 17 + mainLen
             if (scanLenAt >= len) return null
             val scanLen = blob[scanLenAt].toInt() and 0xff
-            if (scanLenAt + 1 + scanLen != len) return null
+            val scanEnd = scanLenAt + 1 + scanLen
+            // An optional trailing 16-byte UUID: the Nearby UUID of the scan response (step 5).
+            val scanUuid = when (len - scanEnd) {
+                0 -> null
+                16 -> ByteBuffer.wrap(blob, scanEnd, 16).let { UUID(it.long, it.long) }
+                else -> return null
+            }
             return CircleAdvert(
                 uuid,
                 blob.copyOfRange(17, scanLenAt),
-                blob.copyOfRange(scanLenAt + 1, len),
+                blob.copyOfRange(scanLenAt + 1, scanEnd),
+                scanUuid,
             )
         }
 
         /**
          * The scan filters, as plain data: a result passes if it matches any one. They replace the old filter on the public
          * Prns service UUID:
-         * - manufacturer id 0xFFFF whose first data byte is 0x04 (the group-only version byte), and
+         * - manufacturer id 0xFFFF whose first data byte is 0x04 (the group-only version byte),
+         * - manufacturer id 0xFFFF whose first data byte is 0x05 (the Nearby advert: Rust decides whether it is a Nearby sighting), and
          * - a 128-bit service UUID that starts with the Cache circle UUID prefix (the mask covers the first 12 bytes).
          */
         fun scanFilterSpecs(prefix: ByteArray): List<ScanFilterSpec> {
@@ -64,6 +80,11 @@ internal class CircleAdvert(
                 ScanFilterSpec(
                     manufacturerId = COMPANY_ID,
                     manufacturerData = byteArrayOf(VERSION),
+                    manufacturerMask = byteArrayOf(0xFF.toByte()),
+                ),
+                ScanFilterSpec(
+                    manufacturerId = COMPANY_ID,
+                    manufacturerData = byteArrayOf(NEARBY_VERSION),
                     manufacturerMask = byteArrayOf(0xFF.toByte()),
                 ),
             )

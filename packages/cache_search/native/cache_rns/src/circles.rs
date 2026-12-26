@@ -4,12 +4,15 @@
 //! ([`Meet`]): which code in an advert is one of ours, the proof of a circle for a greeting, the identity to show in this window and
 //! what to advertise. Every answer is for the circles and the clock of now, so a window that turns needs no call from the engine.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cache_store::keys::SecretKey;
 use cache_store::meet::{self, Circles, WINDOW_SECS};
-use prns_core::interfaces::bluetooth_auto::{Meet, MeetAdvert, MeetCode, MEET_NONCE_LEN, MEET_PROOF_LEN};
+use prns_core::interfaces::bluetooth_auto::{
+    sighting_nearby_marker, Meet, MeetAdvert, MeetCode, MeetNearby, MeetSighting, NearbyGuard, NearbyMarker, MEET_NONCE_LEN, MEET_PROOF_LEN,
+};
 
 use crate::GroupId;
 
@@ -23,11 +26,58 @@ pub enum CircleId {
 /// The time source, in unix seconds (the system clock, or a fixed one in tests).
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
+/// The Nearby invite exception of this device (cache: group-only-links, step 5): the one-session marker while its Nearby page is
+/// open, and the one slot for a stranger link. Shared by every [`CircleSet`] of the node, so replacing the circles never loses it.
+#[derive(Default)]
+pub struct NearbyState {
+    marker: Mutex<Option<NearbyMarker>>,
+    linked: Arc<AtomicBool>,
+}
+
+impl NearbyState {
+    /// A closed page and a free slot.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// The page opened: a fresh random marker for this session.
+    pub fn open(&self) {
+        *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rand::random());
+    }
+
+    /// The page closed (or its pairing ended): no marker, so no advert, no dial and no greeting, and any stranger link is dropped.
+    pub fn close(&self) {
+        *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// The marker while the page is open.
+    pub fn marker(&self) -> Option<NearbyMarker> {
+        *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a stranger link holds the slot.
+    pub fn linked(&self) -> bool {
+        self.linked.load(Ordering::SeqCst)
+    }
+
+    /// Takes the one stranger-link slot while the page is open. The guard says the link is to be kept only while the very page that
+    /// was open at the claim is still open (a page closed and opened again has a new marker), and frees the slot when dropped.
+    pub fn claim(self: &Arc<Self>) -> Option<NearbyGuard> {
+        let marker = self.marker()?;
+        if self.linked.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        let (state, linked) = (Arc::clone(self), Arc::clone(&self.linked));
+        Some(NearbyGuard::new(move || state.marker() == Some(marker), move || linked.store(false, Ordering::SeqCst)))
+    }
+}
+
 /// The circles of this device and the secret its rotating identity comes from.
 pub struct CircleSet {
     circles: Circles<CircleId>,
     device_secret: [u8; 32],
     clock: Clock,
+    nearby: Arc<NearbyState>,
 }
 
 fn system_clock() -> Clock {
@@ -42,7 +92,17 @@ impl CircleSet {
 
     /// The same, with a given clock.
     pub fn with_clock(circles: impl IntoIterator<Item = (CircleId, [u8; 32])>, device: &SecretKey, clock: Clock) -> Arc<Self> {
-        Arc::new(Self { circles: Circles::new(circles), device_secret: device.to_bytes(), clock })
+        Self::with_nearby(circles, device, clock, NearbyState::new())
+    }
+
+    /// The same, sharing the node's Nearby state (cache: group-only-links, step 5).
+    pub fn with_nearby(circles: impl IntoIterator<Item = (CircleId, [u8; 32])>, device: &SecretKey, clock: Clock, nearby: Arc<NearbyState>) -> Arc<Self> {
+        Arc::new(Self { circles: Circles::new(circles), device_secret: device.to_bytes(), clock, nearby })
+    }
+
+    /// The circles with the system clock and the node's Nearby state.
+    pub fn new_with_nearby(circles: impl IntoIterator<Item = (CircleId, [u8; 32])>, device: &SecretKey, nearby: Arc<NearbyState>) -> Arc<Self> {
+        Self::with_nearby(circles, device, system_clock(), nearby)
     }
 
     /// How many circles there are.
@@ -90,8 +150,29 @@ impl Meet for CircleSet {
 
     fn advertised(&self) -> Option<MeetAdvert> {
         let now = self.now();
-        let primary = self.circles.primary(now)?;
-        Some(MeetAdvert { uuid: meet::circle_uuid(primary), second: self.circles.secondary(now), scan_response: self.circles.advertised(now) })
+        let nearby = self.nearby.marker().map(|marker| MeetNearby { uuid: meet::nearby_uuid(), marker });
+        // With no circles a device advertises nothing, except the Nearby advert while its page is open.
+        let Some(primary) = self.circles.primary(now) else {
+            return nearby.map(|n| MeetAdvert { uuid: n.uuid, second: None, scan_response: Vec::new(), nearby: Some(n) });
+        };
+        Some(MeetAdvert { uuid: meet::circle_uuid(primary), second: self.circles.secondary(now), scan_response: self.circles.advertised(now), nearby })
+    }
+
+    // cache: group-only-links (step 5). A stranger is dialled or let in only with the page open, only while the slot is free, and only
+    // when the sighting shows the Nearby UUID and a marker that is higher than ours (the lower marker dials).
+    fn nearby_exception(&self, sighting: &MeetSighting) -> bool {
+        let (Some(own), Some(theirs)) = (self.nearby.marker(), sighting_nearby_marker(&meet::nearby_uuid(), sighting)) else {
+            return false;
+        };
+        own < theirs && !self.nearby.linked()
+    }
+
+    fn nearby_marker(&self) -> Option<NearbyMarker> {
+        self.nearby.marker()
+    }
+
+    fn nearby_claim(&self) -> Option<NearbyGuard> {
+        self.nearby.claim()
     }
 }
 
@@ -106,6 +187,41 @@ mod tests {
     fn clock(at: &Arc<AtomicU64>) -> Clock {
         let at = at.clone();
         Arc::new(move || at.load(Ordering::SeqCst))
+    }
+
+    // cache: group-only-links (step 5)
+    #[test]
+    fn the_nearby_state_holds_one_slot_for_the_page_that_was_open_and_the_circle_set_shares_it() {
+        let device = SecretKey::from_bytes(&[3; 32]);
+        let state = NearbyState::new();
+        let set = CircleSet::new_with_nearby([], &device, state.clone());
+        // A closed page: no advert (with no circles), no marker, no slot.
+        assert!(set.advertised().is_none());
+        assert!(set.nearby_claim().is_none() && set.nearby_marker().is_none());
+        state.open();
+        let marker = state.marker().unwrap();
+        // The Nearby advert alone: the Nearby UUID and the marker.
+        let advert = set.advertised().unwrap();
+        assert_eq!((advert.uuid, advert.nearby.map(|n| n.marker)), (meet::nearby_uuid(), Some(marker)));
+        assert!(advert.scan_response.is_empty());
+        // One stranger link at a time; the slot frees when its guard drops.
+        let guard = set.nearby_claim().unwrap();
+        assert!(set.nearby_claim().is_none());
+        assert!(guard.watch().keep());
+        // A replaced circle set shares the same page and the same slot.
+        let replaced = CircleSet::new_with_nearby([(CircleId::Group([9; 16]), group_circle_secret(&[1; 32]))], &device, state.clone());
+        assert!(replaced.nearby_claim().is_none() && replaced.nearby_marker() == Some(marker));
+        // With circles too, the codes stay in the main advert and the Nearby record is added.
+        assert!(replaced.advertised().unwrap().nearby.is_some() && !replaced.advertised().unwrap().scan_response.is_empty());
+        // A page closed and opened again has a new marker, so the old link is not kept; closing drops it at once.
+        let watch = guard.watch();
+        state.close();
+        assert!(!watch.keep());
+        state.open();
+        assert!(!watch.keep(), "the new page is not the one the link was made under");
+        drop(guard);
+        assert!(watch.gone());
+        assert!(set.nearby_claim().is_some());
     }
 
     #[test]

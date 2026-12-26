@@ -615,11 +615,12 @@ fn l2cap_ingress_blocks_until_bounded_capacity_returns() {
 
 // cache: group-only-links. The Android bridge's circle filter, advert and scan response.
 mod group_only_links {
-    use super::super::meet::tests::{record, StubMeet};
+    use super::super::meet::tests::{record, StubMeet, NEARBY};
     use super::super::meet::ADVERT_BLOB_MAX;
     use super::AndroidBleBridge;
     use prns_core::interfaces::bluetooth_auto::{
         encode_meet_scan_response, BleAddress, BleBackend, BleEvent, BleLink, Meet, MeetHandle, MEET_ADVERT_VERSION,
+        MEET_NEARBY_VERSION,
     };
     use std::time::Duration;
 
@@ -695,19 +696,20 @@ mod group_only_links {
         let stranger = [2, 0, 0, 0, 0, 1];
         let member = [2, 0, 0, 0, 0, 2];
         // A stranger's code, the public Prns advert and no code at all: nothing is queued, so nothing is dialled.
-        assert!(!bridge.sighting_record(stranger, Some(-50), &main_advert(99)));
-        assert!(!bridge.sighting_record(stranger, Some(-50), &record(&[[0x37; 16]], &[(0xffff, vec![3, 0])])));
-        assert!(!bridge.sighting_record(stranger, Some(-50), &record(&[], &[])));
+        assert!(!bridge.sighting_record(stranger, Some(-50), &main_advert(99), true));
+        assert!(!bridge.sighting_record(stranger, Some(-50), &record(&[[0x37; 16]], &[(0xffff, vec![3, 0])]), true));
+        assert!(!bridge.sighting_record(stranger, Some(-50), &record(&[], &[]), true));
         let silent = tokio::time::timeout(Duration::from_millis(100), backend.next_event()).await;
         assert!(silent.is_err(), "a stranger is never reported to the policy");
         // A member's code in the main advert's UUID, or in a scan response's manufacturer data: queued.
-        assert!(bridge.sighting_record(member, Some(-60), &main_advert(2)));
+        assert!(!bridge.sighting_record(member, Some(-60), &main_advert(2), false), "the address tie-break still decides a circle sighting");
+        assert!(bridge.sighting_record(member, Some(-60), &main_advert(2), true));
         match tokio::time::timeout(Duration::from_secs(1), backend.next_event()).await.unwrap() {
             BleEvent::Sighting { address, rssi } => assert_eq!((*address.octets(), rssi), (member, Some(-60))),
             _ => panic!("expected the member's sighting"),
         }
         let in_response = record(&[StubMeet::uuid(99)], &[(0xffff, [&[MEET_ADVERT_VERSION][..], &StubMeet::code(99)[..], &StubMeet::code(1)[..]].concat())]);
-        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 3], None, &in_response));
+        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 3], None, &in_response, true));
         // The dial then goes out, and the link it brings up greets with the code that admitted it.
         assert!(matches!(backend.dial(BleAddress::new(member)).await, prns_core::interfaces::bluetooth_auto::DialOutcome::Started));
         let mut next = [0u8; 6];
@@ -729,6 +731,52 @@ mod group_only_links {
             _ => panic!("expected the inbound link"),
         }
         // With no circles set at all, nothing is queued either.
-        assert!(!AndroidBleBridge::new().sighting_record(member, None, &main_advert(2)));
+        assert!(!AndroidBleBridge::new().sighting_record(member, None, &main_advert(2), true));
+    }
+
+    // cache: group-only-links (step 5)
+    fn nearby_record(marker: [u8; 4]) -> Vec<u8> {
+        record(&[NEARBY], &[(0xffff, [&[MEET_NEARBY_VERSION][..], &marker[..]].concat())])
+    }
+
+    #[tokio::test]
+    async fn a_nearby_sighting_is_dialled_only_by_the_lower_marker_with_its_page_open_and_ignores_the_address_tie_break() {
+        let backend_for = |bridge: &AndroidBleBridge| super::super::AndroidBleBackend::new(bridge.clone());
+        let stranger = [2, 0, 0, 0, 0, 7];
+        let bridge = AndroidBleBridge::new();
+        let handle = MeetHandle::new();
+        handle.set(StubMeet::with_page(&[], [1, 0, 0, 0]));
+        bridge.set_meet_handle(handle);
+        let mut backend = backend_for(&bridge);
+        // The higher marker, no marker, and an equal marker are not dialled; the page closed is not dialled either.
+        assert!(!bridge.sighting_record(stranger, None, &nearby_record([0, 9, 9, 9]), true));
+        assert!(!bridge.sighting_record(stranger, None, &nearby_record([1, 0, 0, 0]), true));
+        assert!(!bridge.sighting_record(stranger, None, &record(&[NEARBY], &[]), true));
+        assert!(!bridge.sighting_record(stranger, None, &record(&[], &[(0xffff, vec![MEET_NEARBY_VERSION, 9, 9, 9, 9])]), true));
+        // The lower marker dials, even when the address tie-break says the other end should.
+        assert!(bridge.sighting_record(stranger, Some(-40), &nearby_record([2, 0, 0, 0]), false));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), backend.next_event()).await.unwrap(),
+            BleEvent::Sighting { .. }
+        ));
+        assert!(matches!(backend.dial(BleAddress::new(stranger)).await, prns_core::interfaces::bluetooth_auto::DialOutcome::Started));
+        let mut next = [0u8; 6];
+        assert!(bridge.next_dial(&mut next));
+        assert!(bridge.link_up(8, stranger, None, true));
+        let link = loop {
+            match tokio::time::timeout(Duration::from_secs(1), backend.next_event()).await.unwrap() {
+                BleEvent::LinkReady { link, .. } => break link,
+                BleEvent::Sighting { .. } => continue,
+                _ => panic!("expected the dialled link"),
+            }
+        };
+        assert!(link.meet_nearby(), "the link was dialled for a Nearby advert alone");
+        assert_eq!(link.meet_code(), None);
+        // A page that is closed admits no stranger at all.
+        let closed = AndroidBleBridge::new();
+        let handle = MeetHandle::new();
+        handle.set(StubMeet::new(&[1]));
+        closed.set_meet_handle(handle);
+        assert!(!closed.sighting_record(stranger, None, &nearby_record([2, 0, 0, 0]), true));
     }
 }

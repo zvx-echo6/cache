@@ -1722,7 +1722,7 @@ mod enabled {
         fn actual_virtual_gatt_keeps_new_recordings_visible_on_live_objects() {
             if !global_child("diagnostics::enabled::tests::actual_virtual_gatt_keeps_new_recordings_visible_on_live_objects","CACHE_NATIVE_GATT_CONSUMER_CHILD") {return;}
             use cache_rns::bluetooth::{
-                android_bridge, AndroidBleIngressAdmission, AndroidSession,
+                android_bridge, see_advert, share_a_circle, AndroidBleIngressAdmission, AndroidSession,
             };
             use cache_rns::{Asker, Config, Handler, RnsNode};
             use cache_store::keys::SecretKey;
@@ -1771,6 +1771,7 @@ mod enabled {
                 let b = RnsNode::start(config(&kb, &ka), Arc::new(Echo))
                     .await
                     .unwrap();
+                share_a_circle(&a, &b); // cache: group-only-links
                 let sa = AndroidSession::attach(&a, &ka).unwrap();
                 let sb = AndroidSession::attach(&b, &kb).unwrap();
                 let ab = android_bridge(sa.handle()).unwrap();
@@ -1783,6 +1784,7 @@ mod enabled {
                 ab.set_psm(0);
                 bb.set_psm(0);
                 assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+                assert!(see_advert(&bb, &ab, [2, 0, 0, 0, 0, 1])); // cache: group-only-links
                 assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
                 let pump = tokio::spawn(async move {
                     let mut bytes = vec![0; 4096];

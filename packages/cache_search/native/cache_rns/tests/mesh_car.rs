@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use cache_rns::bluetooth::{android_bridge, AndroidBleIngressAdmission, AndroidSession};
+use cache_rns::bluetooth::{android_bridge, see_advert, share_a_circle, AndroidBleIngressAdmission, AndroidSession};
 use cache_rns::{destination_for, Asker, BoxFut, Config, EntryPoint, Handler, Iface, RnsNode};
 use cache_store::keys::{PublicKey, SecretKey};
 
@@ -51,6 +51,7 @@ async fn car(reverse: bool) {
     let p = Arc::new(RnsNode::start(cfg(&kp, &[], vec![], true), Arc::new(Echo)).await.unwrap());
     p.set_entry_points(&[EntryPoint { id: "r".into(), host: "127.0.0.1".into(), port, network_name: None, passphrase: None, on: true }]);
 
+    share_a_circle(&t, &p); // cache: group-only-links
     let st = AndroidSession::attach(&t, &kt).unwrap();
     let sp = AndroidSession::attach(&p, &kp).unwrap();
     let tb = android_bridge(st.handle()).unwrap();
@@ -63,6 +64,7 @@ async fn car(reverse: bool) {
     tb.set_psm(0);
     pb.set_psm(0);
     assert!(tb.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+    assert!(see_advert(&pb, &tb, [2, 0, 0, 0, 0, 1])); // cache: group-only-links
     assert!(pb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
     let pump = tokio::spawn(async move {
         let mut bytes = vec![0; 4096];

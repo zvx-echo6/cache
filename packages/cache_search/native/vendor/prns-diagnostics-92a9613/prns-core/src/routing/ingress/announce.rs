@@ -159,6 +159,10 @@ impl<S: StorageLayout> EngineState<S> {
         fill_random: &mut impl FnMut(&mut [u8]),
     ) -> RebroadcastScheduleOutcome {
         let destination = arrival.announce.destination;
+        // cache: group-only-links. An announce that arrives on a no-transport interface is heard but never rebroadcast.
+        if !super::forward::source_may_relay(interfaces, arrival.receiving_interface) {
+            return RebroadcastScheduleOutcome::without_rate_accounting(RebroadcastDecision::NoTransportInterfaces);
+        }
         let from_local_client =
             arrival.receiving_interface.kind() == Some(InterfaceKind::LocalClient);
         let awaiting_requester = self.recursive_path_requests.take_requester(&destination);
@@ -529,6 +533,41 @@ mod tests {
     use crate::routing::ingress::{IgnoreReason, IngestPacketOutcome};
     use crate::storage::TestFixedStorage;
     use crate::wire::{TransportId, WireContext, HEADER_MIN_LEN};
+
+    // cache: group-only-links
+    #[test]
+    fn an_announce_that_arrives_on_a_no_transport_interface_is_learned_but_never_rebroadcast() {
+        use crate::interfaces::{EgressCapability, TransportCapability};
+
+        let run = |no_transport: bool| {
+            let mut raw = bytes_from_hex(RNS_1_4_2_ANNOUNCE);
+            let mut state = transporting_node();
+            let mut source = routable_descriptor(InterfaceId::new([0u8; 8]));
+            if no_transport {
+                source.capabilities.egress = EgressCapability::Enabled(TransportCapability::NoTransport);
+            }
+            let other = routable_descriptor(InterfaceId::new([0xEE; 8]));
+            let out = state.ingest_for_test(
+                InboundPacket {
+                    arrived_at: InstantMillis(1_000),
+                    source_interface: InterfaceId::new([0u8; 8]),
+                    bytes: &mut raw,
+                },
+                AttachedInterfaces::new(&[source, other]),
+            );
+            let rebroadcast = match out {
+                IngestPacketOutcome::Announce(AnnounceIngest::Accepted(accepted)) => Some(accepted.rebroadcast),
+                _ => None,
+            };
+            (rebroadcast, state.route_count(), state.scheduled_announce_count())
+        };
+        let (rebroadcast, routes, scheduled) = run(true);
+        assert_eq!(rebroadcast, Some(RebroadcastDecision::NoTransportInterfaces));
+        assert_eq!((routes, scheduled), (1, 0), "it is heard (the route is learned) but nothing is scheduled");
+        let (rebroadcast, routes, scheduled) = run(false);
+        assert_eq!(rebroadcast, Some(RebroadcastDecision::Scheduled), "the same announce from a normal interface is still rebroadcast");
+        assert_eq!((routes, scheduled), (1, 1));
+    }
 
     #[test]
     fn a_path_response_is_learned_as_a_route_but_never_rebroadcast() {

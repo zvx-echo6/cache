@@ -861,6 +861,8 @@ pub struct BluerBackend {
     meet: MeetHandle,
     /// The code each sighted address showed, for the greeting of a link dialled to it.
     meet_seen: std::sync::Mutex<HashMap<Address, [u8; 4]>>,
+    /// cache: group-only-links. The devices admitted by the Nearby exception alone (no circle code).
+    nearby_seen: std::sync::Mutex<HashSet<Address>>,
     /// The advert that is registered now.
     advertised: Option<MeetAdvert>,
 }
@@ -1004,6 +1006,7 @@ impl BluerBackend {
             blocked,
             meet: MeetHandle::new(),                           // cache: group-only-links
             meet_seen: std::sync::Mutex::new(HashMap::new()),  // cache: group-only-links
+            nearby_seen: std::sync::Mutex::new(HashSet::new()), // cache: group-only-links
             advertised: None,                                  // cache: group-only-links
         };
         for address in backend.adapter.device_addresses().await? {
@@ -1051,17 +1054,24 @@ impl BluerBackend {
             manufacturer_data: manufacturer_data.into_iter().collect(),
         };
         let mut seen = self.meet_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut nearby_seen = self.nearby_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match admit_sighting(meet, &sighting) {
             Some(code) => {
                 seen.insert(address, code);
+                nearby_seen.remove(&address);
                 true
             }
             None => {
                 seen.remove(&address);
-                // The Nearby exception (step 5) is asked here; until it is built it admits nothing, and a device admitted by it
-                // alone would have no code to offer, so it is not dialled either.
-                let _ = meet.nearby_exception(&sighting);
-                false
+                // The Nearby exception: a device with no code of ours that shows the Nearby UUID and a marker, while our own page
+                // is open and our marker is the lower one, is dialled with the Nearby message in place of a circle offer.
+                if meet.nearby_exception(&sighting) {
+                    nearby_seen.insert(address);
+                    true
+                } else {
+                    nearby_seen.remove(&address);
+                    false
+                }
             }
         }
     }
@@ -1120,6 +1130,10 @@ impl BluerBackend {
     }
 
     async fn should_dial(&self, address: Address) -> bool {
+        // cache: group-only-links. A Nearby exception sighting is decided by the markers (the lower one dials), not by address.
+        if self.nearby_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&address) {
+            return true;
+        }
         let Ok(device) = self.adapter.device(address) else {
             return true;
         };
@@ -1982,6 +1996,7 @@ async fn connect_link(adapter: Adapter, target: Address) -> Result<BluerLink, Bl
         socket: None,
         _device: device,
         meet_code: None, // cache: group-only-links (set by the backend that dialled)
+        meet_nearby: false, // cache: group-only-links (set by the backend that dialled)
     })))
 }
 
@@ -2369,6 +2384,8 @@ impl BleBackend<{ BluerBackend::MAX_PEERS }> for BluerBackend {
                             // cache: group-only-links. The greeting offers the code this device was dialled for.
                             if let BluerLink::Dialed(dialed) = &mut link {
                                 dialed.meet_code = self.meet_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&target).copied();
+                                dialed.meet_nearby = dialed.meet_code.is_none()
+                                    && self.nearby_seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&target);
                             }
                             self.active_links.activate(target);
                             self.dial_backoff.succeeded(target);
@@ -2517,6 +2534,14 @@ impl BleLink for BluerLink {
         }
     }
 
+    // cache: group-only-links
+    fn meet_nearby(&self) -> bool {
+        match self {
+            BluerLink::Dialed(link) => link.meet_nearby,
+            BluerLink::Accepted(_) => false,
+        }
+    }
+
     async fn control_send(&mut self, msg: &Control) -> Result<(), BluerError> {
         match self {
             BluerLink::Dialed(link) => link.control_send(msg).await,
@@ -2577,6 +2602,7 @@ pub struct DialedLink {
     _device: Device,
     // cache: group-only-links
     meet_code: Option<[u8; 4]>,
+    meet_nearby: bool,
 }
 
 impl BleLink for DialedLink {

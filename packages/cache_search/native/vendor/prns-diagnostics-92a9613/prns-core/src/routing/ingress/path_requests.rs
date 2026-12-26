@@ -146,8 +146,13 @@ impl<S: StorageLayout> EngineState<S> {
 
         self.reconcile_pending_link_route_evidence();
 
+        // cache: group-only-links. A path request that arrives on a no-transport interface gets no relayed answer and is not forwarded
+        // (the ones for our own destinations were answered above).
+        if !super::forward::source_may_relay(interfaces, source_interface) {
+            return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
+        }
         let from_local_client = source_interface.kind() == Some(InterfaceKind::LocalClient);
-        let held_route = (self.network_transport_enabled() || from_local_client)
+        let held_route =(self.network_transport_enabled() || from_local_client)
             .then(|| {
                 self.routing_table
                     .forwarding_route_for(&request.destination)
