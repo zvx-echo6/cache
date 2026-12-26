@@ -3789,7 +3789,8 @@ fn after_a_restart_a_place_comes_back_only_with_its_members_signature() {
     let file = tmp.path().join("b/groups").join(&g).join("positions.json");
     let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let entries: Vec<String> = saved["records"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
-    assert!(!entries.is_empty() && entries.iter().all(|e| e.len() == 2 * (4 + 14 + 64)), "saved with the signature: {entries:?}");
+    // The 8-byte order sits between the position and the signature only when it is not 0, so both lengths are valid.
+    assert!(!entries.is_empty() && entries.iter().all(|e| e.len() == 2 * (4 + 14 + 64) || e.len() == 2 * (4 + 14 + 8 + 64)), "saved with the signature: {entries:?}");
     // B alone (A and C are closed: nothing new is heard).
     let open = || engine_on(&tmp.path().join("b"), "Phone", private_hub());
     let b = open();
