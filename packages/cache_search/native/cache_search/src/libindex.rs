@@ -162,7 +162,7 @@ impl PassageProximity {
     }
 }
 
-/// BM25 over title (boosted 2x, as for ZIMs) and body. The query is built by `qbuild` (not Tantivy's `QueryParser`), so a
+/// BM25 over the passage body only (the book title no longer counts). The query is built by `qbuild` (not Tantivy's `QueryParser`), so a
 /// word like "COVID-19" or "don't" matches the body too, which has no positions; the title, which has them, also asks for
 /// the exact phrase. In multi-token searches, also consider passages containing every query token in the body.
 /// Keep the original BM25 candidates so both can compete in the normal relevance merge.
@@ -175,11 +175,13 @@ pub fn keyword_hits(oi: &LibOpenIndex, query: &str, candidates: usize) -> Result
 /// are comparable with the ordinary keyword hits.
 pub(crate) fn keyword_candidates(oi: &LibOpenIndex, query: &str, candidates: usize, dense_ids: &[&str]) -> Result<(Vec<KwHit>, usize)> {
     let searcher = oi.reader.searcher();
-    let query_fields = [(oi.fields.title, 2.0), (oi.fields.body, 1.0)];
+    // The book title is not searched: a word in a title must not count as a keyword match for every passage of the book.
+    // (Finding books by title is `suggest.rs`, which has its own title search.)
+    let query_fields = [(oi.fields.body, 1.0)];
     let plan = qbuild::build(&oi.index, &query_fields, query)?;
     let (top, count) = top_deterministic(&searcher, &*plan.query, candidates, oi.fields.point_id)
         .map_err(|e| Error::io(format!("tantivy: {e}")))?;
-    let fields = [oi.fields.title, oi.fields.body];
+    let fields = [oi.fields.body];
     let mut hits: Vec<_> = top
         .into_iter()
         .map(|(raw, addr, point_id)| KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields), body_raw: None })
@@ -685,6 +687,17 @@ mod tests {
         let short = matched("signal mirror");
         assert_eq!(short.len(), 2, "keep the original BM25 candidate");
         assert!(short.iter().any(|h| h.point_id == TARGET && h.coverage == 1.0));
+        drop(oi);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_word_only_in_the_book_title_is_not_a_keyword_match() {
+        let (dir, oi) = index_of("title-no-match", &[
+            ("in-title", "Ammunition Storage Guide", "Keep it cool and dry."),
+            ("in-body", "Field Handbook", "Ammunition keeps best when stored dry."),
+        ]);
+        assert_eq!(ranked(&oi, "ammunition"), vec!["in-body".to_string()]);
         drop(oi);
         let _ = std::fs::remove_dir_all(dir);
     }
