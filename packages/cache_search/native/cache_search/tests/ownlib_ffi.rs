@@ -537,6 +537,7 @@ fn a_book_added_by_add_pdf_is_found_by_its_words_and_its_title_through_the_real_
     let line3 = keyword_titles(h, "Meadow telescope watches the violet comet tonight.");
     assert!(line3.iter().any(|t| t.starts_with("R12 one")), "an exact line of page 3 is found by its words, got {line3:?}; status {st}");
     let by_title = keyword_titles(h, "R12 one");
-    assert!(by_title.iter().any(|t| t.starts_with("R12 one")), "the title is found, got {by_title:?}; status {st}");
+    // a book title is not a keyword match for its passages any more
+    assert!(!by_title.iter().any(|t| t.starts_with("R12 one")), "the title alone is not a match, got {by_title:?}; status {st}");
     unsafe { cs_close(h) };
 }

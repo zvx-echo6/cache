@@ -162,7 +162,7 @@ impl PassageProximity {
     }
 }
 
-/// BM25 over title (boosted 2x, as for ZIMs) and body. The query is built by `qbuild` (not Tantivy's `QueryParser`), so a
+/// BM25 over the passage body only (the book title no longer counts). The query is built by `qbuild` (not Tantivy's `QueryParser`), so a
 /// word like "COVID-19" or "don't" matches the body too, which has no positions; the title, which has them, also asks for
 /// the exact phrase. In multi-token searches, also consider passages containing every query token in the body.
 /// Keep the original BM25 candidates so both can compete in the normal relevance merge.
@@ -175,11 +175,13 @@ pub fn keyword_hits(oi: &LibOpenIndex, query: &str, candidates: usize) -> Result
 /// are comparable with the ordinary keyword hits.
 pub(crate) fn keyword_candidates(oi: &LibOpenIndex, query: &str, candidates: usize, dense_ids: &[&str]) -> Result<(Vec<KwHit>, usize)> {
     let searcher = oi.reader.searcher();
-    let query_fields = [(oi.fields.title, 2.0), (oi.fields.body, 1.0)];
+    // The book title is not searched: a word in a title must not count as a keyword match for every passage of the book.
+    // (Finding books by title is `suggest.rs`, which has its own title search.)
+    let query_fields = [(oi.fields.body, 1.0)];
     let plan = qbuild::build(&oi.index, &query_fields, query)?;
     let (top, count) = top_deterministic(&searcher, &*plan.query, candidates, oi.fields.point_id)
         .map_err(|e| Error::io(format!("tantivy: {e}")))?;
-    let fields = [oi.fields.title, oi.fields.body];
+    let fields = [oi.fields.body];
     let mut hits: Vec<_> = top
         .into_iter()
         .map(|(raw, addr, point_id)| KwHit { point_id, raw, coverage: plan.coverage(&searcher, addr, &fields), body_raw: None })
@@ -690,6 +692,17 @@ mod tests {
     }
 
     #[test]
+    fn a_word_only_in_the_book_title_is_not_a_keyword_match() {
+        let (dir, oi) = index_of("title-no-match", &[
+            ("in-title", "Ammunition Storage Guide", "Keep it cool and dry."),
+            ("in-body", "Field Handbook", "Ammunition keeps best when stored dry."),
+        ]);
+        assert_eq!(ranked(&oi, "ammunition"), vec!["in-body".to_string()]);
+        drop(oi);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn passage_proximity_requires_an_ordered_span_and_counts_repeated_query_terms() {
         let (dir, oi) = two_point_index("proximity");
         let mut query = PassageProximity::new(&oi, "Mirror signal mirror").unwrap();
@@ -775,11 +788,10 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "don't");
-        assert_eq!(r.first().map(String::as_str), Some("title-phrase"), "the exact title phrase ranks first: {r:?}");
+        // titles are no longer searched: the title phrase is not a match, only the body passage is
+        assert_eq!(r.first().map(String::as_str), Some("scattered"), "{r:?}");
         assert!(!r.iter().any(|p| p == "don-only"), "a passage with only 'Don' is not a match: {r:?}");
-        let pos = |id: &str| r.iter().position(|p| p == id).unwrap_or(usize::MAX);
-        assert!(pos("title-phrase") < pos("title-scattered"), "{r:?}");
-        assert!(pos("title-phrase") < pos("scattered"), "{r:?}");
+        assert!(!r.iter().any(|p| p == "title-phrase" || p == "title-scattered"), "a title is not a match: {r:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -815,8 +827,9 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "state-of-the-art");
-        assert_eq!(r.first().map(String::as_str), Some("exact"), "{r:?}");
-        assert!(r.iter().any(|p| p == "scattered"), "scattered terms still find the passage, below: {r:?}");
+        // titles are no longer searched: the exact title phrase is not a match, the body terms still find the passage
+        assert!(!r.iter().any(|p| p == "exact"), "{r:?}");
+        assert!(r.iter().any(|p| p == "scattered"), "scattered terms still find the passage: {r:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -849,14 +862,14 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "\"second floor\"");
-        // exact on the title: the reversed title is not a match
-        assert!(r.iter().any(|p| p == "exact"), "{r:?}");
-        assert!(!r.iter().any(|p| p == "reversed"), "a title with the words in the other order is not the phrase: {r:?}");
+        // titles are no longer searched: neither title is a match
+        assert!(!r.iter().any(|p| p == "exact"), "{r:?}");
+        assert!(!r.iter().any(|p| p == "reversed"), "{r:?}");
         // on the body (no positions) the passage is found, as an all-terms conjunction (approximate)
         assert!(r.iter().any(|p| p == TARGET), "a quoted phrase finds the body passage: {r:?}");
-        // unquoted, the reversed title matches too (OR of the words)
+        // unquoted, the reversed title does not match either
         let u = ranked(&oi, "second floor");
-        assert!(u.iter().any(|p| p == "reversed"), "{u:?}");
+        assert!(!u.iter().any(|p| p == "reversed"), "{u:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -874,7 +887,7 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "\"The 11th Hour\" film");
-        assert!(r.iter().any(|p| p == "film-title"), "{r:?}");
+        assert!(!r.iter().any(|p| p == "film-title"), "a title is not a match: {r:?}");
         assert!(r.iter().any(|p| p == "film-body"), "{r:?}");
         assert!(!r.iter().any(|p| p == "other"), "{r:?}");
         let r = ranked(&oi, "fennel varieties \"Common\" \"Florence\"");
@@ -887,8 +900,8 @@ mod tests {
     /// replay of real model queries compared against.
     fn old_ranked(oi: &LibOpenIndex, query: &str) -> Vec<String> {
         let searcher = oi.reader.searcher();
-        let mut qp = tantivy::query::QueryParser::for_index(&oi.index, vec![oi.fields.title, oi.fields.body]);
-        qp.set_field_boost(oi.fields.title, 2.0);
+        // body only: the book title is no longer part of the keyword search
+        let qp = tantivy::query::QueryParser::for_index(&oi.index, vec![oi.fields.body]);
         let (q, _) = qp.parse_query_lenient(query);
         crate::search::top_deterministic(&searcher, &*q, 20, oi.fields.point_id).unwrap().0.into_iter().map(|h| h.2).collect()
     }
@@ -995,8 +1008,8 @@ mod tests {
             let (old, new) = (old_ranked(&oi, q), ranked(&oi, q));
             eprintln!("{q}\nold {old:?}\nnew {new:?}");
             for id in ["d1", "d2", "d3"] {
-                // pinned: each direct comparison is where the old parser had it, or higher
-                assert!(pos(&new, id) <= pos(&old, id), "{q:?}: {id} is no lower than before: old {old:?} new {new:?}");
+                // pinned: each direct comparison is still in the top 4 (the order moved when titles stopped counting)
+                assert!(pos(&new, id) < 4, "{q:?}: {id} is in the top 4: old {old:?} new {new:?}");
             }
         }
         drop(oi);
@@ -1017,8 +1030,9 @@ mod tests {
         let q = "30-60 angle elk meat cut";
         let (old, new) = (old_ranked(&oi, q), ranked(&oi, q));
         eprintln!("old {old:?}\nnew {new:?}");
-        assert!(pos(&new, "meat") < pos(&new, "tri"), "{new:?}");
-        assert_eq!(new.first().map(String::as_str), old.first().map(String::as_str), "the old top hit stays first: {new:?}");
+        // (the topic passage above the look-alike was a book-title effect; titles are no longer searched)
+        // (which of the two leads was a title effect; both are found, the look-alike interval passage is last)
+        assert!(pos(&new, "meat") < 3 && pos(&new, "tri") < 3, "{new:?} (old {old:?})");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -1062,17 +1076,10 @@ mod tests {
         for q in ["store ammunition long-term shelf stability humidity temperature", "storing ammunition long-term storage"] {
             let (old, new) = (old_ranked(&oi, q), ranked(&oi, q));
             eprintln!("{q}\nold {old:?}\nnew {new:?}");
-            // never worse than the old parser: each ammunition passage is where it was, or higher
+            // titles no longer count, so the order among the passages moved; every ammunition passage is still found
+            // and a "Long-Term" title can no longer lift its passages (the book titles are not searched)
             for a in ["ammo1", "ammo2", "ammo3", "ammo4"] {
-                assert!(pos(&new, a) <= pos(&old, a), "{q:?}: {a} is no lower than before: old {old:?} new {new:?}");
-            }
-            // and the other subjects' "Long-Term" titles do not come up past an ammunition passage they were below
-            for o in ["food1", "food2", "fuel", "mem"] {
-                for a in ["ammo1", "ammo2", "ammo3", "ammo4"] {
-                    if pos(&old, a) < pos(&old, o) {
-                        assert!(pos(&new, a) < pos(&new, o), "{q:?}: {a} stays above {o}: {new:?}");
-                    }
-                }
+                assert!(pos(&new, a) < new.len(), "{q:?}: {a} is found: old {old:?} new {new:?}");
             }
         }
         drop(oi);

@@ -70,6 +70,9 @@ struct Opts {
     /// keywords only for this query and named in the response's `meaning_timed_out`. No limit when absent (Ask's tool calls).
     #[serde(default)]
     meaning_ms: Option<u64>,
+    /// Debug only (a bench sets it; the Ask tool never does): add `explain`, the top 50 fused candidates with their scores.
+    #[serde(default)]
+    explain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,6 +280,33 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
     })
 }
 
+/// The most passages of one book (library `src_i`, document `book`) a result list shows.
+const LIB_HITS_PER_BOOK: usize = 2;
+
+/// The window of a library passage shown as its snippet: the part that best matches the query (chars).
+const LIB_SNIPPET_WINDOW: usize = 600;
+
+/// Take one of the `LIB_HITS_PER_BOOK` slots of a book; false when the book has used them (a hit with no book name is never capped).
+fn take_book_slot(per_book: &mut HashMap<(usize, String), usize>, src_i: usize, book: &str) -> bool {
+    if book.is_empty() {
+        return true;
+    }
+    let n = per_book.entry((src_i, book.to_string())).or_insert(0);
+    if *n >= LIB_HITS_PER_BOOK {
+        return false;
+    }
+    *n += 1;
+    true
+}
+
+/// Drop the fused hits scoring below `floor` (a `floor` of 0 or less keeps all).
+fn apply_fused_floor(mut fused: Vec<(String, f64)>, floor: f64) -> Vec<(String, f64)> {
+    if floor > 0.0 {
+        fused.retain(|(_, s)| *s >= floor);
+    }
+    fused
+}
+
 /// Share of a hit's score factor that comes from its title coverage (the rest from its overall coverage).
 const TITLE_WEIGHT: f64 = 0.5;
 
@@ -295,8 +325,8 @@ struct KwItem {
 /// its raw score over the best raw score of its source (for a Xapian source the raw score is libzim's percentage, which
 /// is 100 for the source's best hit). The device Library can also qualify by its independently normalized body
 /// score scaled by proximity. The merge uses the stronger relevance score. A hit counts as good only when its coverage is at
-/// least `min_cov` and its `rel` at least `min_rel`; the others are dropped unless fewer than `need` good hits would
-/// remain, in which case the best of the dropped ones fill up to `need` (after all the good ones). An exact Xapian
+/// least `min_cov` and its `rel` at least `min_rel`; the others are dropped, never used to fill up to `need` (`_need` is
+/// kept for the callers and no longer used). An exact Xapian
 /// title keeps its existing priority. Close matches in a qualifying passage body earn a bounded score bonus.
 #[cfg(test)]
 fn merge_keyword(lists: &[Vec<KwItem>], min_cov: f32, min_rel: f32, need: usize) -> Vec<Merged> {
@@ -306,7 +336,7 @@ fn merge_keyword(lists: &[Vec<KwItem>], min_cov: f32, min_rel: f32, need: usize)
 
 /// [`merge_keyword`] where lists with the same `group` are normalised against the best raw score of the whole group (the list
 /// of a ZIM and the list of its PDF index are one group when both are Tantivy BM25).
-fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, min_rel: f32, need: usize) -> Vec<Merged> {
+fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, min_rel: f32, _need: usize) -> Vec<Merged> {
     let mut all: Vec<Merged> = Vec::new();
     for (si, l) in lists.iter().enumerate() {
         let top = lists
@@ -341,16 +371,9 @@ fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, m
             .then_with(|| a.addr.cmp(&b.addr))
     };
     all.sort_by(cmp);
-    let kept = all.iter().filter(|m| m.pass).count();
-    if kept >= need {
-        all.retain(|m| m.pass);
-        all
-    } else {
-        // kept ones first, then the best of the rest
-        let (mut a, b): (Vec<_>, Vec<_>) = all.into_iter().partition(|m| m.pass);
-        a.extend(b);
-        a
-    }
+    // Hits that failed the coverage / relevance checks are never added back to fill the list.
+    all.retain(|m| m.pass);
+    all
 }
 
 /// The tokens `an` produces for `text`.
@@ -848,7 +871,16 @@ impl Handle {
 
         // Fuse keyword and meaning by rank, with a bounded bonus for proximity in relevant passage bodies.
         // A point found by both uses the vector list's payload.
+        let mut explain_rows: Vec<Value> = Vec::new();
         let order: Vec<Entry> = if libs.is_empty() {
+            if opts.explain {
+                explain_rows = merged
+                    .iter()
+                    .take(50)
+                    .enumerate()
+                    .map(|(i, m)| json!({"rank": i + 1, "address": m.addr, "fused": m.score, "keyword_raw": m.raw, "dense_score": Value::Null}))
+                    .collect();
+            }
             merged.iter().map(entry_of).collect()
         } else {
             let mut by_addr: HashMap<String, Entry> = HashMap::new();
@@ -867,7 +899,22 @@ impl Handle {
                 }
                 rank_lists.push(l);
             }
-            rank_hybrid(&rank_lists, &merged).into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
+            let fused = rank_hybrid(&rank_lists, &merged);
+            if opts.explain {
+                // debug only: the top 50 fused candidates with the scores that made them, before any floor or cap
+                let kw_raw: HashMap<&str, f32> = merged.iter().map(|m| (m.addr.as_str(), m.raw)).collect();
+                let dense: HashMap<&str, f32> = libs.iter().flat_map(|(_, h)| h.iter().map(|x| (x.address.as_str(), x.score))).collect();
+                explain_rows = fused
+                    .iter()
+                    .take(50)
+                    .enumerate()
+                    .map(|(i, (a, s))| json!({"rank": i + 1, "address": a, "fused": s, "keyword_raw": kw_raw.get(a.as_str()), "dense_score": dense.get(a.as_str())}))
+                    .collect();
+            }
+            apply_fused_floor(fused, self.min_fused_score)
+                .into_iter()
+                .filter_map(|(a, _)| by_addr.remove(&a))
+                .collect()
         };
 
         // The guide gate: the app's guide is a library like any other, but a query that is not about the app should not
@@ -910,6 +957,7 @@ impl Handle {
         }
         let mut seen: HashSet<String> = HashSet::new();
         let mut per_pdf: HashMap<(usize, String), usize> = HashMap::new();
+        let mut per_book: HashMap<(usize, String), usize> = HashMap::new();
         let mut first_pdf_of_text: HashMap<String, (usize, String)> = HashMap::new();
         let mut shown: Vec<Shown> = Vec::new();
         // a few more than asked for: results that repeat an earlier one (same title, same snippet) are dropped below
@@ -946,6 +994,9 @@ impl Handle {
                         continue;
                     }
                     if seen.insert(h.key.clone()) {
+                        if !take_book_slot(&mut per_book, libs[li].0, &h.book) {
+                            continue;
+                        }
                         shown.push(Shown::Lib(libs[li].0, Box::new(h.clone())));
                     }
                 }
@@ -960,6 +1011,9 @@ impl Handle {
                     };
                     if let Some(h) = hit.filter(|h| !weak_libs.contains(&src_i) || h.exempt_from_strong_match) {
                         if seen.insert(h.key.clone()) {
+                            if !take_book_slot(&mut per_book, src_i, &h.book) {
+                                continue;
+                            }
                             shown.push(Shown::Lib(src_i, Box::new(h)));
                         }
                     }
@@ -987,7 +1041,7 @@ impl Handle {
                         results.push(json!({
                             "address": h.address,
                             "title": h.title,
-                            "snippet": h.snippet,
+                            "snippet": html::match_window_snippet(&h.text, &words, LIB_SNIPPET_WINDOW),
                             "source_id": l.id(),
                             "source_kind": "library",
                             "source_title": l.settings.title,
@@ -1144,7 +1198,7 @@ impl Handle {
                 }
             }
         }
-        Ok(json!({
+        let mut out = json!({
             "results": results,
             "total_estimate": per.iter().map(|p| p.count).sum::<usize>()
                 + lib_kw.iter().map(|k| k.count).sum::<usize>()
@@ -1154,8 +1208,11 @@ impl Handle {
             "vector_sources": vector_sources,
             "keyword_only_sources": keyword_only,
             "meaning_timed_out": meaning_timed_out,
-        })
-        .to_string())
+        });
+        if opts.explain {
+            out["explain"] = Value::Array(explain_rows);
+        }
+        Ok(out.to_string())
     }
 
     /// `snippet` if it is text of the article's main content, else a snippet cut from the main text around the first
@@ -1532,7 +1589,7 @@ mod tests {
         let merged = merge_keyword(&lists, 0.5, 0.5, 2);
         assert_eq!(order(&merged), [(1, 0), (0, 0)]);
         let fallback = merge_keyword(&lists, 0.5, 0.5, 3);
-        assert_eq!(fallback[2].proximity, 0.0);
+        assert_eq!(fallback.len(), 2, "the failing hit is not added to fill");
     }
 
     #[test]
@@ -1558,19 +1615,42 @@ mod tests {
     }
 
     #[test]
-    fn merge_keyword_fills_up_to_need_when_too_few_pass() {
+    fn a_book_gets_at_most_two_slots_per_library() {
+        let mut m = HashMap::new();
+        assert!(take_book_slot(&mut m, 0, "book-a"));
+        assert!(take_book_slot(&mut m, 0, "book-a"));
+        assert!(!take_book_slot(&mut m, 0, "book-a"), "third passage of the same book");
+        assert!(take_book_slot(&mut m, 0, "book-b"), "another book");
+        assert!(take_book_slot(&mut m, 1, "book-a"), "the same name in another library is another book");
+        for _ in 0..5 {
+            assert!(take_book_slot(&mut m, 0, ""), "no book name: never capped");
+        }
+    }
+
+    #[test]
+    fn fused_floor_drops_weak_hits_and_is_off_at_zero() {
+        let fused = rrf(&[l(&["a", "b", "c"]), l(&["a", "x"])]);
+        assert_eq!(fused.len(), 4);
+        assert_eq!(apply_fused_floor(fused.clone(), 0.0).len(), 4, "off by default");
+        let kept = apply_fused_floor(fused, 0.02);
+        assert_eq!(kept.len(), 1, "only the hit in both lists reaches 0.02");
+        assert_eq!(kept[0].0, "a");
+    }
+
+    #[test]
+    fn merge_keyword_never_fills_with_hits_that_failed_the_checks() {
+        // nothing passes: nothing is returned, however many are asked for
         let lists = vec![vec![(10.0, 0.2), (9.0, 0.4)], vec![(5.0, 0.3)]];
         let m = merge_keyword(&addr(&lists), 0.5, 0.0, 3);
-        assert_eq!(m.len(), 3, "nothing passes, so the best ones are all kept");
-        assert_eq!(order(&m), vec![(0, 1), (1, 0), (0, 0)]); // by normalised score x coverage
+        assert!(m.is_empty());
         // enough pass: the rest are dropped
         let lists = vec![vec![(10.0, 1.0), (9.0, 0.1)], vec![(5.0, 0.9)]];
         let m = merge_keyword(&addr(&lists), 0.5, 0.0, 2);
         assert_eq!(order(&m), vec![(0, 0), (1, 0)]);
-        // passing hits stay ahead of fillers even when a filler scores higher
+        // too few pass: only the passing one stays
         let lists = vec![vec![(10.0, 0.45), (1.0, 0.9)]];
         let m = merge_keyword(&addr(&lists), 0.5, 0.0, 2);
-        assert_eq!(order(&m), vec![(0, 1), (0, 0)]);
+        assert_eq!(order(&m), vec![(0, 1)]);
     }
 
 
@@ -1733,8 +1813,8 @@ mod tests {
         ];
         let m = merge_keyword(&lists, 0.5, 0.5, 2);
         assert_eq!(order(&m), vec![(0, 0), (0, 1)], "enough good hits: the weak ones are dropped");
-        // asked for 4 while only two are good: the dropped ones follow the good ones, best score first
+        // asked for 4 while only two are good: the dropped ones are not used to fill
         let m = merge_keyword(&lists, 0.5, 0.5, 4);
-        assert_eq!(order(&m), vec![(0, 0), (0, 1), (2, 0), (1, 0), (2, 1)], "then 1.0 x 0.4, 1.0 x 0.34, 0.3 x 1.0");
+        assert_eq!(order(&m), vec![(0, 0), (0, 1)]);
     }
 }
