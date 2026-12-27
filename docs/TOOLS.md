@@ -340,7 +340,7 @@ Set `grid` to `utm`, `mgrs` or `maidenhead` to include that grid in the answer. 
 
 For a radio path, give `from` and set `line_of_sight` to true. An antenna height or frequency also requests sampling unless `line_of_sight` is false. A plain distance call with `from` does no path sampling. The radio check samples the installed terrain at intervals of up to 10 m over at most 200 km, with a 4/3 effective Earth radius. `direct_path_status` is `clear_at_sampled_points` or `blocked`. A frequency adds `fresnel_60.fresnel_clearance_status` using the separate test for 60% of the first Fresnel zone. Report both statuses distinctly. Each check gives `worst_at_m` from the start and `shortfall_m`, and the path result gives sampled ground elevations and antenna heights. A clear status covers the sampled points only. Missing samples give `assessment_status: terrain_missing`. A request above the limit gives `assessment_status: path_too_long`.
 
-`place` and `from` resolve saved places first, then exact names of user layer points, coordinates, and the places data. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
+`place` and `from` resolve saved places first, then exact names of user layer points, coordinates, and the places data. A name from the places data counts only when its name match is 40 or more (100 whole name, 90 another name of the place, 70 to 90 a town with a typing slip, up to 45 a name that starts with the whole words typed, less one for each word left over); a place that has the words only inside a longer name, or shares some of them (at most 39), is a different place and gives `geocode_empty`. A state or area after the name must match too. The map's search box is not affected and still lists partial names. The destination citation opens Maps. `about` and `wikipedia` follow the same rules as nearby. Errors include `geocode_empty`, `no_location` and `not_set_up`. Sending `from` without `place` gives `bad_arguments`.
 
 ### live_data (one generic tool for every live source)
 
@@ -602,6 +602,24 @@ impossible date such as `2026-02-30`, or a result outside the years 0001-9999) f
 `dates work only as date - date, or date + or - a whole number of days or weeks; write dates as YYYY-MM-DD or today`.
 `today` with no readable date in `now` fails with `unable to get the current date`.
 
+Clock times. Before the expression goes to fend, a clock layer answers an expression that starts with a 24-hour clock time
+`H:MM` or `HH:MM` (00:00 to 23:59), in these forms and only these:
+
+- `<time> + <duration>` and `<time> - <duration>`, where a duration is a number (decimals allowed) and `h`, `hr`, `hrs`, `hour`
+  or `hours`, or `min`, `mins`, `minute` or `minutes`; several durations may follow, each with its own sign
+  (`09:00 + 1 h + 30 min`);
+- `<time> - <time>`, the time from the second to the first (`17:30 - 09:00` is `08:30`).
+
+`result` is `HH:MM`. A result past midnight wraps and ends with a day count in brackets: `22:00 + 6 h` is `04:00 (+1 day)`,
+`01:00 - 2 h` is `23:00 (-1 day)`, and `06:15 - 22:00` (the first time is on the next day) is `08:15 (+1 day)`. A duration that
+is not a whole number of minutes is rounded to the minute and `exact` is false. `assumptions` is
+`["24-hour clock; no date, time zone or daylight saving is applied"]`. Any other expression that starts with a clock time
+(a time with no duration, a duration without a unit, a sum of two times, a time not on the clock such as `25:00`) fails with
+`calc_failed` and the detail `clock times work only as time +/- duration (a number with h or min, e.g. 09:00 + 6 h) or time - time (e.g. 17:30 - 09:00); write times as HH:MM on a 24-hour clock`
+(or `a clock time is HH:MM from 00:00 to 23:59`). An expression that does not start with a clock time is not touched, so a
+named formula with a time among its arguments is unchanged. The tool description text is unchanged: the model is told to write
+a formal expression, and the call above is one.
+
 `assumptions` has one line for each unit in the expression whose definition varies by country or convention, in order of
 first appearance, each line once; it is empty when there are none. `drop` and `drops` give "1 drop = 0.05 mL". For IV tubing use `drip` with the actual labelled factor. General arithmetic has no `gtt` volume conversion.
 `gallon`, `gal`, `quart`, `qt`, `pint`, `pt`, `cup`, `fluid_ounce`, `floz`, `tablespoon`, `tbsp`, `teaspoon` and `tsp`
@@ -616,7 +634,7 @@ temperatures; this is how fend works.
 
 Errors: `bad_arguments` (no expression, an empty one, not a string, or over 300 characters) and `calc_failed`, whose
 `detail` is the calculator's message (`division by zero`, `exchange rates are not available`, `unknown identifier 'ton'`,
-`cannot convert from drops to unitless: ...`), `took too long`, or one of the two date details above.
+`cannot convert from drops to unitless: ...`), `took too long`, or one of the date or clock details above.
 
 ### act (present only while the app has installed at least one action)
 

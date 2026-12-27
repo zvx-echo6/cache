@@ -941,3 +941,66 @@ fn review_radio_statuses_distinguish_direct_and_fresnel() {
     assert_eq!(radio["direct_path_status"], "clear_at_sampled_points", "{radio}");
     assert_eq!(radio["fresnel_60"]["fresnel_clearance_status"], "blocked", "{radio}");
 }
+
+// ---- locate names a place only when the query is its name (Ask answer key, 2026-12-27) ----
+
+#[test]
+fn locate_says_not_found_for_a_place_that_only_contains_the_name() {
+    let (_d, ts, path) = setup("weak-name");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (id, name) in [(1101, "Boise-Winnemucca Stages"), (1102, "West Yellowstone/Mountainside KOA")] {
+        db.execute(
+            "INSERT INTO places(id, name, locality, state, lat, lon, source, source_id)
+             VALUES (?1, ?2, 'Garden City', 'ID', 43.62, -116.24, 'osm', ?3)",
+            rusqlite::params![id, name, format!("osm:n{id}")],
+        ).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+    }
+    drop(db);
+    let cfg = PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None };
+    let (_, source) = cache_places::tools_and_source(&cfg);
+    let locate = tool(&ts, "locate");
+    // the name is inside (or starts) a longer name of another place: not found, for the Ask tool
+    for name in ["Winnemucca", "winnemucca", "Stages"] {
+        let v = run(locate, None, json!({"place": name}));
+        assert_eq!(v["error"]["type"], "geocode_empty", "{name}: {v}");
+    }
+    // `from` goes the same way
+    let v = run(locate, None, json!({"place": "Boise", "from": "Winnemucca"}));
+    assert_eq!(v["error"]["type"], "geocode_empty", "{v}");
+    // the whole name is found
+    let v = run(locate, None, json!({"place": "Boise-Winnemucca Stages"}));
+    assert!(v["place_name"].as_str().unwrap().contains("Winnemucca Stages"), "{v}");
+    // the map's search box is not changed: it still lists the partial name
+    let g = PackGeocoder::new(Arc::new(PackSet::new(vec![PathBuf::from(&cfg.packs[0])], None)));
+    assert!(g.forward("Winnemucca", None, 5).iter().any(|h| h.name == "Boise-Winnemucca Stages"));
+    drop(source);
+}
+
+#[test]
+fn locate_still_finds_an_exact_name_and_a_one_letter_slip() {
+    let (_d, ts, _) = setup("strong-name");
+    let locate = tool(&ts, "locate");
+    for (name, want) in [("Rupert", "Rupert, ID"), ("rupert id", "Rupert, ID"), ("Bosie", "Boise, ID"), ("Burly", "Burley, ID"), ("Twin Fals", "Twin Falls, ID")] {
+        let v = run(locate, None, json!({"place": name}));
+        assert_eq!(v["place_name"], want, "{name}: {v}");
+    }
+    let v = run(locate, None, json!({"place": "Stanley Lake"}));
+    assert!(v["place_name"].as_str().unwrap().starts_with("Stanley Lake"), "{v}");
+}
+
+#[test]
+fn locate_with_a_state_that_does_not_match_is_not_found() {
+    let (_d, ts, _) = setup("state-name");
+    let locate = tool(&ts, "locate");
+    // Rupert is in Idaho only; North Dakota is a state the pack knows, Oregon is not
+    for name in ["Rupert, North Dakota", "Rupert ND", "Rupert, Oregon", "Rupert, OR", "Lakeview, Oregon", "Silver City, NM"] {
+        let v = run(locate, None, json!({"place": name}));
+        assert_eq!(v["error"]["type"], "geocode_empty", "{name}: {v}");
+    }
+    // a same-name town in the other state is the one asked for
+    let v = run(locate, None, json!({"place": "Stanley, North Dakota"}));
+    assert_eq!(v["place_name"], "Stanley, ND", "{v}");
+    let v = run(locate, None, json!({"place": "Stanley, Idaho"}));
+    assert_eq!(v["place_name"], "Stanley, ID", "{v}");
+}
