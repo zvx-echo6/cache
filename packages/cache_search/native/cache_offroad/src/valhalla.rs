@@ -133,9 +133,11 @@ pub struct TraceEdge {
 
 impl TraceEdge {
     /// The track grade Lua marked this edge "may need 4WD or high clearance" (grade4-5 track, `4wd_only=yes`, or smoothness very_bad or worse).
-    /// An advisory only. The marks `hov_type` writes as HOV-3 are the same ones Valhalla writes for a real 3-person HOV lane (rare).
+    /// An advisory only. The marks `hov_type` writes as HOV-3 are the same ones Valhalla writes for a real 3-person HOV lane (rare),
+    /// so an HOV-3 edge counts only when it is also unpaved or a track; a paved, non-track HOV-3 edge is a real HOV lane.
     pub fn may_need_4wd(&self) -> bool {
-        self.hov_type.as_deref().is_some_and(|h| h.replace('-', "").eq_ignore_ascii_case("HOV3"))
+        let hov3 = self.hov_type.as_deref().is_some_and(|h| h.replace('-', "").eq_ignore_ascii_case("HOV3"));
+        hov3 && (self.unpaved == Some(true) || self.use_.as_deref() == Some("track"))
     }
 }
 
@@ -352,4 +354,33 @@ pub fn decode_polyline6(enc: &str) -> Vec<(f64, f64)> {
         out.push((lat as f64 / 1e6, lon as f64 / 1e6));
     }
     out
+}
+
+#[cfg(test)]
+mod hov_tests {
+    use super::TraceEdge;
+
+    fn edge(use_: &str, unpaved: bool, hov: &str) -> TraceEdge {
+        TraceEdge { use_: Some(use_.into()), unpaved: Some(unpaved), hov_type: Some(hov.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_paved_non_track_hov3_edge_is_a_real_hov_lane_and_does_not_count() {
+        assert!(!edge("road", false, "HOV-3").may_need_4wd());
+    }
+
+    #[test]
+    fn an_unpaved_hov3_edge_counts() {
+        assert!(edge("road", true, "HOV-3").may_need_4wd());
+    }
+
+    #[test]
+    fn a_track_hov3_edge_counts_even_when_paved() {
+        assert!(edge("track", false, "HOV-3").may_need_4wd());
+    }
+
+    #[test]
+    fn an_ordinary_hov2_edge_never_counts() {
+        assert!(!edge("track", true, "HOV-2").may_need_4wd());
+    }
 }
