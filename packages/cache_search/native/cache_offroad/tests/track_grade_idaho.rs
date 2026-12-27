@@ -14,6 +14,7 @@ use std::path::Path;
 const BOISE: (f64, f64) = (43.6150, -116.2023);
 const DANSKIN_520: (f64, f64) = (43.491468, -115.879484);
 const GRADE4: (f64, f64) = (43.740183, -116.200176);
+const HESS_ROAD: (f64, f64) = (45.0630335, -116.8078208);
 
 fn drive(to: (f64, f64), track_grade: bool) -> Option<Directions> {
     let (Some(lib), Some(tiles)) = (std::env::var("OFFROAD_VALHALLA_LIB").ok(), std::env::var("TRACKGRADE_TILES").ok()) else {
@@ -29,12 +30,24 @@ fn drive(to: (f64, f64), track_grade: bool) -> Option<Directions> {
 }
 
 #[test]
-fn a_grade2_track_is_driven_unpaved_and_not_marked_4wd() {
-    let Some(d) = drive(DANSKIN_520, true) else { return };
+fn danskin_520_is_driven_whole_unpaved_and_4wd_because_of_its_own_smoothness_tag() {
+    // Danskin #520 is tracktype grade2 (no mark for that) but OpenStreetMap also tags it smoothness=horrible, which the Lua marks.
+    let (Some(plain), Some(d)) = (drive(DANSKIN_520, false), drive(DANSKIN_520, true)) else { return };
     assert!(d.ok, "{:?}", d.errors);
+    assert_eq!(plain.shape, d.shape, "never cut");
     assert!(d.unpaved_km > 0.5, "the Danskin track is unpaved: {} km", d.unpaved_km);
-    assert_eq!(d.hov3_km, 0.0, "grade2 has no 4WD mark");
+    assert!(d.hov3_km > 0.0 && d.hov3_km <= d.unpaved_km, "{} km 4WD of {} km unpaved", d.hov3_km, d.unpaved_km);
     eprintln!("danskin: {:.1} km, {:.2} km unpaved, {:.2} km 4WD", d.distance_km, d.unpaved_km, d.hov3_km);
+}
+
+#[test]
+fn a_grade3_track_is_driven_whole_and_counts_as_unpaved_only_on_its_own() {
+    // Hess Road (OSM way 5187004): tracktype grade3 with no smoothness tag, so the way itself carries no 4WD mark; roads on the way in may.
+    let (Some(plain), Some(d)) = (drive(HESS_ROAD, false), drive(HESS_ROAD, true)) else { return };
+    assert!(d.ok, "{:?}", d.errors);
+    assert_eq!(plain.shape, d.shape, "never cut");
+    assert!(d.unpaved_km > 0.0);
+    eprintln!("hess: {:.1} km, {:.2} km unpaved, {:.2} km 4WD", d.distance_km, d.unpaved_km, d.hov3_km);
 }
 
 #[test]
