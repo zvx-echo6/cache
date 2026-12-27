@@ -37,6 +37,16 @@ src=$job/src; sign=$job/sign; out=$job/out/apk-${sha:0:8}
 # shellcheck disable=SC1091
 . /srv/build/tools/env.sh
 mkdir -p "$job/home" "$job/logs"
+# env.sh sets one shared GRADLE_USER_HOME for every job. The exit trap's "--stop" stops every daemon that uses that home, so one
+# job ending killed another job's build in progress (build 101043, 2026-12-26). Give this job its own home (and so its own
+# daemon folder); "--stop" then only touches this job's daemon.
+export GRADLE_USER_HOME=$job/gradle-home
+mkdir -p "$GRADLE_USER_HOME"
+# Still reuse the shared downloads: Gradle reads this dependency cache (modules-2) read-only and never copies or writes to it.
+export GRADLE_RO_DEP_CACHE=/srv/build/cache/gradle/caches
+# The wrapper distribution (about 760 MB) is shared by a symlink to avoid a download per job. This is safe for isolation: daemons
+# live under $GRADLE_USER_HOME/daemon, not wrapper/, and "--stop" only signals daemons.
+ln -sfn /srv/build/cache/gradle/wrapper "$GRADLE_USER_HOME/wrapper"
 export HOME=$job/home
 # The JVM takes user.home from the account, not from HOME; point it at the job folder too (Gradle, Kotlin daemon, Android tools).
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Duser.home=$HOME"
@@ -44,6 +54,7 @@ log() { echo "$(TZ=America/Boise date +%H:%M:%S) $*"; }
 
 cleanup() {
   rm -f "$sign/in.txt" "$sign/upload.jks" "$sign/cert.sha256" "$src/app/android/key.properties"
+  # Safe now: GRADLE_USER_HOME is per job, so this stops only this job's daemon, not other jobs' builds.
   if [[ -x $src/app/android/gradlew ]]; then (cd "$src/app/android" && ./gradlew --stop > /dev/null 2>&1) || true; fi
 }
 trap cleanup EXIT
