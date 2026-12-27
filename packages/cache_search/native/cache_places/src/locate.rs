@@ -2,7 +2,7 @@
 
 use crate::coord::{self, plus_code, usng};
 use crate::geo::{bearing_deg, compass8, dms, haversine_km, km_to_mi, round_to, valid_elevation_m, GreatCircle};
-use crate::geocoder::named_hit;
+use crate::geocoder::{is_partial, locate_hit};
 use crate::line_of_sight;
 use crate::{place_not_found, resolve_center, Geocoder, PackSet};
 use cache_tool::places::PointElevationSlot;
@@ -43,6 +43,8 @@ struct LocatedPlace {
     about: Option<String>,
     wikipedia: Option<String>,
     coordinate: Option<coord::Parsed>,
+    /// The query, when the place is only the closest match to it (its name merely starts with the query).
+    partial_for: Option<String>,
 }
 
 struct Leg {
@@ -105,8 +107,10 @@ impl LocateTool {
         if self.packs.current().is_empty() {
             return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
         }
-        let hit = named_hit(&*self.geo, name, bias).ok_or_else(|| place_not_found(name))?;
+        let hit = locate_hit(&*self.geo, name, bias).ok_or_else(|| place_not_found(name))?;
+        let partial_for = is_partial(&hit).then(|| name.trim().to_string());
         Ok(LocatedPlace {
+            partial_for,
             lat: hit.lat, lon: hit.lon, name: hit.label, address: hit.address,
             kind: hit.kind_id.zip(hit.kind_label), population: hit.population, ele_m: hit.ele_m,
             about: hit.about, wikipedia: hit.wikipedia, coordinate: None,
@@ -210,6 +214,10 @@ impl Tool for LocateTool {
         if let Some((id, label)) = &found.kind {
             out.insert("kind".into(), json!(id));
             out.insert("kind_label".into(), json!(label));
+        }
+        if let Some(query) = &found.partial_for {
+            out.insert("match".into(), json!("partial"));
+            out.insert("match_note".into(), json!(format!("closest match, not a place named '{query}'")));
         }
         if let Some(population) = found.population {
             out.insert("population".into(), json!(population));

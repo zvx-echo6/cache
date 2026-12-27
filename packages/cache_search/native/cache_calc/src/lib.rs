@@ -4,6 +4,7 @@
 //! expressions fail and a result depends on the expression alone. Dates never reach fend: the date layer (`dates`)
 //! answers them first, with `today` taken from the tool's `now` (never the system clock).
 
+mod clock;
 mod dates;
 mod rf;
 mod practical;
@@ -169,6 +170,18 @@ impl Tool for CalculateTool {
         }
 
         let deadline = Deadline { end: Instant::now() + TIME_LIMIT, fired: AtomicBool::new(false) };
+        if let Some(result) = clock::evaluate(expression) {
+            return match result {
+                Ok((result, exact)) => Ok(ToolOutput::Json(json!({
+                    "ok": true,
+                    "expression": expression,
+                    "result": result,
+                    "exact": exact,
+                    "assumptions": [clock::NOTE],
+                }))),
+                Err(detail) => Err(err("calc_failed", detail)),
+            };
+        }
         if let Some(result) = practical::evaluate(expression, ctx.now, &deadline).or_else(|| rf::evaluate(expression, &deadline)) {
             return result.map(ToolOutput::Json).map_err(|detail| err("calc_failed", detail));
         }
@@ -352,6 +365,18 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(call(input), want, "{input:?}");
         }
+    }
+
+    #[test]
+    fn clock_times_through_the_tool() {
+        let note = r#""assumptions":["24-hour clock; no date, time zone or daylight saving is applied"]"#;
+        assert_eq!(call("9:00 + 6 h"), format!(r#"{{"ok":true,"expression":"9:00 + 6 h","result":"15:00","exact":true,{note}}}"#));
+        assert_eq!(call("22:00 + 6 h"), format!(r#"{{"ok":true,"expression":"22:00 + 6 h","result":"04:00 (+1 day)","exact":true,{note}}}"#));
+        assert_eq!(call("17:30 - 09:00"), format!(r#"{{"ok":true,"expression":"17:30 - 09:00","result":"08:30","exact":true,{note}}}"#));
+        assert_eq!(call("06:15 - 22:00"), format!(r#"{{"ok":true,"expression":"06:15 - 22:00","result":"08:15 (+1 day)","exact":true,{note}}}"#));
+        assert!(call("9:00 + 6").contains(r#""type":"calc_failed""#));
+        // a name(arguments) call and a plain sum are not taken by the clock layer
+        assert_eq!(call("1 + 1"), r#"{"ok":true,"expression":"1 + 1","result":"2","exact":true,"assumptions":[]}"#);
     }
 
     #[test]
