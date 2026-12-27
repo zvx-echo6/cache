@@ -127,7 +127,7 @@ void main() {
     synthesis.complete();
     expect(await receipt, isFalse);
     await s.settled;
-    expect(engine.spoken, ['Take US 20']);
+    expect(engine.spoken, ['Take U.S. 20'], reason: 'the road number is said in words (expandRoadRefs)');
     expect(player.played, 0);
     expect(phone.said, isEmpty);
   });

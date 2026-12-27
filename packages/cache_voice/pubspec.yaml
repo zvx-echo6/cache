@@ -24,6 +24,7 @@ flutter:
   # Directions downloads the verified binary files when the phone needs them.
   assets:
     - assets/espeak-ng-data/manifest.json
+    - assets/kokoro/nav-lexicon.txt
   plugin:
     platforms:
       android:

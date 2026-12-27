@@ -1,0 +1,89 @@
+Drive north on Main Street.
+Drive northeast.
+Head south on Overland Road.
+Head west.
+Walk southwest on the trail.
+Walk southeast.
+Bike northwest on Cherry Lane.
+Turn left onto State Street.
+Turn right.
+Turn sharp left onto Federal Way.
+Turn sharp right.
+Turn slight left.
+Turn slight right onto Highway 20.
+Bear left.
+Bear right onto Garden Avenue.
+Make a left U-turn.
+Make a right U-turn at Broadway Avenue.
+Make a U-turn.
+Continue.
+Continue on Eagle Road.
+Continue for 2 miles.
+Continue straight.
+Keep left to stay on Interstate 84 West.
+Keep right to take the ramp.
+Keep straight at the fork.
+Stay straight to go onto Capitol Boulevard.
+Merge onto Interstate 84 West.
+Merge left onto the highway.
+Merge right.
+Take the exit on the right toward Nampa.
+Take the exit on the left onto Franklin Road.
+Take exit 50 on the right toward Meridian.
+Take the Interstate 84 East ramp on the left.
+Take the ramp on the right.
+Take the ramp on the left toward Caldwell.
+Take the Garden City exit.
+Enter the roundabout and take the 1st exit.
+Enter the roundabout and take the 2nd exit onto Mill Road.
+Enter the roundabout and take the 3rd exit.
+Enter the roundabout and take the 4th exit.
+Enter the roundabout and take the 5th exit.
+Enter the roundabout and take the 6th exit.
+Enter the roundabout and take the 7th exit.
+Enter the roundabout and take the 8th exit.
+Enter the roundabout and take the 9th exit.
+Enter the roundabout and take the 10th exit.
+Exit the roundabout onto Market Road.
+Enter the traffic circle and take the 2nd exit.
+Exit the traffic circle.
+Enter the rotary and take the 3rd exit.
+Take the ferry.
+Take the ferry toward the island.
+Take the stairs.
+Take the elevator.
+Take the escalator.
+Enter the building.
+Exit the building.
+Cross the street.
+Take the bus.
+Take the train.
+Go onto the sidewalk.
+Your destination is on the left.
+Your destination is on the right.
+Your destination is straight ahead.
+You have arrived at your destination.
+Then, in 500 feet, turn left.
+Turn left, then turn right.
+Continue for a half mile, then turn right onto Cole Road.
+Turn right onto Eagle Road toward Star, then merge onto the freeway.
+Turn left at the traffic light.
+Turn right at the stop sign.
+Turn left onto the one way street.
+Take the toll road.
+Take the bridge.
+Take the tunnel.
+Pass the school on your left.
+Pass the park on your right.
+Stay on the highway.
+Get on the highway.
+Leave the highway.
+Follow the road.
+Follow the trail.
+Follow the track.
+Go west on Park Boulevard.
+Go south on the avenue.
+Head north on the court.
+Head east on the circle, then turn onto the place.
+Turn onto the terrace, the trail, the way, the drive, the lane, the path and the parkway.
+Continue on the boulevard, the expressway, the turnpike, the route and the alley.
