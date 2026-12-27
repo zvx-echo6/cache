@@ -75,9 +75,9 @@ fn drive(v: &Roads, mode: TravelMode, offroad: OffroadChoice, track_grade: bool,
     env.directions(&r)
 }
 
-const OK: E = (false, "HOV2");
-const GRAVEL: E = (true, "HOV2");
-const REFUSED: E = (true, "HOV3");
+const OK: E = (false, "HOV-2");
+const GRAVEL: E = (true, "HOV-2");
+const REFUSED: E = (true, "HOV-3");
 
 #[test]
 fn the_warning_has_one_wording() {

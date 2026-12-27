@@ -586,7 +586,7 @@ impl Env<'_> {
     }
 
     /// Drive on tiles with track grade data: walk the route's own edges (`trace_route`, edge_walk) and find the first edge a car may
-    /// not take (`hov_type` HOV3 from the track grade Lua) and the unpaved km before it. The cut is at that edge's start, which is the
+    /// not take (`hov_type` "HOV-3" from the track grade Lua) and the unpaved km before it. The cut is at that edge's start, which is the
     /// end of the last allowed edge. None when the edges cannot be read (the route is then left as the router made it).
     fn car_check(&self, trip: &crate::valhalla::Trip) -> Option<CarCheck> {
         let trace = self.valhalla.trace_route(&trip.shape_encoded).ok()?;
