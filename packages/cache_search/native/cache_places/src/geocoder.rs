@@ -327,11 +327,6 @@ fn town_label(l: &LocalityRow) -> String {
 pub(crate) const GOOD_NAME_MATCH: f64 = 25.0;
 pub(crate) const NAMED_PLACE_CANDIDATES: usize = 12;
 
-/// Preserve geocoder ranking among the hits whose names match the query.
-pub(crate) fn named_hit(geo: &dyn Geocoder, name: &str, bias: Option<(f64, f64)>) -> Option<GeoHit> {
-    geo.forward(name, bias, NAMED_PLACE_CANDIDATES).into_iter().find(|hit| hit.name_match >= GOOD_NAME_MATCH)
-}
-
 /// What the `locate` tool needs of a town or a place (`name_score`): the query is its whole name (100), another whole name of
 /// it (90), its name with a typing slip (70 to 90), or the leading whole words of a name (at most 45, less one a word left
 /// over). A name that has the query only further in (at most 39: 40 less its leftover words, at least one) or shares some of its
@@ -340,7 +335,15 @@ pub(crate) fn named_hit(geo: &dyn Geocoder, name: &str, bias: Option<(f64, f64)>
 /// use this: it lists partial names.
 pub(crate) const LOCATE_NAME_MATCH: f64 = 40.0;
 
-/// The first hit that `locate` may call the place the query named.
+/// A town or place hit under this (a name that only starts with the query, at most 45) is the closest match, not a place named
+/// as asked: `locate` marks it `"match": "partial"`. A typing slip (70 or more) and a whole name (90 or more) are not marked.
+pub(crate) const PARTIAL_BELOW: f64 = 50.0;
+
+pub(crate) fn is_partial(hit: &GeoHit) -> bool {
+    hit.kind != HitKind::Address && hit.name_match < PARTIAL_BELOW
+}
+
+/// The first hit that `locate` (and `nearby`'s `near`) may call the place the query named.
 pub(crate) fn locate_hit(geo: &dyn Geocoder, name: &str, bias: Option<(f64, f64)>) -> Option<GeoHit> {
     geo.forward(name, bias, NAMED_PLACE_CANDIDATES).into_iter().find(|hit| match hit.kind {
         HitKind::Address => hit.name_match >= GOOD_NAME_MATCH,
