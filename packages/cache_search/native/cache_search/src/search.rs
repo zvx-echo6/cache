@@ -70,6 +70,9 @@ struct Opts {
     /// keywords only for this query and named in the response's `meaning_timed_out`. No limit when absent (Ask's tool calls).
     #[serde(default)]
     meaning_ms: Option<u64>,
+    /// Debug only (a bench sets it; the Ask tool never does): add `explain`, the top 50 fused candidates with their scores.
+    #[serde(default)]
+    explain: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -868,7 +871,16 @@ impl Handle {
 
         // Fuse keyword and meaning by rank, with a bounded bonus for proximity in relevant passage bodies.
         // A point found by both uses the vector list's payload.
+        let mut explain_rows: Vec<Value> = Vec::new();
         let order: Vec<Entry> = if libs.is_empty() {
+            if opts.explain {
+                explain_rows = merged
+                    .iter()
+                    .take(50)
+                    .enumerate()
+                    .map(|(i, m)| json!({"rank": i + 1, "address": m.addr, "fused": m.score, "keyword_raw": m.raw, "dense_score": Value::Null}))
+                    .collect();
+            }
             merged.iter().map(entry_of).collect()
         } else {
             let mut by_addr: HashMap<String, Entry> = HashMap::new();
@@ -887,7 +899,19 @@ impl Handle {
                 }
                 rank_lists.push(l);
             }
-            apply_fused_floor(rank_hybrid(&rank_lists, &merged), self.min_fused_score)
+            let fused = rank_hybrid(&rank_lists, &merged);
+            if opts.explain {
+                // debug only: the top 50 fused candidates with the scores that made them, before any floor or cap
+                let kw_raw: HashMap<&str, f32> = merged.iter().map(|m| (m.addr.as_str(), m.raw)).collect();
+                let dense: HashMap<&str, f32> = libs.iter().flat_map(|(_, h)| h.iter().map(|x| (x.address.as_str(), x.score))).collect();
+                explain_rows = fused
+                    .iter()
+                    .take(50)
+                    .enumerate()
+                    .map(|(i, (a, s))| json!({"rank": i + 1, "address": a, "fused": s, "keyword_raw": kw_raw.get(a.as_str()), "dense_score": dense.get(a.as_str())}))
+                    .collect();
+            }
+            apply_fused_floor(fused, self.min_fused_score)
                 .into_iter()
                 .filter_map(|(a, _)| by_addr.remove(&a))
                 .collect()
@@ -1174,7 +1198,7 @@ impl Handle {
                 }
             }
         }
-        Ok(json!({
+        let mut out = json!({
             "results": results,
             "total_estimate": per.iter().map(|p| p.count).sum::<usize>()
                 + lib_kw.iter().map(|k| k.count).sum::<usize>()
@@ -1184,8 +1208,11 @@ impl Handle {
             "vector_sources": vector_sources,
             "keyword_only_sources": keyword_only,
             "meaning_timed_out": meaning_timed_out,
-        })
-        .to_string())
+        });
+        if opts.explain {
+            out["explain"] = Value::Array(explain_rows);
+        }
+        Ok(out.to_string())
     }
 
     /// `snippet` if it is text of the article's main content, else a snippet cut from the main text around the first
