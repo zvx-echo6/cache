@@ -109,6 +109,7 @@ void main() {
     testWidgets('a plain text field, and an empty tel field, show no link', (tester) async {
       await tester.pumpWidget(field(const LogField(fid: 'f3', label: 'Call sign', type: FieldType.text), '2085550100'));
       expect(find.byKey(const ValueKey('contact-link-tel:2085550100')), findsNothing);
+      await tester.pumpWidget(const SizedBox());
       await tester.pumpWidget(field(const LogField(fid: 'f1', label: 'Phone', type: FieldType.text, format: 'tel'), null));
       expect(find.byWidgetPredicate((w) => w.key is ValueKey && '${(w.key as ValueKey).value}'.startsWith('contact-link-')), findsNothing);
     });

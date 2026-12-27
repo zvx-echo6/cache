@@ -1157,7 +1157,7 @@ fn field_format_hint_round_trips_and_unknown_keys_are_ignored() {
         {"label": "Site", "type": "text", "format": "url"},
         {"label": "Plain", "type": "text", "colour": "red"}]});
     let id = new_log(&nb, def);
-    let l = call(&nb, "notebook_get", json!({"id": id}));
+    let l = call(&nb, "notebook", json!({"id": id}));
     let fields = l["def"]["fields"].as_array().unwrap();
     assert_eq!(fields[0]["format"], "tel");
     assert_eq!(fields[1]["format"], "email");
