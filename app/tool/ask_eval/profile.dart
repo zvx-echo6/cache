@@ -74,7 +74,7 @@ Future<SearchCore> openProfile(Directory profile, String shim, DateTime clock) a
   }
 }
 
-Future<ActionRegistry> installActions(SearchCore core, String model) async {
+Future<ActionRegistry> installActions(SearchCore core, String model, EvalState state) async {
   final registry = ActionRegistry();
   final status = await core.status();
   Future<List<SetupItem>> empty() async => [];
@@ -94,12 +94,23 @@ Future<ActionRegistry> installActions(SearchCore core, String model) async {
       webSearch: () async => [const SetupItem('Web search', 'Off')],
       places: empty,
       models: () async => [const SetupItem('Model', 'Comparison arm')],
-      location: () async => [const SetupItem('Location', 'Boise, Idaho')],
+      location: () async => [SetupItem('Location', state.locationName)],
     ),
+    // Saving a place needs no screen in the app (the action's card is the confirmation), so the evaluation records the
+    // save and answers as the app would; the harness writes the saves into the question's result.
     places: PlacesDeps(
       save: ({required name, required lat, required lon, label}) async =>
-          noUi(),
-      list: () async => [],
+          state.save(name: name, lat: lat, lon: lon, label: label),
+      list: () async => [
+        for (final (i, p) in state.saved.indexed)
+          SavedPlaceRecord(
+            key: 'eval-${i + 1}',
+            name: p['name'] as String,
+            lat: p['lat'] as double,
+            lon: p['lon'] as double,
+            label: p['label'] as String?,
+          ),
+      ],
     ),
     watch: WatchDeps(
       choices: () async => [
@@ -120,6 +131,12 @@ Future<ActionRegistry> installActions(SearchCore core, String model) async {
     ),
   );
   await actions.publishAll();
+  // Setup status reports the replay clock, the same "now" the model is told, not the machine's clock. The app's own
+  // handler takes the time from DateTime.now; the evaluation publishes the same definition with the replay clock.
+  final setup = actions.setup;
+  registry.publish('app', [kSetupStatusDefinition], {
+    'app.setup_status': (f) => runSetupStatus(setup, f, now: () => state.clock),
+  });
   final installed = await core.actSetDefinitions([
     ...registry.definitions,
     ...notebookActions([]),
@@ -129,4 +146,30 @@ Future<ActionRegistry> installActions(SearchCore core, String model) async {
     throw StateError('Core did not install the evaluation actions: $installed');
   }
   return registry;
+}
+
+/// What the evaluation's stand-in screens hold for the question being run: where the phone is (per question) and the
+/// places the assistant saved. The harness writes the saves into that question's result row.
+class EvalState {
+  EvalState({required this.clock});
+
+  /// The replay clock: setup status reports this time, the same "now" the model is told.
+  final DateTime clock;
+  String locationName = 'Boise, Idaho';
+  final List<Map<String, dynamic>> saved = [];
+  var _next = 1;
+
+  /// A save made during the evaluation: recorded and answered as the app's saved place would be.
+  SavedPlaceRecord save({required String name, required double lat, required double lon, String? label}) {
+    final record = SavedPlaceRecord(key: 'eval-${_next++}', name: name, lat: lat, lon: lon, label: label);
+    saved.add({'name': name, 'lat': lat, 'lon': lon, 'label': ?label});
+    return record;
+  }
+
+  /// Before each question: that question's location, and no saves carried over from the one before.
+  void startQuestion(String location) {
+    locationName = location;
+    saved.clear();
+    _next = 1;
+  }
 }

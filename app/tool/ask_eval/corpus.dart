@@ -52,9 +52,38 @@ List<Row> loadQuestions(File corpus, {File? review}) {
   return ordered;
 }
 
-Row labelScore(Row row, {required bool library, required bool live}) {
-  final requiresLibrary = row['offline_answerable'] != 'no';
-  final needsLive = row['time_sensitive'] == 'yes';
+/// A JSONL file of objects keyed by their "id" (the locations and labels files beside the corpus).
+Map<String, Row> loadById(File file) {
+  final byId = <String, Row>{};
+  for (final line in file.readAsLinesSync()) {
+    if (line.trim().isEmpty) continue;
+    final row = jsonDecode(line) as Row;
+    final id = row['id'];
+    if (id is! String || id.isEmpty || byId.containsKey(id)) {
+      throw FormatException('Invalid or duplicate id in ${file.path}: $id');
+    }
+    byId[id] = row;
+  }
+  return byId;
+}
+
+/// Which tools a question needed, scored against what the model did. With a corrected label (labels.jsonl: `needs` is
+/// the list of tools the answer needs, e.g. ["search", "live_data:openmeteo-forecast"]) the library is required only
+/// when `needs` has "search", and live data only when it has a live_data entry. Without one, the corpus's own labels
+/// apply, except that a pure calculation (needs "CALC" alone) does not require the library.
+Row labelScore(Row row, {required bool library, required bool live, Row? label}) {
+  final bool requiresLibrary;
+  final bool needsLive;
+  if (label != null) {
+    final needs = [for (final n in label['needs'] as List) n as String];
+    requiresLibrary = needs.contains('search');
+    needsLive = needs.any((n) => n == 'live_data' || n.startsWith('live_data:'));
+  } else {
+    final corpusNeeds = '${row['needs'] ?? ''}'.split(',').map((n) => n.trim()).where((n) => n.isNotEmpty).toSet();
+    final pureCalculation = corpusNeeds.isNotEmpty && corpusNeeds.every((n) => n == 'CALC');
+    requiresLibrary = row['offline_answerable'] != 'no' && !pureCalculation;
+    needsLive = row['time_sensitive'] == 'yes';
+  }
   final misses = [
     if (requiresLibrary && !library) 'missed_library',
     if (needsLive && !live) 'missed_live',
@@ -65,6 +94,8 @@ Row labelScore(Row row, {required bool library, required bool live}) {
     'live_attempted': live,
     'library_required': requiresLibrary,
     'live_required': needsLive,
+    'label_source': label != null ? 'labels' : 'corpus',
+    if (label != null) 'should_say_not_found': label['intended_unanswerable'] == true,
     'misses': misses,
     'label_match': misses.isEmpty,
   };

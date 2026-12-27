@@ -179,7 +179,13 @@ void main() {
       replayClock,
     );
     addTearDown(core.close);
-    final registry = await installActions(core, identity['repo'] as String);
+    final state = EvalState(clock: replayClock);
+    final registry = await installActions(core, identity['repo'] as String, state);
+    // Test data beside the corpus (both optional): each question's stated location, and corrected labels.
+    final locationsPath = Platform.environment['ASK_LOCATIONS'];
+    final locations = locationsPath == null ? <String, Row>{} : loadById(File(locationsPath));
+    final labelsPath = Platform.environment['ASK_LABELS'];
+    final labels = labelsPath == null ? <String, Row>{} : loadById(File(labelsPath));
     final schemas = await core.toolSchemas();
     final names = [for (final schema in schemas) schema['function']['name']];
     expect(names, containsAll(['search', 'read', 'calculate', 'live_data']));
@@ -232,6 +238,11 @@ void main() {
         'schemas': schemas,
         'embed_model': embedPath,
         'location': [43.615, -116.202],
+        'locations_file': locationsPath,
+        'locations_sha256': locationsPath == null ? null : (await sha256.bind(File(locationsPath).openRead()).first).toString(),
+        'labels_file': labelsPath,
+        'labels_sha256': labelsPath == null ? null : (await sha256.bind(File(labelsPath).openRead()).first).toString(),
+        'setup_status_clock': replayClock.toIso8601String(),
         'network': 'offline',
         'sources': [
           for (final s in sources)
@@ -254,6 +265,14 @@ void main() {
       for (final row in questions) {
         final numbering = CoreNumbering(core.newConversation);
         final now = replayClock;
+        // The question's stated location, else the fixed Boise city centre.
+        final at = locations[row['id']];
+        final lat = (at?['lat'] as num?)?.toDouble() ?? 43.615;
+        final lon = (at?['lon'] as num?)?.toDouble() ?? -116.202;
+        final placeName = at?['name'] as String? ?? 'Boise, Idaho';
+        await core.setLocation(lat, lon, accuracyM: 100, fixedAt: replayClock.toUtc().toIso8601String());
+        state.startQuestion(placeName);
+        final label = labels[row['id']];
         final loop = ToolLoop(
           enableThinking: false,
           backend: profilePhases && !probeIds.contains(row['id'])
@@ -291,12 +310,16 @@ void main() {
                 'source_set',
               ])
                 key: row[key],
+              'location': {'name': placeName, 'lat': lat, 'lon': lon},
+              'saved_places': [...state.saved],
+              'labels': ?label,
               ...result,
               if (result['status'] == 'completed')
                 ...labelScore(
                   row,
                   library: result['library_attempted'],
                   live: result['live_attempted'],
+                  label: label,
                 ),
             }),
           );
