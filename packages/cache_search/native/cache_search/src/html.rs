@@ -734,6 +734,76 @@ pub fn snippet_from_text(text: &str, max: usize) -> String {
     format!("{}\u{2026}", cut.trim_end_matches(|c: char| c.is_ascii_punctuation() && c != '.'))
 }
 
+/// Whether the text word `word` (lowercased, edge punctuation already stripped) is the query term `term`. Words and terms
+/// of 4 or more letters also match when one starts with the other (a plural or an ending).
+fn word_is_term(word: &str, term: &str) -> bool {
+    word == term || (word.chars().count() >= 4 && term.chars().count() >= 4 && (word.starts_with(term) || term.starts_with(word)))
+}
+
+/// A snippet of about `window` chars from `text` (whitespace collapsed) that best matches the query `terms` (lowercase
+/// words): the stretch of whole words with the most different terms in it (then the most term hits; the earliest on a tie),
+/// with `…` at each end that is cut. The whole text when it fits in `window`; the start of the text when no term occurs.
+pub fn match_window_snippet(text: &str, terms: &[String], window: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if window == 0 {
+        return String::new();
+    }
+    if flat.chars().count() <= window {
+        return flat;
+    }
+    // each word: char start, char end, byte start, byte end, the index of the term it is (if any)
+    let mut words: Vec<(usize, usize, usize, usize, Option<usize>)> = Vec::new();
+    let (mut ci, mut start): (usize, Option<(usize, usize)>) = (0, None);
+    let flat_end = flat.len();
+    for (bi, ch) in flat.char_indices().chain(std::iter::once((flat_end, ' '))) {
+        if ch == ' ' {
+            if let Some((cs, bs)) = start.take() {
+                let raw = &flat[bs..bi];
+                let w: String = raw.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+                let t = if w.is_empty() { None } else { terms.iter().position(|t| word_is_term(&w, t)) };
+                words.push((cs, ci, bs, bi, t));
+            }
+        } else if start.is_none() {
+            start = Some((ci, bi));
+        }
+        ci += 1;
+    }
+    let mut best: Option<(usize, usize, usize, usize)> = None; // (distinct, hits, first word, last word)
+    for i in 0..words.len() {
+        let mut j = i;
+        while j + 1 < words.len() && words[j + 1].1 - words[i].0 <= window {
+            j += 1;
+        }
+        let mut seen = vec![false; terms.len()];
+        let (mut distinct, mut hits) = (0, 0);
+        for w in &words[i..=j] {
+            if let Some(t) = w.4 {
+                hits += 1;
+                if !seen[t] {
+                    seen[t] = true;
+                    distinct += 1;
+                }
+            }
+        }
+        if best.is_none_or(|b| (distinct, hits) > (b.0, b.1)) {
+            best = Some((distinct, hits, i, j));
+        }
+    }
+    let Some((distinct, _, i, j)) = best else { return snippet_from_text(&flat, window) };
+    if distinct == 0 {
+        return snippet_from_text(&flat, window);
+    }
+    let mut out = String::new();
+    if i > 0 {
+        out.push('\u{2026}');
+    }
+    out.push_str(&flat[words[i].2..words[j].3]);
+    if j + 1 < words.len() {
+        out.push('\u{2026}');
+    }
+    out
+}
+
 /// Tidy a search-engine snippet fragment (already plain text, at most `max` chars): collapse whitespace; if it
 /// does not end at a sentence end, cut back to one that keeps at least 40% of it.
 pub fn tidy_fragment(frag: &str) -> String {
@@ -1082,5 +1152,43 @@ mod tests {
         assert_eq!(attr_value("div ROLE=Main>", "role").as_deref(), Some("Main"));
         assert_eq!(attr_value("div data-x=\"role=main\">", "role"), None);
         assert_eq!(attr_value("input disabled aria-hidden=true >", "aria-hidden").as_deref(), Some("true"));
+    }
+
+    fn terms(w: &[&str]) -> Vec<String> {
+        w.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn match_window_shows_the_part_with_the_query_words() {
+        let filler = "Preparation involves checking all your equipment before the trip. ".repeat(20);
+        let text = format!("{filler}Use a signal mirror to aim reflected sunlight at a distant aircraft. {filler}");
+        let s = match_window_snippet(&text, &terms(&["signal", "mirror", "aircraft"]), 300);
+        assert!(s.contains("signal mirror") && s.contains("aircraft"), "{s}");
+        assert!(s.starts_with('\u{2026}') && s.ends_with('\u{2026}'), "cut at both ends: {s}");
+        assert!(s.chars().count() <= 302, "about the window: {}", s.chars().count());
+        // cut at word boundaries: no word is split
+        assert!(s.trim_matches('\u{2026}').split(' ').all(|w| text.contains(w)), "{s}");
+    }
+
+    #[test]
+    fn match_window_start_whole_text_and_no_match() {
+        let t = terms(&["water"]);
+        assert_eq!(match_window_snippet("Short  water\ntext.", &t, 100), "Short water text.");
+        // a match at the start has no leading ellipsis, only a trailing one
+        let text = format!("Water first. {}", "filler words here ".repeat(40));
+        let s = match_window_snippet(&text, &t, 100);
+        assert!(s.starts_with("Water first.") && s.ends_with('\u{2026}'), "{s}");
+        // no query word in the passage: the start of the passage, as before
+        let s = match_window_snippet(&text, &terms(&["zeppelin"]), 100);
+        assert_eq!(s, snippet_from_text(&text, 100));
+        assert_eq!(match_window_snippet(&text, &t, 0), "");
+    }
+
+    #[test]
+    fn match_window_prefers_more_different_terms_then_more_hits() {
+        let pad = "lorem ipsum dolor sit amet ".repeat(30);
+        let text = format!("water water water {pad}fire water {pad}");
+        let s = match_window_snippet(&text, &terms(&["water", "fire"]), 60);
+        assert!(s.contains("fire") && s.contains("water"), "two different terms beat three hits of one: {s}");
     }
 }

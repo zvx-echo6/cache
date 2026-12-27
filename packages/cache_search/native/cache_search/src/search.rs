@@ -277,6 +277,25 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
     })
 }
 
+/// The most passages of one book (library `src_i`, document `book`) a result list shows.
+const LIB_HITS_PER_BOOK: usize = 2;
+
+/// The window of a library passage shown as its snippet: the part that best matches the query (chars).
+const LIB_SNIPPET_WINDOW: usize = 600;
+
+/// Take one of the `LIB_HITS_PER_BOOK` slots of a book; false when the book has used them (a hit with no book name is never capped).
+fn take_book_slot(per_book: &mut HashMap<(usize, String), usize>, src_i: usize, book: &str) -> bool {
+    if book.is_empty() {
+        return true;
+    }
+    let n = per_book.entry((src_i, book.to_string())).or_insert(0);
+    if *n >= LIB_HITS_PER_BOOK {
+        return false;
+    }
+    *n += 1;
+    true
+}
+
 /// Drop the fused hits scoring below `floor` (a `floor` of 0 or less keeps all).
 fn apply_fused_floor(mut fused: Vec<(String, f64)>, floor: f64) -> Vec<(String, f64)> {
     if floor > 0.0 {
@@ -914,6 +933,7 @@ impl Handle {
         }
         let mut seen: HashSet<String> = HashSet::new();
         let mut per_pdf: HashMap<(usize, String), usize> = HashMap::new();
+        let mut per_book: HashMap<(usize, String), usize> = HashMap::new();
         let mut first_pdf_of_text: HashMap<String, (usize, String)> = HashMap::new();
         let mut shown: Vec<Shown> = Vec::new();
         // a few more than asked for: results that repeat an earlier one (same title, same snippet) are dropped below
@@ -950,6 +970,9 @@ impl Handle {
                         continue;
                     }
                     if seen.insert(h.key.clone()) {
+                        if !take_book_slot(&mut per_book, libs[li].0, &h.book) {
+                            continue;
+                        }
                         shown.push(Shown::Lib(libs[li].0, Box::new(h.clone())));
                     }
                 }
@@ -964,6 +987,9 @@ impl Handle {
                     };
                     if let Some(h) = hit.filter(|h| !weak_libs.contains(&src_i) || h.exempt_from_strong_match) {
                         if seen.insert(h.key.clone()) {
+                            if !take_book_slot(&mut per_book, src_i, &h.book) {
+                                continue;
+                            }
                             shown.push(Shown::Lib(src_i, Box::new(h)));
                         }
                     }
@@ -991,7 +1017,7 @@ impl Handle {
                         results.push(json!({
                             "address": h.address,
                             "title": h.title,
-                            "snippet": h.snippet,
+                            "snippet": html::match_window_snippet(&h.text, &words, LIB_SNIPPET_WINDOW),
                             "source_id": l.id(),
                             "source_kind": "library",
                             "source_title": l.settings.title,
@@ -1559,6 +1585,19 @@ mod tests {
         assert_eq!(order(&m), vec![(0, 0), (1, 0), (0, 1)]);
         // per-source normalisation: the weak source's best hit scores 1.0*coverage, not its tiny raw score
         assert!((m[1].score - 0.67).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_book_gets_at_most_two_slots_per_library() {
+        let mut m = HashMap::new();
+        assert!(take_book_slot(&mut m, 0, "book-a"));
+        assert!(take_book_slot(&mut m, 0, "book-a"));
+        assert!(!take_book_slot(&mut m, 0, "book-a"), "third passage of the same book");
+        assert!(take_book_slot(&mut m, 0, "book-b"), "another book");
+        assert!(take_book_slot(&mut m, 1, "book-a"), "the same name in another library is another book");
+        for _ in 0..5 {
+            assert!(take_book_slot(&mut m, 0, ""), "no book name: never capped");
+        }
     }
 
     #[test]
