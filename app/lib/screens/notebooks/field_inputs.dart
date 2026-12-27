@@ -48,6 +48,15 @@ class _FieldInputState extends State<FieldInput> {
         _ => '',
       };
 
+  /// A different field in the same place (the list changed): start from its own value. The same field with a new value is the person
+  /// typing, which the parent passes back on every key, so the text and cursor are left alone.
+  @override
+  void didUpdateWidget(FieldInput old) {
+    super.didUpdateWidget(old);
+    final a = old.field, b = widget.field;
+    if (a.fid != b.fid || a.label != b.label || a.type != b.type || a.format != b.format) _text.text = _initial();
+  }
+
   @override
   void dispose() {
     _text.dispose();

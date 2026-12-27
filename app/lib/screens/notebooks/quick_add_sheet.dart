@@ -209,6 +209,7 @@ class _QuickAddSheetState extends State<QuickAddSheet> {
               for (final f in def.visible)
                 if (f.fid != null)
                   FieldInput(
+                    key: ValueKey('field-input-${f.fid ?? f.label}'),
                     field: f,
                     value: _values[f.fid],
                     last: widget.entry == null ? _last?.values[f.fid] : null,
