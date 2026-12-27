@@ -84,6 +84,7 @@ class MainActivity : FlutterActivity() {
     private val pendingFiles = ArrayList<HashMap<String, String>>()
 
     private fun readFile(i: Intent?) {
+        if (i != null && (i.action == Intent.ACTION_SEND || i.action == Intent.ACTION_SEND_MULTIPLE)) { readShared(i); return }
         if (i == null || i.action != Intent.ACTION_VIEW) return
         if ((i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
         val uri = i.data ?: return
@@ -100,6 +101,63 @@ class MainActivity : FlutterActivity() {
             override fun error(code: String, message: String?, details: Any?) {}
             override fun notImplemented() {}
         })
+    }
+
+    // A contact shared to Cache from the share menu (ACTION_SEND or ACTION_SEND_MULTIPLE; the manifest offers Cache for vCard types
+    // only). Each shared URI is copied and offered exactly as an opened file is. Some contacts apps send the card as text in
+    // EXTRA_TEXT instead of a stream: vCard text is written to contact.vcf and offered the same way.
+    @Suppress("DEPRECATION") // the typed getParcelableExtra calls exist from API 33; below that the old calls are the only ones
+    private fun readShared(i: Intent) {
+        if ((i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val uris = ArrayList<Uri>()
+        if (i.action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = if (Build.VERSION.SDK_INT >= 33) i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                       else i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+            if (list != null) uris.addAll(list)
+        } else {
+            val one = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                      else i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            if (one != null) uris.add(one)
+        }
+        for (uri in uris) {
+            val scheme = uri.scheme?.lowercase() ?: continue
+            if (scheme != "content" && scheme != "file") continue
+            val mime = i.type ?: contentResolver.getType(uri)
+            val name = incomingName(uri, mime)
+            offerFile(hashMapOf("name" to name, "path" to (copyIncoming(uri, name)?.absolutePath ?: "")))
+        }
+        if (uris.isEmpty()) {
+            val text = i.getStringExtra(Intent.EXTRA_TEXT)
+            if (text != null && text.trimStart().startsWith("BEGIN:VCARD", ignoreCase = true)) {
+                offerFile(hashMapOf("name" to "contact.vcf", "path" to (writeIncomingText("contact.vcf", text)?.absolutePath ?: "")))
+            }
+        }
+        // Cleared so a re-created activity does not deliver the same share again.
+        i.removeExtra(Intent.EXTRA_STREAM)
+        i.removeExtra(Intent.EXTRA_TEXT)
+    }
+
+    // The same hold-and-push as an opened file gets in readFile: held until Dart takes it, and pushed to a running Dart.
+    private fun offerFile(item: HashMap<String, String>) {
+        pendingFiles.add(item)
+        fileChannel?.invokeMethod("opened", item, object : MethodChannel.Result {
+            override fun success(result: Any?) { pendingFiles.remove(item) }
+            override fun error(code: String, message: String?, details: Any?) {}
+            override fun notImplemented() {}
+        })
+    }
+
+    // Shared text written to a file in the same place copyIncoming writes (a fresh folder under cache/incoming).
+    private fun writeIncomingText(name: String, text: String): File? {
+        try {
+            val folder = File(File(cacheDir, "incoming"), System.nanoTime().toString())
+            if (!folder.mkdirs()) return null
+            val file = File(folder, name)
+            file.writeText(text)
+            return file
+        } catch (e: Exception) {
+            return null
+        }
     }
 
     // The file's name as the sender gives it (or the URI's last part), safe to use as a file name, with an extension the Dart side
@@ -121,6 +179,7 @@ class MainActivity : FlutterActivity() {
                 "application/gpx+xml" -> ".gpx"
                 "application/vnd.google-earth.kml+xml" -> ".kml"
                 "text/markdown", "text/x-markdown" -> ".md"
+                "text/vcard", "text/x-vcard" -> ".vcf"
                 else -> ""
             }
         }
