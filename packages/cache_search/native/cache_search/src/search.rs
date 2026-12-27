@@ -277,6 +277,14 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
     })
 }
 
+/// Drop the fused hits scoring below `floor` (a `floor` of 0 or less keeps all).
+fn apply_fused_floor(mut fused: Vec<(String, f64)>, floor: f64) -> Vec<(String, f64)> {
+    if floor > 0.0 {
+        fused.retain(|(_, s)| *s >= floor);
+    }
+    fused
+}
+
 /// Share of a hit's score factor that comes from its title coverage (the rest from its overall coverage).
 const TITLE_WEIGHT: f64 = 0.5;
 
@@ -295,8 +303,8 @@ struct KwItem {
 /// its raw score over the best raw score of its source (for a Xapian source the raw score is libzim's percentage, which
 /// is 100 for the source's best hit). The device Library can also qualify by its independently normalized body
 /// score scaled by proximity. The merge uses the stronger relevance score. A hit counts as good only when its coverage is at
-/// least `min_cov` and its `rel` at least `min_rel`; the others are dropped unless fewer than `need` good hits would
-/// remain, in which case the best of the dropped ones fill up to `need` (after all the good ones). An exact Xapian
+/// least `min_cov` and its `rel` at least `min_rel`; the others are dropped, never used to fill up to `need` (`_need` is
+/// kept for the callers and no longer used). An exact Xapian
 /// title keeps its existing priority. Close matches in a qualifying passage body earn a bounded score bonus.
 #[cfg(test)]
 fn merge_keyword(lists: &[Vec<KwItem>], min_cov: f32, min_rel: f32, need: usize) -> Vec<Merged> {
@@ -306,7 +314,7 @@ fn merge_keyword(lists: &[Vec<KwItem>], min_cov: f32, min_rel: f32, need: usize)
 
 /// [`merge_keyword`] where lists with the same `group` are normalised against the best raw score of the whole group (the list
 /// of a ZIM and the list of its PDF index are one group when both are Tantivy BM25).
-fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, min_rel: f32, need: usize) -> Vec<Merged> {
+fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, min_rel: f32, _need: usize) -> Vec<Merged> {
     let mut all: Vec<Merged> = Vec::new();
     for (si, l) in lists.iter().enumerate() {
         let top = lists
@@ -341,16 +349,9 @@ fn merge_keyword_grouped(lists: &[Vec<KwItem>], group: &[usize], min_cov: f32, m
             .then_with(|| a.addr.cmp(&b.addr))
     };
     all.sort_by(cmp);
-    let kept = all.iter().filter(|m| m.pass).count();
-    if kept >= need {
-        all.retain(|m| m.pass);
-        all
-    } else {
-        // kept ones first, then the best of the rest
-        let (mut a, b): (Vec<_>, Vec<_>) = all.into_iter().partition(|m| m.pass);
-        a.extend(b);
-        a
-    }
+    // Hits that failed the coverage / relevance checks are never added back to fill the list.
+    all.retain(|m| m.pass);
+    all
 }
 
 /// The tokens `an` produces for `text`.
@@ -867,7 +868,10 @@ impl Handle {
                 }
                 rank_lists.push(l);
             }
-            rank_hybrid(&rank_lists, &merged).into_iter().filter_map(|(a, _)| by_addr.remove(&a)).collect()
+            apply_fused_floor(rank_hybrid(&rank_lists, &merged), self.min_fused_score)
+                .into_iter()
+                .filter_map(|(a, _)| by_addr.remove(&a))
+                .collect()
         };
 
         // The guide gate: the app's guide is a library like any other, but a query that is not about the app should not
@@ -1532,7 +1536,7 @@ mod tests {
         let merged = merge_keyword(&lists, 0.5, 0.5, 2);
         assert_eq!(order(&merged), [(1, 0), (0, 0)]);
         let fallback = merge_keyword(&lists, 0.5, 0.5, 3);
-        assert_eq!(fallback[2].proximity, 0.0);
+        assert_eq!(fallback.len(), 2, "the failing hit is not added to fill");
     }
 
     #[test]
@@ -1558,19 +1562,29 @@ mod tests {
     }
 
     #[test]
-    fn merge_keyword_fills_up_to_need_when_too_few_pass() {
+    fn fused_floor_drops_weak_hits_and_is_off_at_zero() {
+        let fused = rrf(&[l(&["a", "b", "c"]), l(&["a", "x"])]);
+        assert_eq!(fused.len(), 4);
+        assert_eq!(apply_fused_floor(fused.clone(), 0.0).len(), 4, "off by default");
+        let kept = apply_fused_floor(fused, 0.02);
+        assert_eq!(kept.len(), 1, "only the hit in both lists reaches 0.02");
+        assert_eq!(kept[0].0, "a");
+    }
+
+    #[test]
+    fn merge_keyword_never_fills_with_hits_that_failed_the_checks() {
+        // nothing passes: nothing is returned, however many are asked for
         let lists = vec![vec![(10.0, 0.2), (9.0, 0.4)], vec![(5.0, 0.3)]];
         let m = merge_keyword(&addr(&lists), 0.5, 0.0, 3);
-        assert_eq!(m.len(), 3, "nothing passes, so the best ones are all kept");
-        assert_eq!(order(&m), vec![(0, 1), (1, 0), (0, 0)]); // by normalised score x coverage
+        assert!(m.is_empty());
         // enough pass: the rest are dropped
         let lists = vec![vec![(10.0, 1.0), (9.0, 0.1)], vec![(5.0, 0.9)]];
         let m = merge_keyword(&addr(&lists), 0.5, 0.0, 2);
         assert_eq!(order(&m), vec![(0, 0), (1, 0)]);
-        // passing hits stay ahead of fillers even when a filler scores higher
+        // too few pass: only the passing one stays
         let lists = vec![vec![(10.0, 0.45), (1.0, 0.9)]];
         let m = merge_keyword(&addr(&lists), 0.5, 0.0, 2);
-        assert_eq!(order(&m), vec![(0, 1), (0, 0)]);
+        assert_eq!(order(&m), vec![(0, 1)]);
     }
 
 
@@ -1733,8 +1747,8 @@ mod tests {
         ];
         let m = merge_keyword(&lists, 0.5, 0.5, 2);
         assert_eq!(order(&m), vec![(0, 0), (0, 1)], "enough good hits: the weak ones are dropped");
-        // asked for 4 while only two are good: the dropped ones follow the good ones, best score first
+        // asked for 4 while only two are good: the dropped ones are not used to fill
         let m = merge_keyword(&lists, 0.5, 0.5, 4);
-        assert_eq!(order(&m), vec![(0, 0), (0, 1), (2, 0), (1, 0), (2, 1)], "then 1.0 x 0.4, 1.0 x 0.34, 0.3 x 1.0");
+        assert_eq!(order(&m), vec![(0, 0), (0, 1)]);
     }
 }
