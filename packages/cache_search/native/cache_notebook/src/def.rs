@@ -8,6 +8,8 @@ use serde_json::{json, Map, Value};
 /// The most visible fields a notebook has (When and Notes are not fields).
 pub const MAX_FIELDS: usize = 12;
 pub const FIELD_TYPES: [&str; 6] = ["text", "number", "yes_no", "choice", "place", "photo"];
+/// The display hints a text field may carry. An unknown hint is dropped, so older and newer apps agree on plain text.
+pub const FIELD_FORMATS: [&str; 2] = ["tel", "email"];
 pub(crate) const MAX_NAME: usize = 80;
 const MAX_LABEL: usize = 60;
 const MAX_UNIT: usize = 20;
@@ -21,6 +23,8 @@ pub struct Field {
     pub kind: String,
     pub unit: Option<String>,
     pub choices: Option<Vec<String>>,
+    /// An optional display hint on a text field: `"tel"` or `"email"` (tap to call or write). Anything else is left out.
+    pub format: Option<String>,
     pub hidden: bool,
 }
 
@@ -35,6 +39,9 @@ impl Field {
         }
         if let Some(c) = &self.choices {
             m.insert("choices".into(), json!(c));
+        }
+        if let Some(f) = &self.format {
+            m.insert("format".into(), json!(f));
         }
         if self.hidden {
             m.insert("hidden".into(), json!(true));
@@ -288,5 +295,6 @@ fn parse_field(v: &Value) -> Result<Field> {
         (true, _) => return Err(Error::bad(format!("{label}: a choice field needs its choices"))),
     };
     let hidden = o.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-    Ok(Field { fid, label, kind: kind.to_string(), unit, choices, hidden })
+    let format = o.get("format").and_then(Value::as_str).filter(|f| kind == "text" && FIELD_FORMATS.contains(f)).map(str::to_string);
+    Ok(Field { fid, label, kind: kind.to_string(), unit, choices, format, hidden })
 }

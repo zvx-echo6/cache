@@ -103,6 +103,8 @@ To find a note later, use "Search" on the Notebooks screen, or the Home search b
 
 A Contacts notebook is for people and how to reach them. Each entry has the person's name as its title. It has "Phone", "Email", "Call sign" and "Address" fields. Put anything else in the body.
 
+Tap a phone number to call it, or an email address to write to it. When a contact has more than one, each one is its own link.
+
 Contacts sync with groups like any other notebook.
 
 To send a contact:

@@ -1147,3 +1147,21 @@ fn a_notebook_remembers_the_list_it_came_from_in_the_same_step_and_forgets_it_wi
 }
 
 mod tracks;
+
+#[test]
+fn field_format_hint_round_trips_and_unknown_keys_are_ignored() {
+    let (nb, _t) = notebook("format");
+    let def = json!({"name": "People test", "fields": [
+        {"label": "Phone", "type": "text", "format": "tel"},
+        {"label": "Email", "type": "text", "format": "email"},
+        {"label": "Site", "type": "text", "format": "url"},
+        {"label": "Plain", "type": "text", "colour": "red"}]});
+    let id = new_log(&nb, def);
+    let l = call(&nb, "notebook_get", json!({"id": id}));
+    let fields = l["def"]["fields"].as_array().unwrap();
+    assert_eq!(fields[0]["format"], "tel");
+    assert_eq!(fields[1]["format"], "email");
+    assert!(fields[2].get("format").is_none()); // an unknown format is plain text
+    assert!(fields[3].get("format").is_none());
+    assert!(fields[3].get("colour").is_none());
+}
