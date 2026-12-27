@@ -28,8 +28,8 @@ pub struct Current {
     /// "places" for places; absent for routing (whose current.json predates the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<String>,
-    /// 1 when the build's tiles carry the track grade marks (`hov_type` HOV3 on, and only on, ways a car may not take). Absent: no grade data, the app
-    /// does not check tracks. Kept in `meta` per build when the app sees it, so it is known for the build on the device.
+    /// 1 when the build's tiles carry the track grade marks (`hov_type` HOV3 on ways that may need 4WD or high clearance). Absent: no grade data, the app
+    /// shows no 4WD or unpaved note for a drive. Kept in `meta` per build when the app sees it, so it is known for the build on the device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub track_grade: Option<u32>,
     /// The layout of a places build's tiles and common file (`cache_places::schema::TILE_SCHEMA`).

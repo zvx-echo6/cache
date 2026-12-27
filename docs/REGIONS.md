@@ -11,9 +11,10 @@ Under `https://data.cached.info/routing/` (the default; `https://cache.echo6.co/
 - `current.json`: the build in use, for example
   `{"format": 1, "build": "na-2026-10-18", "valhalla": "3.7.0", "source": "...", "tiles": 30720, "bytes": ..., "gz_bytes": ..., "index": "na-2026-10-18/index.tsv.gz", "index_sha256": "<hex>"}`.
   `index_sha256` is the SHA-256 of the gzip file as published.
-  Optional `"track_grade": 1`: the build's tiles carry the track grade marks (`hov_type` HOV-3 on, and only on, ways a
-  car may not take; cache-packs `recipes/routing-tiles.md`, "Track grade"). The engine remembers it per build, and Drive's route check
-  (stop before a rough track, count unpaved road) runs only on a build that had it. Absent: no grade data, no check.
+  Optional `"track_grade": 1`: the build's tiles carry the track grade marks (`hov_type` HOV-3 on ways that may
+  need 4WD or high clearance; cache-packs `recipes/routing-tiles.md`, "Track grade"). The engine remembers it per build, and Drive counts
+  the route's unpaved road and its 4WD-marked track (route-note advisories, never a refusal or a cut) only on a build that had it.
+  Absent: no grade data, no 4WD or unpaved note.
 - `<build>/index.tsv.gz`: one line per tile that has roads, sorted:
   `<path>\t<bytes>\t<sha256 of the tile>\t<gzip bytes>`, with `path` like `2/000/818/660` (no extension).
   A tile that is not in the index has no roads.

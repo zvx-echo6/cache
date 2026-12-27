@@ -1,6 +1,7 @@
-//! Track grade post-check (2026-12-27). A Drive on tiles built with the track grade Lua (`track_grade: 1`) stops at the last allowed
-//! edge before the first edge marked refused for cars (`hov_type` HOV3: grade3-5, `4wd_only=yes` on any road, a track with its own
-//! `sac_scale` above hiking), says "rough track, may need 4WD", and counts the unpaved km it keeps. Without the marks nothing changes.
+//! Track grade advisories (2026-12-27). A Drive on tiles built with the track grade Lua (`track_grade: 1`) is never refused or cut at a
+//! track. The route is kept whole and two totals are counted from its own edges: the unpaved km (Valhalla's `unpaved` flag) and the km
+//! marked "may need 4WD or high clearance" (`hov_type` HOV-3: grade4-5, `4wd_only=yes`, smoothness very_bad or worse). Without the
+//! marker nothing is counted.
 //!
 //! The road router here is a stand-in: one route of four points, and the edge walk says whatever the test lists.
 use cache_offroad::directions::*;
@@ -77,76 +78,82 @@ fn drive(v: &Roads, mode: TravelMode, offroad: OffroadChoice, track_grade: bool,
 
 const OK: E = (false, "HOV-2");
 const GRAVEL: E = (true, "HOV-2");
-const REFUSED: E = (true, "HOV-3");
+const FOURWD: E = (true, "HOV-3");
 
-#[test]
-fn the_warning_has_one_wording() {
-    assert_eq!(ROUGH_TRACK_WARNING, "rough track, may need 4WD");
+fn edge_m(n: f64) -> f64 {
+    n * STEP * M_PER_DEG
 }
 
 #[test]
-fn drive_stops_at_the_last_allowed_edge_before_the_first_refused_one() {
-    let v = Roads { edges: vec![OK, GRAVEL, REFUSED] };
+fn a_4wd_track_is_never_refused_or_cut_and_both_totals_are_counted() {
+    let v = Roads { edges: vec![OK, GRAVEL, FOURWD] };
     let d = drive(&v, TravelMode::Drive, OffroadChoice::Never, true, pt(3));
     assert!(d.ok, "{:?}", d.errors);
-    let r = d.rough_track.as_ref().expect("a rough track stop");
-    assert_eq!(r.at, pt(2), "cut where the refused edge begins");
-    assert!(!r.tail_built);
-    // the route ends there, and its last step is a destination
-    let pts = shape_points(&d);
-    let end = pts.last().copied().unwrap();
-    assert!((end.0 - pt(2).0).abs() < 1e-5 && (end.1 - pt(2).1).abs() < 1e-5, "{end:?}");
+    // the route goes the whole way, to its own end
+    assert_eq!(shape_points(&d).last().copied(), Some(pt(3)));
     assert_eq!(d.steps.last().unwrap().type_, "destination");
-    assert!(d.steps.last().unwrap().instruction.as_deref().unwrap().contains("rough track, may need 4WD"));
-    let km = haversine_m(pt(0).0, pt(0).1, pt(2).0, pt(2).1) / 1000.0;
+    assert!(!d.steps.last().unwrap().instruction.as_deref().unwrap_or("").contains("4WD"));
+    let km = haversine_m(pt(0).0, pt(0).1, pt(3).0, pt(3).1) / 1000.0;
     assert!((d.distance_km - km).abs() < 0.02, "{} vs {km}", d.distance_km);
-    // the unpaved km are the kept gravel edge only (not the refused one)
-    assert!((d.unpaved_km * 1000.0 - STEP * M_PER_DEG).abs() < 1.0, "{}", d.unpaved_km);
+    // unpaved counts every unpaved edge (the gravel and the 4WD one), 4WD counts the HOV-3 edge only
+    assert!((d.unpaved_km * 1000.0 - edge_m(2.0)).abs() < 1.0, "{}", d.unpaved_km);
+    assert!((d.hov3_km * 1000.0 - edge_m(1.0)).abs() < 1.0, "{}", d.hov3_km);
 }
 
 #[test]
-fn a_route_with_no_refused_edge_is_whole_and_counts_its_unpaved_km() {
+fn a_4wd_edge_first_or_in_the_middle_is_counted_wherever_it_is() {
+    for edges in [vec![FOURWD, OK, OK], vec![OK, FOURWD, OK], vec![FOURWD, FOURWD, FOURWD]] {
+        let n = edges.iter().filter(|e| e.1 == "HOV-3").count() as f64;
+        let v = Roads { edges };
+        let d = drive(&v, TravelMode::Drive, OffroadChoice::Never, true, pt(3));
+        assert!(d.ok, "{:?}", d.errors);
+        assert_eq!(shape_points(&d).last().copied(), Some(pt(3)));
+        assert!((d.hov3_km * 1000.0 - edge_m(n)).abs() < 1.0, "{}", d.hov3_km);
+    }
+}
+
+#[test]
+fn a_route_of_plain_roads_counts_nothing() {
+    let v = Roads { edges: vec![OK, OK, OK] };
+    let d = drive(&v, TravelMode::Drive, OffroadChoice::Never, true, pt(3));
+    assert_eq!(d.unpaved_km, 0.0);
+    assert_eq!(d.hov3_km, 0.0);
+}
+
+#[test]
+fn dirt_road_and_grade3_counts_only_as_unpaved() {
     let v = Roads { edges: vec![OK, GRAVEL, GRAVEL] };
     let d = drive(&v, TravelMode::Drive, OffroadChoice::Never, true, pt(3));
-    assert!(d.rough_track.is_none());
     assert_eq!(shape_points(&d).last().copied(), Some(pt(3)));
-    assert!((d.unpaved_km * 1000.0 - 2.0 * STEP * M_PER_DEG).abs() < 1.0, "{}", d.unpaved_km);
+    assert!((d.unpaved_km * 1000.0 - edge_m(2.0)).abs() < 1.0, "{}", d.unpaved_km);
+    assert_eq!(d.hov3_km, 0.0);
 }
 
 #[test]
-fn without_the_marks_nothing_changes() {
-    let v = Roads { edges: vec![OK, GRAVEL, REFUSED] };
+fn without_the_marker_nothing_is_counted_and_nothing_changes() {
+    let v = Roads { edges: vec![OK, GRAVEL, FOURWD] };
     let d = drive(&v, TravelMode::Drive, OffroadChoice::Never, false, pt(3));
-    assert!(d.rough_track.is_none());
     assert_eq!(d.unpaved_km, 0.0);
-    assert_eq!(shape_points(&d).last().copied(), Some(pt(3)));
-}
-
-#[test]
-fn a_refused_first_edge_leaves_nothing_to_stop_before_so_the_route_stays() {
-    let v = Roads { edges: vec![REFUSED, OK, OK] };
-    let d = drive(&v, TravelMode::Drive, OffroadChoice::Never, true, pt(3));
-    assert!(d.rough_track.is_none());
+    assert_eq!(d.hov3_km, 0.0);
     assert_eq!(shape_points(&d).last().copied(), Some(pt(3)));
 }
 
 #[test]
 fn only_drive_is_checked() {
-    let v = Roads { edges: vec![OK, GRAVEL, REFUSED] };
+    let v = Roads { edges: vec![OK, GRAVEL, FOURWD] };
     for m in [TravelMode::Walk, TravelMode::Bike] {
         let d = drive(&v, m, OffroadChoice::Never, true, pt(3));
-        assert!(d.rough_track.is_none(), "{m:?}");
-        assert_eq!(d.unpaved_km, 0.0);
+        assert_eq!(d.unpaved_km, 0.0, "{m:?}");
+        assert_eq!(d.hov3_km, 0.0, "{m:?}");
     }
 }
 
 #[test]
-fn with_off_road_on_the_route_goes_on_from_the_stop_and_needs_no_offer() {
-    let v = Roads { edges: vec![OK, GRAVEL, REFUSED] };
+fn with_off_road_on_the_route_is_still_whole_and_has_no_warning() {
+    let v = Roads { edges: vec![OK, GRAVEL, FOURWD] };
     let d = drive(&v, TravelMode::Drive, OffroadChoice::Auto, true, pt(3));
     assert!(d.ok, "{:?}", d.errors);
-    let r = d.rough_track.as_ref().expect("a rough track stop");
-    assert_eq!(r.at, pt(2));
-    assert!(r.tail_built, "an off-road piece carries on from the stop: {:?}", d.warnings.iter().map(|w| w.message.clone()).collect::<Vec<_>>());
-    assert_eq!(d.routing, "offroad");
+    assert_eq!(shape_points(&d).last().copied(), Some(pt(3)));
+    assert!(d.warnings.is_empty(), "{:?}", d.warnings.iter().map(|w| w.message.clone()).collect::<Vec<_>>());
+    assert!((d.hov3_km * 1000.0 - edge_m(1.0)).abs() < 1.0, "{}", d.hov3_km);
 }

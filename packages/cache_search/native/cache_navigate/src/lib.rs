@@ -102,7 +102,7 @@ pub trait TileStream: Send + Sync {
         None
     }
     /// Whether the build being routed on carries the track grade marks (`track_grade: 1` in the routing current.json). Without them the
-    /// Drive post-check for tracks a car may not take is skipped, as it was before the marks existed.
+    /// Drive's unpaved-road and 4WD-track totals are not counted, as before the marks existed.
     fn track_grade(&self) -> bool {
         false
     }

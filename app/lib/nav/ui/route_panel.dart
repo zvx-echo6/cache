@@ -182,7 +182,7 @@ class RoutePanel extends StatelessWidget {
                       child: _RouteCard(index: i, route: nav.routes[i], selected: i == nav.routeIndex, fmt: fmt, onTap: () => nav.selectRoute(i)),
                     ),
                   if (nav.routes.isNotEmpty && elevation != null) elevation!,
-                  if (nav.route case final r? when _OffroadNote.has(r)) _OffroadNote(route: r, fmt: fmt, onOffroad: () => nav.setMode('offroad_4w')),
+                  if (nav.route case final r? when _OffroadNote.has(r)) _OffroadNote(route: r, fmt: fmt),
                   if (nav.route case final r? when r.notes.isNotEmpty) _RouteNotes(notes: r.notes),
                 ],
               ),
@@ -580,35 +580,29 @@ class _RouteCard extends StatelessWidget {
   }
 }
 
-/// What an off-road route asks of the person, before they start; also what a drive over unpaved road or short of a rough track says.
+/// What an off-road route asks of the person, before they start; also what a drive over unpaved road or track that may need 4WD says.
 class _OffroadNote extends StatelessWidget {
-  const _OffroadNote({required this.route, required this.fmt, this.onOffroad});
+  const _OffroadNote({required this.route, required this.fmt});
 
   final MapRoute route;
   final Fmt fmt;
 
-  /// The off-road way in from where a rough track stops the drive (the way the Quad choice routes), offered inline when the core says so.
-  final VoidCallback? onOffroad;
-
-  static RouteWarning? _rough(MapRoute r) => r.warnings.where((w) => w.code == 'rough_track').firstOrNull;
-
   /// Whether the route has anything to say here.
-  static bool has(MapRoute r) => r.hasOffroad || r.totals.unpavedM > 0 || _rough(r) != null;
+  static bool has(MapRoute r) => r.hasOffroad || r.totals.unpavedM > 0 || r.totals.hov3M > 0;
 
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final t = route.totals;
-    final rough = _rough(route);
     final parts = <String>[
       if (route.hasOffroad) 'Part of this route is off-road: ${fmt.distance(t.offroadM)}, shown dashed.',
       // A drive that goes on foot past the road end says how far (the long walk), in the person's units.
       if (t.footM > 0) '${fmt.distance(t.footM)} on foot.',
       if (route.hasOffroad && (t.ascentM > 0 || t.descentM > 0)) 'Climb ${fmt.height(t.ascentM)}, descent ${fmt.height(t.descentM)}.',
-      // A drive on tiles with track grade data says how much of it is unpaved, in the person's units.
-      if (t.unpavedM > 0) 'Includes ${fmt.distance(t.unpavedM)} of unpaved track.',
-      // The route stops before a track a car may not take: the core's one wording.
-      if (rough != null) 'Rough track, may need 4WD.',
+      // A drive says how much of it is unpaved road, and how much is track that may need 4WD or high clearance (the latter only on
+      // tiles with track grade data), in the person's units. Advisories: the route is never cut or refused for them.
+      if (t.unpavedM > 0) 'Includes ${fmt.distance(t.unpavedM)} of unpaved road.',
+      if (t.hov3M > 0) 'Includes ${fmt.distance(t.hov3M)} of track that may need 4WD or high clearance.',
     ];
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),
@@ -617,19 +611,7 @@ class _OffroadNote extends StatelessWidget {
         children: [
           Icon(Icons.terrain, size: 20, color: k.warning),
           const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(parts.join(' '), key: const ValueKey('offroad-note'), style: TextStyle(fontSize: 14, height: 1.3, color: k.secondary)),
-                if (rough != null && rough.offerOffroad && onOffroad != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: OutlinedButton.icon(key: const ValueKey('rough-track-offroad'), onPressed: onOffroad, icon: const Icon(Icons.terrain_outlined), label: const Text('Go off-road')),
-                  ),
-              ],
-            ),
-          ),
+          Expanded(child: Text(parts.join(' '), key: const ValueKey('offroad-note'), style: TextStyle(fontSize: 14, height: 1.3, color: k.secondary))),
         ],
       ),
     );

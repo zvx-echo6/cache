@@ -2028,7 +2028,7 @@ impl Regions {
     }
 
     /// Whether the device's build carries the track grade marks (its current.json had `track_grade: 1` when the device saw it). False for a
-    /// build from before the marks, or one never seen with them: the Drive track check is then skipped.
+    /// build from before the marks, or one never seen with them: the Drive's unpaved-road and 4WD-track totals are then not counted.
     pub fn track_grade(&self) -> bool {
         let Some(b) = self.inner.st().build.clone() else { return false };
         let db = self.inner.db();

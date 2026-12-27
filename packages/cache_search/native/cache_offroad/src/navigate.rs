@@ -113,7 +113,7 @@ pub struct Navigator<'a> {
     pub valhalla: &'a dyn Valhalla,
     pub options: RouteOptions,
     pub version: String,
-    /// The routing tiles carry the track grade marks (see `Env::track_grade`); false skips the Drive post-check.
+    /// The routing tiles carry the track grade marks (see `Env::track_grade`); false skips counting the Drive's unpaved and 4WD-track totals.
     pub track_grade: bool,
 }
 

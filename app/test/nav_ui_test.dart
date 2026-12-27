@@ -460,37 +460,38 @@ void main() {
         expect(tester.takeException(), isNull);
       });
 
-      testWidgets('directions: a drive over unpaved road says how much, and a drive that stops at a rough track says so and offers off-road inline', (tester) async {
-        Map<String, dynamic> rough(String mode, {required bool offer}) {
+      testWidgets('directions: a drive says how much is unpaved road and how much is track that may need 4WD or high clearance, in the person\'s units, and has no button', (tester) async {
+        Map<String, dynamic> advisories(String mode, {double? hov3}) {
           final j = fakeRouteJson(mode: mode);
           (j['totals'] as Map<String, dynamic>)['unpaved_m'] = 4989.0; // 3.1 mi
-          if (mode == 'drive') {
-            j['warnings'] = [
-              {'code': 'rough_track', 'end': 'to', 'detail': 'rough track, may need 4WD', 'offer_offroad': offer},
-            ];
-          }
+          if (hov3 != null) (j['totals'] as Map<String, dynamic>)['hov3_m'] = hov3; // 1609.344 m = 1 mi
           return j;
         }
 
-        // a core without the offer: the note says it, no button
-        backend.onRoute = (to, mode, from) async => MapRoute.fromJson(rough(mode, offer: false));
+        // unpaved road only (no marker, or no 4WD track on the way): the one line
+        backend.onRoute = (to, mode, from) async => MapRoute.fromJson(advisories(mode));
         await nav.openDirections(hospital);
         await tester.pumpWidget(host(theme, live(nav, () => RoutePanel(nav: nav, fmt: fmt))));
         await tester.tap(find.byKey(const ValueKey('route-summary')));
         await tester.pumpAndSettle();
         expect(nav.route!.totals.unpavedM, 4989.0);
-        expect(tester.widget<Text>(find.byKey(const ValueKey('offroad-note'))).data, 'Includes ${fmt.distance(4989.0)} of unpaved track. Rough track, may need 4WD.');
+        expect(nav.route!.totals.hov3M, 0.0);
+        expect(tester.widget<Text>(find.byKey(const ValueKey('offroad-note'))).data, 'Includes ${fmt.distance(4989.0)} of unpaved road.');
         expect(fmt.distance(4989.0), '3.1 mi');
-        expect(find.byKey(const ValueKey('rough-track-offroad')), findsNothing);
 
-        // the offer: one inline button, no new screen; it picks the off-road way of travel the Quad choice uses
-        backend.onRoute = (to, mode, from) async => MapRoute.fromJson(rough(mode, offer: true));
+        // both lines, in the same note; metres from the core, miles for this person
+        backend.onRoute = (to, mode, from) async => MapRoute.fromJson(advisories(mode, hov3: 2414.0));
         await nav.openDirections(hospital);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('rough-track-offroad')), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('rough-track-offroad')));
-        await tester.pump();
-        expect(nav.mode, 'offroad_4w');
+        expect(nav.route!.totals.hov3M, 2414.0);
+        expect(
+          tester.widget<Text>(find.byKey(const ValueKey('offroad-note'))).data,
+          'Includes ${fmt.distance(4989.0)} of unpaved road. Includes ${fmt.distance(2414.0)} of track that may need 4WD or high clearance.',
+        );
+        expect(fmt.distance(2414.0), '1.5 mi');
+        // no warning, no button: the route is never cut or refused for a track
+        expect(nav.route!.warnings, isEmpty);
+        expect(find.byType(OutlinedButton), findsNothing);
         expect(tester.takeException(), isNull);
       });
 

@@ -1,9 +1,9 @@
-//! Track grade post-check on real Idaho tiles built with the track grade Lua (cache-packs `recipes/routing-graph.lua`). Runs only with
+//! Track grade advisories on real Idaho tiles built with the track grade Lua (cache-packs `recipes/routing-graph.lua`). Runs only with
 //! `OFFROAD_VALHALLA_LIB` (the shim) and `TRACKGRADE_TILES` (a tiles.tar built with the Lua), like parity_idaho.rs; skipped otherwise.
 //!
-//! Boise (43.6150, -116.2023) drives to the middle of two Boise-foothill tracks: Danskin 520 (OSM way 1381005615, tracktype grade2, a
-//! car may take it) and OSM way 13692694 (tracktype grade4, a car may not). Cache's Drive must go the whole way to the first and stop
-//! at the road end before the second, with the one warning wording and the unpaved km counted.
+//! Boise (43.6150, -116.2023) drives to the middle of two Boise-foothill tracks: Danskin 520 (OSM way 1381005615, tracktype grade2: unpaved,
+//! no 4WD mark) and OSM way 13692694 (tracktype grade4: unpaved and marked "may need 4WD or high clearance"). Cache's Drive goes the whole
+//! way to both, never cut, and counts the unpaved km and the 4WD km.
 #![cfg(feature = "shim")]
 use cache_offroad::directions::*;
 use cache_offroad::pack::MemPack;
@@ -29,22 +29,24 @@ fn drive(to: (f64, f64), track_grade: bool) -> Option<Directions> {
 }
 
 #[test]
-fn a_grade2_track_is_driven_and_its_unpaved_km_counted() {
+fn a_grade2_track_is_driven_unpaved_and_not_marked_4wd() {
     let Some(d) = drive(DANSKIN_520, true) else { return };
     assert!(d.ok, "{:?}", d.errors);
-    assert!(d.rough_track.is_none(), "grade2 is allowed for cars");
     assert!(d.unpaved_km > 0.5, "the Danskin track is unpaved: {} km", d.unpaved_km);
-    eprintln!("danskin: {:.1} km, {:.2} km unpaved", d.distance_km, d.unpaved_km);
+    assert_eq!(d.hov3_km, 0.0, "grade2 has no 4WD mark");
+    eprintln!("danskin: {:.1} km, {:.2} km unpaved, {:.2} km 4WD", d.distance_km, d.unpaved_km, d.hov3_km);
 }
 
 #[test]
-fn a_grade4_track_stops_the_drive_before_it() {
-    let (Some(whole), Some(cut)) = (drive(GRADE4, false), drive(GRADE4, true)) else { return };
-    assert!(whole.ok && cut.ok, "{:?} {:?}", whole.errors, cut.errors);
-    assert!(whole.rough_track.is_none() && whole.unpaved_km == 0.0, "without the marks nothing changes");
-    let r = cut.rough_track.as_ref().expect("a rough track stop");
-    assert!(!r.tail_built);
-    assert!(cut.distance_km < whole.distance_km, "{} < {}", cut.distance_km, whole.distance_km);
-    assert_eq!(cut.steps.last().unwrap().type_, "destination");
-    eprintln!("grade4: whole {:.2} km, stops at {:?} after {:.2} km", whole.distance_km, r.at, cut.distance_km);
+fn a_grade4_track_is_driven_whole_and_counted_as_4wd() {
+    let (Some(plain), Some(marked)) = (drive(GRADE4, false), drive(GRADE4, true)) else { return };
+    assert!(plain.ok && marked.ok, "{:?} {:?}", plain.errors, marked.errors);
+    assert_eq!(plain.unpaved_km, 0.0, "without the marker nothing is counted");
+    assert_eq!(plain.hov3_km, 0.0);
+    // never cut: same route, same end, with or without the marker
+    assert_eq!(plain.shape, marked.shape);
+    assert_eq!(plain.distance_km, marked.distance_km);
+    assert!(marked.hov3_km > 0.05, "the grade4 way is 4WD: {} km", marked.hov3_km);
+    assert!(marked.unpaved_km >= marked.hov3_km);
+    eprintln!("grade4: {:.2} km whole, {:.2} km unpaved, {:.2} km 4WD", marked.distance_km, marked.unpaved_km, marked.hov3_km);
 }

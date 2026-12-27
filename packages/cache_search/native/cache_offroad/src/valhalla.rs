@@ -123,7 +123,7 @@ pub struct TraceEdge {
     pub bridge: Option<bool>,
     pub tunnel: Option<bool>,
     pub lane_count: Option<i64>,
-    /// Valhalla's `hov_type` as `trace_attributes` writes it: "HOV-2" on ordinary edges. Tiles built with the track grade Lua carry a car-refused way (and only that) as "HOV-3".
+    /// Valhalla's `hov_type` as `trace_attributes` writes it: "HOV-2" on ordinary edges. Tiles built with the track grade Lua carry a way that may need 4WD or high clearance as "HOV-3".
     pub hov_type: Option<String>,
     /// Surface compacted or worse.
     pub unpaved: Option<bool>,
@@ -132,8 +132,9 @@ pub struct TraceEdge {
 }
 
 impl TraceEdge {
-    /// The track grade Lua marked this edge as refused for cars (grade3-5, `4wd_only=yes`, or a track with its own `sac_scale` above hiking).
-    pub fn car_refused(&self) -> bool {
+    /// The track grade Lua marked this edge "may need 4WD or high clearance" (grade4-5 track, `4wd_only=yes`, or smoothness very_bad or worse).
+    /// An advisory only. The marks `hov_type` writes as HOV-3 are the same ones Valhalla writes for a real 3-person HOV lane (rare).
+    pub fn may_need_4wd(&self) -> bool {
         self.hov_type.as_deref().is_some_and(|h| h.replace('-', "").eq_ignore_ascii_case("HOV3"))
     }
 }
