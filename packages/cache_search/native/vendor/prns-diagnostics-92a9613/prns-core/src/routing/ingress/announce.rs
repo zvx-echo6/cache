@@ -160,7 +160,8 @@ impl<S: StorageLayout> EngineState<S> {
     ) -> RebroadcastScheduleOutcome {
         let destination = arrival.announce.destination;
         // cache: group-only-links. An announce that arrives on a no-transport interface is heard but never rebroadcast.
-        if !super::forward::source_may_relay(interfaces, arrival.receiving_interface) {
+        // A member's announce heard on a TCP hub is rebroadcast onto member links (members across a hub).
+        if !super::forward::source_may_relay_for(interfaces, arrival.receiving_interface, &destination) {
             return RebroadcastScheduleOutcome::without_rate_accounting(RebroadcastDecision::NoTransportInterfaces);
         }
         let from_local_client =

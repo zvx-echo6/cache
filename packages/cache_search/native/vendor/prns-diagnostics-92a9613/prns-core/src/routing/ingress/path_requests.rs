@@ -148,7 +148,8 @@ impl<S: StorageLayout> EngineState<S> {
 
         // cache: group-only-links. A path request that arrives on a no-transport interface gets no relayed answer and is not forwarded
         // (the ones for our own destinations were answered above).
-        if !super::forward::source_may_relay(interfaces, source_interface) {
+        // (a path request from a hub for a member's destination is answered from a held route, members across a hub)
+        if !super::forward::source_may_relay_for(interfaces, source_interface, &request.destination) {
             return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
         }
         let from_local_client = source_interface.kind() == Some(InterfaceKind::LocalClient);
@@ -159,6 +160,10 @@ impl<S: StorageLayout> EngineState<S> {
             })
             .flatten();
         let Some(route) = held_route else {
+            // cache: group-only-links. A path request from a hub is never forwarded on when no route is held.
+            if !super::forward::source_may_relay(interfaces, source_interface) {
+                return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
+            }
             return self.forward_unavailable_path_request(
                 &request,
                 source_interface,
@@ -167,6 +172,12 @@ impl<S: StorageLayout> EngineState<S> {
                 interfaces,
             );
         };
+        // cache: group-only-links. A route learned over a TCP hub is answered only for a member's destination.
+        if super::forward::is_tcp_hub(interfaces, route.receiving_interface)
+            && !super::forward::hub_may_carry(interfaces, route.receiving_interface, &request.destination)
+        {
+            return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
+        }
 
         if request_echoes_into_its_own_roaming_segment(
             route.receiving_interface,

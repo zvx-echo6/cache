@@ -643,6 +643,9 @@ struct AutoWifiShared {
     applied_discovery_groups: watch::Sender<DiscoveryGroupSettlement>,
     discovery_group_replacement: AsyncMutex<()>,
     accounting: Mutex<AutoWifiAccounting>,
+    // cache: group-only-links (Nearby over Wi-Fi). The one group whose peers are strangers: a peer found in it is a non-transport
+    // interface, and only one such peer is held at a time.
+    nearby_group: Mutex<Option<DiscoveryGroupId>>,
 }
 
 #[derive(Clone)]
@@ -692,8 +695,29 @@ impl AutoWifiStatus {
                     members: std::vec::Vec::new(),
                     local_addresses: std::vec::Vec::new(),
                 }),
+                nearby_group: Mutex::new(None), // cache: group-only-links
             }),
         }
+    }
+
+    // cache: group-only-links (Nearby over Wi-Fi). Names the group of a Nearby page (or none): a peer discovered in it is attached as a
+    // non-transport interface, and a second one is not attached while the first is held. Set it before the group is joined.
+    pub fn set_nearby_group(&self, group: Option<DiscoveryGroupId>) {
+        *self
+            .shared
+            .nearby_group
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = group;
+    }
+
+    // cache: group-only-links
+    #[must_use]
+    pub fn nearby_group(&self) -> Option<DiscoveryGroupId> {
+        *self
+            .shared
+            .nearby_group
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn set_group_id(&self, group: &[u8]) -> bool {
@@ -1201,6 +1225,8 @@ struct PeerMember {
     attached: AttachedInterface,
     inbound: Sender<std::vec::Vec<u8>>,
     status: TokioInterfaceStatus,
+    // cache: group-only-links. Found in the Nearby group: a stranger, attached as a non-transport interface.
+    nearby: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2008,11 +2034,25 @@ impl Supervisor {
         let Some(peering_token) = brain.peering_token(lane).map(|token| *token.as_bytes()) else {
             return PeeringTokenReply::NotRequired;
         };
+        // cache: group-only-links. A peer found in the Nearby group is a stranger.
+        let nearby_group = self.status.nearby_group();
+        let nearby = nearby_group.is_some_and(|group| {
+            brain
+                .lanes()
+                .any(|(candidate, id, _)| candidate == lane && *id == group)
+        });
         if member_admission == PeerMemberAdmission::Available {
-            self.spawn_member(ScopedPeer {
-                ip_address: address,
-                scope_id: scope,
-            });
+            // cache: group-only-links. One stranger at a time: a second is neither attached nor answered.
+            if nearby && self.members.values().any(|member| member.nearby) {
+                return PeeringTokenReply::NotRequired;
+            }
+            self.spawn_member_with(
+                ScopedPeer {
+                    ip_address: address,
+                    scope_id: scope,
+                },
+                nearby,
+            );
         }
         match (beacon_channel, peer_observation) {
             (BeaconChannel::Unicast, contract::PeerObservation::NewlyDiscovered) => {
@@ -2044,7 +2084,13 @@ impl Supervisor {
         peer_member_admission(peer_membership, self.members.len())
     }
 
+    #[cfg(test)] // cache: group-only-links (only the older tests call it now; the runtime calls `spawn_member_with`)
     fn spawn_member(&mut self, peer_address: ScopedPeer) {
+        self.spawn_member_with(peer_address, false);
+    }
+
+    // cache: group-only-links. `nearby`: a stranger found in the Nearby group, attached with no transport (nothing is relayed over it).
+    fn spawn_member_with(&mut self, peer_address: ScopedPeer, nearby: bool) {
         let Some(data) = self.data.clone() else {
             return;
         };
@@ -2058,11 +2104,18 @@ impl Supervisor {
             0,
             peer_address.scope_id,
         );
+        let mut policy = self.policy;
+        if nearby {
+            // cache: group-only-links
+            policy.capabilities.egress = prns_core::interfaces::EgressCapability::Enabled(
+                prns_core::interfaces::TransportCapability::NoTransport,
+            );
+        }
         let member = AutoWifiPeer::with_policy_and_instance_tag(
             data,
             peer,
             inbound_rx,
-            self.policy,
+            policy,
             &self.settings.instance_tag,
         );
         let status = member.status();
@@ -2078,6 +2131,7 @@ impl Supervisor {
                 attached,
                 inbound: inbound_tx,
                 status,
+                nearby,
             },
         );
         self.discovered_services
@@ -4001,6 +4055,24 @@ mod tests {
         });
         assert!(supervisor.discovered_services.tcp_dials.members.is_empty());
         assert_eq!(supervisor.members.len(), 1);
+    }
+
+    // cache: group-only-links
+    #[tokio::test]
+    async fn a_member_found_in_the_nearby_group_is_marked_a_stranger() {
+        let (mut supervisor, _guard) = test_supervisor();
+        let group = DiscoveryGroupId::parse("nearby-test").expect("group");
+        assert_eq!(supervisor.status.nearby_group(), None);
+        supervisor.status.set_nearby_group(Some(group));
+        assert_eq!(supervisor.status.nearby_group(), Some(group));
+        let peer = |last: u16| ScopedPeer {
+            ip_address: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last),
+            scope_id: 7,
+        };
+        supervisor.spawn_member_with(peer(8), true);
+        supervisor.spawn_member_with(peer(9), false);
+        assert!(supervisor.members.get(&peer(8)).expect("stranger").nearby);
+        assert!(!supervisor.members.get(&peer(9)).expect("member").nearby);
     }
 
     #[test]

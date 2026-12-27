@@ -32,6 +32,8 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 pub struct NearbyState {
     marker: Mutex<Option<NearbyMarker>>,
     linked: Arc<AtomicBool>,
+    /// Told when the page opens or closes (the Wi-Fi groups follow it).
+    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl NearbyState {
@@ -43,11 +45,25 @@ impl NearbyState {
     /// The page opened: a fresh random marker for this session.
     pub fn open(&self) {
         *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rand::random());
+        self.changed();
     }
 
     /// The page closed (or its pairing ended): no marker, so no advert, no dial and no greeting, and any stranger link is dropped.
     pub fn close(&self) {
         *self.marker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.changed();
+    }
+
+    /// What to do when the page opens or closes (cache: group-only-links, Nearby over Wi-Fi). Replaces the last.
+    pub fn set_on_change(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_change.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
+    }
+
+    fn changed(&self) {
+        let f = self.on_change.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        if let Some(f) = f {
+            f();
+        }
     }
 
     /// The marker while the page is open.

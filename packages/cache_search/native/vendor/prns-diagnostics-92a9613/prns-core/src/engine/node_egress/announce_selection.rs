@@ -25,6 +25,27 @@ pub(in crate::engine) fn allows_announce_rebroadcast(
         )
 }
 
+// cache: group-only-links (members across a hub). A member's announce heard on a member link may also go out on a TCP hub, and no other
+// announce does: the destination is one of the node's own devices or group members, the hub is another interface than the source, and
+// the source is not itself a hub.
+pub(in crate::engine) fn allows_member_announce_to_hub(
+    interfaces: AttachedInterfaces<'_>,
+    descriptor: &InterfaceDescriptor,
+    source: InterfaceId,
+    source_descriptor: Option<&InterfaceDescriptor>,
+    destination: &crate::wire::DestinationHash,
+) -> bool {
+    descriptor.id != source
+        && source_descriptor.is_some_and(|source| source.capabilities.allows_transport())
+        && crate::routing::ingress::hub_may_carry(interfaces, descriptor.id, destination)
+        && mode_allows_announce_egress(
+            descriptor.mode,
+            source_descriptor.map(|descriptor| descriptor.mode),
+            descriptor.common.forwarding.announces_from_internal,
+            source_descriptor.is_some_and(|descriptor| descriptor.common.forwarding.announces_to_internal),
+        )
+}
+
 /// RNS 1.4.2 `Transport.outbound` announce mode gating.
 fn mode_allows_announce_egress(
     egress: InterfaceMode,

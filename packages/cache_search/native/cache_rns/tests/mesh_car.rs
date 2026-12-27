@@ -1,8 +1,12 @@
 //! A tablet in the car: T has only Bluetooth to the phone P. P has Bluetooth and an entry (Roaming, as a phone's) to rnsd R. X is
-//! on R. X finds T's `cache.sync.v1` through P and a request from X to T is answered, over at least two hops.
+//! a member on R. X finds T's `cache.sync.v1` through P and a request from X to T is answered, over at least two hops.
 //!
-//! Needs `--features bluetooth` (the in-process Android bridge); the hop count is checked with `test-hooks` too.
-#![cfg(feature = "bluetooth")]
+//! Group-only links: P's entry is a TCP hub, which never relays for others, except for the node's own sync devices and current group
+//! members (the router's allowlist, set from the peers and the group members). So the car works for members only: X and T are P's
+//! linked devices here, and a non-member Z on the same rnsd is neither reached by T nor can it reach T.
+//!
+//! Needs `--features bluetooth,test-hooks` (the in-process Android bridge; the test relay stands in for rnsd, which relays).
+#![cfg(all(feature = "bluetooth", feature = "test-hooks"))]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,14 +45,27 @@ fn cfg(key: &SecretKey, peers: &[&SecretKey], interfaces: Vec<Iface>, roaming: b
     }
 }
 
-/// `reverse`: false, X finds T from T's announce; true, T asks for X's path (Bluetooth does not carry announces to T) and asks X.
-async fn car(reverse: bool) {
-    let (kt, kp, kx, kr) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
+#[derive(Clone, Copy, PartialEq)]
+enum Scenario {
+    /// X finds T from T's announce and asks it.
+    Forward,
+    /// T asks for X's path (Bluetooth does not carry announces to T) and asks X.
+    Reverse,
+    /// Z, a non-member on the same rnsd, and T: neither reaches the other (X, a member, still reaches T as the control).
+    Stranger,
+}
+
+async fn car(scenario: Scenario) {
+    let (kt, kp, kx, kz, kr) = (SecretKey::generate(), SecretKey::generate(), SecretKey::generate(), SecretKey::generate(), SecretKey::generate());
     let port = free_port();
-    let r = Arc::new(RnsNode::start(cfg(&kr, &[], vec![Iface::TcpListen(format!("127.0.0.1:{port}"))], false), Arc::new(Echo)).await.unwrap());
+    // R stands in for rnsd: it relays between its connections (the test relay carriers keep the relaying policy).
+    let r = Arc::new(RnsNode::start(cfg(&kr, &[], vec![Iface::TestRelayListen(format!("127.0.0.1:{port}"))], false), Arc::new(Echo)).await.unwrap());
     let x = Arc::new(RnsNode::start(cfg(&kx, &[&kt], vec![Iface::TcpConnect(format!("127.0.0.1:{port}"))], false), Arc::new(Echo)).await.unwrap());
+    // Z knows T's key (so it can ask for it) but is not linked to it, and P has no idea of Z.
+    let z = Arc::new(RnsNode::start(cfg(&kz, &[&kt], vec![Iface::TcpConnect(format!("127.0.0.1:{port}"))], false), Arc::new(Echo)).await.unwrap());
     let t = Arc::new(RnsNode::start(cfg(&kt, &[&kx], vec![], false), Arc::new(Echo)).await.unwrap());
-    let p = Arc::new(RnsNode::start(cfg(&kp, &[], vec![], true), Arc::new(Echo)).await.unwrap());
+    // P is linked to T and X: their destinations are the ones it relays for across its entry.
+    let p = Arc::new(RnsNode::start(cfg(&kp, &[&kt, &kx], vec![], true), Arc::new(Echo)).await.unwrap());
     p.set_entry_points(&[EntryPoint { id: "r".into(), host: "127.0.0.1".into(), port, network_name: None, passphrase: None, on: true }]);
 
     share_a_circle(&t, &p); // cache: group-only-links
@@ -82,50 +99,69 @@ async fn car(reverse: bool) {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     });
-    let (reply, hops) = if reverse {
-        // X and P announce (P learns X over its entry); T announces nothing and asks for X's path itself.
-        for _ in 0..10 {
-            let _ = (p.announce().await, x.announce().await);
-            tokio::time::sleep(Duration::from_millis(300)).await;
+    let all = [&t, &p, &x, &z, &r];
+    let announce_all = || async move {
+        for n in all {
+            let _ = n.announce().await;
         }
-        let reply = t.request(&kx.public(), "/cache/index", b"from T", Duration::from_secs(40)).await;
-        #[cfg(feature = "test-hooks")]
-        let hops = t.test_route_hops(destination_for(&kx).unwrap()).await;
-        #[cfg(not(feature = "test-hooks"))]
-        let hops = None::<u8>;
-        (reply, hops)
-    } else {
-        let start = Instant::now();
-        while !x.reachable(&kt.public()) {
-            assert!(start.elapsed() < Duration::from_secs(60), "X hears T's announce through P within 60 s");
-            let _ = (t.announce().await, p.announce().await, x.announce().await);
-            tokio::time::sleep(Duration::from_millis(300)).await;
-        }
-        let reply = x.request(&kt.public(), "/cache/index", b"from X", Duration::from_secs(30)).await;
-        #[cfg(feature = "test-hooks")]
-        let hops = x.test_route_hops(destination_for(&kt).unwrap()).await;
-        #[cfg(not(feature = "test-hooks"))]
-        let hops = None::<u8>;
-        (reply, hops)
     };
+    match scenario {
+        Scenario::Reverse => {
+            // X and P announce (P learns X over its entry); T announces nothing and asks for X's path itself.
+            for _ in 0..10 {
+                announce_all().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let reply = t.request(&kx.public(), "/cache/index", b"from T", Duration::from_secs(40)).await;
+            assert_eq!(reply.expect("the request is answered through P"), b"from T");
+            assert!(t.test_route_hops(destination_for(&kx).unwrap()).await.is_some_and(|h| h >= 2), "two hops or more");
+        }
+        Scenario::Forward | Scenario::Stranger => {
+            let start = Instant::now();
+            while !x.reachable(&kt.public()) {
+                assert!(start.elapsed() < Duration::from_secs(60), "X hears T's announce through P within 60 s");
+                announce_all().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let reply = x.request(&kt.public(), "/cache/index", b"from X", Duration::from_secs(30)).await;
+            assert_eq!(reply.expect("the request is answered through P"), b"from X");
+            assert!(x.test_route_hops(destination_for(&kt).unwrap()).await.is_some_and(|h| h >= 2), "two hops or more");
+            if scenario == Scenario::Stranger {
+                for _ in 0..20 {
+                    announce_all().await;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                // Z is not P's device: P never passes its announce to Bluetooth, so T holds no route to it, and a request fails.
+                assert!(!t.reachable(&kz.public()), "T never hears Z's announce through P");
+                assert!(!t.find_path_dest(destination_for(&kz).unwrap(), Duration::from_secs(10)).await, "P does not answer T's path request for a non-member");
+                assert_eq!(t.test_route_hops(destination_for(&kz).unwrap()).await, None, "T holds no route to Z");
+                // Z hears T's announce (T is P's device) and asks it, but T is not linked to Z: a closed path gets no answer.
+                let to_t = z.request(&kt.public(), "/cache/index", b"from Z", Duration::from_secs(10)).await;
+                assert!(to_t.is_err(), "a non-member on the hub gets no answer from T, got {to_t:?}");
+            }
+        }
+    }
     pump.abort();
     let _ = pump.await;
     drop((st, sp));
-    for n in [&t, &p, &x, &r] {
+    for n in [&t, &p, &x, &z, &r] {
         n.stop();
     }
-    let want: &[u8] = if reverse { b"from T" } else { b"from X" };
-    assert_eq!(reply.expect("the request is answered through P"), want);
-    #[cfg(feature = "test-hooks")]
-    assert!(hops.is_some_and(|h| h >= 2), "the route held to the far device is two hops or more, got {hops:?}");
 }
 
+/// Members only (group-only links): X, P's device on the rnsd, finds T over Bluetooth through P's entry, two hops.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tablet_with_only_bluetooth_is_reached_through_a_phone_with_a_roaming_entry() {
-    car(false).await;
+    car(Scenario::Forward).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_tablet_with_only_bluetooth_reaches_a_device_on_the_phones_entry_by_path_request() {
-    car(true).await;
+    car(Scenario::Reverse).await;
+}
+
+/// A non-member on the hub does not reach the tablet through the phone, and the tablet does not reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_non_member_on_the_hub_does_not_reach_the_tablet_through_the_phone_nor_the_tablet_it() {
+    car(Scenario::Stranger).await;
 }

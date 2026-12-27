@@ -712,6 +712,10 @@ async fn wifi_auto_finds_the_peer_with_no_address() {
     let b = Arc::new(
         RnsNode::start(cfg(&kb, Iface::WifiAuto, vec![&ka]), Arc::new(Rec::default())).await.unwrap(),
     );
+    // cache: group-only-links (step 3). Wi-Fi discovery joins one group per circle and none without one: both are in the same circle.
+    let circle = [(cache_rns::CircleId::Group([7; 16]), cache_store::meet::group_circle_secret(&[7; 32]))];
+    a.set_circles(&circle);
+    b.set_circles(&circle);
     println!("A's Wi-Fi addresses: {:?}", a.wifi_local_addresses());
     let (a2, b2) = (a.clone(), b.clone());
     until(

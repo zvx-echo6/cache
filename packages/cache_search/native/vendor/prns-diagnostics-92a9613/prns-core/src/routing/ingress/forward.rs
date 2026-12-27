@@ -26,6 +26,41 @@ pub(super) fn source_may_relay(interfaces: AttachedInterfaces<'_>, source: Inter
         .is_none_or(|descriptor| descriptor.capabilities.allows_transport())
 }
 
+// cache: group-only-links (members across a hub). A TCP hub: a TCP interface that does not allow transport.
+pub(crate) fn is_tcp_hub(interfaces: AttachedInterfaces<'_>, id: InterfaceId) -> bool {
+    matches!(id.kind(), Some(InterfaceKind::TcpClient | InterfaceKind::TcpServerPeer))
+        && interfaces
+            .descriptor_for(id)
+            .is_some_and(|descriptor| !descriptor.capabilities.allows_transport())
+}
+
+// cache: group-only-links (members across a hub). Like `source_may_relay`, but a packet for one of the node's own devices or group
+// members (`via::set_member_destinations`) that arrives on a TCP hub may still be relayed, onto a member link only (the callers check that).
+pub(crate) fn source_may_relay_for(
+    interfaces: AttachedInterfaces<'_>,
+    source: InterfaceId,
+    destination: &DestinationHash,
+) -> bool {
+    source_may_relay(interfaces, source)
+        || (is_tcp_hub(interfaces, source)
+            && crate::routing::links::establish::via::is_member_destination(destination))
+}
+
+// cache: group-only-links (members across a hub). A TCP hub may carry a packet for a member (relayed out of a member link).
+pub(crate) fn hub_may_carry(interfaces: AttachedInterfaces<'_>, target: InterfaceId, destination: &DestinationHash) -> bool {
+    is_tcp_hub(interfaces, target)
+        && crate::routing::links::establish::via::is_member_destination(destination)
+}
+
+// cache: group-only-links (members across a hub). What the engine may send out on a TCP hub: a packet for a member, or the return
+// traffic of a link or a packet that this node relayed (link data and proofs). Those exist only for requests that were allowed in the
+// first place (a stranger's was never relayed, so it has no link table entry and no reverse route).
+pub(crate) fn hub_may_carry_packet(interfaces: AttachedInterfaces<'_>, target: InterfaceId, header: &WirePacketHeader) -> bool {
+    hub_may_carry(interfaces, target, &DestinationHash::from_address(header.address))
+        || (is_tcp_hub(interfaces, target)
+            && (header.destination_type == DestinationType::Link || header.packet_type == PacketType::Proof))
+}
+
 pub(super) struct ForwardingArrival<'i> {
     pub source_interface: InterfaceId,
     pub arrived_at: InstantMillis,
@@ -66,8 +101,10 @@ impl<S: StorageLayout> EngineState<S> {
             arrived_at,
             interfaces,
         } = arrival;
-        // cache: group-only-links
-        if !source_may_relay(interfaces, source_interface) {
+        // cache: group-only-links. From a no-transport interface only a member's packet is relayed (members across a hub), and only
+        // onto a member link.
+        let from_hub = !source_may_relay(interfaces, source_interface);
+        if !source_may_relay_for(interfaces, source_interface, &DestinationHash::from_address(header.address)) {
             return None;
         }
         if header.destination_type != DestinationType::Single
@@ -79,6 +116,10 @@ impl<S: StorageLayout> EngineState<S> {
         let route = self
             .routing_table
             .forwarding_route_for(&DestinationHash::from_address(header.address))?;
+        // cache: group-only-links
+        if from_hub && !interfaces.is_egress_eligible(route.receiving_interface, crate::interfaces::Egress::Transport) {
+            return None;
+        }
 
         let remaining_hops = route.hops.0;
         let forwarded_hops = self.hops_across_local_boundary(
@@ -263,6 +304,55 @@ mod tests {
         };
         assert_eq!(run(false), (true, false), "from a normal interface it still forwards");
         assert_eq!(run(true), (false, true), "from a no-transport interface it is dropped");
+    }
+
+    // cache: group-only-links (members across a hub). A packet that arrives on a TCP hub is relayed only for a member's destination
+    // (the node's allowlist), and only onto a member link: never for a stranger's, never from one hub to another, never from a
+    // no-transport interface that is not a TCP hub.
+    #[test]
+    fn a_packet_from_a_hub_is_relayed_only_for_a_member_destination_and_only_onto_a_member_link() {
+        use crate::interfaces::{EgressCapability, InterfaceDescriptor, TransportCapability};
+        use crate::routing::links::establish::via;
+
+        let raw = bytes_from_hex(RNS_1_4_2_SEALED_TO_RATCHET_VIA_TRANSPORT);
+        let (header, _) = WirePacketHeader::parse(&raw).unwrap();
+        let destination = DestinationHash::from_address(header.address);
+        let hub = InterfaceId::from_channel_tag(InterfaceKind::TcpClient, b"hub");
+        let other_hub = InterfaceId::from_channel_tag(InterfaceKind::TcpServerPeer, b"other hub");
+        let stranger_link = InterfaceId::from_channel_tag(InterfaceKind::BluetoothAuto, b"stranger");
+        let member = InterfaceId::new([0xB2; 8]);
+        let no_transport = |id: InterfaceId| {
+            let mut d = routable_descriptor(id);
+            d.capabilities.egress = EgressCapability::Enabled(TransportCapability::NoTransport);
+            d
+        };
+        // The route to the destination was learned on `route_on`; the packet comes in on `from`. True when it is forwarded.
+        let forwarded = |from: InterfaceId, route_on: InterfaceId, descriptors: Vec<InterfaceDescriptor>| {
+            let mut relay = transporting_node();
+            let mut announce = bytes_from_hex(RNS_1_4_2_RATCHETED_ANNOUNCE);
+            let _ = relay.ingest_for_test(
+                InboundPacket { arrived_at: InstantMillis(500), source_interface: route_on, bytes: &mut announce },
+                AttachedInterfaces::new(&descriptors),
+            );
+            let mut packet = bytes_from_hex(RNS_1_4_2_SEALED_TO_RATCHET_VIA_TRANSPORT);
+            let out = relay.ingest_for_test(
+                InboundPacket { arrived_at: InstantMillis(1_000), source_interface: from, bytes: &mut packet },
+                AttachedInterfaces::new(&descriptors),
+            );
+            matches!(out, IngestPacketOutcome::Forward(_))
+        };
+        let all = || vec![no_transport(hub), no_transport(other_hub), no_transport(stranger_link), routable_descriptor(member)];
+
+        // Run on a thread of its own (the allowlist is per node thread).
+        via::enter_node(0xC0DE);
+        via::set_member_destinations(0xC0DE, &[]);
+        assert!(!forwarded(hub, member, all()), "a stranger's destination is not relayed from a hub");
+        via::set_member_destinations(0xC0DE, &[destination]);
+        assert!(forwarded(hub, member, all()), "a member's destination is relayed from a hub onto a member link");
+        assert!(!forwarded(hub, other_hub, all()), "never from one hub to another");
+        assert!(!forwarded(stranger_link, member, all()), "a stranger link is not a hub: it relays nothing");
+        via::set_member_destinations(0xC0DE, &[]);
+        assert!(!forwarded(hub, member, all()), "the allowlist can be taken back");
     }
 
     #[test]
