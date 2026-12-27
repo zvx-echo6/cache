@@ -88,6 +88,8 @@ class NavVoice {
   Object? Function()? _routeKey;
   RoutePrompts? Function()? _promptPlan;
   int? Function()? _nextManeuver;
+  int Function()? _planRevision;
+  int _lastRevision = 0;
   bool _wasGuiding = false;
   bool _wasRoute = false;
   bool _kokoroFailed = false;
@@ -107,6 +109,7 @@ class NavVoice {
     Object? Function()? routeKey,
     RoutePrompts? Function()? promptPlan,
     int? Function()? nextManeuver,
+    int Function()? planRevision,
   }) {
     if (manager == null || _nav != null) return;
     _nav = nav;
@@ -115,6 +118,7 @@ class NavVoice {
     _routeKey = routeKey;
     _promptPlan = promptPlan;
     _nextManeuver = nextManeuver;
+    _planRevision = planRevision;
     nav.addListener(_onNav);
     manager!.addListener(_onManager);
     kokoroManager?.addListener(_onKokoroManager);
@@ -189,12 +193,23 @@ class NavVoice {
     if (!identical(key, _planKey)) {
       _planKey = key;
       _lastNext = null;
+      _lastRevision = _planRevision?.call() ?? 0;
       final plan = _promptPlan?.call();
       if (plan == null) {
         k.dropPlan();
       } else {
         k.planRoute(plan);
         _logMemory('route planned');
+      }
+    }
+    // Voice notes (landmarks) arrive after Start: the lines they change are prepared too, from the maneuver the drive is at.
+    final revision = _planRevision?.call() ?? 0;
+    if (revision != _lastRevision) {
+      _lastRevision = revision;
+      final plan = _promptPlan?.call();
+      if (plan != null) {
+        k.replanRoute(plan);
+        _logMemory('route planned again');
       }
     }
     final next = _nextManeuver?.call();

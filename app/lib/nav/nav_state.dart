@@ -662,8 +662,17 @@ class NavState extends ChangeNotifier {
   RoutePrompts? promptPlan() {
     final r = route;
     if (r == null || !r.ok || r.maneuvers.isEmpty) return null;
-    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, maneuvers: r.maneuvers).promptsFor(r);
+    // While guiding, the lines the voice layer adds (lane clause, "then ..." tail, landmark) come from the shared scheduler, asked
+    // read-only ([GuidanceEngine.dry]); before Start the notes are not here yet, so a scratch scheduler stands in (lanes and tails
+    // do not need them, and a stale landmark of an earlier route can never be prepared).
+    final v = guiding ? voice : VoiceScheduler();
+    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: v, maneuvers: r.maneuvers, dry: true).promptsFor(r);
   }
+
+  /// Counts the voice notes that have arrived for the route being followed: they come after Start and change the lines the voice
+  /// may say, so the voice prepares them again (see NavVoice).
+  int get voiceNotesRevision => _voiceNotesRevision;
+  int _voiceNotesRevision = 0;
 
   Fix? get fix => location.fix;
 
@@ -1865,7 +1874,11 @@ class NavState extends ChangeNotifier {
         travel: _voiceTravel(r.mode),
         hiddenPlaceIds: hidden.toList()..sort(),
       );
-      if (current()) voice.setNotes(notes);
+      if (current()) {
+        voice.setNotes(notes);
+        _voiceNotesRevision++;
+        notifyListeners();
+      }
     } catch (_) {
       // No notes is a plain route: the prompts are as they were.
     }

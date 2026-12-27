@@ -49,6 +49,21 @@ class PieceBuilder {
   bool isReady(String piece) => _ready.containsKey(piece);
   PcmAudio? audio(String piece) => _ready[piece];
 
+  /// Whether [piece] is in the prepared set (the pieces wanted for later).
+  bool isWanted(String piece) => _wanted.contains(piece);
+
+  /// Where [piece] stands in the queue of pieces still to build: 1 is the next one built. Null when it is not wanted, or already
+  /// built or failed (it is not waiting).
+  int? wantedRank(String piece) {
+    var n = 0;
+    for (final p in _wanted) {
+      if (_ready.containsKey(p) || _failed.contains(p)) continue;
+      n++;
+      if (p == piece) return n;
+    }
+    return null;
+  }
+
   /// Pieces wanted and not ready yet (what is still to build).
   List<String> get pending => [for (final p in _wanted) if (!_ready.containsKey(p) && !_failed.contains(p)) p];
 

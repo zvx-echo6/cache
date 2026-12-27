@@ -38,6 +38,19 @@ class AheadQueue {
     _moved = false;
   }
 
+  /// The same route with its prompts worked out again (voice notes arrived after Start): the window stays at the maneuver it was
+  /// at, and what was passed stays passed.
+  void replan(RoutePrompts route) {
+    final key = _from < _route.groups.length ? _route.groups[_from].key : null;
+    _route = route;
+    if (key == null) {
+      _from = _moved ? route.groups.length : 0;
+      return;
+    }
+    final at = route.groups.indexWhere((g) => g.key >= key);
+    _from = at < 0 ? route.groups.length : at;
+  }
+
   void clear() => plan(const RoutePrompts());
 
   /// The maneuver [key] is the next one coming up; those before it are passed. The opening stays wanted until the drive has passed

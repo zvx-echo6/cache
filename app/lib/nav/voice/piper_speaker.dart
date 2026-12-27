@@ -175,6 +175,12 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
     _refreshAhead();
   }
 
+  /// The route's prompts worked out again (voice notes arrived): what is prepared follows them, from the same maneuver on.
+  void replanRoute(RoutePrompts route) {
+    _ahead.replan(route);
+    _refreshAhead();
+  }
+
   @override
   void advanceTo(int maneuverKey) {
     _ahead.advance(maneuverKey);
@@ -313,8 +319,17 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
     final got = List<PcmAudio?>.filled(parts.length, null);
     final futures = <Future<PcmAudio>>[];
     var readyAtOnce = 0;
+    final missed = <String>[];
     for (var i = 0; i < parts.length; i++) {
-      if (b.isReady(parts[i])) readyAtOnce++;
+      if (b.isReady(parts[i])) {
+        readyAtOnce++;
+      } else {
+        // Why this piece was not ready: counts only, never the words.
+        final rank = b.wantedRank(parts[i]);
+        final words = parts[i].trim().split(RegExp(r'\s+')).length;
+        missed.add('piece ${i + 1} of ${parts.length} ($words word${words == 1 ? '' : 's'}) was not ready: '
+            '${b.isWanted(parts[i]) && rank != null ? '${_ordinal(rank)} in the queue, not built yet' : 'not in the prepared set'}');
+      }
       final f = b.need(parts[i]);
       futures.add(f);
       f.then<void>((a) => got[i] = a, onError: (Object _) {});
@@ -342,10 +357,20 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
       if (!ok || !live()) return (played: false, fallbackText: null, why: null);
       i = j;
     }
+    for (final m in missed) {
+      log?.call('Voice: $m');
+    }
     log?.call('Voice: a prompt of ${parts.length} piece${parts.length == 1 ? '' : 's'} ($readyAtOnce ready when asked): first sound after '
         '${firstMs}ms, $gaps wait${gaps == 1 ? '' : 's'} between pieces');
     return (played: true, fallbackText: null, why: null);
   }
+
+  static String _ordinal(int n) => switch (n) {
+        1 => '1st',
+        2 => '2nd',
+        3 => '3rd',
+        _ => '${n}th',
+      };
 
   /// A reload after a failure, at most once per [reloadEvery].
   void _maybeReload() {

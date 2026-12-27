@@ -1626,6 +1626,7 @@ class _CacheAppState extends State<CacheApp> {
       routeKey: () => nav.route,
       promptPlan: nav.promptPlan,
       nextManeuver: () => nav.guiding ? nav.progress?.next?.index : null,
+      planRevision: () => nav.voiceNotesRevision,
     );
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
