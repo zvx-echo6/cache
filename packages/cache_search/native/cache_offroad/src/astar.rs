@@ -57,8 +57,11 @@ pub fn movement_edge_time(
     edge_time(cr, cc, nr, nc, dr, dc, cols, elevation, mp, trail_grid, barrier_grid, boundary_mode_id, cell_size_lat_m, cell_size_lon_m, false)
 }
 
-/// The time (s) the same step takes: the search's edge cost with the preference for trails and the extra cost of crossing a barrier left out
-/// (a trail's friction says "prefer it", not "it is faster"), still INF where the step is not allowed.
+/// The time (s) the same step takes: the search's edge cost with every preference left out, still INF where the step is not allowed.
+/// Left out: a trail's friction ("prefer it", not "it is faster"), the extra cost of crossing a barrier, the land-cost multiplier of open
+/// ground, and the smooth penalty on a slope past the mode's limit (a step too steep to take at all stays INF). A walker on a trail, path
+/// or road (any cell with the trail grid set) goes at Tobler's own speed; the 0.6 factor is Tobler's off-path allowance and applies only
+/// to open ground. The search itself (`movement_edge_time`) is unchanged.
 #[allow(clippy::too_many_arguments)]
 pub fn movement_travel_time(
     cr: usize, cc: usize, nr: usize, nc: usize, dr: i64, dc: i64, cols: usize,
@@ -94,17 +97,24 @@ fn edge_time(
             return INF;
         }
     }
-    let spd = speed_kmh(signed_grade, mp.speed_function_id, mp.base_speed_kmh, mp.max_grade);
+    let tv_cur = trail_grid[ci];
+    let tv_n = trail_grid[ni];
+    let on_trail = tv_cur > 0 || tv_n > 0;
+    let mut spd = speed_kmh(signed_grade, mp.speed_function_id, mp.base_speed_kmh, mp.max_grade);
+    if travel && on_trail && mp.speed_function_id == 0 {
+        // Tobler's own speed on a trail, path or road (speed_kmh carries the 0.6 off-path factor)
+        spd = mp.base_speed_kmh * (-3.5 * (signed_grade + 0.05).abs()).exp();
+    }
     if spd <= 1e-9 {
         return INF;
     }
     let mut base_time = dist * 3.6 / spd;
-    base_time *= slope_penalty;
+    if !travel {
+        base_time *= slope_penalty;
+    }
 
-    let tv_cur = trail_grid[ci];
-    let tv_n = trail_grid[ni];
     let mut edge;
-    if tv_cur > 0 || tv_n > 0 {
+    if on_trail {
         let fc = if tv_cur > 0 { mp.trail_friction[tv_cur as usize] } else { INF };
         let fn_ = if tv_n > 0 { mp.trail_friction[tv_n as usize] } else { INF };
         let tf = if fc < fn_ { fc } else { fn_ };
@@ -118,7 +128,7 @@ fn edge_time(
         if !(mc < INF) || !(mn < INF) {
             return INF;
         }
-        edge = base_time * 0.5 * (mc + mn);
+        edge = if travel { base_time } else { base_time * 0.5 * (mc + mn) };
     }
     if boundary_mode_id == 0 {
         if barrier_grid[ci] == 255 || barrier_grid[ni] == 255 {
