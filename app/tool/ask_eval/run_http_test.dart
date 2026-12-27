@@ -30,6 +30,26 @@ int? peakRssKiB() {
   return match == null ? null : int.parse(match.group(1)!);
 }
 
+/// When the model server answered one question with an HTTP error, the row's
+/// status becomes `backend_error` (a failed answer) and the run goes on.
+/// Adds `http_code`, `backend_error` (message cut to 500 characters) and
+/// `partial_transcript` (the messages so far). Any other row is returned as is.
+Row asBackendError(Row result, List<Map<String, dynamic>> messages) {
+  final error = result['error'];
+  if (result['status'] != 'error' || error is! String) return result;
+  final match = RegExp(r'^HTTP (\d{3})\b').firstMatch(error);
+  if (match == null) return result;
+  final cut = error.length > 500 ? error.substring(0, 500) : error;
+  return {
+    ...result,
+    'status': 'backend_error',
+    'error': cut,
+    'http_code': int.parse(match.group(1)!),
+    'backend_error': cut,
+    'partial_transcript': [...messages],
+  };
+}
+
 /// Observe dispatched steps, not streamed partial names (which can repeat).
 /// A read of a web or place citation is not an offline-library visit.
 Future<Row> measure(ToolLoop loop, String question, {bool recordAnswer = false}) async {
@@ -294,9 +314,12 @@ void main() {
         );
         try {
           final question = row['question_verbatim'] as String;
-          final result = probeIds.contains(row['id'])
+          final measured = probeIds.contains(row['id'])
               ? await firstSignal(loop, question)
               : await measure(loop, question, recordAnswer: Platform.environment['ASK_REVIEW_ALL'] == '1' || reviewTextIds.contains(row['id']));
+          // A backend HTTP error on one question is recorded as a failed
+          // answer and the run continues with the next question.
+          final result = asBackendError(measured, loop.messages);
           sink.writeln(
             jsonEncode({
               for (final key in [

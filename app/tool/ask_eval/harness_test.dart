@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import '../../test/chat_fakes.dart';
 import 'corpus.dart';
 import 'round_profile.dart';
+import 'run_http_test.dart' show asBackendError;
 import 'run_test.dart' show measure;
 
 void main() {
@@ -110,5 +111,21 @@ void main() {
       )['misses'],
       ['unnecessary_live'],
     );
+  });
+
+  test('a backend HTTP error becomes a backend_error row; others stay', () {
+    final long = 'HTTP 500: ${'x' * 800}';
+    final row = asBackendError({'status': 'error', 'error': long, 'tools': []}, [
+      {'role': 'user', 'content': 'q'},
+    ]);
+    expect(row['status'], 'backend_error');
+    expect(row['http_code'], 500);
+    expect((row['backend_error'] as String).length, 500);
+    expect(row['partial_transcript'], hasLength(1));
+    expect(row['tools'], isEmpty);
+    final other = {'status': 'error', 'error': 'Something else'};
+    expect(asBackendError(other, const []), same(other));
+    final ok = {'status': 'completed'};
+    expect(asBackendError(ok, const []), same(ok));
   });
 }
