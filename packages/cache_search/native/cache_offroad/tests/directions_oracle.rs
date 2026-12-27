@@ -153,7 +153,7 @@ fn directions_assembly_matches_reference() {
         let namer = |pts: &[(f64, f64)], kind: &str| -> Option<Vec<Option<String>>> {
             Some(pts.iter().map(|(la, _)| if kind != "trail" { Some(format!("Rd{}", ((la.abs() * 2000.0) as i64) % 3)) } else { None }).collect())
         };
-        let env = Env { pack: &pack, elevation: &pack, valhalla: &Fake, options: RouteOptions::default(), namer: Some(&namer), version: "t".into() };
+        let env = Env { pack: &pack, elevation: &pack, valhalla: &Fake, options: RouteOptions::default(), namer: Some(&namer), version: "t".into(), track_grade: false };
         let mut dr = DirectionsRequest::new(start, end, TravelMode::Drive);
         dr.merge_bearing_deg = c["merge"].as_f64().unwrap();
         dr.min_leg_m = c["min_leg"].as_f64().unwrap();

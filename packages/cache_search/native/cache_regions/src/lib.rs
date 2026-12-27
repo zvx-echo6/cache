@@ -603,6 +603,12 @@ impl Inner {
             let db = self.db();
             self.meta_set(&db, "current", Some(&text))?;
         }
+        // The track grade marks belong to the build, not to whatever is current later: remembered by build name, so the device's
+        // own build is known to have them (a build seen without the field never gets the entry).
+        if c.track_grade == Some(1) {
+            let db = self.db();
+            self.meta_set(&db, &format!("track_grade:{}", c.build), Some("1"))?;
+        }
         Ok(c)
     }
 
@@ -2019,6 +2025,14 @@ impl Regions {
     pub fn tile_dir(&self) -> Option<PathBuf> {
         let b = self.inner.st().build.clone()?;
         Some(self.inner.build_dir(&b))
+    }
+
+    /// Whether the device's build carries the track grade marks (its current.json had `track_grade: 1` when the device saw it). False for a
+    /// build from before the marks, or one never seen with them: the Drive track check is then skipped.
+    pub fn track_grade(&self) -> bool {
+        let Some(b) = self.inner.st().build.clone() else { return false };
+        let db = self.inner.db();
+        db.query_row("SELECT value FROM meta WHERE key = ?1", params![format!("track_grade:{b}")], |r| r.get::<_, String>(0)).optional().ok().flatten().as_deref() == Some("1")
     }
 
     /// Whether a route can be tried: the device's build has tiles here, or the network may be used to fetch them (a device

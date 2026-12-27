@@ -28,7 +28,7 @@ fn run(from: (f64, f64), to: (f64, f64)) -> Option<(Value, Directions)> {
     let pack = SqlitePack::open(Path::new(&pack)).unwrap();
     let elev = PmtilesElevation::open(Path::new(&elev)).unwrap();
     let v = ShimValhalla::load(Path::new(&lib), &config_for_tiles(Path::new(&tiles))).unwrap();
-    let e = Env { pack: &pack, elevation: &elev, valhalla: &v, options: RouteOptions::default(), namer: None, version: "test".into() };
+    let e = Env { pack: &pack, elevation: &elev, valhalla: &v, options: RouteOptions::default(), namer: None, version: "test".into(), track_grade: false };
     let d = e.directions(&DirectionsRequest::new(from, to, TravelMode::Drive));
     Some((d.to_json(), d))
 }

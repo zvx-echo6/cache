@@ -28,6 +28,10 @@ pub struct Current {
     /// "places" for places; absent for routing (whose current.json predates the field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<String>,
+    /// 1 when the build's tiles carry the track grade marks (`sac_scale` 1 on grade1/2 tracks, `hov_type` HOV3 on ways a car may not take). Absent: no grade data, the app
+    /// does not check tracks. Kept in `meta` per build when the app sees it, so it is known for the build on the device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_grade: Option<u32>,
     /// The layout of a places build's tiles and common file (`cache_places::schema::TILE_SCHEMA`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tile_schema: Option<u32>,
@@ -259,6 +263,17 @@ mod tests {
     }
 
     #[test]
+    fn track_grade_marker_is_read_and_absent_means_no_grade_data() {
+        let j = |extra: &str| format!(r#"{{"format":1,"build":"na-1","index":"na-1/index.tsv.gz","index_sha256":"{H}"{extra}}}"#);
+        let with: Current = serde_json::from_str(&j(r#","track_grade":1"#)).unwrap();
+        assert_eq!(with.track_grade, Some(1));
+        assert!(with.check_routing().is_ok());
+        let without: Current = serde_json::from_str(&j("")).unwrap();
+        assert_eq!(without.track_grade, None);
+        assert!(!serde_json::to_string(&without).unwrap().contains("track_grade"));
+    }
+
+    #[test]
     fn current_is_checked() {
         let mut c = Current {
             format: 1,
@@ -271,6 +286,7 @@ mod tests {
             index: "na-2026-10-18/index.tsv.gz".into(),
             index_sha256: H.into(),
             component: None,
+            track_grade: None,
             tile_schema: None,
             levels: None,
             common: None,

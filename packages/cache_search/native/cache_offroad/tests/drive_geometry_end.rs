@@ -69,7 +69,7 @@ fn world(end_gap_m: f64) -> MemPack {
 
 fn drive(v: &Roads, mode: TravelMode, offroad: OffroadChoice) -> Directions {
     let w = world(v.end_gap_m);
-    let env = Env { pack: &w, elevation: &w, valhalla: v, options: RouteOptions::default(), namer: None, version: "t".into() };
+    let env = Env { pack: &w, elevation: &w, valhalla: v, options: RouteOptions::default(), namer: None, version: "t".into(), track_grade: false };
     let mut r = DirectionsRequest::new(FROM, TO, mode);
     r.offroad = offroad;
     env.directions(&r)

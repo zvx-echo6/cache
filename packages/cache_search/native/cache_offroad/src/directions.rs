@@ -252,6 +252,68 @@ pub struct Directions {
     pub notes: Vec<String>,
     /// Part of the off-road data the route needed was missing (see `router::RouteResult::data_gap`); the route went around it.
     pub data_gap: bool,
+    /// Drive on tiles with track grade data: the route was cut before a track a car may not take (see [`RoughTrack`]).
+    pub rough_track: Option<RoughTrack>,
+    /// Drive on tiles with track grade data: km of the road route that are unpaved (compacted surface or worse).
+    pub unpaved_km: f64,
+}
+
+/// The road route of a Drive stops at the last edge before a refused track: grade3 to grade5, `4wd_only=yes` on any road, or a
+/// track with its own `sac_scale` above hiking (the track grade Lua marks them; docs in cache-packs recipes/routing-tiles.md).
+#[derive(Debug, Clone)]
+pub struct RoughTrack {
+    /// Where the road route was cut (lat, lon).
+    pub at: (f64, f64),
+    /// An off-road piece was built from the cut to the destination, so no offer is needed.
+    pub tail_built: bool,
+}
+
+/// The warning's wording, one for every refused-track stop (no separate 4WD-only state).
+pub const ROUGH_TRACK_WARNING: &str = "rough track, may need 4WD";
+/// Unpaved road below this many metres is not mentioned in the route note.
+pub const UNPAVED_NOTE_MIN_M: f64 = 100.0;
+
+/// Where a Drive route is cut and how much of what is kept is unpaved.
+struct CarCheck {
+    /// Shape index of the first refused edge's start: the route ends there.
+    cut: Option<usize>,
+    unpaved_km: f64,
+}
+
+/// `trip` ended at shape point `cut`: its maneuvers are clipped there and a destination maneuver is added.
+fn cut_trip(trip: &crate::valhalla::Trip, cut: usize) -> crate::valhalla::Trip {
+    let shape: Vec<(f64, f64)> = trip.shape[..=cut].to_vec();
+    let len_km = |a: usize, b: usize| -> f64 { shape[a..=b].windows(2).map(|w| haversine_m(w[0].0, w[0].1, w[1].0, w[1].1)).sum::<f64>() / 1000.0 };
+    let mut maneuvers: Vec<Maneuver> = Vec::new();
+    for m in &trip.maneuvers {
+        if m.begin_shape_index >= cut as i64 {
+            break;
+        }
+        let mut m = m.clone();
+        if m.end_shape_index > cut as i64 {
+            let b = m.begin_shape_index.max(0) as usize;
+            let whole = m.length_km;
+            m.end_shape_index = cut as i64;
+            m.length_km = len_km(b, cut);
+            if whole > 0.0 {
+                m.time_s *= (m.length_km / whole).min(1.0);
+            }
+        }
+        maneuvers.push(m);
+    }
+    let mut arrive = maneuvers.last().cloned().unwrap_or_else(|| trip.maneuvers[0].clone());
+    arrive.instruction = format!("Your route ends here: {ROUGH_TRACK_WARNING}.");
+    arrive.kind = 4;
+    arrive.length_km = 0.0;
+    arrive.time_s = 0.0;
+    arrive.begin_shape_index = cut as i64;
+    arrive.end_shape_index = cut as i64;
+    arrive.lanes = vec![];
+    arrive.begin_streets = vec![];
+    maneuvers.push(arrive);
+    let length_km = maneuvers.iter().map(|m| m.length_km).sum();
+    let time_s = maneuvers.iter().map(|m| m.time_s).sum();
+    crate::valhalla::Trip { shape_encoded: encode_polyline6(&shape), shape, maneuvers, length_km, time_s }
 }
 
 impl DirectionsRequest {
@@ -424,6 +486,8 @@ pub struct Env<'a> {
     pub namer: Option<Namer<'a>>,
     /// Mixed into route_id (the reference server: the git sha).
     pub version: String,
+    /// The routing tiles carry the track grade marks (`track_grade: 1` in their current.json). Without it the Drive post-check is skipped.
+    pub track_grade: bool,
 }
 
 pub struct Assembled {
@@ -521,6 +585,33 @@ impl Env<'_> {
         near.iter().any(|c| c.distance_m <= DRIVE_END_ROAD_M && c.use_.as_deref() != Some("track"))
     }
 
+    /// Drive on tiles with track grade data: walk the route's own edges (`trace_route`, edge_walk) and find the first edge a car may
+    /// not take (`hov_type` HOV3 from the track grade Lua) and the unpaved km before it. The cut is at that edge's start, which is the
+    /// end of the last allowed edge. None when the edges cannot be read (the route is then left as the router made it).
+    fn car_check(&self, trip: &crate::valhalla::Trip) -> Option<CarCheck> {
+        let trace = self.valhalla.trace_route(&trip.shape_encoded).ok()?;
+        if trace.edges.is_empty() {
+            return None;
+        }
+        let last = trip.shape.len().checked_sub(1)?;
+        let mut cut = None;
+        let mut unpaved_km = 0.0;
+        for e in &trace.edges {
+            if e.car_refused() {
+                // an edge refused from the very start leaves nothing to stop before: the route stays as it is
+                let b = e.begin_shape_index.unwrap_or(0).max(0) as usize;
+                if b > 0 && b <= last {
+                    cut = Some(b);
+                }
+                break;
+            }
+            if e.unpaved == Some(true) {
+                unpaved_km += e.length_km.unwrap_or(0.0);
+            }
+        }
+        Some(CarCheck { cut, unpaved_km })
+    }
+
     fn offroad_error(e: &RouteError) -> DirectionsError {
         match e {
             RouteError::TooLong { .. } => DirectionsError::new("route_too_long", e.to_string()),
@@ -549,7 +640,7 @@ impl Env<'_> {
         Directions {
             ok: false, route_id: rid.into(), mode: req.mode, from: None, to: None, distance_km: 0.0, distance_mi: 0.0,
             duration_s: 0, major_roads: vec![], steps: vec![], shape: String::new(), routing: String::new(),
-            leg_params: (req.offroad_snap_m, req.merge_bearing_deg, req.min_leg_m), warnings: vec![], errors: vec![e], notes: vec![], data_gap: false,
+            leg_params: (req.offroad_snap_m, req.merge_bearing_deg, req.min_leg_m), warnings: vec![], errors: vec![e], notes: vec![], data_gap: false, rough_track: None, unpaved_km: 0.0,
         }
     }
 
@@ -587,6 +678,8 @@ impl Env<'_> {
             errors: vec![],
             notes: result.notes.clone(),
             data_gap: result.data_gap,
+            rough_track: None,
+            unpaved_km: 0.0,
         }
     }
 
@@ -650,10 +743,21 @@ impl Env<'_> {
     /// Directions from a Valhalla trip: the steps, and (for `Auto`) the off-road lead and tail when an end is away from the road.
     /// `public_road` says which ends (from, to) were moved past service roads to a public road: that gap is how people get to
     /// the car, so it gets no off-road leg and no warning (project decision, 2026-10-29).
-    fn directions_for_trip(&self, req: &DirectionsRequest, rid: &str, trip: crate::valhalla::Trip, public_road: (bool, bool)) -> Directions {
+    fn directions_for_trip(&self, req: &DirectionsRequest, rid: &str, mut trip: crate::valhalla::Trip, public_road: (bool, bool)) -> Directions {
         let rid = rid.to_string();
         if trip.shape.is_empty() || trip.maneuvers.is_empty() {
             return self.fail(req, &rid, DirectionsError::new("no_route", "No route found"));
+        }
+        // Drive on tiles with track grade data: stop before a track a car may not take, and count the unpaved road kept.
+        let (mut rough_at, mut unpaved_km) = (None, 0.0);
+        if req.mode == TravelMode::Drive && self.track_grade {
+            if let Some(chk) = self.car_check(&trip) {
+                unpaved_km = chk.unpaved_km;
+                if let Some(cut) = chk.cut {
+                    rough_at = Some(trip.shape[cut]);
+                    trip = cut_trip(&trip, cut);
+                }
+            }
         }
         let shape = trip.shape.clone();
         let mut steps = build_steps(&trip.maneuvers, &shape);
@@ -666,6 +770,7 @@ impl Env<'_> {
         let mut warnings = Vec::new();
         let mut routing = "road".to_string();
         let mut data_gap = false;
+        let mut tail_built = false;
         let mut out_shape = trip.shape_encoded.clone();
         if req.offroad == OffroadChoice::Auto {
             let (mut lead, mut tail) = (None, None);
@@ -701,6 +806,7 @@ impl Env<'_> {
                 }
             }
             data_gap = lead.as_ref().is_some_and(|l| l.3) || tail.as_ref().is_some_and(|t| t.3);
+            tail_built = tail.is_some();
             if lead.is_some() || tail.is_some() {
                 routing = "offroad".into();
                 if tail.is_some() {
@@ -756,6 +862,8 @@ impl Env<'_> {
             errors: vec![],
             notes: vec![],
             data_gap,
+            rough_track: rough_at.map(|at| RoughTrack { at, tail_built }),
+            unpaved_km,
         }
     }
 }

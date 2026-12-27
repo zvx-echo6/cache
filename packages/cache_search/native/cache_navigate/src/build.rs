@@ -291,6 +291,13 @@ pub fn offroad_data_gap() -> Value {
            "detail": "Off-road data is missing for part of this area, so the route goes around it. A shorter way through may exist there."})
 }
 
+/// The `rough_track` warning: a Drive route that stops before a track a car may not take (grade3-5, 4wd_only, own sac_scale above hiking).
+/// `offer_offroad`: the app may offer the off-road way in from there (off-road data is installed and no off-road piece was built).
+pub fn rough_track(at: (f64, f64), offer_offroad: bool) -> Value {
+    json!({"code": "rough_track", "end": "to", "road_point": {"lat": round_py(at.0, 6), "lon": round_py(at.1, 6)},
+           "detail": cache_offroad::directions::ROUGH_TRACK_WARNING, "offer_offroad": offer_offroad})
+}
+
 /// One `offroad_unavailable` warning: code, end, road_point, gap_m, reason, detail.
 pub fn offroad_unavailable(end: &str, road_point: (f64, f64), gap_m: i64, gap: OffroadGap) -> Value {
     json!({"code": "offroad_unavailable", "end": end, "road_point": {"lat": round_py(road_point.0, 6), "lon": round_py(road_point.1, 6)},
@@ -306,7 +313,8 @@ pub fn warnings(d: &Directions, have_offroad: bool, snap_m: f64) -> Vec<Value> {
         let pts = cache_offroad::directions::shape_points(d);
         for (end, e, p) in [("from", &d.from, pts.first()), ("to", &d.to, pts.last())] {
             if let (Some(e), Some(p)) = (e, p) {
-                if e.snap_distance_m as f64 > snap_m && !e.public_road {
+                // a route cut before a rough track is short of its end because of the track, not because the off-road data is missing
+                if e.snap_distance_m as f64 > snap_m && !e.public_road && !(end == "to" && d.rough_track.is_some()) {
                     warnings.push(offroad_unavailable(end, *p, e.snap_distance_m, OffroadGap::NotDownloaded));
                 }
             }
@@ -316,6 +324,9 @@ pub fn warnings(d: &Directions, have_offroad: bool, snap_m: f64) -> Vec<Value> {
             let gap = if w.covered { OffroadGap::NoWayFound } else { OffroadGap::NotDownloaded };
             warnings.push(offroad_unavailable(&w.end, w.road_point, w.gap_m, gap));
         }
+    }
+    if let Some(r) = &d.rough_track {
+        warnings.push(rough_track(r.at, have_offroad && !r.tail_built));
     }
     if d.data_gap {
         warnings.push(offroad_data_gap());
@@ -498,7 +509,7 @@ mod direction_tests {
             warnings: vec![],
             errors: vec![],
             notes: vec![],
-            data_gap: false,
+            data_gap: false, rough_track: None, unpaved_km: 0.0,
         }
     }
 
@@ -538,6 +549,25 @@ mod direction_tests {
         d.warnings = vec![gap("from", false), gap("to", true)];
         let r: Vec<Value> = warnings(&d, true, 100.0).iter().map(|w| w["reason"].clone()).collect();
         assert_eq!(r, [json!("not_downloaded"), json!("no_way_found")]);
+    }
+
+    #[test]
+    fn rough_track_warning_has_one_wording_and_offers_off_road_only_when_it_can() {
+        assert_eq!(
+            rough_track((44.2210004, -114.93180049), true).to_string(),
+            r#"{"code":"rough_track","end":"to","road_point":{"lat":44.221,"lon":-114.9318},"detail":"rough track, may need 4WD","offer_offroad":true}"#
+        );
+        let mut d = directions(1.0, 0.62, vec![], vec![]);
+        d.rough_track = Some(cache_offroad::directions::RoughTrack { at: (44.0, -115.0), tail_built: false });
+        // no off-road data: the warning without an offer, and no "off-road data missing" note for the short end
+        let w = warnings(&d, false, 100.0);
+        assert_eq!(w.iter().filter(|w| w["code"] == "rough_track").count(), 1);
+        assert_eq!(w[0]["offer_offroad"], json!(false));
+        // with off-road data and no off-road piece built: the offer
+        assert_eq!(warnings(&d, true, 100.0)[0]["offer_offroad"], json!(true));
+        // with an off-road piece built from the stop: no offer
+        d.rough_track = Some(cache_offroad::directions::RoughTrack { at: (44.0, -115.0), tail_built: true });
+        assert_eq!(warnings(&d, true, 100.0)[0]["offer_offroad"], json!(false));
     }
 
     #[test]
@@ -586,7 +616,7 @@ mod direction_tests {
             warnings: vec![],
             errors: vec![],
             notes: vec![],
-            data_gap: false,
+            data_gap: false, rough_track: None, unpaved_km: 0.0,
         };
         let w = warnings(&d, false, 150.0);
         assert_eq!(w.len(), 1, "{w:?}");
@@ -614,7 +644,7 @@ mod direction_tests {
             warnings: vec![],
             errors: vec![],
             notes: vec![],
-            data_gap: false,
+            data_gap: false, rough_track: None, unpaved_km: 0.0,
         };
         let from = Resolved::point("Boise".into(), 43.6150, -116.2023);
         let to = Resolved::point("Nampa".into(), 43.5407, -116.5635);

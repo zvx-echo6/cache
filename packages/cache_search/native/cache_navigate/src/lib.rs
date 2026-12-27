@@ -101,6 +101,11 @@ pub trait TileStream: Send + Sync {
     fn region_name(&self) -> Option<String> {
         None
     }
+    /// Whether the build being routed on carries the track grade marks (`track_grade: 1` in the routing current.json). Without them the
+    /// Drive post-check for tracks a car may not take is skipped, as it was before the marks existed.
+    fn track_grade(&self) -> bool {
+        false
+    }
 }
 
 /// The Valhalla config for `tiles`: a folder of tiles (`mjolnir.tile_dir`) or a tiles.tar (`mjolnir.tile_extract`).
@@ -581,6 +586,7 @@ impl NavCore {
             None => (&no_pack, &no_elev),
         };
         let mut nav = Navigator::new(pack, elev, &*valhalla);
+        nav.track_grade = self.stream().map_or(false, |s| s.track_grade());
         nav.options = self.route_options();
         let d = nav.navigate(&req).map_err(|e| err(ToolError::BAD_ARGUMENTS, e.to_string()))?;
         Ok((d, have_offroad.is_some()))
@@ -591,6 +597,7 @@ impl NavCore {
         let valhalla = self.valhalla()?;
         let (no_pack, no_elev) = (NoPack, NoElevation);
         let mut nav = Navigator::new(&no_pack, &no_elev, &*valhalla);
+        nav.track_grade = self.stream().map_or(false, |s| s.track_grade());
         nav.options = self.route_options();
         nav.alternatives(req, count).map_err(|e| err(ToolError::BAD_ARGUMENTS, e.to_string()))
     }

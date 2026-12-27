@@ -320,6 +320,11 @@ fn route_object(legs: &[impl std::borrow::Borrow<Directions>], ends: &[&MapEnd],
         if foot_m > 0.0 {
             o["totals"]["foot_m"] = json!(round_py(foot_m, 1));
         }
+        // The unpaved road of a Drive on tiles with track grade data, for "includes N mi of unpaved track" (the app words it in its units).
+        let unpaved_m: f64 = legs.iter().map(|d| d.borrow().unpaved_km * 1000.0).sum();
+        if unpaved_m >= cache_offroad::directions::UNPAVED_NOTE_MIN_M {
+            o["totals"]["unpaved_m"] = json!(round_py(unpaved_m, 1));
+        }
     }
     o.insert("geometry".into(), json!(encode_polyline6(&pts)));
     o.insert("point_count".into(), json!(pts.len()));
@@ -1040,7 +1045,7 @@ mod foot_tests {
         Directions {
             ok: true, route_id: "t".into(), mode, from: Some(e(pts[0])), to: Some(e(pts[2])), distance_km: 1.64, distance_mi: 1.02, duration_s: 120,
             major_roads: vec![], steps, shape: encode_polyline6(&pts), routing: "offroad".into(), leg_params: (150.0, 60.0, 150.0),
-            warnings: vec![], errors: vec![], notes: vec![], data_gap: false,
+            warnings: vec![], errors: vec![], notes: vec![], data_gap: false, rough_track: None, unpaved_km: 0.0,
         }
     }
 

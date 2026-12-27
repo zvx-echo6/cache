@@ -113,6 +113,8 @@ pub struct Navigator<'a> {
     pub valhalla: &'a dyn Valhalla,
     pub options: RouteOptions,
     pub version: String,
+    /// The routing tiles carry the track grade marks (see `Env::track_grade`); false skips the Drive post-check.
+    pub track_grade: bool,
 }
 
 fn check_point(p: (f64, f64), name: &str) -> Result<(), NavigateError> {
@@ -127,7 +129,7 @@ fn check_point(p: (f64, f64), name: &str) -> Result<(), NavigateError> {
 
 impl<'a> Navigator<'a> {
     pub fn new(pack: &'a dyn PackSource, elevation: &'a dyn ElevationSource, valhalla: &'a dyn Valhalla) -> Self {
-        Navigator { pack, elevation, valhalla, options: RouteOptions::default(), version: env!("CARGO_PKG_VERSION").into() }
+        Navigator { pack, elevation, valhalla, options: RouteOptions::default(), version: env!("CARGO_PKG_VERSION").into(), track_grade: false }
     }
 
     /// Route and build turn-by-turn directions. Route failures are an `Ok(Directions { ok: false, errors })`
@@ -159,7 +161,7 @@ impl<'a> Navigator<'a> {
         dr.avoid_tolls = req.avoid_tolls;
         let env = Env {
             pack: self.pack, elevation: self.elevation, valhalla: self.valhalla, options: self.options.clone(), namer: None,
-            version: self.version.clone(),
+            version: self.version.clone(), track_grade: self.track_grade,
         };
         Ok(env.directions(&dr))
     }
@@ -184,7 +186,7 @@ impl<'a> Navigator<'a> {
         dr.avoid_tolls = req.avoid_tolls;
         let env = Env {
             pack: self.pack, elevation: self.elevation, valhalla: self.valhalla, options: self.options.clone(), namer: None,
-            version: self.version.clone(),
+            version: self.version.clone(), track_grade: self.track_grade,
         };
         Ok(env.alternatives(&dr, count))
     }

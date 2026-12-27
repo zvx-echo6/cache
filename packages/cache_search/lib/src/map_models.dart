@@ -478,10 +478,11 @@ class Maneuver {
 }
 
 class RouteTotals {
-  const RouteTotals({required this.distanceM, required this.durationS, required this.roadM, required this.offroadM, required this.ascentM, required this.descentM, this.footM = 0});
+  const RouteTotals({required this.distanceM, required this.durationS, required this.roadM, required this.offroadM, required this.ascentM, required this.descentM, this.footM = 0, this.unpavedM = 0});
 
   factory RouteTotals.fromJson(Map<String, dynamic> j) => RouteTotals(
         footM: _d(j['foot_m']) ?? 0,
+        unpavedM: _d(j['unpaved_m']) ?? 0,
         distanceM: _d(j['distance_m']) ?? 0,
         durationS: _i(j['duration_s']) ?? 0,
         roadM: _d(j['road_m']) ?? 0,
@@ -499,10 +500,13 @@ class RouteTotals {
 
   /// A Drive route that goes on foot past the road end: the distance on foot, in metres (0 when it has no foot part).
   final double footM;
+
+  /// A Drive on tiles with track grade data: the unpaved road the route includes, in metres (0 when none or not known).
+  final double unpavedM;
 }
 
 class RouteWarning {
-  const RouteWarning({required this.code, this.end, this.gapM, this.reason});
+  const RouteWarning({required this.code, this.end, this.gapM, this.reason, this.offerOffroad = false});
 
   final String code;
   final String? end;
@@ -510,6 +514,9 @@ class RouteWarning {
 
   /// Why that end got no off-road leg (`not_downloaded`, `no_data`, `no_way_found`); null when the core does not say.
   final String? reason;
+
+  /// `rough_track` only: the route stops before a track a car may not take, and the off-road way in can be offered from there.
+  final bool offerOffroad;
 }
 
 /// A route error: the router's own code (no_route, too_far, out_of_coverage, route_too_long, ...).
@@ -560,7 +567,7 @@ class MapRoute {
       maneuvers: [for (final m in _l(j['maneuvers'])) Maneuver.fromJson(_m(m))],
       warnings: [
         for (final w in _l(j['warnings']))
-          RouteWarning(code: (_m(w)['code'] ?? '') as String, end: _s(_m(w)['end']), gapM: _i(_m(w)['gap_m']), reason: _s(_m(w)['reason'])),
+          RouteWarning(code: (_m(w)['code'] ?? '') as String, end: _s(_m(w)['end']), gapM: _i(_m(w)['gap_m']), reason: _s(_m(w)['reason']), offerOffroad: _m(w)['offer_offroad'] == true),
       ],
       notes: [for (final n in _l(j['notes'])) if (n is String && n.isNotEmpty) n],
       alternatives: [for (final a in _l(j['alternatives'])) MapRoute.fromJson(_m(a))],
