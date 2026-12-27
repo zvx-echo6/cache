@@ -8,6 +8,7 @@ import 'units.dart';
 import 'voice_guidance/voice_level.dart' show VoiceTravelGroup;
 import 'voice_guidance/voice_scheduler.dart';
 import 'voice_guidance/voice_tail.dart';
+import 'voice/prompt_ahead.dart';
 
 /// The picture for a maneuver: Valhalla's maneuver type names (and "via" for a stop) choose it.
 enum TurnIcon { start, straight, slightLeft, left, sharpLeft, slightRight, right, sharpRight, uTurn, roundabout, merge, ramp, exit, ferry, via, arrive, offroad }
@@ -120,6 +121,46 @@ class GuidanceEngine {
     final where = summary(route);
     final firstStep = first.isOffroad ? _sentence(clauseFor(first)) : _sentence(_asClause(first.spokenInstruction));
     return '$lead $where $firstStep';
+  }
+
+  /// Every prompt a drive along [route] can say, for the voice to have ready: the opening, and for each maneuver after the start
+  /// the far and near prompts at each distance they can be said at ([_spokenDistances]: "in half a mile", "in a quarter mile",
+  /// ...), then the at-turn prompt (and, for the arrival, the arrival line). These are the plain wordings ([update] with no voice
+  /// layer); a line the voice layer adds to ("... past the Shell station") shares its first piece with them.
+  RoutePrompts promptsFor(MapRoute route) {
+    ProgressManeuver at(Maneuver m) => ProgressManeuver(
+          index: m.index, kind: m.kind, type: m.type, instruction: m.instruction, streetNames: m.streetNames, streets: m.streets,
+          beginStreets: m.beginStreets, travel: m.travel, lat: m.lat, lon: m.lon, distanceM: 0, lengthM: m.distanceM, cardinal: m.cardinal,
+          bearingDeg: m.bearingDeg, elevGainM: m.elevGainM, elevLossM: m.elevLossM, gradeClass: m.gradeClass, lanes: m.lanes,
+        );
+    final ms = route.maneuvers;
+    if (ms.isEmpty) return const RoutePrompts();
+    final groups = <PromptGroup>[];
+    final distances = _spokenDistances();
+    for (final m in ms.skip(1)) {
+      final p = at(m);
+      final clause = clauseFor(p);
+      final prompts = [for (final d in distances) _sentence('in $d, $clause')];
+      if (m.type.startsWith('destination')) {
+        prompts.add(_sentence(_asClause(p.spokenInstruction)));
+        prompts.add('You have arrived${destination.isEmpty ? '' : ' at $destination'}.');
+      } else {
+        prompts.add(_sentence(clause));
+      }
+      groups.add(PromptGroup(m.index, prompts));
+    }
+    return RoutePrompts(opening: [opening(route, at(ms.first))], groups: groups);
+  }
+
+  /// Each way the distance to a maneuver is said, from the far stage down to a little under the near stage (a late fix says the near prompt a few tens of metres after its stage).
+  List<String> _spokenDistances() {
+    final st = stages;
+    final out = <String>[];
+    for (var d = st.first; d >= st[1] - 60; d -= 5) {
+      final s = fmt.spoken(d);
+      if (!out.contains(s)) out.add(s);
+    }
+    return out;
   }
 
   /// Seconds until the next turn prompt is due at [speedMps] (null: none ahead or not moving), for the voice layer's spacing.

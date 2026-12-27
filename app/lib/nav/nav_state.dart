@@ -26,6 +26,7 @@ import 'nav_position.dart';
 import 'route_choices.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
+import 'voice/prompt_ahead.dart' show RoutePrompts;
 import 'ui/lane_strip.dart' show lanesToShow;
 import 'voice_guidance/voice_callouts.dart' show hazardNotesFrom, rankRoadNote;
 import 'voice_guidance/voice_crests.dart';
@@ -656,6 +657,13 @@ class NavState extends ChangeNotifier {
 
   bool get available => backend.available;
   bool get guiding => phase == NavPhase.guiding;
+
+  /// Every prompt the route shown or followed may say, for the voice to have ready (null when there is no usable route).
+  RoutePrompts? promptPlan() {
+    final r = route;
+    if (r == null || !r.ok || r.maneuvers.isEmpty) return null;
+    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, maneuvers: r.maneuvers).promptsFor(r);
+  }
 
   Fix? get fix => location.fix;
 

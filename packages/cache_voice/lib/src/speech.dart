@@ -26,6 +26,7 @@ class PreparedVoice {
     required this.noiseScaleW,
     required this.lengthScale,
     required this.sampleRate,
+    this.kokoro,
   });
 
   final String id;
@@ -42,6 +43,10 @@ class PreparedVoice {
   final double noiseScale;
   final double noiseScaleW;
   final double lengthScale;
+
+  /// Set for a Kokoro voice (then [configPath], the noise settings and [espeakDataDir] are unused; [espeakDataDir] still names the
+  /// espeak-ng data the engine uses for words the lexicon lacks).
+  final KokoroFiles? kokoro;
   final int sampleRate;
 }
 
@@ -79,4 +84,18 @@ abstract interface class PcmPlayer {
 
   /// Lets the audio focus go (the queue of prompts is empty).
   Future<void> releaseFocus();
+}
+
+/// What a Kokoro voice needs beyond [PreparedVoice]'s common files.
+class KokoroFiles {
+  const KokoroFiles({required this.voicesPath, required this.lexiconPaths, required this.speakerId});
+
+  /// `voices.bin`, the speaker styles.
+  final String voicesPath;
+
+  /// Lexicon files read in order (the official one, then the app's own additions); the first entry of a word wins.
+  final List<String> lexiconPaths;
+
+  /// The speaker in `voices.bin` (3 is af_heart).
+  final int speakerId;
 }

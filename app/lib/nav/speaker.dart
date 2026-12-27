@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import '../platform.dart' as plat;
 import '../platform/app_log.dart';
+import 'voice/prompt_ahead.dart' show RoutePrompts;
 
 /// Speaks the guidance prompts with the installed system voices. Tests give a recorder.
 abstract class Speaker {
@@ -223,4 +224,15 @@ class FlutterTtsSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
       }
     } catch (_) {}
   }
+}
+
+/// A [Speaker] that can have the audio of prompts ready before they are said (the Kokoro navigation voice). The route's prompts
+/// are given once ([planRoute]; a new route, such as a re-route, drops what was prepared for the old one) and the speaker is told
+/// which maneuver is coming up ([advanceTo]); it prepares the prompts of the next few. Nothing here is visible to the person.
+abstract interface class PreparingSpeaker {
+  void planRoute(RoutePrompts route);
+  void advanceTo(int maneuverKey);
+
+  /// The route is gone: what was prepared is dropped.
+  void dropPlan();
 }
