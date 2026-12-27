@@ -2437,14 +2437,16 @@ impl RnsNode {
     }
 
     /// cache: group-only-links (members across a hub). Tells the router which destinations it may relay for across a TCP hub: the
-    /// node's own sync devices and the current group members. Everything else that arrives on a hub is never relayed. Called whenever
-    /// the peers, the members or the circles change.
+    /// node's own sync devices, the current group members' sync destinations and their lxmf.delivery destinations (group positions
+    /// are LXMF messages). Everything else that arrives on a hub is never relayed. Called whenever the peers, the members or the
+    /// circles change.
     fn refresh_relay_allowlist(&self) {
         let (scope, destinations): (u64, Vec<DestinationHash>) = {
             let s = self.state.lock().unwrap();
             let own = s.destination_of.values().copied();
             let members = s.group_destinations.iter().filter_map(|d| DestinationHash::from_slice(d));
-            (s.scope, own.chain(members).collect())
+            let delivery = s.member_by_delivery.keys().filter_map(|k| DestinationHash::from_slice(k));
+            (s.scope, own.chain(members).chain(delivery).collect())
         };
         prns_core::routing::links::establish::via::set_member_destinations(scope, &destinations);
     }

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use cache_rns::bluetooth::{android_bridge, see_advert, share_a_circle, AndroidBleIngressAdmission, AndroidSession};
-use cache_rns::{destination_for, Asker, BoxFut, Config, EntryPoint, Handler, Iface, RnsNode};
+use cache_rns::{destination_for, identity_secret_for, Asker, BoxFut, Config, EntryPoint, Handler, Iface, MemberRow, RnsNode};
 use cache_store::keys::{PublicKey, SecretKey};
 
 struct Echo;
@@ -22,6 +22,31 @@ impl Handler for Echo {
         Box::pin(async move { Ok(body) })
     }
     fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+}
+
+/// Records the LXMF messages a node's handler is given.
+#[derive(Default)]
+struct Rec {
+    lxmf: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+impl Handler for Rec {
+    fn request(&self, _: Asker, _: &str, body: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
+        Box::pin(async move { Ok(body) })
+    }
+    fn notify(&self, _: PublicKey, _: Vec<u8>) {}
+    fn lxmf(&self, _: [u8; 64], _: PublicKey, payload: Vec<u8>) {
+        self.lxmf.lock().unwrap().push(payload);
+    }
+}
+
+/// A device's roster row: its key, its Reticulum identity and one shared group.
+fn member_row(k: &SecretKey) -> MemberRow {
+    let rid = *personal_rns::identity::PrivateIdentityMaterial::from_bytes(identity_secret_for(k)).public().as_bytes();
+    (k.public(), rid, vec![[7; 16]])
+}
+
+fn rid_of(k: &SecretKey) -> [u8; 64] {
+    member_row(k).1
 }
 
 fn free_port() -> u16 {
@@ -53,6 +78,10 @@ enum Scenario {
     Reverse,
     /// Z, a non-member on the same rnsd, and T: neither reaches the other (X, a member, still reaches T as the control).
     Stranger,
+    /// X and T are group members (P lists both): X's LXMF message (a position) reaches T through P and X gets a receipt.
+    Lxmf,
+    /// P does not list T as a member (T is only its linked device): T's `lxmf.delivery` is not relayed, so X's message gets no receipt.
+    LxmfNonMember,
 }
 
 async fn car(scenario: Scenario) {
@@ -63,11 +92,18 @@ async fn car(scenario: Scenario) {
     let x = Arc::new(RnsNode::start(cfg(&kx, &[&kt], vec![Iface::TcpConnect(format!("127.0.0.1:{port}"))], false), Arc::new(Echo)).await.unwrap());
     // Z knows T's key (so it can ask for it) but is not linked to it, and P has no idea of Z.
     let z = Arc::new(RnsNode::start(cfg(&kz, &[&kt], vec![Iface::TcpConnect(format!("127.0.0.1:{port}"))], false), Arc::new(Echo)).await.unwrap());
-    let t = Arc::new(RnsNode::start(cfg(&kt, &[&kx], vec![], false), Arc::new(Echo)).await.unwrap());
+    let rec_t = Arc::new(Rec::default());
+    let t = Arc::new(RnsNode::start(cfg(&kt, &[&kx], vec![], false), rec_t.clone()).await.unwrap());
     // P is linked to T and X: their destinations are the ones it relays for across its entry.
     let p = Arc::new(RnsNode::start(cfg(&kp, &[&kt, &kx], vec![], true), Arc::new(Echo)).await.unwrap());
     p.set_entry_points(&[EntryPoint { id: "r".into(), host: "127.0.0.1".into(), port, network_name: None, passphrase: None, on: true }]);
 
+    if matches!(scenario, Scenario::Lxmf | Scenario::LxmfNonMember) {
+        // Group positions are LXMF messages to the members' `lxmf.delivery` destinations: P relays those across its hub too.
+        x.set_members(&[member_row(&kt)]);
+        t.set_members(&[member_row(&kx)]);
+        p.set_members(&if scenario == Scenario::Lxmf { vec![member_row(&kx), member_row(&kt)] } else { vec![member_row(&kx)] });
+    }
     share_a_circle(&t, &p); // cache: group-only-links
     let st = AndroidSession::attach(&t, &kt).unwrap();
     let sp = AndroidSession::attach(&p, &kp).unwrap();
@@ -115,6 +151,28 @@ async fn car(scenario: Scenario) {
             let reply = t.request(&kx.public(), "/cache/index", b"from T", Duration::from_secs(40)).await;
             assert_eq!(reply.expect("the request is answered through P"), b"from T");
             assert!(t.test_route_hops(destination_for(&kx).unwrap()).await.is_some_and(|h| h >= 2), "two hops or more");
+        }
+        Scenario::Lxmf | Scenario::LxmfNonMember => {
+            // Every node announces both destinations (the test relay, like rnsd, does not forward path requests).
+            for _ in 0..15 {
+                announce_all().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            let sent = tokio::time::timeout(Duration::from_secs(20), x.send_lxmf(&rid_of(&kt), b"position")).await;
+            if scenario == Scenario::Lxmf {
+                let receipt = sent.expect("the receipt arrives in time").expect("X's message to T is delivered through P");
+                assert_eq!(receipt.message_id.len(), 32);
+                let start = Instant::now();
+                while rec_t.lxmf.lock().unwrap().is_empty() {
+                    assert!(start.elapsed() < Duration::from_secs(10), "T's handler is given the message");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert_eq!(rec_t.lxmf.lock().unwrap()[0], b"position");
+            } else {
+                assert!(!matches!(sent, Ok(Ok(_))), "no receipt for a destination P does not list: {:?}", sent.as_ref().map(|r| r.is_ok()));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                assert!(rec_t.lxmf.lock().unwrap().is_empty(), "T's handler gets nothing");
+            }
         }
         Scenario::Forward | Scenario::Stranger => {
             let start = Instant::now();
@@ -164,4 +222,16 @@ async fn a_tablet_with_only_bluetooth_reaches_a_device_on_the_phones_entry_by_pa
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_non_member_on_the_hub_does_not_reach_the_tablet_through_the_phone_nor_the_tablet_it() {
     car(Scenario::Stranger).await;
+}
+
+/// Group positions (LXMF to members' `lxmf.delivery`) cross the hub to a Bluetooth-only member tablet, with a receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_reaches_the_bluetooth_only_tablet_with_an_lxmf_message_across_the_hub() {
+    car(Scenario::Lxmf).await;
+}
+
+/// A destination the phone does not list as a member is not relayed an LXMF message: no receipt, nothing at the handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_lxmf_message_to_a_device_the_phone_does_not_list_is_not_relayed() {
+    car(Scenario::LxmfNonMember).await;
 }
