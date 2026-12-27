@@ -368,6 +368,7 @@ class _EntryEditorState extends State<EntryEditor> {
             ),
             for (final f in fields)
               FieldInput(
+                key: ValueKey('field-input-${f.fid ?? f.label}'),
                 field: f,
                 value: _values[f.fid],
                 notebook: widget.notebook,
