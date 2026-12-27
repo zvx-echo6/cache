@@ -2378,6 +2378,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
             builder: (context, _) {
               final pace = widget.paces;
               return TrackStrip(recorder: tracks, fmt: nav.fmt, open: widget.onOpenEntry,
+                notebookName: (id) => widget.notebooks?.notebook(id)?.name,
                 extra: pace == null ? null : PaceControls(counter: pace),
                 paceStatus: pace == null ? null : PaceStatus(counter: pace),
               );
@@ -3998,6 +3999,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
               child: MapOverlay(child: MapButton(
                 key: const ValueKey('record-track'),
                 icon: Icons.fiber_manual_record,
+                iconColor: k.emergency,
                 tooltip: 'Record track',
                 onPressed: () => widget.tracks!.start(explain: _explainTrack),
               )),
@@ -4217,6 +4219,7 @@ class _MapsScreenState extends State<MapsScreen> with SingleTickerProviderStateM
           MapButton(
             key: const ValueKey('record-track'),
             icon: Icons.fiber_manual_record,
+            iconColor: context.t.emergency,
             tooltip: 'Record track',
             onPressed: () => widget.tracks!.start(explain: _explainTrack),
           ),

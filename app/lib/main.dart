@@ -66,6 +66,7 @@ import 'location/position_owner.dart';
 import 'location/position_source.dart';
 import 'tracks/track_elevation.dart';
 import 'tracks/track_recorder.dart';
+import 'tracks/track_strip.dart' show confirmTrackLocation;
 import 'tracks/pace_counter.dart';
 import 'tracks/pace_model.dart';
 import 'package:geolocator/geolocator.dart' show Geolocator;
@@ -1481,6 +1482,11 @@ class _CacheAppState extends State<CacheApp> {
 
   late final PlaceNotebookDeps placeNotebookDeps = PlaceNotebookDeps(
     readTrack: tracks.readGeometry,
+    // The Tracks notebook's "Record a track": the map button's start (same location explanation), then Maps, where the strip shows.
+    recordTrack: plat.isAndroid || plat.isIOS ? (context) async {
+      await tracks.start(explain: () => confirmTrackLocation(context));
+      nav.requestMap();
+    } : null,
     watched: (id) => settings.watchedPlaces.contains(id),
     setWatched: settings.setWatched,
     alerts: placeAlerts,
