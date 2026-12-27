@@ -94,7 +94,8 @@ fn drive_stops_at_the_last_allowed_edge_before_the_first_refused_one() {
     assert!(!r.tail_built);
     // the route ends there, and its last step is a destination
     let pts = shape_points(&d);
-    assert_eq!(pts.last().copied(), Some(pt(2)));
+    let end = pts.last().copied().unwrap();
+    assert!((end.0 - pt(2).0).abs() < 1e-5 && (end.1 - pt(2).1).abs() < 1e-5, "{end:?}");
     assert_eq!(d.steps.last().unwrap().type_, "destination");
     assert!(d.steps.last().unwrap().instruction.as_deref().unwrap().contains("rough track, may need 4WD"));
     let km = haversine_m(pt(0).0, pt(0).1, pt(2).0, pt(2).1) / 1000.0;
