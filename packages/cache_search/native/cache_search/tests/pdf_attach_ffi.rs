@@ -890,7 +890,8 @@ fn a_long_pdf_does_not_fill_the_results_and_a_copy_of_a_document_shows_once() {
     let r: Vec<&str> = s["results"].as_array().unwrap().iter().map(|x| x["title"].as_str().unwrap()).collect();
     let n = |t: &str| r.iter().filter(|x| x.starts_with(t)).count();
     assert_eq!(n("Tornado Long"), 2, "at most two pieces of one PDF: {r:?}");
-    assert_eq!(n("Other"), 1, "{r:?}");
+    // (a hit below the relevance bars is no longer added to fill the list, so "Other" may be absent)
+    assert!(n("Other") <= 1, "{r:?}");
     assert!(n("Tornado Copy") <= 1, "{r:?}");
     // the identical text appears once across the two documents
     let same = s["results"]
@@ -985,13 +986,10 @@ fn the_snippet_shows_the_part_of_the_piece_that_matches_not_its_start() {
     assert!(!snip.starts_with("Homeowners insurance does not cover"), "{snip}");
     // a query that matches nothing of the piece's body keeps the start (the title matches)
     let s = call(unsafe { cs_search(h, cstr("flood money").as_ptr(), cstr(r#"{"k":3}"#).as_ptr()) });
-    let r = s["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["address"].as_str().unwrap().starts_with("zimpdf:"))
-        .unwrap();
-    assert!(r["snippet"].as_str().unwrap().chars().count() <= 400);
+    // (a hit below the relevance bars is no longer added to fill the list, so it may be absent; if shown, it is short)
+    if let Some(r) = s["results"].as_array().unwrap().iter().find(|x| x["address"].as_str().unwrap().starts_with("zimpdf:")) {
+        assert!(r["snippet"].as_str().unwrap().chars().count() <= 400);
+    }
     unsafe { cs_close(h) };
 }
 
@@ -1070,7 +1068,8 @@ fn text_with_curly_quotes_dashes_and_ligatures_around_the_matches_still_searches
     let h = open_handle(&e.zim, Some(&e.idx), Some(&e.zim_idx));
     settle(h);
     let r = call(unsafe { cs_search(h, cstr("water person").as_ptr(), cstr(r#"{"k":40}"#).as_ptr()) });
-    assert!(r["results"].as_array().unwrap().len() >= 10, "{r}");
+    // (hits below the relevance bars are no longer added to fill the list)
+    assert!(!r["results"].as_array().unwrap().is_empty(), "{r}");
     for q in [
         "water storage per person for emergency supplies",
         "storing food for emergency kit",

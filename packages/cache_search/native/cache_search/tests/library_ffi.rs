@@ -421,7 +421,8 @@ fn widening_finds_survivors_beyond_the_first_candidates() {
     assert_eq!(&a[..30], (120..150).map(|j| format!("lib:t/{}", CLUSTER + j)).collect::<Vec<_>>().as_slice());
     // asking for more than the library can give returns what survives, without error
     let a = addrs(&search(h, &centre, MODEL, 2500, 0));
-    assert!(a.len() > 1500 && a.len() < 2161 - 120, "{}", a.len());
+    // (at most 2 passages of one book are listed, so far fewer than the survivors)
+    assert!(a.len() > 100 && a.len() < 2161 - 120, "{}", a.len());
     assert!(a.iter().filter(|x| !x.contains('-')).all(|x| !is_left_out(id_of(x))));
     unsafe { cs_close(h) };
 }
@@ -810,9 +811,9 @@ fn keyword_query_finds_a_rare_word_and_skips_left_out_points() {
     // a UUID point id comes back as the UUID
     let r = ksearch(h, "uuid", 5);
     assert_eq!(addrs(&r), vec![format!("lib:t/{UUID_POINT}")], "{r}");
-    // the title field is searched too
+    // the title field is not searched: a book title is not a keyword match for its passages
     let r = ksearch(h, "\"Uuid book\"", 5);
-    assert_eq!(addrs(&r), vec![format!("lib:t/{UUID_POINT}")], "{r}");
+    assert!(addrs(&r).is_empty(), "{r}");
     // a point read from a keyword hit
     let v = read(h, "lib:t/1234", 1000).unwrap();
     assert!(v["text"].as_str().unwrap().contains("xylophonic"));

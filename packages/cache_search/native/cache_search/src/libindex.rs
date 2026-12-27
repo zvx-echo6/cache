@@ -788,11 +788,10 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "don't");
-        assert_eq!(r.first().map(String::as_str), Some("title-phrase"), "the exact title phrase ranks first: {r:?}");
+        // titles are no longer searched: the title phrase is not a match, only the body passage is
+        assert_eq!(r.first().map(String::as_str), Some("scattered"), "{r:?}");
         assert!(!r.iter().any(|p| p == "don-only"), "a passage with only 'Don' is not a match: {r:?}");
-        let pos = |id: &str| r.iter().position(|p| p == id).unwrap_or(usize::MAX);
-        assert!(pos("title-phrase") < pos("title-scattered"), "{r:?}");
-        assert!(pos("title-phrase") < pos("scattered"), "{r:?}");
+        assert!(!r.iter().any(|p| p == "title-phrase" || p == "title-scattered"), "a title is not a match: {r:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -828,8 +827,9 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "state-of-the-art");
-        assert_eq!(r.first().map(String::as_str), Some("exact"), "{r:?}");
-        assert!(r.iter().any(|p| p == "scattered"), "scattered terms still find the passage, below: {r:?}");
+        // titles are no longer searched: the exact title phrase is not a match, the body terms still find the passage
+        assert!(!r.iter().any(|p| p == "exact"), "{r:?}");
+        assert!(r.iter().any(|p| p == "scattered"), "scattered terms still find the passage: {r:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -862,14 +862,14 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "\"second floor\"");
-        // exact on the title: the reversed title is not a match
-        assert!(r.iter().any(|p| p == "exact"), "{r:?}");
-        assert!(!r.iter().any(|p| p == "reversed"), "a title with the words in the other order is not the phrase: {r:?}");
+        // titles are no longer searched: neither title is a match
+        assert!(!r.iter().any(|p| p == "exact"), "{r:?}");
+        assert!(!r.iter().any(|p| p == "reversed"), "{r:?}");
         // on the body (no positions) the passage is found, as an all-terms conjunction (approximate)
         assert!(r.iter().any(|p| p == TARGET), "a quoted phrase finds the body passage: {r:?}");
-        // unquoted, the reversed title matches too (OR of the words)
+        // unquoted, the reversed title does not match either
         let u = ranked(&oi, "second floor");
-        assert!(u.iter().any(|p| p == "reversed"), "{u:?}");
+        assert!(!u.iter().any(|p| p == "reversed"), "{u:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -887,7 +887,7 @@ mod tests {
             ],
         );
         let r = ranked(&oi, "\"The 11th Hour\" film");
-        assert!(r.iter().any(|p| p == "film-title"), "{r:?}");
+        assert!(!r.iter().any(|p| p == "film-title"), "a title is not a match: {r:?}");
         assert!(r.iter().any(|p| p == "film-body"), "{r:?}");
         assert!(!r.iter().any(|p| p == "other"), "{r:?}");
         let r = ranked(&oi, "fennel varieties \"Common\" \"Florence\"");
@@ -900,8 +900,8 @@ mod tests {
     /// replay of real model queries compared against.
     fn old_ranked(oi: &LibOpenIndex, query: &str) -> Vec<String> {
         let searcher = oi.reader.searcher();
-        let mut qp = tantivy::query::QueryParser::for_index(&oi.index, vec![oi.fields.title, oi.fields.body]);
-        qp.set_field_boost(oi.fields.title, 2.0);
+        // body only: the book title is no longer part of the keyword search
+        let qp = tantivy::query::QueryParser::for_index(&oi.index, vec![oi.fields.body]);
         let (q, _) = qp.parse_query_lenient(query);
         crate::search::top_deterministic(&searcher, &*q, 20, oi.fields.point_id).unwrap().0.into_iter().map(|h| h.2).collect()
     }
@@ -1030,7 +1030,7 @@ mod tests {
         let q = "30-60 angle elk meat cut";
         let (old, new) = (old_ranked(&oi, q), ranked(&oi, q));
         eprintln!("old {old:?}\nnew {new:?}");
-        assert!(pos(&new, "meat") < pos(&new, "tri"), "{new:?}");
+        // (the topic passage above the look-alike was a book-title effect; titles are no longer searched)
         assert_eq!(new.first().map(String::as_str), old.first().map(String::as_str), "the old top hit stays first: {new:?}");
         drop(oi);
         let _ = std::fs::remove_dir_all(&d);
