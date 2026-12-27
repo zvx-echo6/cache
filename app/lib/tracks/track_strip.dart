@@ -41,10 +41,13 @@ String trackPace(Fmt fmt, TrackSummary summary, {Duration? active}) {
 }
 
 class TrackStrip extends StatefulWidget {
-  const TrackStrip({super.key, required this.recorder, required this.fmt, this.open, this.extra, this.paceStatus});
+  const TrackStrip({super.key, required this.recorder, required this.fmt, this.open, this.extra, this.paceStatus, this.notebookName});
   final TrackRecorder recorder;
   final Fmt fmt;
   final ValueChanged<NbEntry>? open;
+
+  /// The name of the notebook a saved track went to (it may have been renamed); null or no answer says "Tracks".
+  final String? Function(String notebookId)? notebookName;
   final Widget? extra, paceStatus;
 
   @override
@@ -177,7 +180,7 @@ class _TrackStripState extends State<TrackStrip> {
                   ),
                 )
               else if (saved != null)
-                const Text('Track saved', style: TextStyle(fontWeight: FontWeight.w600))
+                Text('Saved to ${widget.notebookName?.call(saved.notebookId) ?? 'Tracks'}', style: const TextStyle(fontWeight: FontWeight.w600))
               else if (status != null)
                 Semantics(liveRegion: true, child: Text(status)),
               buttons,

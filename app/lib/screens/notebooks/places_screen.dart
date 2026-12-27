@@ -62,6 +62,7 @@ class PlaceNotebookDeps {
     this.hereOnMap,
     this.setHereOnMap,
     this.readTrack,
+    this.recordTrack,
   });
 
   final bool Function(String placeId) watched;
@@ -100,6 +101,10 @@ class PlaceNotebookDeps {
   final bool Function()? hereOnMap;
   final void Function(bool on)? setHereOnMap;
   final Future<TrackGeometry> Function(String id)? readTrack;
+
+  /// "Record a track" in the Tracks notebook: starts recording the way the map's red button does (with the location explanation)
+  /// and returns to Maps with the strip showing. Null (no recorder on this device) leaves the action out.
+  final Future<void> Function(BuildContext context)? recordTrack;
 }
 
 /// Directions to a notebook place (the place screen's Directions): the route preview for the place, with Start, and the Maps
@@ -296,12 +301,20 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
                 if (list.isEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 8),
-                    child: Text(
-                      book.tracksBook ? 'No tracks yet. Tap Record on Maps to start.' :
-                        'No places yet. Save the places that matter: home, a rally point, a water source.',
-                      key: const ValueKey('places-empty'),
-                      textAlign: TextAlign.center,
-                      style: TextStyle(fontSize: 16, color: k.secondary),
+                    child: Column(
+                      children: [
+                        Text(
+                          book.tracksBook ? 'A track is the path you walked, saved with its distance and time.' :
+                            'No places yet. Save the places that matter: home, a rally point, a water source.',
+                          key: const ValueKey('places-empty'),
+                          textAlign: TextAlign.center,
+                          style: TextStyle(fontSize: 16, color: k.secondary),
+                        ),
+                        if (book.tracksBook && pd?.recordTrack != null) ...[
+                          const SizedBox(height: 16),
+                          _recordButton('record-track-empty'),
+                        ],
+                      ],
                     ),
                   )
                 else if (!book.tracksBook)
@@ -318,11 +331,21 @@ class _PlacesNotebookScreenState extends State<PlacesNotebookScreen> {
                     alignment: Alignment.centerLeft,
                     child: FilledButton.icon(key: const ValueKey('add-place'), onPressed: () => _edit(book, null), icon: const Icon(Icons.add), label: const Text('Add place')),
                   ),
+                ] else if (list.isNotEmpty && pd?.recordTrack != null) ...[
+                  const SizedBox(height: 16),
+                  Align(alignment: Alignment.centerLeft, child: _recordButton('record-track-notebook')),
                 ],
               ],
             ),
     );
   }
+
+  Widget _recordButton(String key) => FilledButton.icon(
+    key: ValueKey(key),
+    onPressed: () => pd!.recordTrack!(context),
+    icon: const Icon(Icons.fiber_manual_record),
+    label: const Text('Record a track'),
+  );
 
   Widget _row(Notebook book, NbEntry e, CacheTokens k) {
     final color = markerColor(e.color ?? book.def.color);

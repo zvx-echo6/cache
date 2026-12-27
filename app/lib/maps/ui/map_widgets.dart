@@ -18,11 +18,14 @@ BoxDecoration mapPanel(BuildContext context, {double radius = 12, double alpha =
 
 /// A round 48-point button on the map.
 class MapButton extends StatelessWidget {
-  const MapButton({super.key, required this.icon, required this.tooltip, required this.onPressed, this.active = false, this.child});
+  const MapButton({super.key, required this.icon, required this.tooltip, required this.onPressed, this.active = false, this.child, this.iconColor});
 
   final IconData icon;
   final String tooltip;
   final VoidCallback onPressed;
+
+  /// The icon's colour when it is not the default (the record button's red); null keeps the text colour or, when [active], the accent.
+  final Color? iconColor;
 
   /// Drawn in the accent colour (a mode that is on).
   final bool active;
@@ -48,7 +51,7 @@ class MapButton extends StatelessWidget {
             child: SizedBox(
               width: 48,
               height: 48,
-              child: Center(child: child ?? Icon(icon, size: 26, color: active ? k.accent : k.text)),
+              child: Center(child: child ?? Icon(icon, size: 26, color: iconColor ?? (active ? k.accent : k.text))),
             ),
           ),
         ),
