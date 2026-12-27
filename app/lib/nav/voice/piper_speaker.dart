@@ -39,7 +39,7 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
     final f = fallback;
     if (f is IdleSpeaker) f.onIdle = _fallbackIdle;
     if (prepareAhead) {
-      pieces = PieceBuilder(build: (piece) => engine.synthesize(piece), canBuild: () => engine.isLoaded, log: log);
+      pieces = PieceBuilder(build: (piece) => engine.synthesize(expandRoadRefs(piece)), canBuild: () => engine.isLoaded, log: log);
     }
   }
 
@@ -288,7 +288,7 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
       return _viaFallback(r.fallbackText!, live, guarded: isCurrent != null);
     } else {
       try {
-        final audio = await engine.synthesize(text);
+        final audio = await engine.synthesize(expandRoadRefs(text));
         if (!live() || audio.isEmpty) return false;
         return await player.play(audio);
       } catch (e) {

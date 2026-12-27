@@ -8,6 +8,7 @@
 // from it, every other word (a name, a number, anything) goes through espeak-ng, and its IPA is mapped to Kokoro's own phoneme
 // set (tokens.txt). Kokoro then gets the phonemes, never the text.
 import 'espeak_clauses.dart';
+import 'road_refs.dart';
 
 /// The symbols Kokoro knows (`tokens.txt`: one symbol and its id per line; the space is the line that holds only its id).
 class KokoroTokens {
@@ -84,6 +85,7 @@ const List<(String, String)> _espeakToKokoro = [
 ];
 
 final RegExp _langSwitch = RegExp(r'\([^)]+\)');
+final RegExp _initialism = RegExp(r'^((?:[A-Za-z]\.){2,})([,;:!?"”)]*)$');
 
 /// What a text became.
 class KokoroPhonemes {
@@ -128,8 +130,39 @@ class KokoroPhonemizer {
       current = StringBuffer();
     }
 
-    for (final chunk in text.split(RegExp(r'\s+'))) {
+    for (final chunk in expandRoadRefs(text).split(RegExp(r'\s+'))) {
       if (chunk.isEmpty) continue;
+      // An initialism ("U.S.") is its letters, said one by one; its dots are not the end of a sentence.
+      final initialism = _initialism.firstMatch(chunk);
+      if (initialism != null) {
+        for (final letter in initialism[1]!.replaceAll('.', '').split('')) {
+          words++;
+          final phones = lexicon.lookup(letter);
+          if (phones != null) {
+            fromLexicon++;
+          } else {
+            fromEspeak++;
+          }
+          final p = (phones ?? _viaEspeak(letter).$1).trim();
+          if (p.isEmpty) {
+            silent++;
+            continue;
+          }
+          if (current.isNotEmpty && !current.toString().endsWith(' ')) current.write(' ');
+          current.write(p);
+        }
+        var ended = false;
+        for (final r in (initialism[2] ?? '').split('')) {
+          current.write(_known(r));
+          if ('!?'.contains(r)) ended = true;
+        }
+        if (ended) {
+          closeSentence();
+        } else {
+          current.write(' ');
+        }
+        continue;
+      }
       var start = 0, end = chunk.length;
       final lead = StringBuffer(), trail = <String>[];
       while (start < end && _punctuation.contains(chunk[start])) {

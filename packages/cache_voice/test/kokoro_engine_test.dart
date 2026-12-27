@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cache_voice/cache_voice.dart';
+import 'package:cache_voice/prepare.dart' show expandRoadRefs, KokoroLexicon, KokoroPhonemizer, KokoroTokens;
+import 'package:cache_voice/src/espeak_native.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'support.dart';
@@ -62,6 +64,33 @@ void main() {
       if (skip != null) return;
       await engine.unload();
       tmp.deleteSync(recursive: true);
+    });
+
+    test('the real phoneme path: US 30 is "U S 30", I-84 is Interstate 84, SH-55 is State Highway 55, and the word "us" is the word', () {
+      final tokens = KokoroTokens.parse(File('$dir/tokens.txt').readAsStringSync());
+      final lexicon = KokoroLexicon()..addFile(File('$dir/lexicon-us-en.txt').readAsStringSync());
+      final p = KokoroPhonemizer(
+        lexicon: lexicon,
+        tokens: tokens,
+        espeak: NativeEspeak(voice.espeakDataDir, bindings: CacheVoiceBindings.open(linuxLibrary())),
+      );
+      String one(String t) {
+        final r = p.phonemize(t);
+        expect(r.silent, 0, reason: 'no word skipped in "$t"');
+        return r.sentences.map(String.fromCharCodes).join(' | ');
+      }
+
+      final us = one('Turn left onto US 30.');
+      expect(us, contains('${lexicon.lookup('u')} ${lexicon.lookup('s')}'), reason: 'the letters U and S');
+      expect(us, isNot(contains(lexicon.lookup('us')!)), reason: 'not the word us');
+      expect(p.phonemize('Turn left onto US 30.').sentences, hasLength(1));
+      expect(one('Turn left onto US 30.'), one('Turn left onto U.S. 30.'));
+      expect(one('Keep left onto I-84.'), one('Keep left onto Interstate 84.'));
+      expect(one('Keep left onto I-84.'), contains(lexicon.lookup('interstate')!));
+      expect(one('Turn right onto SH-55.'), one('Turn right onto State Highway 55.'));
+      expect(one('Turn right onto SR 55.'), one('Turn right onto State Highway 55.'));
+      expect(one('Come with us today.'), contains(lexicon.lookup('us')!), reason: 'the word us stays the word');
+      expect(expandRoadRefs('Come with us today.'), 'Come with us today.');
     });
 
     test('speaks a made-up street name and "arrived" with no word skipped, and the log has no words', () async {

@@ -99,6 +99,27 @@ void main() {
 
   Future<void> pump() => Future<void>.delayed(const Duration(milliseconds: 20));
 
+  group('road numbers', () {
+    test('both voices get "US 30", "I-84" and "SH-55" in the words they are said in; the word "us" is left alone', () async {
+      final s = make();
+      await s.beginGuidance();
+      await s.speak('Turn left onto US 30, then take I-84 to SH-55, and wave to us.');
+      await s.settled;
+      expect(engine.asked.join(' '), contains('U.S. 30'));
+      expect(engine.asked.join(' '), contains('Interstate 84'));
+      expect(engine.asked.join(' '), contains('State Highway 55'));
+      expect(engine.asked.join(' '), contains('wave to us.'));
+      expect(logs.join(' '), isNot(contains('U.S.')), reason: 'no words in the log');
+
+      final joeEngine = FakeEngine();
+      final joe = PiperSpeaker(fallback: phone, engine: joeEngine, player: FakePlayer(), voice: testPrepared);
+      await joe.beginGuidance();
+      await joe.speak('Turn left onto US 30.');
+      await joe.settled;
+      expect(joeEngine.spoken, ['Turn left onto U.S. 30.']);
+    });
+  });
+
   group('prepared ahead', () {
     test('the route\'s prompts are built while the route is shown, and a prepared prompt plays at once with nothing built for it', () async {
       final s = make();

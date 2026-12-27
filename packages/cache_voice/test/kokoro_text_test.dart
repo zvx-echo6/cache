@@ -101,6 +101,32 @@ void main() {
     expect(p.phonemize('...').sentences, isEmpty);
   });
 
+  test('road numbers are expanded to the words they are said in; the word "us" and other text are left alone', () {
+    expect(expandRoadRefs('Turn left onto US 30.'), 'Turn left onto U.S. 30.');
+    expect(expandRoadRefs('Merge onto US-93 Bus.'), 'Merge onto U.S. 93 Bus.');
+    expect(expandRoadRefs('Keep left onto I-84 East.'), 'Keep left onto Interstate 84 East.');
+    expect(expandRoadRefs('Take I 5.'), 'Take Interstate 5.');
+    expect(expandRoadRefs('Turn right onto SH-55.'), 'Turn right onto State Highway 55.');
+    expect(expandRoadRefs('Turn right onto SR 55.'), 'Turn right onto State Highway 55.');
+    expect(expandRoadRefs('Give it to us. Come with us 5 minutes later. I was there.'), 'Give it to us. Come with us 5 minutes later. I was there.');
+    expect(expandRoadRefs('Turn onto U.S. 30.'), 'Turn onto U.S. 30.', reason: 'already expanded: nothing changes');
+    expect(expandRoadRefs(expandRoadRefs('US 30 and I-84')), 'U.S. 30 and Interstate 84');
+  });
+
+  test('"U.S." is the letters U and S, and its dots do not end the sentence', () {
+    final l = lexicon()
+      ..addFile('u j ˈu\ns ˈɛ s\nus ˌʌ s\nonto ˈɑntu\nturn tˈɜɹn\nleft lˈɛft\n');
+    final p = KokoroPhonemizer(lexicon: l, tokens: tokens, espeak: _FakeEspeak({'30': 'θˈɜːɾi'}));
+    final r = p.phonemize('Turn left onto US 30.');
+    expect(r.sentences, hasLength(1), reason: 'one sentence: the dots of U.S. are not its end');
+    final s = _decode(r.sentences.single);
+    expect(s, contains('jˈu ˈɛs'), reason: 'the letters U and S');
+    expect(s, isNot(contains('ˌʌs')), reason: 'not the word "us"');
+    expect(r.silent, 0);
+    final us = _decode(p.phonemize('Give it to us.').sentences.single);
+    expect(us, contains('ˌʌs'), reason: 'the word us is still the word');
+  });
+
   test('hyphenated words are read part by part', () {
     final e = _FakeEspeak({'u': 'jˈuː'});
     final r = KokoroPhonemizer(lexicon: lexicon(), tokens: tokens, espeak: e).phonemize('U-turn');
