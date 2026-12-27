@@ -89,6 +89,16 @@ void main() {
       expect(one('Keep left onto I-84.'), contains(lexicon.lookup('interstate')!));
       expect(one('Turn right onto SH-55.'), one('Turn right onto State Highway 55.'));
       expect(one('Turn right onto SR 55.'), one('Turn right onto State Highway 55.'));
+      expect(one('Turn right onto ID-55.'), one('Turn right onto Idaho 55.'));
+      expect(one('Turn right onto ID 55.'), one('Turn right onto Idaho 55.'));
+      expect(one('Turn right onto ID-55.'), contains(lexicon.lookup('idaho')!));
+      expect(one('Keep left onto Hwy 20.'), one('Keep left onto Highway 20.'));
+      expect(one('Keep left onto HWY 20.'), one('Keep left onto Highway 20.'));
+      expect(one('Keep left onto HWY 20.'), contains(lexicon.lookup('highway')!));
+      expect(one('Turn left onto CR 12.'), one('Turn left onto County Road 12.'));
+      expect(one('Turn left onto CR 12.'), contains(lexicon.lookup('county')!));
+      expect(one('Show your id today.'), isNot(contains(lexicon.lookup('idaho')!)), reason: 'the word id stays the word');
+      expect(expandRoadRefs('Show your id today.'), 'Show your id today.');
       expect(one('Come with us today.'), contains(lexicon.lookup('us')!), reason: 'the word us stays the word');
       expect(expandRoadRefs('Come with us today.'), 'Come with us today.');
     });

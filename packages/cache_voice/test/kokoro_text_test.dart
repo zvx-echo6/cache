@@ -108,6 +108,12 @@ void main() {
     expect(expandRoadRefs('Take I 5.'), 'Take Interstate 5.');
     expect(expandRoadRefs('Turn right onto SH-55.'), 'Turn right onto State Highway 55.');
     expect(expandRoadRefs('Turn right onto SR 55.'), 'Turn right onto State Highway 55.');
+    expect(expandRoadRefs('Turn onto ID-55.'), 'Turn onto Idaho 55.');
+    expect(expandRoadRefs('Turn onto ID 55.'), 'Turn onto Idaho 55.');
+    expect(expandRoadRefs('Turn onto Hwy 20.'), 'Turn onto Highway 20.');
+    expect(expandRoadRefs('Turn onto HWY 20.'), 'Turn onto Highway 20.');
+    expect(expandRoadRefs('Turn onto CR 12.'), 'Turn onto County Road 12.');
+    expect(expandRoadRefs('Bring your id 55 times and the ID card.'), 'Bring your id 55 times and the ID card.');
     expect(expandRoadRefs('Give it to us. Come with us 5 minutes later. I was there.'), 'Give it to us. Come with us 5 minutes later. I was there.');
     expect(expandRoadRefs('Turn onto U.S. 30.'), 'Turn onto U.S. 30.', reason: 'already expanded: nothing changes');
     expect(expandRoadRefs(expandRoadRefs('US 30 and I-84')), 'U.S. 30 and Interstate 84');
