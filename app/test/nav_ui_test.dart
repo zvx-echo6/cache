@@ -437,6 +437,29 @@ void main() {
         expect(tester.takeException(), isNull);
       });
 
+      testWidgets('directions: a drive that goes on foot past the road end says how far, in the person\'s units', (tester) async {
+        Map<String, dynamic> withFoot(String mode) {
+          final j = fakeRouteJson(offroad: true, mode: mode);
+          (j['totals'] as Map<String, dynamic>)['foot_m'] = 6759.0; // 4.2 mi
+          return j;
+        }
+
+        backend.onRoute = (to, mode, from) async => MapRoute.fromJson(withFoot(mode));
+        await nav.openDirections(hospital);
+        await tester.pumpWidget(host(theme, live(nav, () => RoutePanel(nav: nav, fmt: fmt))));
+        await tester.tap(find.byKey(const ValueKey('route-summary')));
+        await tester.pumpAndSettle();
+        final totals = nav.route!.totals;
+        expect(totals.footM, 6759.0);
+        expect(
+          tester.widget<Text>(find.byKey(const ValueKey('offroad-note'))).data,
+          'Part of this route is off-road: ${fmt.distance(totals.offroadM)}, shown dashed. 4.2 mi on foot. Climb ${fmt.height(totals.ascentM)}, descent ${fmt.height(totals.descentM)}.',
+        );
+        // metric phones read it in kilometres
+        expect(const Fmt(UnitSystem.metric).distance(totals.footM), '6.8 km');
+        expect(tester.takeException(), isNull);
+      });
+
       testWidgets('directions: off-road, on foot, by dirt bike, quad or side-by-side, with the land access', (tester) async {
         backend.onRoute = (to, mode, from) async => MapRoute.fromJson(fakeRouteJson(offroad: true, mode: mode));
         await nav.openDirections(hospital);

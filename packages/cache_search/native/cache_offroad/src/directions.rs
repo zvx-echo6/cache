@@ -13,7 +13,7 @@ use crate::offroad_legs::*;
 use crate::pack::PackSource;
 use crate::router::{Boundary, RequestMode, RouteError, RouteOptions, RouteRequest, Router};
 use crate::snap::{plan_end, route_planned_with, EndPlan};
-use crate::valhalla::{decode_polyline6, encode_polyline6, CostingOpts, Maneuver, RouteEnd, Valhalla, ValhallaError};
+use crate::valhalla::{decode_polyline6, encode_polyline6, CostingOpts, EndOptions, Maneuver, RouteEnd, Valhalla, ValhallaError};
 use serde_json::{json, Value};
 
 /// A road piece of a route: its steps, its points, its maneuvers and its length.
@@ -24,6 +24,10 @@ type RoadPiece = (Vec<Step>, Vec<(f64, f64)>, Vec<Maneuver>, f64);
 type OffroadPiece = (Vec<Step>, Vec<(f64, f64)>, f64, bool);
 
 pub const DEFAULT_OFFROAD_SNAP_M: f64 = 150.0;
+/// Drive, destination end: the trip is a plain road drive (no off-road tail) when a drivable road that is not a track lies within
+/// this many metres of the destination. Otherwise it drives to the road end and goes on foot (vehicle on roads, then foot only).
+/// One number for every destination: nothing about the kind of place is read.
+pub const DRIVE_END_ROAD_M: f64 = 150.0;
 pub const DEFAULT_MERGE_BEARING_DEG: f64 = 60.0;
 pub const DEFAULT_MIN_LEG_M: f64 = 150.0;
 /// Where the Valhalla tiles end, (S, W, N, E): the reference server's North America default.
@@ -436,8 +440,14 @@ impl Env<'_> {
         self.valhalla.route_with(&RouteEnd::at(frm), &RouteEnd::at(to), costing, opts).map_err(|e| valhalla_failure(&e, frm, to))
     }
 
-    fn run_offroad_router(&self, frm: (f64, f64), to: (f64, f64), req: &DirectionsRequest, from_cat: Option<&String>, to_cat: Option<&String>) -> Result<crate::router::RouteResult, RouteError> {
+    /// `drive_tail`: the tail past the road end of a Drive route: vehicle on roads, then foot only (no 2w, no 4w).
+    fn run_offroad_router(&self, frm: (f64, f64), to: (f64, f64), req: &DirectionsRequest, from_cat: Option<&String>, to_cat: Option<&String>, drive_tail: bool) -> Result<crate::router::RouteResult, RouteError> {
         let mut rr = RouteRequest::new(frm, to, req.mode.router_mode(), req.boundary);
+        if drive_tail && req.mode == TravelMode::Drive {
+            rr.start_modes = Some(vec![Mode::Vehicle]);
+            rr.end_modes = Some(vec![Mode::Foot]);
+            rr.limit_modes = Some(vec![Mode::Vehicle, Mode::Foot]);
+        }
         rr.collect_detail = true;
         rr.variant = req.mode.variant();
         rr.start_category = from_cat.cloned();
@@ -500,6 +510,17 @@ impl Env<'_> {
         Ok(Assembled { steps, shape, maneuvers, km: raw_m / 1000.0 })
     }
 
+    /// Drive: is there a drivable road that is not a track within [`DRIVE_END_ROAD_M`] of `p`? Reads every edge of the road
+    /// router (auto costing) within that radius and ignores `use` = track. When the router lists none (it cannot say, or there is
+    /// nothing within the radius) the distance of the route's own end, `road_end`, decides.
+    fn drive_end_on_road(&self, p: (f64, f64), road_end: (f64, f64)) -> bool {
+        let near = self.valhalla.candidates(p.0, p.1, "auto", &EndOptions { radius_m: Some(DRIVE_END_ROAD_M.ceil() as u32), ..Default::default() });
+        if near.is_empty() {
+            return haversine_m(p.0, p.1, road_end.0, road_end.1) <= DRIVE_END_ROAD_M;
+        }
+        near.iter().any(|c| c.distance_m <= DRIVE_END_ROAD_M && c.use_.as_deref() != Some("track"))
+    }
+
     fn offroad_error(e: &RouteError) -> DirectionsError {
         match e {
             RouteError::TooLong { .. } => DirectionsError::new("route_too_long", e.to_string()),
@@ -508,7 +529,7 @@ impl Env<'_> {
     }
 
     fn last_mile(&self, a: (f64, f64), b: (f64, f64), req: &DirectionsRequest, after_road: bool, from_cat: Option<&String>, to_cat: Option<&String>) -> ADirResult<OffroadPiece> {
-        let result = self.run_offroad_router(a, b, req, from_cat, to_cat).map_err(|e| Self::offroad_error(&e))?;
+        let result = self.run_offroad_router(a, b, req, from_cat, to_cat, after_road).map_err(|e| Self::offroad_error(&e))?;
         let mut pieces = req.mode.pieces(&result);
         if after_road {
             if let Some(p) = pieces.first_mut() {
@@ -533,7 +554,7 @@ impl Env<'_> {
     }
 
     fn offroad_response(&self, req: &DirectionsRequest, rid: &str) -> Directions {
-        let result = match self.run_offroad_router(req.from, req.to, req, req.from_category.as_ref(), req.to_category.as_ref()) {
+        let result = match self.run_offroad_router(req.from, req.to, req, req.from_category.as_ref(), req.to_category.as_ref(), false) {
             Ok(r) => r,
             Err(e) => return self.fail(req, rid, Self::offroad_error(&e)),
         };
@@ -649,7 +670,14 @@ impl Env<'_> {
         if req.offroad == OffroadChoice::Auto {
             let (mut lead, mut tail) = (None, None);
             for (end, p, road, public) in [("from", req.from, shape[0], public_road.0), ("to", req.to, *shape.last().unwrap(), public_road.1)] {
-                if public || haversine_m(p.0, p.1, road.0, road.1) <= req.offroad_snap_m {
+                // Drive's destination: a drivable non-track road within DRIVE_END_ROAD_M makes it a plain road drive. Every other end
+                // (the start, and the other modes) keeps the distance of the route's own road snap.
+                let on_road = if end == "to" && req.mode == TravelMode::Drive {
+                    self.drive_end_on_road(p, road)
+                } else {
+                    haversine_m(p.0, p.1, road.0, road.1) <= req.offroad_snap_m
+                };
+                if public || on_road {
                     continue;
                 }
                 let (a, b) = if end == "from" { (p, road) } else { (road, p) };

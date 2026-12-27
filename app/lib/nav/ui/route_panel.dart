@@ -593,6 +593,8 @@ class _OffroadNote extends StatelessWidget {
     final t = route.totals;
     final parts = <String>[
       'Part of this route is off-road: ${fmt.distance(t.offroadM)}, shown dashed.',
+      // A drive that goes on foot past the road end says how far (the long walk), in the person's units.
+      if (t.footM > 0) '${fmt.distance(t.footM)} on foot.',
       if (t.ascentM > 0 || t.descentM > 0) 'Climb ${fmt.height(t.ascentM)}, descent ${fmt.height(t.descentM)}.',
     ];
     return Padding(
