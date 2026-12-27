@@ -84,13 +84,17 @@ class NbPhoto {
 
 /// One field of a notebook. [fid] is the store's stable id (null for a field not saved yet).
 class LogField {
-  const LogField({this.fid, required this.label, required this.type, this.unit, this.choices, this.hidden = false});
+  const LogField({this.fid, required this.label, required this.type, this.unit, this.choices, this.format, this.hidden = false});
 
   final String? fid;
   final String label;
   final FieldType type;
   final String? unit;
   final List<String>? choices;
+
+  /// An optional display hint on a text field: `tel` (tap to call) or `email` (tap to write). Null is plain text; any other
+  /// value in a definition is read as null, so an older or newer app never breaks on it.
+  final String? format;
 
   /// Taken out of the log while entries still hold its values.
   final bool hidden;
@@ -101,6 +105,7 @@ class LogField {
         type: type ?? this.type,
         unit: clearUnit ? null : (unit ?? this.unit),
         choices: clearChoices ? null : (choices ?? this.choices),
+        format: (type ?? this.type) == FieldType.text ? format : null,
         hidden: hidden,
       );
 
@@ -111,6 +116,7 @@ class LogField {
         'type': type.wire,
         if (type == FieldType.number && unit != null && unit!.trim().isNotEmpty) 'unit': unit,
         if (type == FieldType.choice) 'choices': choices ?? const <String>[],
+        'format': ?format,
         if (hidden) 'hidden': true,
       };
 
@@ -120,7 +126,12 @@ class LogField {
         'type': type.wire,
         if (type == FieldType.number && unit != null && unit!.trim().isNotEmpty) 'unit': unit,
         if (type == FieldType.choice) 'choices': choices ?? const <String>[],
+        'format': ?format,
       };
+
+  static const formats = {'tel', 'email'};
+
+  static String? _formatOf(FieldType type, Object? v) => type == FieldType.text && v is String && formats.contains(v) ? v : null;
 
   static LogField? fromJson(Object? j) {
     if (j is! Map) return null;
@@ -132,6 +143,7 @@ class LogField {
       type: type,
       unit: j['unit'] is String ? j['unit'] as String : null,
       choices: j['choices'] is List ? [for (final c in j['choices'] as List) '$c'] : null,
+      format: _formatOf(type, j['format']),
       hidden: j['hidden'] == true,
     );
   }

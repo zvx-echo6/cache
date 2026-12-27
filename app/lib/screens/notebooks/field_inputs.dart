@@ -8,6 +8,8 @@ import '../../notebook/notebook_model.dart';
 import '../../notebook/notebook_state.dart';
 import '../../notebook/notebook_text.dart';
 import '../../notebook/places.dart';
+import '../../nav/ui/place_card_facts.dart' show telUri;
+import '../../net/web_link.dart' show WebLinks;
 import '../../platform.dart' as plat;
 import '../../theme.dart';
 import 'photo_viewer.dart';
@@ -61,9 +63,13 @@ class _FieldInputState extends State<FieldInput> {
       FieldType.text => TextField(
           key: ValueKey('field-${f.fid ?? f.label}'),
           controller: _text,
-          textCapitalization: TextCapitalization.sentences,
+          keyboardType: switch (f.format) { 'tel' => TextInputType.phone, 'email' => TextInputType.emailAddress, _ => null },
+          textCapitalization: f.format == null ? TextCapitalization.sentences : TextCapitalization.none,
           decoration: InputDecoration(isDense: true, hintText: f.label),
-          onChanged: (v) => widget.onChanged(v.trim().isEmpty ? null : v),
+          onChanged: (v) {
+            if (f.format != null) setState(() {});
+            widget.onChanged(v.trim().isEmpty ? null : v);
+          },
         ),
       FieldType.number => TextField(
           key: ValueKey('field-${f.fid ?? f.label}'),
@@ -113,6 +119,7 @@ class _FieldInputState extends State<FieldInput> {
           ),
           const SizedBox(height: 4),
           control,
+          if (f.type == FieldType.text && f.format != null) _links(f, k),
         ],
       ),
     );
@@ -331,4 +338,54 @@ class _WebThumbState extends State<_WebThumb> {
           return Image.memory(b, fit: BoxFit.cover, width: widget.size, height: widget.size);
         },
       );
+}
+
+/// One tappable value of a Phone or Email field: what is shown and the address it opens (`tel:` or `mailto:`).
+typedef ContactLink = ({String text, String uri});
+
+/// The links in a `tel` or `email` field's [value]: one per comma-separated item, each one's own link. An item a dialer or mail
+/// app could not use (no digit, no "@") stays plain text and is left out; any other [format] gives none.
+List<ContactLink> contactLinks(String? format, Object? value) {
+  if (value is! String || (format != 'tel' && format != 'email')) return const [];
+  final out = <ContactLink>[];
+  for (final part in value.split(',')) {
+    final t = part.trim();
+    if (t.isEmpty) continue;
+    if (format == 'tel') {
+      final uri = telUri(t);
+      if (uri != null) out.add((text: t, uri: uri));
+    } else if (t.contains('@') && !t.contains(RegExp(r'\s'))) {
+      out.add((text: t, uri: Uri(scheme: 'mailto', path: t).toString()));
+    }
+  }
+  return out;
+}
+
+extension on _FieldInputState {
+  /// The value as links under the input: tapping one opens the dialer or the mail app. No new screen, dialog or button.
+  Widget _links(LogField f, CacheTokens k) {
+    final links = contactLinks(f.format, _text.text);
+    if (links.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Wrap(
+        spacing: 16,
+        children: [
+          for (final l in links)
+            InkWell(
+              key: ValueKey('contact-link-${l.uri}'),
+              onTap: () async {
+                try {
+                  await WebLinks.open(l.uri);
+                } catch (_) {}
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(l.text, style: TextStyle(fontSize: 15, color: k.accent, decoration: TextDecoration.underline)),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

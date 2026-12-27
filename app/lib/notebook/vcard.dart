@@ -306,16 +306,21 @@ String _value(NbEntry e, NotebookDef def, String label) {
   return v is String ? v.trim() : '';
 }
 
+/// The items of a Phone or Email field: [entryPartsFromVCard] joins several with ", ", so they are split at the commas (neither a
+/// number nor an email holds one). Empty items are dropped.
+List<String> _items(String joined) => [for (final p in joined.split(',')) if (p.trim().isNotEmpty) p.trim()];
+
 /// A Contacts-notebook entry as a card: its title is the name, its body the note, and the Phone, Email, Call sign and Address
-/// fields (found by label in [def], a saved notebook's definition) the rest. An untitled entry gives an empty name.
+/// fields (found by label in [def], a saved notebook's definition) the rest. Several phones or emails (joined with ", ")
+/// each become their own TEL or EMAIL line. An address stays one block, because an address holds commas itself. An untitled entry gives an empty name.
 VCardData vCardFromEntry(NbEntry e, NotebookDef def) {
   final phone = _value(e, def, kContactPhone);
   final email = _value(e, def, kContactEmail);
   final address = _value(e, def, kContactAddress);
   return VCardData(
     name: (e.title ?? '').trim(),
-    phones: phone.isEmpty ? const [] : [phone],
-    emails: email.isEmpty ? const [] : [email],
+    phones: _items(phone),
+    emails: _items(email),
     callSign: _value(e, def, kContactCallSign),
     addresses: address.isEmpty ? const [] : [address],
     note: (e.body ?? '').trim(),
