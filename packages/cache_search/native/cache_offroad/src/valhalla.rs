@@ -123,9 +123,7 @@ pub struct TraceEdge {
     pub bridge: Option<bool>,
     pub tunnel: Option<bool>,
     pub lane_count: Option<i64>,
-    /// Valhalla's `sac_scale` number (0 none, 1 hiking, ...). Tiles built with the track grade Lua carry grade1/2 tracks as 1.
-    pub sac_scale: Option<i64>,
-    /// Valhalla's `hov_type` as `trace_attributes` writes it: "HOV-2" on ordinary edges. Tiles built with the track grade Lua carry a car-refused way as "HOV-3".
+    /// Valhalla's `hov_type` as `trace_attributes` writes it: "HOV-2" on ordinary edges. Tiles built with the track grade Lua carry a car-refused way (and only that) as "HOV-3".
     pub hov_type: Option<String>,
     /// Surface compacted or worse.
     pub unpaved: Option<bool>,

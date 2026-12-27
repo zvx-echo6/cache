@@ -234,7 +234,7 @@ impl ShimValhalla {
             "encoded_polyline": enc, "costing": "auto",
             "filters": {"attributes": ["edge.surface", "edge.road_class", "edge.use", "edge.begin_shape_index",
                                        "edge.end_shape_index", "edge.speed_limit", "edge.bridge", "edge.tunnel",
-                                       "edge.lane_count", "edge.sac_scale", "edge.hov_type", "edge.unpaved", "edge.length", "shape"], "action": "include"}
+                                       "edge.lane_count", "edge.hov_type", "edge.unpaved", "edge.length", "shape"], "action": "include"}
         });
         if edge_walk {
             req["shape_match"] = json!("edge_walk");
@@ -255,7 +255,6 @@ impl ShimValhalla {
                         bridge: e.get("bridge").and_then(|v| v.as_bool()),
                         tunnel: e.get("tunnel").and_then(|v| v.as_bool()),
                         lane_count: e.get("lane_count").and_then(|v| v.as_i64()),
-                        sac_scale: e.get("sac_scale").and_then(|v| v.as_i64()),
                         hov_type: e.get("hov_type").and_then(s),
                         unpaved: e.get("unpaved").and_then(|v| v.as_bool()),
                         length_km: e.get("length").and_then(|v| v.as_f64()),
