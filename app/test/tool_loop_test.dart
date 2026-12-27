@@ -368,6 +368,65 @@ void main() {
       expect(updates.last.text, 'Done [1].');
     });
 
+    group('after the cap with no answer', () {
+      List<PartialMessage Function(Map<String, dynamic>)> threeRoundsThen(PartialMessage Function(Map<String, dynamic>) capped,
+              [PartialMessage Function(Map<String, dynamic>)? extra]) =>
+          [(_) => toolCall('a'), (_) => toolCall('b'), (_) => toolCall('c'), capped, ?extra];
+
+      test('an empty capped answer gets one more request with no tools and no tool_choice', () async {
+        final backend = FakeBackend(threeRoundsThen((_) => answer(''), (_) => answer('Final [1].')));
+        final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])]);
+        final updates = await loop.ask('q').toList();
+        expect(backend.requests, hasLength(5));
+        expect(backend.requests[3]['tool_choice'], 'none');
+        expect(backend.requests[3]['tools'], isNotNull);
+        final extra = backend.requests[4];
+        expect(extra.containsKey('tools'), isFalse);
+        expect(extra.containsKey('tool_choice'), isFalse);
+        expect(((extra['messages'] as List).last as Map)['content'], 'Answer now from the tool results above. No more tools are available.');
+        expect(loop.messages.where((m) => m['role'] == 'user').length, 1, reason: 'the nudge is not kept');
+        expect(updates.last.text, 'Final [1].');
+      });
+
+      test('a capped answer that is only a tool-call marker gets the extra request, and no marker is shown or saved', () async {
+        for (final marker in ['<|tool_call_start|>', '<|tool_call_start|>[search(query="x")]<|tool_call_end|>', '  <|tool_call>call:search{}<tool_call|> ']) {
+          final backend = FakeBackend(threeRoundsThen((_) => answer(marker), (_) => answer('Final [1].')));
+          final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])]);
+          final updates = await loop.ask('q').toList();
+          expect(backend.requests, hasLength(5), reason: marker);
+          expect(backend.requests[4].containsKey('tools'), isFalse);
+          expect(updates.last.text, 'Final [1].');
+          for (final u in updates) {
+            expect(u.text, isNot(contains('tool_call')));
+          }
+          expect(jsonEncode(loop.messages), isNot(contains('tool_call_start')));
+        }
+      });
+
+      test('a normal capped answer does not trigger the extra request', () async {
+        final backend = FakeBackend(threeRoundsThen((_) => answer('Final [1].')));
+        final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])]);
+        final updates = await loop.ask('q').toList();
+        expect(backend.requests, hasLength(4));
+        expect(updates.last.text, 'Final [1].');
+      });
+
+      test('if the extra request gives nothing too, there is no further retry and the answer is empty', () async {
+        final backend = FakeBackend(threeRoundsThen((_) => answer('<|tool_call_start|>'), (_) => answer('')));
+        final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])]);
+        final updates = await loop.ask('q').toList();
+        expect(backend.requests, hasLength(5));
+        expect(updates.last.phase, TurnPhase.done);
+        expect(updates.last.text, isEmpty);
+        expect(updates.last.error, isNull);
+      });
+    });
+
+    test('the LFM markers are stripped like the Gemma ones', () {
+      expect(stripToolCalls('Boil it.<|tool_call_start|>[search(query="w")]<|tool_call_end|> Cool it.'), 'Boil it. Cool it.');
+      expect(stripToolCalls('Answer.<|tool_call_start|>[search(q'), 'Answer.');
+    });
+
     test('streams phases: thinking/searching/answering then done', () async {
       final backend = FakeBackend([(_) => toolCall('a'), (_) => answer('Hello there')]);
       final loop = ToolLoop(backend: backend, tools: [FakeSearch([[]])]);
