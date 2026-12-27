@@ -19,7 +19,7 @@ import 'voice_manager.dart';
 /// downloaded and when Kokoro fails to load or to say a prompt; the phone's own voice is behind both. Only one of the two is
 /// loaded at a time (Kokoro holds about 840 MB), and both follow the same load and release rules.
 class NavVoice {
-  NavVoice({required this.speaker, this.manager, this.piper, this.kokoro, this.kokoroManager}) {
+  NavVoice({required this.speaker, this.manager, this.piper, this.kokoro, this.kokoroManager, this.log}) {
     kokoro?.onFallback = _kokoroFellBack;
   }
 
@@ -63,7 +63,7 @@ class NavVoice {
       prepareAhead: true,
       openingWait: const Duration(seconds: 3),
     );
-    return NavVoice(speaker: kokoroSpeaker, manager: manager, piper: joe, kokoro: kokoroSpeaker, kokoroManager: kokoroManager);
+    return NavVoice(speaker: kokoroSpeaker, manager: manager, piper: joe, kokoro: kokoroSpeaker, kokoroManager: kokoroManager, log: logInfo);
   }
 
   /// What the guidance speaks with.
@@ -71,6 +71,9 @@ class NavVoice {
 
   /// Joe's files (the directions package's voice); null where there is no navigation voice.
   final VoiceManager? manager;
+
+  /// The app log (counts only, never the words of a prompt); null in tests that do not look.
+  final void Function(String line)? log;
 
   /// Joe, the backup voice.
   final PiperSpeaker? piper;
@@ -165,6 +168,7 @@ class NavVoice {
         await lead.routeGone(afterGuidance: wasGuiding);
         if (joe) await p.routeGone(afterGuidance: wasGuiding);
       }
+      if (g != wasGuiding || (!r && wasRoute)) _logMemory(g ? 'guidance started' : 'guidance ended');
     }());
   }
 
@@ -190,13 +194,27 @@ class NavVoice {
         k.dropPlan();
       } else {
         k.planRoute(plan);
+        _logMemory('route planned');
       }
     }
     final next = _nextManeuver?.call();
     if (next != null && next != _lastNext) {
       _lastNext = next;
       k.advanceTo(next);
+      _logMemory('next maneuver');
     }
+  }
+
+  /// One line for the log: how many voice engines are loaded (the Kokoro one, Joe's) and what the prepared audio holds (counts and
+  /// sizes only, never a prompt's words), so a check on the phone can see them against the memory it measures.
+  void _logMemory(String when) {
+    final l = log;
+    if (l == null) return;
+    final k = kokoro, p = piper;
+    final b = k?.pieces;
+    final engines = (k?.engine.isLoaded ?? false ? 1 : 0) + (p != null && !identical(p, k) && p.engine.isLoaded ? 1 : 0);
+    l('Voice: memory at $when: $engines engine${engines == 1 ? '' : 's'} loaded (kokoro ${k?.engine.isLoaded ?? false ? 1 : 0}, '
+        'joe ${p != null && !identical(p, k) && p.engine.isLoaded ? 1 : 0}), ${b?.readyCount ?? 0} pieces held, ${((b?.bytes ?? 0) / 1024).round()} KiB of audio');
   }
 
   /// Kokoro could not say a prompt: when that is a failure (not just a voice still loading), Joe is loaded for the rest of the

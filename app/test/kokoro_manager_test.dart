@@ -137,6 +137,14 @@ void main() {
     expect(File('$dir/model.onnx.part').existsSync(), isFalse);
     expect(net.calls, containsAll(['big model.onnx', 'big voices.bin', 'small tokens.txt', 'small LICENSE']));
     expect(v.espeakDataDir, isNotEmpty);
+    final log = logs.join('\n');
+    expect(log, contains('download started, 5 of 5 files'));
+    expect(log, contains('download 25%'));
+    expect(log, contains('download 75%'));
+    expect(log, contains('file 1 of 5: size and SHA-256 checked, ok'));
+    expect(log, contains('file 5 of 5: size and SHA-256 checked, ok'));
+    expect(log, contains('download complete, every file matches'));
+    expect(log, isNot(contains('https://')), reason: 'no URL in the log');
   });
 
   test('a finished voice is found on disk at the next start with nothing downloaded', () async {
@@ -168,6 +176,7 @@ void main() {
     expect(File('${support.path}/voices/kokoro-test/tokens.txt').existsSync(), isFalse);
     expect(m.retryIn, isNotNull);
     expect(logs.join('\n'), contains('did not match its pinned size and SHA-256'));
+    expect(logs.join('\n'), contains('size or SHA-256 check FAILED'));
   });
 
   test('a big file with the wrong hash is deleted by the downloader and the voice is not ready', () async {

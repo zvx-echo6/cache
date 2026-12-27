@@ -10,7 +10,7 @@ import 'package:cache_voice/prepare.dart';
 ///
 /// Nothing here reads, logs or keeps the words of a prompt for longer than the audio is kept: the log gets counts only.
 class PieceBuilder {
-  PieceBuilder({required this.build, required this.canBuild, this.log, this.maxReady = 400});
+  PieceBuilder({required this.build, required this.canBuild, this.log, this.maxReady = 400, this.maxBytes = 16 * 1024 * 1024});
 
   /// Makes the audio of one piece (the engine). Throws when it cannot.
   final Future<PcmAudio> Function(String piece) build;
@@ -21,6 +21,9 @@ class PieceBuilder {
 
   /// Most pieces kept ready (about 150 KB each at most).
   final int maxReady;
+
+  /// Most bytes of audio kept (16 MiB is about 340 s of speech): when it is reached nothing more is built ahead until some is let go.
+  final int maxBytes;
 
   final Map<String, PcmAudio> _ready = {};
   final Map<String, List<Completer<PcmAudio>>> _waiters = {};
@@ -34,6 +37,15 @@ class PieceBuilder {
   int builtAhead = 0;
 
   int get readyCount => _ready.length;
+
+  /// Bytes of audio held.
+  int get bytes {
+    var n = 0;
+    for (final a in _ready.values) {
+      n += a.samples.lengthInBytes;
+    }
+    return n;
+  }
   bool isReady(String piece) => _ready.containsKey(piece);
   PcmAudio? audio(String piece) => _ready[piece];
 
@@ -93,6 +105,7 @@ class PieceBuilder {
       }
       return p;
     }
+    if (bytes >= maxBytes) return null;
     for (final p in _wanted) {
       if (!_ready.containsKey(p) && !_failed.contains(p)) return p;
     }
@@ -130,7 +143,7 @@ class PieceBuilder {
         } else {
           builtAhead++;
         }
-        log?.call('Voice: a piece of ${made.duration.inMilliseconds} ms built in ${sw.elapsedMilliseconds} ms (${urgent ? 'for now' : 'ahead'}), $readyCount ready');
+        log?.call('Voice: a piece of ${made.duration.inMilliseconds} ms built in ${sw.elapsedMilliseconds} ms (${urgent ? 'for now' : 'ahead'}), $readyCount ready, ${(bytes / 1024).round()} KiB held');
         for (final c in waiting) {
           if (!c.isCompleted) c.complete(made);
         }

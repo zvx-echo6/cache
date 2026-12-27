@@ -39,6 +39,7 @@ class KokoroEngine implements SpeechEngine {
   int _next = 0;
   final Map<int, Completer<List<Object?>>> _pending = {};
   bool _loaded = false;
+  int _made = 0;
   Future<void> _chain = Future.value();
 
   @override
@@ -61,6 +62,7 @@ class KokoroEngine implements SpeechEngine {
         final k = voice.kokoro;
         if (k == null) throw SpeechException('this is not a Kokoro voice');
         if (_loaded) await _unload();
+        _made = 0;
         final sw = Stopwatch()..start();
         final inbox = ReceivePort();
         final ready = Completer<SendPort>();
@@ -92,6 +94,10 @@ class KokoroEngine implements SpeechEngine {
           if (reply[1] != 'ok') throw SpeechException('${reply[2]}');
           _loaded = true;
           log?.call('Voice: ${voice.id} loaded in ${sw.elapsedMilliseconds} ms ($threads threads, ${reply[2]} lexicon words)');
+          _heap('after load');
+          // Loading reads and copies the model (hundreds of MB, freed again when the session is made); the allocator may keep what
+          // was freed, so it is given back now, not at unload.
+          _releaseMemory();
         } catch (e) {
           await _unload();
           if (e is SpeechException) rethrow;
@@ -129,6 +135,7 @@ class KokoroEngine implements SpeechEngine {
         log?.call('Voice: ${reply[4]} sentence(s), ${samples.length} samples (${(audio.duration.inMilliseconds / 1000).toStringAsFixed(1)} s) '
             'in ${sw.elapsedMilliseconds} ms (phonemes ${reply[5]} ms, synthesis ${reply[6]} ms, ${reply[7]} words from espeak-ng, '
             '${reply[8]} words with no phonemes, ${reply[9]} symbols dropped)');
+        if (++_made % 10 == 0) _heap('after $_made pieces');
         return audio;
       });
 
@@ -137,6 +144,7 @@ class KokoroEngine implements SpeechEngine {
 
   Future<void> _unload() async {
     final worker = _worker;
+    if (_isolate != null) _heap('before unload');
     if (worker != null && _loaded) {
       try {
         await _ask(['free']).timeout(const Duration(seconds: 5));
@@ -158,11 +166,22 @@ class KokoroEngine implements SpeechEngine {
     if (isolate != null) {
       if (exited != null) await exited.first.timeout(const Duration(seconds: 2), onTimeout: () => null);
       exited?.close();
+      _heap('after free');
       _releaseMemory();
     }
   }
 
   CacheVoiceBindings? _bindings;
+
+  /// Logs the bytes the C allocator has in use (numbers only; the model, its buffers and what sherpa-onnx holds are all in it).
+  /// Never throws: a heap that cannot be read is simply not logged.
+  void _heap(String when, [String extra = '']) {
+    try {
+      final b = _bindings ??= CacheVoiceBindings.open(espeakLibraryPath);
+      final bytes = b.heapAllocated();
+      if (bytes >= 0) log?.call('Voice: heap ${(bytes / 1048576).toStringAsFixed(1)} MB in use $when$extra');
+    } catch (_) {}
+  }
 
   void _releaseMemory() {
     try {
@@ -172,6 +191,7 @@ class KokoroEngine implements SpeechEngine {
       try {
         b.releaseMemory(all, purge);
         log?.call('Voice: memory released');
+        _heap('after release', ' (purge_all=${all.value} purge=${purge.value})');
       } finally {
         calloc.free(all);
         calloc.free(purge);

@@ -206,9 +206,10 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
     if (loading != null) await loading;
     if (_guiding || _routeShown) return;
     pieces?.abort();
+    final wasLoaded = engine.isLoaded;
     try {
       await engine.unload();
-      log?.call('Voice: unloaded');
+      if (wasLoaded) log?.call('Voice: unloaded');
     } catch (e) {
       log?.call('Voice: unloading failed (${_why(e)})');
     }

@@ -40,11 +40,13 @@ class AheadQueue {
 
   void clear() => plan(const RoutePrompts());
 
-  /// The maneuver [key] is the next one coming up; those before it are passed. The opening is not wanted any more.
+  /// The maneuver [key] is the next one coming up; those before it are passed. The opening stays wanted until the drive has passed
+  /// the first maneuver: guidance names the first maneuver as the next one the moment it starts, before the opening is said, and
+  /// the opening must still be ready then.
   void advance(int key) {
     final at = _route.groups.indexWhere((g) => g.key >= key);
     final next = at < 0 ? _route.groups.length : at;
-    if (_moved && next == _from) return;
+    if (next == _from) return;
     _moved = true;
     _from = next;
   }

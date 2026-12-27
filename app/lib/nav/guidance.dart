@@ -137,10 +137,14 @@ class GuidanceEngine {
     if (ms.isEmpty) return const RoutePrompts();
     final groups = <PromptGroup>[];
     final distances = _spokenDistances();
+    // The first maneuver comes up at once when the drive starts close to it: the distance it will be said at is the first one
+    // built (then the nearest to it), so the second prompt of the drive is ready as the opening is.
+    final startToFirstM = ms.first.distanceM;
+    final nearFirst = startToFirstM < stages.first ? _spokenDistances(nearestTo: startToFirstM) : distances;
     for (final m in ms.skip(1)) {
       final p = at(m);
       final clause = clauseFor(p);
-      final prompts = [for (final d in distances) _sentence('in $d, $clause')];
+      final prompts = [for (final d in identical(m, ms[1]) ? nearFirst : distances) _sentence('in $d, $clause')];
       if (m.type.startsWith('destination')) {
         prompts.add(_sentence(_asClause(p.spokenInstruction)));
         prompts.add('You have arrived${destination.isEmpty ? '' : ' at $destination'}.');
@@ -153,10 +157,19 @@ class GuidanceEngine {
   }
 
   /// Each way the distance to a maneuver is said, from the far stage down to a little under the near stage (a late fix says the near prompt a few tens of metres after its stage).
-  List<String> _spokenDistances() {
+  /// With [nearestTo], the wordings of the distances nearest to it come first (the order they are built in), not far to near.
+  List<String> _spokenDistances({double? nearestTo}) {
     final st = stages;
-    final out = <String>[];
+    final at = <double>[];
     for (var d = st.first; d >= st[1] - 60; d -= 5) {
+      at.add(d);
+    }
+    if (nearestTo != null) {
+      final target = nearestTo.clamp(st[1] - 60, st.first).toDouble();
+      at.sort((a, b) => (a - target).abs().compareTo((b - target).abs()));
+    }
+    final out = <String>[];
+    for (final d in at) {
       final s = fmt.spoken(d);
       if (!out.contains(s)) out.add(s);
     }

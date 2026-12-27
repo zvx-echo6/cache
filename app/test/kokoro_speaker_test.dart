@@ -314,6 +314,30 @@ void main() {
   });
 
   group('PieceBuilder', () {
+    test('the audio held is bounded: nothing more is built ahead at the byte limit, and abort lets everything go', () async {
+      final built = <String>[];
+      final logs = <String>[];
+      final b = PieceBuilder(
+        build: (p) async {
+          built.add(p);
+          return PcmAudio(Int16List(1000), 24000); // 2000 bytes
+        },
+        canBuild: () => true,
+        maxBytes: 5000,
+        log: logs.add,
+      );
+      b.want(['a', 'b', 'c', 'd', 'e']);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(built, ['a', 'b', 'c'], reason: 'the third piece reaches the limit');
+      expect(b.bytes, 6000);
+      expect(logs.last, contains('3 ready, 6 KiB held'));
+      await b.need('z'); // a prompt being said is always built
+      expect(built, contains('z'));
+      b.abort();
+      expect(b.bytes, 0);
+      expect(b.readyCount, 0);
+    });
+
     test('one piece at a time, needed pieces before wanted ones, in the order asked', () async {
       final order = <String>[];
       final gates = <Completer<void>>[];

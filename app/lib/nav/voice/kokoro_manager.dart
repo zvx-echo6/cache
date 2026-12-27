@@ -183,6 +183,7 @@ class KokoroVoiceManager extends ChangeNotifier {
         _set(VoiceStatus.waitingForWifi, why: 'the download was stopped for the data policy');
         return false;
       case 'checksum':
+        log?.call('Voice ${entry.id}: a downloaded file failed its SHA-256 check and was deleted');
         return _failed('a downloaded file did not match its SHA-256 and was deleted', failedRetryAfter);
       default:
         return _failed('the download stopped (${e.code})', networkRetryAfter);
@@ -222,20 +223,31 @@ class KokoroVoiceManager extends ChangeNotifier {
     done = 0;
     total = need;
     _set(VoiceStatus.downloading);
+    log?.call('Voice ${entry.id}: download started, ${missing.length} of ${entry.files.length} files, ${(need / 1048576).round()} MB to fetch');
+    var milestone = 0;
     final doneByFile = <String, int>{};
     void advance() {
       done = doneByFile.values.fold(0, (a, b) => a + b).clamp(0, total);
+      while (total > 0 && milestone < 3 && done * 4 >= total * (milestone + 1)) {
+        milestone++;
+        log?.call('Voice ${entry.id}: download ${milestone * 25}% (${(done / 1048576).round()} of ${(total / 1048576).round()} MB)');
+      }
       if (!_disposed) notifyListeners();
     }
 
     final hashes = <String, String>{...?manifest?.files};
+    var fileNo = 0;
     for (final pin in missing) {
+      fileNo++;
       if (cancel.isCancelled) throw const DownloadException('Stopped', code: 'cancelled');
       final target = _file(dir, pin.name);
       if (target.existsSync()) target.deleteSync();
       if (pin.size <= (1 << 20)) {
         final bytes = await fetcher.small(Uri.parse(pin.url), maxBytes: pin.size + 1);
-        if (bytes.length != pin.size || sha256.convert(bytes).toString() != pin.sha256) throw _PinMismatch(pin.name);
+        if (bytes.length != pin.size || sha256.convert(bytes).toString() != pin.sha256) {
+          log?.call('Voice ${entry.id}: file $fileNo of ${missing.length}: size or SHA-256 check FAILED, not kept');
+          throw _PinMismatch(pin.name);
+        }
         await writeBytesAtomic(target, bytes);
         doneByFile[pin.name] = pin.size;
         advance();
@@ -256,6 +268,7 @@ class KokoroVoiceManager extends ChangeNotifier {
         doneByFile[pin.name] = pin.size;
         advance();
       }
+      log?.call('Voice ${entry.id}: file $fileNo of ${missing.length}: size and SHA-256 checked, ok');
       hashes[pin.name] = pin.sha256;
       // Recorded as each file is finished, so a stop part-way keeps the hashes of what is there.
       await _writeManifest(dir, hashes, complete: false);
@@ -267,6 +280,7 @@ class KokoroVoiceManager extends ChangeNotifier {
       if (cancel.isCancelled) throw const DownloadException('Stopped', code: 'cancelled');
     });
     await _writeManifest(dir, hashes, complete: true, extraSha: sha256.convert(utf8.encode(extra)).toString());
+    log?.call('Voice ${entry.id}: download complete, every file matches its pinned size and SHA-256');
     await _markReady(dir);
     return true;
   }

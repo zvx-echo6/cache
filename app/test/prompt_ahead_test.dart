@@ -27,7 +27,18 @@ void main() {
       expect(q.window, [1, 2, 3, 4]);
     });
 
-    test('advancing moves the window as maneuvers pass: the passed ones go, the next one is added, the opening goes at once', () {
+    test('guidance naming the first maneuver as the next one at Start keeps the opening: it is not said yet', () {
+      final q = AheadQueue()..plan(route(8));
+      q.advance(1);
+      expect(q.wanted.first, 'Opening.');
+      expect(q.window, [1, 2, 3, 4]);
+      q.advance(0); // no maneuver before the first changes nothing either
+      expect(q.wanted.first, 'Opening.');
+      q.advance(2); // the first maneuver is passed: the opening goes
+      expect(q.wanted, isNot(contains('Opening.')));
+    });
+
+    test('advancing moves the window as maneuvers pass: the passed ones go, the next one is added, the opening goes with the first maneuver', () {
       final q = AheadQueue()..plan(route(8));
       q.advance(2);
       expect(q.window, [2, 3, 4, 5]);
@@ -114,6 +125,24 @@ void main() {
           expect(wanted, contains(line), reason: 'said at $before m: $line');
         }
       }
+    });
+
+    test('a drive that starts close to its first maneuver builds the wording of that distance first, then the nearest ones', () {
+      final near = Map<String, dynamic>.from(json);
+      final mans = [for (final m in (json['maneuvers'] as List).cast<Map<String, dynamic>>()) Map<String, dynamic>.from(m)];
+      mans[0]['distance_m'] = 310.0; // the start is 310 m from the first turn
+      near['maneuvers'] = mans;
+      final nr = MapRoute.fromJson(near);
+      const fmt = Fmt(UnitSystem.imperial);
+      final g = GuidanceEngine(fmt: fmt, mode: 'drive', destination: 'X', maneuvers: nr.maneuvers);
+      final first = g.promptsFor(nr).groups.first.prompts;
+      expect(first.first, 'In ${fmt.spoken(310)}, turn left onto Road 1.');
+      expect(first.toSet().length, first.length);
+      // the same variants, only in another order
+      final far = GuidanceEngine(fmt: fmt, mode: 'drive', destination: 'X', maneuvers: r.maneuvers).promptsFor(r).groups.first.prompts;
+      expect(first.toSet(), far.toSet());
+      // later maneuvers keep the far-to-near order
+      expect(g.promptsFor(nr).groups[1].prompts.first, startsWith('In half a mile, '));
     });
 
     test('metric and walking have their own distances', () {
