@@ -99,6 +99,27 @@ A Notes notebook is for plans, checklists and lists you keep updating.
 
 To find a note later, use "Search" on the Notebooks screen, or the Home search box.
 
+## Contacts
+
+A Contacts notebook is for people and how to reach them. Each entry has the person's name as its title. It has "Phone", "Email", "Call sign" and "Address" fields. Put anything else in the body.
+
+Contacts sync with groups like any other notebook.
+
+To send a contact:
+
+1. Open the contact.
+2. Open the menu and tap "Export".
+3. In the share menu, choose where to send it.
+
+Cache sends a contact card (a .vcf file). The call sign travels in the card.
+
+To receive a contact:
+
+- In the phone's Contacts app, share a contact and choose Cache.
+- Or open a .vcf file from Files or an email with Cache.
+
+The contact goes into your Contacts notebook. Cache makes the notebook if you don't have one. A bar appears with "Show" and "Undo". Tap "Show" to open the notebook. Tap "Undo" to take the contact back out.
+
 ## Attach a file to an entry
 
 In a Journal entry or a note, tap "Attach file" and choose a file. The file appears under "Documents". In Cache on a Linux computer, drag files from your computer onto the open entry. When it says "Drop to attach to this entry", release them. Dropping a folder attaches the files inside it.
