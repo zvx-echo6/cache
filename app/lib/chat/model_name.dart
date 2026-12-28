@@ -71,7 +71,7 @@ const int _maxNameLength = 120;
 /// "IQ4_XS" in "gemma-4-E2B-it-IQ4_XS.gguf" or "Q4_K_M" in "llama-2-7b-chat.Q4_K_M.gguf"; null when it has none. The name
 /// is split at "-" and "."; the last part that is a quantisation type wins, with Unsloth's "UD-" (dynamic) kept in front.
 String? quantFromFileName(String fileName) {
-  final stem = fileName.split(RegExp(r'[\\/]')).last.replaceFirst(RegExp(r'\.gguf$', caseSensitive: false), '');
+  final stem = fileName.split(RegExp(r'[\\/]')).last.replaceFirst(RegExp(r'\.(gguf|litertlm)$', caseSensitive: false), '');
   final parts = stem.split(RegExp(r'[-.]'));
   final type = RegExp(r'^(I?Q\d(_[A-Z0-9]+)*|TQ\d_\d|BF16|F16|FP16|F32|MXFP4(_MOE)?)$', caseSensitive: false);
   for (var i = parts.length - 1; i >= 0; i--) {

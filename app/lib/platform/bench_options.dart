@@ -8,7 +8,7 @@ import 'package:flutter/services.dart';
 /// (MainActivity, BuildConfig.TEST_APK); every other build answers nothing, so the app's default applies.
 @immutable
 class BenchOptions {
-  const BenchOptions({this.prereadMbps = kDefaultPrereadMbps, this.dateOffsetDays = 0, this.ubatch = 0, this.embedThreads = 0});
+  const BenchOptions({this.prereadMbps = kDefaultPrereadMbps, this.dateOffsetDays = 0, this.ubatch = 0, this.embedThreads = 0, this.litertBackend});
 
   /// The native gentle pre-read's rate in MB/s: [kDefaultPrereadMbps] unless the extra was given; 0 turns it off.
   final int prereadMbps;
@@ -23,10 +23,14 @@ class BenchOptions {
   /// `--ei cache_embed_threads N`: the search model's thread count for a measurement; 0: the default (4).
   final int embedThreads;
 
+  /// `--es cache_litert_backend cpu|gpu` (LiteRT test builds): the LiteRT engine's backend, the last explicit choice the activity
+  /// kept. Null: the extra is absent or not `cpu` or `gpu`; the engine then uses its own default (cpu).
+  final String? litertBackend;
+
   static const BenchOptions off = BenchOptions();
 
   @override
-  String toString() => 'preread_mbps=$prereadMbps${dateOffsetDays != 0 ? ', date_offset_days=$dateOffsetDays' : ''}${ubatch != 0 ? ', cache_ubatch=$ubatch' : ''}${embedThreads != 0 ? ', embed_threads=$embedThreads' : ''}';
+  String toString() => 'preread_mbps=$prereadMbps${dateOffsetDays != 0 ? ', date_offset_days=$dateOffsetDays' : ''}${ubatch != 0 ? ', cache_ubatch=$ubatch' : ''}${embedThreads != 0 ? ', embed_threads=$embedThreads' : ''}${litertBackend != null ? ', cache_litert_backend=$litertBackend' : ''}';
 }
 
 const MethodChannel kBenchChannel = MethodChannel('cache/bench');
@@ -44,11 +48,13 @@ Future<BenchOptions> readBenchOptions({MethodChannel channel = kBenchChannel, bo
     final days = m['date_offset_days'];
     final ub = m['cache_ubatch'];
     final et = m['cache_embed_threads'];
+    final lb = m['cache_litert_backend'];
     return BenchOptions(
       prereadMbps: mbps is int && mbps >= 0 ? mbps : kDefaultPrereadMbps,
       dateOffsetDays: test && days is int ? days : 0,
       ubatch: test && ub is int && ub > 0 ? ub : 0,
       embedThreads: test && et is int && et > 0 ? et : 0,
+      litertBackend: test && (lb == 'cpu' || lb == 'gpu') ? lb as String : null,
     );
   } catch (_) {
     return BenchOptions.off;

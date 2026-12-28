@@ -8,6 +8,8 @@ import 'platform/model_diagnostic_observer.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 
+import 'litert/litert_flag.dart';
+import 'litert/litert_runtime.dart';
 import 'app_fs.dart';
 import 'chat/model_name.dart';
 import 'files.dart';
@@ -35,16 +37,23 @@ class ModelEntry {
   final int size;
 
   String get fileName => path.split(RegExp(r'[\\/]')).last;
-  String get name => fileName.replaceFirst(RegExp(r'\.gguf$', caseSensitive: false), '');
+  String get name => fileName.replaceFirst(RegExp(r'\.(gguf|litertlm)$', caseSensitive: false), '');
 
   /// Identifies this exact file for the "not supported" memory.
   String get key => '$fileName|$size';
 }
 
-List<ModelEntry> _readModelDirectory(String path) {
+/// Whether [path] is a LiteRT-LM model file (`.litertlm`), which the LiteRT engine loads instead of llama.cpp.
+bool isLiteRtModelPath(String path) => path.toLowerCase().endsWith('.litertlm');
+
+/// The models folder's chat model files: `.gguf`, and `.litertlm` only when [liteRt] is true. A `.litertlm.vocab` sidecar ends in
+/// neither, so it is never listed.
+List<ModelEntry> _readModelDirectory((String, bool) args) {
+  final (path, liteRt) = args;
   final models = [
     for (final file in Directory(path).listSync().whereType<File>())
-      if (file.path.toLowerCase().endsWith('.gguf')) ModelEntry(path: file.path, size: file.lengthSync()),
+      if (file.path.toLowerCase().endsWith('.gguf') || (liteRt && isLiteRtModelPath(file.path)))
+        ModelEntry(path: file.path, size: file.lengthSync()),
   ];
   return models..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 }
@@ -90,10 +99,42 @@ class AppState extends ChangeNotifier {
     Future<BenchOptions> Function()? bench,
     LlamaSession? session,
     ServerModels? server,
-  })  : memory = memory ?? readMemory,
+    bool? liteRtEnabled,
+    LiteRtRuntime? liteRt,
+  })  : liteRtEnabled = liteRtEnabled ?? kLiteRt,
+        _liteRt = liteRt, // ignore: prefer_initializing_formals
+        memory = memory ?? readMemory,
         session = session ?? LlamaSession(observe: diagnostics == null ? null : modelDiagnosticObservations(diagnostics)),
         _bench = bench ?? readBenchOptions,
         _server = server ?? (plat.isWeb ? ServerModels() : null);
+
+  /// The LiteRT-LM engine is on (the test APK built with CACHE_LITERT; [kLiteRt] by default): `.litertlm` models are listed and
+  /// loaded by [liteRt]. Off, nothing of LiteRT runs and nothing about the models list changes.
+  final bool liteRtEnabled;
+
+  LiteRtRuntime? _liteRt;
+
+  /// The LiteRT engine, made when first asked for (a build with LiteRT off never makes it).
+  LiteRtRuntime get liteRt => _liteRt ??= LiteRtRuntime();
+
+  /// The folder the LiteRT engine keeps its GPU program cache in (the app's temp folder; a test hook).
+  @visibleForTesting
+  Future<String> Function() liteRtCacheDir = appTempPath;
+
+  /// True when [path] is a model the LiteRT engine loads.
+  static bool isLiteRtModel(String path) => isLiteRtModelPath(path);
+
+  /// The llama.cpp session's unload, and the LiteRT engine's when one is loaded. With LiteRT off this is exactly [session.unload].
+  Future<void> _unloadBoth() {
+    if (_liteRt == null || !_liteRt!.isLoaded) return session.unload();
+    return Future.wait([session.unload(), _unloadLiteRt()]).then((_) {});
+  }
+
+  /// Frees the LiteRT engine when one is loaded (nothing is made or called when LiteRT is off or was never used).
+  Future<void> _unloadLiteRt() async {
+    final r = _liteRt;
+    if (r != null && r.isLoaded) await r.unload();
+  }
 
   /// The bench's launch options (test APK only; off everywhere else), read at each model load.
   final Future<BenchOptions> Function() _bench;
@@ -431,7 +472,7 @@ class AppState extends ChangeNotifier {
       return;
     }
     try {
-      final entries = await inventoryFileWorker.run(modelsDir!.path, _readModelDirectory);
+      final entries = await inventoryFileWorker.run((modelsDir!.path, liteRtEnabled), _readModelDirectory);
       if (generation != _modelInventoryGeneration) return;
       for (final e in entries) {
         // The search model is not a chat model.
@@ -636,6 +677,20 @@ class AppState extends ChangeNotifier {
     if (benchOptions.embedThreads != 0) logInfo('Bench options: embed_threads=${benchOptions.embedThreads}');
     if (benchOptions.dateOffsetDays != 0) logInfo('Bench options: date_offset_days=${benchOptions.dateOffsetDays}');
     if (benchOptions.ubatch != 0) logInfo('Bench options: cache_ubatch=${benchOptions.ubatch}');
+    if (liteRtEnabled && isLiteRtModelPath(path)) {
+      // One engine at a time: llama.cpp lets go of its model before the LiteRT engine loads one.
+      await session.unload();
+      return liteRt.load(
+        path,
+        nCtx: nCtx,
+        cacheDir: await liteRtCacheDir(),
+        extraGgufs: [for (final m in models) if (!isLiteRtModelPath(m.path)) m.path],
+        // The Ask build uses the vocabulary sidecar's template so the prompt bytes match the llama.cpp path.
+        preferVocabTemplate: true,
+        backend: benchOptions.litertBackend,
+      );
+    }
+    await _unloadLiteRt();
     return session.load(path, nCtx: nCtx, repackWeights: kRepackChatWeightsForMeasurement, prefixDir: prefixDir, prereadMbps: benchOptions.prereadMbps, nUbatch: benchOptions.ubatch);
   }
 
@@ -677,7 +732,7 @@ class AppState extends ChangeNotifier {
     _lastModelFile = null;
     modelGeneration++;
     notifyListeners();
-    final u = session.unload();
+    final u = _unloadBoth();
     _unloading = u; // a load that follows waits for it, as after release()
     try {
       await u;
@@ -709,7 +764,7 @@ class AppState extends ChangeNotifier {
     activeInfo = null;
     modelGeneration++;
     notifyListeners();
-    final u = session.unload();
+    final u = _unloadBoth();
     _unloading = u;
     try {
       await u;
@@ -735,6 +790,8 @@ class AppState extends ChangeNotifier {
   /// not read the header (about 16 MB and a 262,144-entry skip, on this isolate) again; a file that changed is read again.
   Future<MemoryNeed?> needOf(ModelEntry e) async {
     final nCtx = settingsFor?.call(e)?.nCtx ?? kContextTokens;
+    // A .litertlm file has no GGUF header: an estimate from its size and the backend (the bench's choice, else cpu).
+    if (liteRtEnabled && isLiteRtModelPath(e.path)) return memoryNeedForLiteRt(e.size, gpu: benchOptions.litertBackend == 'gpu');
     String? key;
     try {
       final st = File(e.path).statSync();
@@ -805,7 +862,7 @@ class AppState extends ChangeNotifier {
 
   /// A browser: the chosen file goes to the server's models folder as it is read from the disk, with the same progress line.
   Future<ModelEntry?> _pickAndUpload(ServerModels server) async {
-    final picked = await pickLocalFile(accept: const ['.gguf']);
+    final picked = await pickLocalFile(accept: liteRtEnabled ? const ['.gguf', '.litertlm', '.vocab'] : const ['.gguf']);
     if (picked == null) return null;
     copyName = picked.name;
     copyProgress = 0;

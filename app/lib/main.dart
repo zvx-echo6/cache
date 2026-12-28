@@ -36,8 +36,8 @@ import 'browse/web/local_files.dart' show createBrowserUploader, createRawUpload
 import 'chat/ask_focus.dart';
 import 'chat/chat_controller.dart';
 import 'chat/chat_location.dart';
-import 'chat/local_llama_backend.dart';
 import 'chat/prompt_read_ahead.dart';
+import 'litert/litert_wiring.dart';
 import 'chat/system_prompt.dart' show isoWithOffset;
 import 'discover/discover_state.dart' show kDiscoverUrl;
 import 'history/conversation_store.dart';
@@ -1260,7 +1260,11 @@ class _CacheAppState extends State<CacheApp> {
   /// Reads the chat prompt's start into the model's cache while Ask is shown (chat/prompt_read_ahead.dart). It reads what the chat
   /// would send, never loads the model, and sits out a hot device by the same heat signal as the index work.
   late final PromptReadAhead promptReadAhead = PromptReadAhead(
-    engine: LocalReadAhead(app.session, extras: () => app.activeSettings.requestExtras, busy: () => chat.busy),
+    engine: readAheadEngineFor(
+      app,
+      llama: LocalReadAhead(app.session, extras: () => app.activeSettings.requestExtras, busy: () => chat.busy),
+      busy: () => chat.busy,
+    ),
     request: (cancelled) => chat.warmRequest(isCancelled: cancelled),
     isHot: () async {
       await indexThrottle.read();
@@ -1597,7 +1601,7 @@ class _CacheAppState extends State<CacheApp> {
       for (final r in RecommendedModels.shared.models) {
         if (r.file == f.fileName) return r.name;
       }
-      return f.fileName.replaceFirst(RegExp(r'\.gguf$', caseSensitive: false), '');
+      return f.fileName.replaceFirst(RegExp(r'\.(gguf|litertlm)$', caseSensitive: false), '');
     };
     // A model the recommended list names loads with the settings the list gives it (none today: the usual ones).
     app.settingsFor = (e) {
@@ -2209,10 +2213,11 @@ class _CacheAppState extends State<CacheApp> {
     // The chat talks to whatever model is active. A different model carries on the open conversation.
     if (_backendGeneration != app.modelGeneration) {
       _backendGeneration = app.modelGeneration;
+      final choice = chatBackendFor(app);
       chat.setBackend(
-        app.active == null ? null : LocalLlamaBackend(app.session, extras: () => app.activeSettings.requestExtras),
+        choice.backend,
         modelName: app.active == null ? '' : app.displayName(app.active!),
-        queuePosition: app.active == null ? null : app.session.queuePosition,
+        queuePosition: choice.queuePosition,
       );
     }
   }

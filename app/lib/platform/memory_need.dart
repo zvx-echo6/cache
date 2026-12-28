@@ -16,7 +16,10 @@ const int kChatComputeReserve = 560 << 20;
 /// What the chat context holds at 8192 tokens, per part, for the load check ([memoryNeedFromHeader]).
 @immutable
 class MemoryNeed {
-  const MemoryNeed({required this.weights, required this.kv, required this.compute, required this.fromHeader, this.sizeTotal});
+  const MemoryNeed({required this.weights, required this.kv, required this.compute, required this.fromHeader, this.sizeTotal, this.estimateNote});
+
+  /// Set for an estimate that is not from a header (a `.litertlm` file: [memoryNeedForLiteRt]); the log line says it is one.
+  final String? estimateNote;
 
   /// The weights resident once loaded: every tensor of the file except the lazily read per-layer table.
   final int weights;
@@ -32,7 +35,9 @@ class MemoryNeed {
   int get total => sizeTotal ?? weights + kv + compute;
 
   /// The log line for a load.
-  String get logLine => fromHeader
+  String get logLine => estimateNote != null
+      ? 'Memory need: ${mbOf(total)} MB ($estimateNote) estimate'
+      : fromHeader
       ? 'Memory need: ${mbOf(total)} MB (weights ${mbOf(weights)} MB, kv ${mbOf(kv)} MB, compute ${mbOf(compute)} MB) from header'
       : 'Memory need: ${mbOf(total)} MB (size-based: 0.65 x file + 1024 MB) fallback';
 }
@@ -96,10 +101,28 @@ int _kvBytes(GgufHeader h, int nCtx) {
   return total;
 }
 
+/// What a `.litertlm` model of [fileBytes] needs while it answers, an estimate (no header read): the file plus 512 MB on the CPU
+/// backend, plus 1024 MB on the GPU backend. Basis: the Gallery app's PSS on a Pixel, 2.76 GB (CPU) and 3.44 GB (GPU) for a 2.59 GB file.
+MemoryNeed memoryNeedForLiteRt(int fileBytes, {bool gpu = false}) => MemoryNeed(
+      weights: 0,
+      kv: 0,
+      compute: 0,
+      fromHeader: false,
+      sizeTotal: fileBytes + ((gpu ? 1024 : 512) << 20),
+      estimateNote: 'file + ${gpu ? 1024 : 512} MB, ${gpu ? 'gpu' : 'cpu'}',
+    );
+
 /// The memory the model file at [path] needs while it answers with [nCtx] tokens, from the tensors in its header; when the header
 /// cannot be read, the size-based [modelMemoryNeed] of [fallbackBytes] (or the file's length), and the result says so
 /// ([MemoryNeed.fromHeader] false). Null when neither the header nor a size can be had.
-Future<MemoryNeed?> memoryNeedForFile(String path, {int nCtx = 8192, int? fallbackBytes}) async {
+Future<MemoryNeed?> memoryNeedForFile(String path, {int nCtx = 8192, int? fallbackBytes, bool gpu = false}) async {
+  if (path.toLowerCase().endsWith('.litertlm')) {
+    try {
+      return memoryNeedForLiteRt(fallbackBytes ?? await File(path).length(), gpu: gpu);
+    } catch (_) {
+      return null;
+    }
+  }
   try {
     // The header read (about 16 MB and a long skip) runs off the UI isolate: on a phone it took 64 to 128 ms, a few dropped frames.
     final need = await memoryNeedRunner(() => _needFromHeaderFile(path, nCtx));
