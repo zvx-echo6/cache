@@ -206,7 +206,11 @@ class ToolLoop {
     if (_toolFamily != null) return true;
     if (!_toolsTextLogged) {
       _toolsTextLogged = true;
-      logInfo(Ask
+      logInfo('Ask text tools requested, but the model family is not known: the structured tools field is used');
+    }
+    return false;
+  }
+
   /// Numbers the results in the search core. Null: the loop numbers them itself (tests).
   final ResultNumbering? numbering;
 
