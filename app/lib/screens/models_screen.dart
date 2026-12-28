@@ -80,6 +80,16 @@ class _ModelsScreenState extends State<ModelsScreen> {
     }
   }
 
+  /// Awaited, so a failure reaches the error line (app.loadError) and is never an uncaught async error.
+  Future<void> _choose(AppState app) async {
+    try {
+      await app.pickAndCopy();
+    } catch (e) {
+      app.loadError = 'Could not copy the file: $e';
+      await app.refreshModels();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final k = context.t;
@@ -139,7 +149,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                           ),
                         OutlinedButton(
                           key: const ValueKey('choose-file'),
-                          onPressed: app.copyProgress != null ? null : () => app.pickAndCopy(),
+                          onPressed: app.copyProgress != null ? null : () => _choose(app),
                           child: const Text('Choose a file'),
                         ),
                       ],

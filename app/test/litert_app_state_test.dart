@@ -155,6 +155,30 @@ void main() {
     });
   });
 
+  group('sidecar import and delete', () {
+    test('importing a .litertlm.vocab through copyIn keeps its exact name, does not throw, and stays unlisted', () async {
+      final a = await started();
+      final src = File('${dir.path}/picked.bin')..writeAsBytesSync([1, 2, 3, 4, 5]);
+      final r = await a.copyIn(src, name: 'LFM2.5-2.6B-int4.litertlm.vocab');
+      expect(r, isNull);
+      expect(File('${models.path}/LFM2.5-2.6B-int4.litertlm.vocab').readAsBytesSync(), [1, 2, 3, 4, 5]);
+      expect(a.loadError, isNull);
+      expect(a.models.any((e) => e.fileName.endsWith('.vocab')), isFalse);
+    });
+
+    test('deleting a .litertlm model deletes its .litertlm.vocab sidecar too', () async {
+      file('LFM2.5-2.6B-int4.litertlm');
+      file('LFM2.5-2.6B-int4.litertlm.vocab');
+      file('other.litertlm.vocab');
+      final a = await started();
+      final entry = a.models.singleWhere((e) => e.fileName == 'LFM2.5-2.6B-int4.litertlm');
+      expect(await a.deleteModel(entry), isTrue);
+      expect(File('${models.path}/LFM2.5-2.6B-int4.litertlm').existsSync(), isFalse);
+      expect(File('${models.path}/LFM2.5-2.6B-int4.litertlm.vocab').existsSync(), isFalse);
+      expect(File('${models.path}/other.litertlm.vocab').existsSync(), isTrue);
+    });
+  });
+
   group('one engine at a time', () {
     test('a .litertlm model: llama.cpp lets go first, then LiteRT loads it with the vocabulary template and the cache folder', () async {
       file('chat.gguf');
