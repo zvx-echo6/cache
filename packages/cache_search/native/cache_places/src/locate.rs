@@ -148,19 +148,19 @@ impl Tool for LocateTool {
     fn schema(&self) -> Option<Value> {
         Some(json!({"type": "function", "function": {
             "name": "locate",
-            "description": "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". Converts grids and estimates dead reckoning. It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.",
+            "description": "locate(place?, from?, ...) -> coordinates, elevation, nearest town of a place or the phone, plus straight-line distance and direction from the phone (or from). For where am I, elevation, where or how far is X. Converts grids; dead reckoning. No routes. May have about, wikipedia (read its number).",
             "parameters": {"type": "object", "properties": {
                 "place": {"type": "string", "minLength": 1, "maxLength": 300,
-                          "description": "Place name or coordinates (lat/lon, UTM, MGRS, Maidenhead). Omit for the phone's current location."},
+                          "description": "Name or coordinates (lat/lon, UTM, MGRS, Maidenhead). Omit for the phone."},
                 "from": {"type": "string", "minLength": 1, "maxLength": 300,
-                         "description": "Starting place for distance and direction. Omit for distance from the phone."},
-                "line_of_sight": {"type": "boolean", "description": "With from, request radio terrain sampling. Report direct and Fresnel clearance separately."},
-                "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna metres above ground (default 2)."},
-                "to_height_m": {"type": "number", "minimum": 0, "description": "Destination antenna metres above ground (default 2)."},
-                "frequency_mhz": {"type": "number", "minimum": 0, "description": "Positive MHz for 60% first Fresnel clearance."},
-                "grid": {"type": "string", "enum": ["utm", "mgrs", "maidenhead"], "description": "Requested output grid."},
-                "bearing_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360, "description": "True bearing for dead reckoning from place or phone."},
-                "distance_m": {"type": "number", "minimum": 0, "description": "Dead-reckoning distance in metres. Requires bearing_deg."}},
+                         "description": "Start for distance and direction. Omit for the phone."},
+                "line_of_sight": {"type": "boolean", "description": "With from: radio terrain sampling. Report direct and Fresnel clearance separately."},
+                "from_height_m": {"type": "number", "minimum": 0, "description": "Start antenna m above ground (default 2)."},
+                "to_height_m": {"type": "number", "minimum": 0, "description": "End antenna m above ground (default 2)."},
+                "frequency_mhz": {"type": "number", "minimum": 0, "description": "MHz, for 60% first Fresnel clearance."},
+                "grid": {"type": "string", "enum": ["utm", "mgrs", "maidenhead"], "description": "Output grid."},
+                "bearing_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360, "description": "True bearing, dead reckoning from place or phone."},
+                "distance_m": {"type": "number", "minimum": 0, "description": "Dead-reckoning metres. Needs bearing_deg."}},
                 "required": [], "additionalProperties": false}}}))
     }
 

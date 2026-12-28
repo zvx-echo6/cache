@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 /// At most this many actions are listed.
 pub const MAX_LISTED: usize = 40;
 
-pub const HEADER: &str = "Do something in this app when the person asks for it, such as saving a place or adding a note. Not for answering questions. Actions marked (confirm) show the user a confirm card; nothing changes until they tap it. * = required. Actions:";
+pub const HEADER: &str = "act(action, fields) -> do something in the app when asked (save a place, add a note); not for answering questions. (confirm) = the user taps a confirm card first. * = required. Actions:";
 
 /// `places.save(name:string*, place:place*, note:string) - Save a place to the user's saved places. (confirm)`
 pub fn line(d: &ActionDef) -> String {

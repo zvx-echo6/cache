@@ -315,18 +315,18 @@ impl Tool for LiveDataTool {
         Some(json!({"type": "function", "function": {
             "name": "live_data",
             "description": format!(
-                "Current conditions that change with time, downloaded for a place: weather, alerts and the other sources listed here. Not for general facts or how-to questions, and only when a listed source covers the subject. Data is downloaded while online and expires. Sources on this phone: {}. \
-                 Set when to read one period: {WHEN_VALUES} (with days).",
+                "live_data(source, place?, when?, days?) -> downloaded current data for a place (weather, alerts, ...). Only when a listed source covers it; not for facts or how-to. Expires. Sources: {}. \
+                 when: {WHEN_VALUES} (with days).",
                 list.join("; ")
             ),
             "parameters": {"type": "object", "properties": {
-                "source": {"type": "string", "enum": ids, "description": "Which source to read."},
+                "source": {"type": "string", "enum": ids, "description": "Source."},
                 "place": {"type": "string", "minLength": 1, "maxLength": 200,
-                          "description": "A saved place or town. Omit for the phone's current location."},
+                          "description": "Saved place or town. Omit for the phone."},
                 "when": {"type": "string", "minLength": 1, "maxLength": 20,
-                         "description": "Which period. Omit for everything saved."},
+                         "description": "Period. Omit for all saved."},
                 "days": {"type": "integer", "minimum": 1, "maximum": MAX_DAYS,
-                         "description": "With when=next_days: how many days, today included."}},
+                         "description": "With next_days: days, today included."}},
                 "required": ["source"], "additionalProperties": false}}}))
     }
 

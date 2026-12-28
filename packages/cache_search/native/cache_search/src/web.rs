@@ -45,10 +45,10 @@ const TITLE_CHARS: usize = 150;
 /// The schema of `web_search`, verbatim from docs/TOOLS.md.
 pub(crate) const WEB_SEARCH_SCHEMA: &str = r#"{"type": "function", "function": {
   "name": "web_search",
-  "description": "Search the web. Only for what the offline library cannot answer or for current information (news, prices, recent events). Search the offline library first.",
+  "description": "web_search(query) -> web results. Only for news, prices, recent events or what offline search cannot answer; search offline first.",
   "parameters": {"type": "object", "properties": {
     "query": {"type": "string", "minLength": 1,
-              "description": "What to search for, in plain words."}},
+              "description": "Search words."}},
     "required": ["query"], "additionalProperties": false}}}"#;
 
 fn user_agent() -> String {

@@ -208,7 +208,7 @@ fn nearby_errors() {
 fn schema_is_filled_from_the_pack_and_absent_without_one() {
     let (_d, ts, _) = setup("n4");
     let sc = tool(&ts, "nearby").schema().unwrap();
-    assert_eq!(sc["function"]["description"], "List the nearest places or natural features of one kind, with straight-line distance and compass direction. It gives no routes or travel times. A row may include elevation_ft, about (a short summary) and wikipedia (its article title); read its number to open the article.");
+    assert_eq!(sc["function"]["description"], "nearby(category, near?, limit?) -> nearest places of one kind with straight-line distance and direction; no routes or times. Rows may have elevation_ft, about, wikipedia (read its number to open the article).");
     let cat = &sc["function"]["parameters"]["properties"]["category"];
     // Only categories with places in the pack; urgent_care has none.
     assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter", "town"]));
@@ -317,7 +317,7 @@ fn locate_distance_and_direction_use_the_requested_origin() {
     let (_d, ts, _) = setup("locate-origin");
     let tool = tool(&ts, "locate");
     let schema = tool.schema().unwrap();
-    assert_eq!(schema["function"]["description"], "Facts about one place, or about where the phone is now: coordinates, elevation, nearest town, and for a named place its straight-line distance and direction from the phone. Use for \"where am I\", \"what is my elevation\", \"how high is X\", \"where is X\" and \"how far is X\". Converts grids and estimates dead reckoning. It gives no routes or travel times. A place may include about (a short summary) and wikipedia (its article title); read its number to open the article.");
+    assert_eq!(schema["function"]["description"], "locate(place?, from?, ...) -> coordinates, elevation, nearest town of a place or the phone, plus straight-line distance and direction from the phone (or from). For where am I, elevation, where or how far is X. Converts grids; dead reckoning. No routes. May have about, wikipedia (read its number).");
     let properties = &schema["function"]["parameters"]["properties"];
     assert!(properties.get("near").is_none());
     assert_eq!(properties["from"]["type"], "string");
