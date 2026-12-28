@@ -5,6 +5,7 @@ import '../chat/local_llama_backend.dart';
 import '../chat/model_backend.dart';
 import '../chat/prompt_read_ahead.dart';
 import 'litert_runtime.dart';
+import 'litert_vocab.dart';
 
 /// True when the active model of [app] is one the LiteRT engine answers with (LiteRT on, and a `.litertlm` file).
 bool activeModelIsLiteRt(AppState app) => app.liteRtEnabled && app.active != null && AppState.isLiteRtModel(app.active!.path);
@@ -17,6 +18,13 @@ bool activeModelIsLiteRt(AppState app) => app.liteRtEnabled && app.active != nul
   Map<String, dynamic> extras() => app.activeSettings.requestExtras;
   if (activeModelIsLiteRt(app)) return (backend: LiteRtBackend(app.liteRt, extras: extras), queuePosition: null);
   return (backend: LocalLlamaBackend(app.session, extras: extras), queuePosition: app.session.queuePosition);
+}
+
+/// The architecture of the active model (`lfm2`, `gemma4`), from its file name or its GGUF header, as the LiteRT layer reads it; null
+/// when there is no model or it is another family. Only the text tools switch (CACHE_TOOLS_TEXT) uses it.
+String? toolFamilyFor(AppState app) {
+  final a = app.active;
+  return a == null ? null : (architectureOf(a.path) ?? ggufArchitecture(a.path));
 }
 
 /// The prompt read ahead's engine: the LiteRT runtime's while the active model is a `.litertlm` file, else [llama] (the engine

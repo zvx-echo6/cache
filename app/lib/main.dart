@@ -2224,6 +2224,7 @@ class _CacheAppState extends State<CacheApp> {
         choice.backend,
         modelName: app.active == null ? '' : app.displayName(app.active!),
         queuePosition: choice.queuePosition,
+        toolFamily: toolFamilyFor(app),
       );
     }
   }
