@@ -207,6 +207,50 @@ void main() {
       expect(a.active?.fileName, 'chat.gguf');
     });
 
+    test('a .litertlm that fails to load leaves the active .gguf model active and loaded, and shows the error', () async {
+      file('chat.gguf');
+      file('stock.litertlm');
+      final rt = LiteRtRuntime(
+        loadTemplate: (vocab, template) => _Template(),
+        readHeader: (_) => const LiteRtLmHeader(jinjaTemplate: 'J', hasPromptTemplates: true),
+        findVocab: (path, extra) => '$path.vocab',
+      );
+      final a = app(rt: rt);
+      await a.init();
+      await a.activate(a.models.firstWhere((e) => e.fileName == 'chat.gguf'));
+      final generation = a.modelGeneration;
+      log.events.clear();
+      await a.activate(a.models.firstWhere((e) => e.fileName == 'stock.litertlm'));
+      expect(a.loadError, contains('prompt templates'));
+      expect(a.failed?.fileName, 'stock.litertlm');
+      expect(a.active?.fileName, 'chat.gguf');
+      expect(a.activeInfo, isNotNull);
+      expect(log.events.last, 'session.load', reason: 'the previous model is loaded again after the failed attempt let go of it');
+      expect(a.modelGeneration, generation);
+    });
+
+    test('a .litertlm whose engine fails to start leaves the previous .litertlm active', () async {
+      file('good.litertlm');
+      file('bad.litertlm');
+      final m = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      m.setMockMethodCallHandler(const MethodChannel('cache/litert'), (call) async {
+        log.events.add('litert.${call.method}');
+        if (call.method == 'load') {
+          final path = (call.arguments as Map<Object?, Object?>)['path'] as String;
+          if (path.endsWith('bad.litertlm')) throw PlatformException(code: 'load', message: 'engine creation failed');
+          return {'backend': 'cpu', 'loadMs': 3};
+        }
+        return null;
+      });
+      final a = await started();
+      await a.activate(a.models.firstWhere((e) => e.fileName == 'good.litertlm'));
+      await a.activate(a.models.firstWhere((e) => e.fileName == 'bad.litertlm'));
+      expect(a.loadError, contains('engine creation failed'));
+      expect(a.failed?.fileName, 'bad.litertlm');
+      expect(a.active?.fileName, 'good.litertlm');
+      expect(log.events.where((e) => e == 'litert.load').length, 3, reason: 'good, bad, good again');
+    });
+
     test('a .gguf model with LiteRT never used makes no LiteRT call at all', () async {
       file('chat.gguf');
       final a = await started();

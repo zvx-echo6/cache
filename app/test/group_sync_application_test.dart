@@ -802,6 +802,29 @@ void main() {
     expect(file.readAsStringSync(), 'a new file');
   });
 
+  test('a model no group uses is deleted as an ordinary file, with its vocabulary sidecar, not refused by group sync', () async {
+    final model = File('${dir.path}/lfm2.5-2.6b-cache-r3.litertlm')..writeAsStringSync('model');
+    final side = File('${model.path}.vocab')..writeAsStringSync('vocab');
+    final calls = <String>[];
+    final deletion = GroupDeletion((method, args) async {
+      calls.add(method);
+      if (method == 'group_item_for_path') {
+        return {'enabled': true, 'item': {'id': 'native-id', 'active_circles': <Object>[]}};
+      }
+      // the engine finds no group that uses the item: nothing is held
+      return {'ok': true, 'held': false};
+    }, enabled: () => true);
+    final app = AppState(settingsDirOverride: dir, modelsDirOverride: dir, liteRtEnabled: true);
+    addTearDown(app.dispose);
+    app.holdGroupModel = (m) => deletion.hold('models', m.fileName, path: m.path);
+    await app.init();
+    expect(await app.deleteModel(app.models.single), isTrue);
+    expect(calls, ['group_item_for_path', 'group_delete_item']);
+    expect(app.loadError, isNull);
+    expect(model.existsSync(), isFalse);
+    expect(side.existsSync(), isFalse);
+  });
+
   test('batch deletion rejects directory lookup errors before any hold and holds each ID once', () async {
     const a = (folder: 'videos', name: 'site/video', path: '/docs/videos/downloads/site/video/movie.mp4');
     const b = (folder: 'videos', name: 'site/other', path: '/docs/videos/downloads/site/other/movie.mp4');

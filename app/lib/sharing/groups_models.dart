@@ -973,7 +973,7 @@ class GroupDeletion {
   final GroupSyncCall call;
   final bool Function() enabled;
   final Future<void> Function()? afterHold;
-  final Map<String, Future<void>> _holding = {};
+  final Map<String, Future<bool>> _holding = {};
 
   Future<String?> _itemId(GroupDeleteTarget target) async {
     final result = await call('group_item_for_path', {
@@ -1011,21 +1011,28 @@ class GroupDeletion {
     for (final target in targets) {
       if (await _itemId(target) case final id?) active[target] = id;
     }
+    // An item no group uses (the engine answers held: false) is an ordinary local file: it is not held, and the caller deletes it.
+    final local = <String>{};
     try {
       for (final id in active.values.toSet()) {
-        await (_holding[id] ??= _hold(id).whenComplete(() {
+        final held = await (_holding[id] ??= _hold(id).whenComplete(() {
           _holding.remove(id);
         }));
+        if (!held) {
+          local.add(id);
+          continue;
+        }
         await onHeld?.call(id);
       }
     } finally {
-      if (active.isNotEmpty) await afterHold?.call();
+      if (active.values.any((id) => !local.contains(id))) await afterHold?.call();
     }
-    return active.keys.toSet();
+    return {for (final e in active.entries) if (!local.contains(e.value)) e.key};
   }
 
-  Future<void> _hold(String id) async {
+  Future<bool> _hold(String id) async {
     final reply = await call('group_delete_item', {'id': id});
     if (reply['ok'] != true) throw StateError('Group item could not be held');
+    return reply['held'] != false;
   }
 }
