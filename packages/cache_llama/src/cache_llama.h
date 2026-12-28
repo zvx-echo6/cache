@@ -128,6 +128,34 @@ CL_API void cl_free(void * h);
 // Not while another handle of the process is generating. cl_free of a handle freed here does nothing.
 CL_API int cl_free_all(void);
 
+// ---- Template and parser without a chat model (separate handle type) ----
+// For an engine that decodes elsewhere (LiteRT-LM): the prompt is rendered with a chat template and the generated text is parsed
+// into an assistant message, with no llama context and no weights. Only the vocabulary of a GGUF is loaded (any model of the same
+// token set). One request at a time per handle.
+
+// Load the vocabulary of gguf_path and the chat template (template_override, or the GGUF's own when null or empty).
+// Returns a handle, or NULL with the reason in err.
+CL_API void * cl_tmpl_load(const char * gguf_path, const char * template_override, char * err, int err_len);
+
+// Render a request (the JSON of cl_start) and start its parser. Writes JSON {"prompt": the text without a leading BOS,
+// "split": the byte offset in prompt where its last control token starts (0 when there is none, or the token pieces do not
+// reproduce the text exactly), "controls": the byte offsets where control tokens start (empty in the same cases),
+// "prompt_tokens": the count as cl_start counts it, "stop_on_tool_open": true for tool_choice "none" with tools},
+// or {"error"}. Returns the length, or -1 if out is too small.
+CL_API int cl_tmpl_render(void * h, const char * request_json, char * out_json, int len);
+
+// Feed generated text to the parser; writes the partial message like cl_partial. Returns the length, or -1.
+CL_API int cl_tmpl_feed(void * h, const char * chunk, char * out_json, int len);
+
+// Finish the parse like cl_finish. A tool-call opening with no closing token after it gets the closing appended first
+// (Gemma 4 <tool_call|>, LFM2.5 <|tool_call_end|>; an engine that stops at the closing token does not return its text).
+CL_API int cl_tmpl_finish(void * h, const char * rest, char * out_json, int len);
+
+// Token count of text (special tokens parsed, no BOS), or -1.
+CL_API int cl_tmpl_count(void * h, const char * text);
+
+CL_API void cl_tmpl_free(void * h);
+
 // Asks the allocator to give memory the process has freed back to the system, as after a model is freed: on Android
 // mallopt(M_PURGE_ALL) (API 34+, else M_PURGE, API 28+), on Linux glibc malloc_trim(0), on Apple
 // malloc_zone_pressure_relief(NULL, 0); elsewhere nothing. Writes JSON {"what","before_kb","after_kb","result"}: the process's
