@@ -636,7 +636,7 @@ fn held(engine: &SyncEngine) -> serde_json::Value {
 }
 
 #[test]
-fn local_group_delete_requires_an_enabled_publication() {
+fn local_group_delete_holds_only_with_an_enabled_publication() {
     use cache_sync::circles::{Folder, Kind, Selection};
     let tmp = tempfile::tempdir().unwrap();
     let hub = common::hub();
