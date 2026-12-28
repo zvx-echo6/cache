@@ -64,7 +64,8 @@ void main() {
       ChatController(actCore: const ActCoreStandIn(), tools: const [], prepareTurn: bridge.prepare, locationKnown: () => bridge.turnKnown)
         ..setBackend(backend);
 
-  String prompt(Map<String, dynamic> request) => ((request['messages'] as List).first as Map)['content'] as String;
+  /// The question's own line (the date, time and location state ride on the user message, not the system prompt).
+  String prompt(Map<String, dynamic> request) => ((request['messages'] as List).last as Map)['content'] as String;
 
   test('granted fresh position and acknowledged core sync precede inference', () async {
     final source = FakeSource()..state = LocationPermissionState.granted..next = fresh();

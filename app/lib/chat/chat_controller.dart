@@ -380,8 +380,11 @@ class ChatController extends ChangeNotifier {
       tools: tools,
       numbering: numbering,
       host: newHost?.call(numbering),
-      systemPrompt: () => buildSystemPrompt(now: DateTime.now().add(Duration(days: benchDateOffsetDays)), locationKnown: locationKnown?.call() ?? false, voice: _voice),
-      timeLine: () => buildTimeLine(DateTime.now()),
+      systemPrompt: () => buildSystemPrompt(voice: _voice),
+      timeLine: () => buildTimeLine(
+        now: DateTime.now().add(Duration(days: benchDateOffsetDays)),
+        locationKnown: locationKnown?.call() ?? false,
+      ),
       history: history,
       knownResults: cited.values,
     );
