@@ -5,6 +5,10 @@
 #
 # Usage:  android-test-apk.sh <full 40-char sha> <test build number 100001..2100000000>
 #
+# Optional: CACHE_TEST_LITERT=1 in the environment builds the LiteRT-LM test APK (Gradle property cacheLiteRt=true and
+# --dart-define=CACHE_LITERT=true; the engine version is litertlmVersion in app/android/gradle.properties). Unset, the build is
+# unchanged. info.txt says which it was.
+#
 # Run it from a job folder: /srv/build/work/cache/<date>-<job>/ holding a JOB.md and this script (copy it in; nothing is kept on
 # Sherman between runs). The script clones the repo into <job>/src, builds there, and writes <job>/out/apk-<sha8>/ (APK, a
 # .sha256 sidecar, info.txt, aapt2/apksigner output). HOME is pointed at <job>/home so Gradle, Dart and Flutter leave nothing in
@@ -24,6 +28,10 @@ sha=${1:-}; bn=${2:-}
 [[ $bn =~ ^[0-9]{1,10}$ ]] && (( bn > 100000 && bn <= 2100000000 )) || { echo "ERROR: test build number must be 100001..2100000000" >&2; exit 2; }
 
 REPO_URL=${CACHE_REPO_URL:-https://github.com/zvx-echo6/cache.git}
+LITERT=${CACHE_TEST_LITERT:-}
+[[ -z $LITERT || $LITERT == 1 ]] || { echo "ERROR: CACHE_TEST_LITERT must be 1 or unset" >&2; exit 2; }
+litert_env=(); litert_defs=()
+if [[ $LITERT == 1 ]]; then litert_env=(ORG_GRADLE_PROJECT_cacheLiteRt=true); litert_defs=(--dart-define=CACHE_LITERT=true); fi
 # The upload certificate SHA-256 the signer must have (lower case hex, no colons).
 UPLOAD_CERT_SHA256=9fddd1f830a36434571db9c75dbf08708be5d5be4eccfe5b6bee23a7a8db3191
 SHIM_DIR=/srv/build/data/cache/valhalla-android-3.7.0
@@ -113,8 +121,8 @@ umask 022
 cd app
 flutter --version
 flutter pub get --enforce-lockfile
-ORG_GRADLE_PROJECT_cacheTestApk=true ORG_GRADLE_PROJECT_cacheAndroidAuto=true \
-  flutter build apk --release --dart-define=CACHE_INTERNAL_ACCEPTANCE=true --target-platform android-arm64 --build-number="$bn"
+env ORG_GRADLE_PROJECT_cacheTestApk=true ORG_GRADLE_PROJECT_cacheAndroidAuto=true "${litert_env[@]}" \
+  flutter build apk --release --dart-define=CACHE_INTERNAL_ACCEPTANCE=true "${litert_defs[@]}" --target-platform android-arm64 --build-number="$bn"
 cd "$src"
 mkdir -p "$out"
 apk=$out/Cache-test-${sha:0:7}.apk
@@ -196,6 +204,7 @@ el=$(( $(date +%s) - t0 ))
   echo "apk=$(basename "$apk")"; echo "sha256=$(sha256sum "$apk" | cut -d ' ' -f 1)"; echo "size=$(stat -c %s "$apk")"
   sed -n "s/^package: name='\([^']*\)' versionCode='\([^']*\)' versionName='\([^']*\)'.*/package=\1\nversionCode=\2\nversionName=\3/p" "$out/badging.txt"
   echo "signer_sha256=$signer"; echo "signing=upload key"; echo "build_time=$((el / 60))m$((el % 60))s ($el s)"
+  if [[ $LITERT == 1 ]]; then echo "litert=on (litertlm $(sed -n "s/^litertlmVersion=//p" "$src/app/android/gradle.properties"))"; else echo "litert=off"; fi
   echo "libs_arm64_v8a:"; unzip -l "$apk" 'lib/arm64-v8a/*' | awk 'NR>3 && $4 ~ /^lib\// {printf "  %s %s\n", $4, $1}'
 } > "$out/info.txt"
 cat "$out/info.txt"
