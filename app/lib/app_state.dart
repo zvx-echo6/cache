@@ -590,7 +590,14 @@ class AppState extends ChangeNotifier {
     }
     try {
       final f = File(entry.path);
-      if (!(await holdGroupModel?.call(entry) ?? false) && f.existsSync()) f.deleteSync();
+      if (!(await holdGroupModel?.call(entry) ?? false)) {
+        if (f.existsSync()) f.deleteSync();
+        // a LiteRT model's vocabulary sidecar goes with it
+        if (AppState.isLiteRtModel(entry.path)) {
+          final side = File('${entry.path}.vocab');
+          if (side.existsSync()) side.deleteSync();
+        }
+      }
     } catch (e) {
       loadError = 'Could not delete the file: $e';
       notifyListeners();
@@ -852,6 +859,11 @@ class AppState extends ChangeNotifier {
     final src = File(picked.path!);
     try {
       return await copyIn(src, name: picked.name);
+    } catch (e) {
+      // shown on the Models screen through the same line as a failed copy
+      loadError = 'Could not copy the file: $e';
+      notifyListeners();
+      return null;
     } finally {
       // The picker's own copy of the file is not needed any more, whether the copy worked or not.
       try {
@@ -936,6 +948,10 @@ class AppState extends ChangeNotifier {
     copyName = null;
     await refreshModels();
     // by name: the listing writes the folder's own separator ("\\" on Windows), not the "/" the path was built with
-    return models.firstWhere((m) => m.fileName == fileName);
+    // A sidecar (.litertlm.vocab) is never listed: the file is in place, and there is no entry to return.
+    for (final m in models) {
+      if (m.fileName == fileName) return m;
+    }
+    return null;
   }
 }
