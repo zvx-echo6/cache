@@ -1,3 +1,4 @@
+import com.android.build.api.variant.HasUnitTest
 import java.util.Properties
 
 plugins {
@@ -132,7 +133,7 @@ if (liteRt) {
         onVariants { variant ->
             variant.sources.manifests.addStaticManifestFile("src/litert/AndroidManifest.xml")
             (variant.sources.kotlin ?: variant.sources.java)?.addStaticSourceDirectory("src/litert/kotlin")
-            variant.unitTest?.sources?.kotlin?.addStaticSourceDirectory("src/litert/test/kotlin")
+            (variant as? HasUnitTest)?.unitTest?.sources?.kotlin?.addStaticSourceDirectory("src/litert/test/kotlin")
         }
     }
 }
