@@ -709,6 +709,17 @@ impl Catalogue {
         }))
     }
 
+    /// Whether [id] is a live item that no group this device is in publishes or serves (a model only this phone has). Such an item is
+    /// an ordinary local file: deleting it has nothing to tell a group. An unknown or deleted item, and a notebook (its deletes travel
+    /// inside its package), are not this and keep being refused by the hold.
+    pub(crate) fn is_unused_by_groups(&self, id: &ItemId, current_groups: &BTreeMap<GroupId, String>) -> bool {
+        let at = now_ms();
+        let expires_at = fixed_deadline(at, None);
+        let state = self.state.lock().unwrap();
+        state.items.get(id).is_some_and(|item| !item.deleted && item.kind != Kind::Notebooks)
+            && state.group_delete_records(id, &self.me, at, expires_at, Some(current_groups), |_| token()).is_empty()
+    }
+
     pub(crate) fn prepare_local_group_delete(
         &self, id: &ItemId, current_groups: &BTreeMap<GroupId, String>, member: String, shares: &BTreeMap<String, PathBuf>,
     ) -> Result<LocalGroupDelete> {
@@ -3647,6 +3658,30 @@ mod tests {
                 *published == id && record.operation == crate::group_serving::RecordOperation::Upsert
             }));
         }
+    }
+
+    #[test]
+    fn an_item_no_group_uses_has_no_group_delete_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        let (catalogue, id, op, binding) = pending_group_package(temp.path(), &root);
+        catalogue.change(|state| {
+            state.held.remove(&op);
+            Ok(())
+        }).unwrap();
+        let Audience::Group(group) = binding.request().circle.audience else { unreachable!() };
+        let member = BTreeMap::from([(group, "Group".to_owned())]);
+        assert!(!catalogue.is_unused_by_groups(&id, &member));
+        // the device is in no group that uses the model
+        assert!(catalogue.is_unused_by_groups(&id, &BTreeMap::new()));
+        // the group's selection no longer takes the model
+        let circle = binding.request().circle;
+        catalogue.set_selection(circle, Selection::default()).unwrap();
+        assert!(catalogue.is_unused_by_groups(&id, &member));
+        // an item the catalogue does not know stays refused
+        let unknown: ItemId = serde_json::from_value(json!("missing-item")).unwrap();
+        assert!(!catalogue.is_unused_by_groups(&unknown, &BTreeMap::new()));
     }
 
     #[test]

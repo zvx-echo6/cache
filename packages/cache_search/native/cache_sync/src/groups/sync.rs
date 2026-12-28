@@ -449,7 +449,12 @@ impl Inner {
             && self.circles.check_group_policy(bound.circle, Operation::Receive(Resource::View), Some(bound.selection)).is_ok()
     }
 
-    pub(crate) fn record_local_group_delete(&self, id: &crate::circles::ItemId) -> Result<()> {
+    /// Holds [id] for the groups that use it. False: no group uses it, nothing was held, and the caller deletes the file itself.
+    pub(crate) fn record_local_group_delete(&self, id: &crate::circles::ItemId) -> Result<bool> {
+        let unused = self.with_local_delete_authority(|current, _| Ok(self.circles.is_unused_by_groups(id, current)))?;
+        if unused {
+            return Ok(false);
+        }
         let member = self.saved.lock().unwrap().name.clone();
         let pending = self.with_local_delete_authority(|current, shares| {
             self.circles.prepare_local_group_delete(id, current, member, shares)
@@ -468,7 +473,7 @@ impl Inner {
                     }
                 }
                 self.wake.notify_one();
-                Ok(())
+                Ok(true)
             }
             Err(error) => {
                 if let Err(settle) = self.circles.cancel_local_group_delete(&operation) {
