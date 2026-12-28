@@ -636,7 +636,7 @@ fn held(engine: &SyncEngine) -> serde_json::Value {
 }
 
 #[test]
-fn local_group_delete_requires_an_enabled_publication() {
+fn local_group_delete_holds_only_with_an_enabled_publication() {
     use cache_sync::circles::{Folder, Kind, Selection};
     let tmp = tempfile::tempdir().unwrap();
     let hub = common::hub();
@@ -648,17 +648,18 @@ fn local_group_delete_requires_an_enabled_publication() {
     engine.rescan_circle_items().unwrap();
     let id = scoped::installed(&engine, Kind::Models, Folder::Models, "manual.gguf").remove(0).0;
     let delete = || engine.call("group_delete_item", &json!({"id":id}));
-    let refused = |result: anyhow::Result<Value>| assert_eq!(result.unwrap_err().to_string(), "group sync refused");
-    refused(delete());
+    // No group publishes the item: nothing is held, and the caller deletes the file itself (held:false).
+    let not_held = |result: anyhow::Result<Value>| assert_eq!(result.unwrap(), json!({"ok":true,"held":false}));
+    not_held(delete());
     let group = scoped::group(&engine, "Publication");
     let request = scoped::scope(&engine, group, Kind::Models);
     scoped::enable(&engine, request);
     let mut selection = Selection { enabled: true, ..Default::default() };
     selection.items.insert(id.clone(), false);
     engine.circles().set_selection(request.circle, selection).unwrap();
-    refused(delete());
+    not_held(delete());
     engine.circles().set_selection(request.circle, Selection::default()).unwrap();
-    refused(delete());
+    not_held(delete());
     assert_eq!(std::fs::read(&file).unwrap(), b"manual deletion");
     scoped::enable(&engine, request);
     assert_eq!(delete().unwrap(), json!({"ok":true}));
