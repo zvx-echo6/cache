@@ -713,11 +713,13 @@ impl Catalogue {
     /// an ordinary local file: deleting it has nothing to tell a group. An unknown or deleted item, and a notebook (its deletes travel
     /// inside its package), are not this and keep being refused by the hold.
     pub(crate) fn is_unused_by_groups(&self, id: &ItemId, current_groups: &BTreeMap<GroupId, String>) -> bool {
-        let at = now_ms();
-        let expires_at = fixed_deadline(at, None);
         let state = self.state.lock().unwrap();
+        // Decided from routes and publications, never from whether a delete record can be built. An install in progress or a
+        // recovery row that locks the item is not "unused": the hold keeps refusing it.
         state.items.get(id).is_some_and(|item| !item.deleted && item.kind != Kind::Notebooks)
-            && state.group_delete_records(id, &self.me, at, expires_at, Some(current_groups), |_| token()).is_empty()
+            && !state.installing.contains_key(id)
+            && !state.held.values().any(|row| row.locks_item(id))
+            && !state.used_by_current_groups(id, current_groups)
     }
 
     pub(crate) fn prepare_local_group_delete(
