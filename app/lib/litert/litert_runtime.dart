@@ -82,7 +82,8 @@ class LiteRtRuntime {
   /// Loads [path] (a .litertlm file). The template layer's vocabulary is [vocab] when given, else found beside the model
   /// ([findLiteRtVocab]: the `.litertlm.vocab` sidecar, then a chat GGUF of the same architecture in the folder or in [extraGgufs]).
   /// The chat template is the .litertlm's own Jinja when it has one, else the vocabulary file's; [preferVocabTemplate] reverses
-  /// that. Returns what the app shows for a loaded model. Throws a [StateError] with the reason on failure.
+  /// that. [backend] ('cpu' or 'gpu', the bench's choice) is sent with the load when given; the bridge answers with the one it
+  /// used. Returns what the app shows for a loaded model. Throws a [StateError] with the reason on failure.
   Future<ModelInfo> load(
     String path, {
     required int nCtx,
@@ -90,6 +91,7 @@ class LiteRtRuntime {
     String? vocab,
     Iterable<String> extraGgufs = const [],
     bool preferVocabTemplate = false,
+    String? backend,
   }) async {
     await unload();
     final LiteRtLmHeader header;
@@ -117,7 +119,7 @@ class LiteRtRuntime {
       _eventSub ??= _events.receiveBroadcastStream().listen((e) {
         if (e is Map) _bus.add(e);
       });
-      final r = await _channel.invokeMapMethod<String, dynamic>('load', {'path': path, 'maxNumTokens': nCtx, 'cacheDir': cacheDir});
+      final r = await _channel.invokeMapMethod<String, dynamic>('load', {'path': path, 'maxNumTokens': nCtx, 'cacheDir': cacheDir, 'backend': ?backend});
       _backend = (r?['backend'] as String?) ?? 'cpu';
     } on PlatformException catch (e) {
       tmpl.dispose();

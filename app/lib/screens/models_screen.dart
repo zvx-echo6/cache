@@ -75,7 +75,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         for (final r in _recommended.models) {
           if (r.file == f.fileName) return r.name;
         }
-        return f.fileName.replaceFirst(RegExp(r'\.gguf$', caseSensitive: false), '');
+        return f.fileName.replaceFirst(RegExp(r'\.(gguf|litertlm)$', caseSensitive: false), '');
       };
     }
   }

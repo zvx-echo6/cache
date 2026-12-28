@@ -1,0 +1,51 @@
+import 'package:cache_llama/cache_llama.dart' show WarmResult;
+
+import '../app_state.dart';
+import '../chat/local_llama_backend.dart';
+import '../chat/model_backend.dart';
+import '../chat/prompt_read_ahead.dart';
+import 'litert_runtime.dart';
+
+/// True when the active model of [app] is one the LiteRT engine answers with (LiteRT on, and a `.litertlm` file).
+bool activeModelIsLiteRt(AppState app) => app.liteRtEnabled && app.active != null && AppState.isLiteRtModel(app.active!.path);
+
+/// What the chat is wired to for the active model of [app]: no backend with no active model, the LiteRT backend for a `.litertlm`
+/// model, the llama.cpp backend for every other. [queuePosition] is the server queue of the llama.cpp session; LiteRT has none, so
+/// its position stream is null.
+({ModelBackend? backend, Stream<int?>? queuePosition}) chatBackendFor(AppState app) {
+  if (app.active == null) return (backend: null, queuePosition: null);
+  Map<String, dynamic> extras() => app.activeSettings.requestExtras;
+  if (activeModelIsLiteRt(app)) return (backend: LiteRtBackend(app.liteRt, extras: extras), queuePosition: null);
+  return (backend: LocalLlamaBackend(app.session, extras: extras), queuePosition: app.session.queuePosition);
+}
+
+/// The prompt read ahead's engine: the LiteRT runtime's while the active model is a `.litertlm` file, else [llama] (the engine
+/// as it was). The choice is made at each call, so a model change takes effect at once.
+class ChoosingReadAhead implements ReadAheadEngine {
+  ChoosingReadAhead({required this.llama, required this.liteRt, required this.useLiteRt});
+
+  final ReadAheadEngine llama;
+  final ReadAheadEngine Function() liteRt;
+  final bool Function() useLiteRt;
+
+  ReadAheadEngine get _now => useLiteRt() ? liteRt() : llama;
+
+  @override
+  bool get isLoaded => _now.isLoaded;
+
+  @override
+  bool get questionRunning => _now.questionRunning;
+
+  @override
+  Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) => _now.warm(request, checkOnly: checkOnly);
+
+  @override
+  void cancelWarm() => _now.cancelWarm();
+}
+
+/// The read ahead engine for [app]: [llama] unless the active model is a `.litertlm` file ([activeModelIsLiteRt]).
+ReadAheadEngine readAheadEngineFor(AppState app, {required ReadAheadEngine llama, required bool Function() busy}) => ChoosingReadAhead(
+      llama: llama,
+      liteRt: () => LiteRtReadAhead(app.liteRt, extras: () => app.activeSettings.requestExtras, busy: busy),
+      useLiteRt: () => activeModelIsLiteRt(app),
+    );
