@@ -318,20 +318,22 @@ void main() {
       expect(loop.messages.last.containsKey('tool_calls'), isFalse);
     });
 
-    test('two questions on the same day: the same system prompt and tools; each question keeps its own time line', () async {
+    test('two questions on different days and location states: the same system prompt and tools; each keeps its own time line', () async {
       final backend = FakeBackend([(_) => answer('One.'), (_) => answer('Two.')]);
-      final times = [DateTime(2026, 11, 8, 6, 5), DateTime(2026, 11, 8, 21, 40)];
+      final times = [DateTime(2026, 11, 8, 6, 5), DateTime(2026, 11, 9, 21, 40)];
       var i = 0;
       late DateTime now;
+      var known = true;
       final loop = ToolLoop(
         backend: backend,
         tools: [FakeSearch([[]])],
-        systemPrompt: () => buildSystemPrompt(now: now, locationKnown: true),
-        timeLine: () => buildTimeLine(now),
+        systemPrompt: () => buildSystemPrompt(),
+        timeLine: () => buildTimeLine(now: now, locationKnown: known),
       );
       now = times[i++];
       await loop.ask('first?').toList();
       now = times[i++];
+      known = false;
       await loop.ask('second?').toList();
       final r0 = backend.requests[0], r1 = backend.requests[1];
       final m0 = r0['messages'] as List, m1 = r1['messages'] as List;
@@ -341,9 +343,13 @@ void main() {
       expect((m0[0] as Map)['content'], isNot(contains('06:05')));
       // The second request extends the first: the earlier question keeps the time it was asked at.
       expect(jsonEncode(m1.sublist(0, m0.length)), jsonEncode(m0));
-      expect((m0[1] as Map)['content'], 'Local time: 06:05\n\nfirst?');
-      expect((m1.last as Map)['content'], 'Local time: 21:40\n\nsecond?');
-      expect(loop.messages.first, {'role': 'user', 'content': 'Local time: 06:05\n\nfirst?'});
+      expect((m0[1] as Map)['content'], '${buildTimeLine(now: times[0], locationKnown: true)}\n\nfirst?');
+      expect((m1.last as Map)['content'], '${buildTimeLine(now: times[1], locationKnown: false)}\n\nsecond?');
+      expect((m0[1] as Map)['content'], contains('Sunday, 8 November 2026, 06:05'));
+      expect((m0[1] as Map)['content'], contains('location is known'));
+      expect((m1.last as Map)['content'], contains('Monday, 9 November 2026, 21:40'));
+      expect((m1.last as Map)['content'], contains('location is not known'));
+      expect(loop.messages.first, {'role': 'user', 'content': '${buildTimeLine(now: times[0], locationKnown: true)}\n\nfirst?'});
     });
 
     test('after the cap, a tool call with no text gets one more request with tool calls off', () async {

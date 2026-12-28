@@ -41,7 +41,7 @@ void main() {
     expect('$o', contains('date_offset_days=1'));
   });
 
-  test('the offset moves the system prompt\'s date line only: the question\'s clock line is today\'s', () async {
+  test('the offset moves the date in the question\'s line only: the system prompt has no date', () async {
     final backend = ScriptedBackend([(r) => say('ok')]);
     final chat = ChatController(actCore: const ActCoreStandIn(), tools: [BatchSearch([])])..setBackend(backend);
     benchDateOffsetDays = 1;
@@ -50,12 +50,10 @@ void main() {
     final msgs = req['messages'] as List;
     final system = (msgs.first as Map)['content'] as String;
     final tomorrow = DateTime.now().add(const Duration(days: 1));
-    final today = DateTime.now();
-    String d(DateTime t) => '${t.year.toString().padLeft(4, '0')}-${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')}';
-    expect(system, contains('Current local date: ${const ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][tomorrow.weekday - 1]}, ${d(tomorrow)}'));
     final user = (msgs[1] as Map)['content'] as String;
-    expect(user, startsWith('Local time: '));
-    expect(user, isNot(contains(d(tomorrow))));
-    expect(buildSystemPrompt(now: today, locationKnown: false), isNot(contains(d(tomorrow))));
+    expect(system, buildSystemPrompt());
+    expect(system, isNot(contains('local date')));
+    expect(user, startsWith('Local time: ${const ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'][tomorrow.weekday - 1]}, ${tomorrow.day} '));
+    expect(user, contains(' ${tomorrow.year}, '));
   });
 }
