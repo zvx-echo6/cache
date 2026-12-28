@@ -289,6 +289,20 @@ impl State {
         }).map(|scope| scope.circle).collect()
     }
 
+    /// Whether any group this device is in uses [id]: it is an active route there, or the group has a live publication of it. This is
+    /// decided from routes and publications, not from whether a delete record can be built, so an item a group uses but whose record
+    /// cannot be built yet still counts as used.
+    pub(super) fn used_by_current_groups(&self, id: &ItemId, current_groups: &BTreeMap<GroupId, String>) -> bool {
+        let Some(item) = self.items.get(id) else { return false };
+        let active = self.active_group_routes(id);
+        self.circles.iter().any(|scope| {
+            let Audience::Group(group) = scope.circle.audience else { return false };
+            current_groups.contains_key(&group) && crate::group_serving::serves_kind(scope.circle.kind)
+                && (active.contains(&scope.circle)
+                    || (scope.selection.enabled && !scope.retired && scope.selected(id, item) && scope.serving.has_live_publication(id)))
+        })
+    }
+
     pub(super) fn group_delete_records(
         &self, id: &ItemId, me: &str, at: u64, expires_at: u64, current_groups: Option<&BTreeMap<GroupId, String>>,
         operation_id: impl Fn(Circle) -> String,
@@ -1089,6 +1103,53 @@ mod tests {
         };
         assert!(installed.already_has(&prior, &prior.manifest(Kind::Notebooks).unwrap()));
         assert!(!installed.already_has(&current, &current.manifest(Kind::Notebooks).unwrap()));
+    }
+
+    #[test]
+    fn an_item_with_an_active_incoming_publication_but_no_offer_is_used_by_the_group_not_unused() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = SecretKey::generate().public();
+        let peer = SecretKey::generate().public();
+        let group = [5; 16];
+        let circle = Circle::group(group, Kind::Library);
+        let catalogue = Catalogue::open(temp.path(), local.to_string(), false).0;
+        let root = temp.path().join("models");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("model.gguf"), b"model").unwrap();
+        let mut index = Index::default();
+        index.files.insert("model.gguf".into(), Entry {
+            hash: Hash::new(b"model").to_hex(), size: 5, deleted: false,
+            ver: Ver { at: 1, by: local.to_string() }, hist: Vec::new(), ctr: 0,
+        });
+        catalogue.observe_linked(Folder::Models, &root, &index, &ViewInputs::default()).unwrap();
+        let id = catalogue.items(Kind::Models).into_keys().next().unwrap();
+        let members = BTreeMap::from([(group, "Group".to_owned())]);
+        // no group uses it yet: an ordinary local item
+        assert!(catalogue.is_unused_by_groups(&id, &members));
+        catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
+        let selection = catalogue.state.lock().unwrap().get(circle).unwrap().selection_generation;
+        let head = RosterHead { version: 1, hash: [8; 32], key_epoch: 2 };
+        let generation = serde_json::from_value(serde_json::json!({
+            "local":local, "peer":peer, "circle":circle, "version":1,
+            "roster":{"head":head,"generation":[1u8; 16]}, "selection":selection
+        })).unwrap();
+        // a peer's active publication of the item that carries no offer, and nothing of ours serves it: no delete record can be built
+        catalogue.change(|state| {
+            let received = Received {
+                clock: PublicationVersion::default(), item_revision: 1, operation: RecordOperation::Upsert,
+                id: id.clone(), offer: None, retired: false,
+            };
+            state.get_or_insert(circle).incoming.insert(peer.to_string(), PeerView {
+                generation, view: ViewRevision { epoch: Hash::new(b"epoch"), fp: Hash::new(b"circle"), revision: 1 },
+                member: (1, 1), publications: BTreeMap::from([("peer-key".to_owned(), received)]),
+            });
+            Ok(())
+        }).unwrap();
+        let state = catalogue.state.lock().unwrap();
+        assert!(state.group_delete_records(&id, &local.to_string(), 1, 2, Some(&members), |_| token()).is_empty());
+        drop(state);
+        assert!(!catalogue.is_unused_by_groups(&id, &members), "used by the group, so the hold keeps refusing it");
+        assert!(catalogue.is_unused_by_groups(&id, &BTreeMap::new()), "a group this device is not in does not count");
     }
 
     #[test]
