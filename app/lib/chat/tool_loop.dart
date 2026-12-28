@@ -13,6 +13,7 @@ import 'navigation_action.dart';
 import 'system_prompt.dart';
 import 'tool.dart';
 import 'tool_call_text.dart';
+import 'tools_text.dart';
 import '../platform/app_log.dart';
 import '../platform/ask_diagnostics.dart';
 
@@ -156,10 +157,14 @@ class ToolLoop {
     this.numbering,
     this.host,
     this.diagnostics,
+    bool? toolsText,
+    String? toolFamily,
     List<Map<String, dynamic>> history = const [],
     Iterable<NumberedResult> knownResults = const [],
   })
-      : _tools = {for (final t in tools) t.name: t} {
+      : _tools = {for (final t in tools) t.name: t},
+        _toolsTextRequested = toolsText ?? toolsTextOn,
+        _toolFamily = ToolFamily.ofArchitecture(toolFamily ?? forcedToolFamily) {
     // A conversation reopened from storage: its transcript and the results already numbered in it.
     _messages.addAll(_replayHistory(history));
     for (final r in knownResults) {
@@ -189,6 +194,19 @@ class ToolLoop {
   final bool enableThinking;
   final Map<String, Tool> _tools;
 
+  /// The text tools switch ([kToolsText]) asked for: the tools as signatures in the system prompt, the model's call text parsed here.
+  final bool _toolsTextRequested;
+  final ToolFamily? _toolFamily;
+  bool _toolsTextLogged = false;
+
+  /// The text tools are used: asked for, and the model family (its call syntax) is known. Asked for with an unknown family, the
+  /// structured `tools` path stays (and the loop says so in the log, once).
+  bool get _textTools {
+    if (!_toolsTextRequested) return false;
+    if (_toolFamily != null) return true;
+    if (!_toolsTextLogged) {
+      _toolsTextLogged = true;
+      logInfo(Ask
   /// Numbers the results in the search core. Null: the loop numbers them itself (tests).
   final ResultNumbering? numbering;
 
@@ -264,14 +282,14 @@ class ToolLoop {
           {required String prompt, Map<String, dynamic>? extra, bool noToolCalls = false}) =>
       {
         'messages': [
-          {'role': 'system', 'content': prompt},
+          {'role': 'system', 'content': withTools && _textTools && _schemas.isNotEmpty ? '$prompt\n${renderToolSignatures(_schemas)}' : prompt},
           ...messages,
           ?extra,
         ],
         'enable_thinking': enableThinking,
         'max_tokens': kMaxTokens,
-        if (withTools) 'tools': _schemas,
-        if (withTools && noToolCalls) 'tool_choice': 'none',
+        if (withTools && !_textTools) 'tools': _schemas,
+        if (withTools && !_textTools && noToolCalls) 'tool_choice': 'none',
       };
 
   /// Frees the numbering in the core. The loop is not used afterwards.
@@ -368,7 +386,9 @@ class ToolLoop {
         PartialMessage? last;
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {
-          await for (final p in backend.generate(request)) {
+          final family = _textTools ? _toolFamily : null;
+          await for (final raw in backend.generate(request)) {
+            final p = family == null ? raw : withParsedToolCalls(raw, family);
             last = p;
             if (p.isFinal) break;
             if (p.hasToolCalls) {

@@ -154,6 +154,9 @@ class ChatController extends ChangeNotifier {
   ConversationStore? _store;
   ToolLoop? _loop;
   ModelBackend? _backend;
+
+  /// The active model's architecture (`lfm2`, `gemma4`) for the text tools switch (CACHE_TOOLS_TEXT); null when unknown.
+  String? _toolFamily;
   String _modelName = '';
   int? _activeId;
   int _epoch = 0;
@@ -184,9 +187,10 @@ class ChatController extends ChangeNotifier {
   /// The model for the next answers. A different model keeps the open conversation: its transcript is
   /// sent to the new model, which rebuilds its context. [queuePosition] is where its generation waits on a server
   /// (LlamaSession.queuePosition); the answer being produced shows it while it waits.
-  void setBackend(ModelBackend? backend, {String modelName = '', Stream<int?>? queuePosition}) {
+  void setBackend(ModelBackend? backend, {String modelName = '', Stream<int?>? queuePosition, String? toolFamily}) {
     if (identical(backend, _backend)) return;
     _backend = backend;
+    _toolFamily = toolFamily;
     unawaited(_queueSub?.cancel());
     _queueSub = queuePosition?.listen(_onQueuePosition);
     _modelName = modelName;
@@ -385,6 +389,7 @@ class ChatController extends ChangeNotifier {
         now: DateTime.now().add(Duration(days: benchDateOffsetDays)),
         locationKnown: locationKnown?.call() ?? false,
       ),
+      toolFamily: _toolFamily,
       history: history,
       knownResults: cited.values,
     );
