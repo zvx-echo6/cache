@@ -1129,9 +1129,10 @@ mod tests {
         catalogue.set_selection(circle, Selection { enabled: true, ..Default::default() }).unwrap();
         let selection = catalogue.state.lock().unwrap().get(circle).unwrap().selection_generation;
         let head = RosterHead { version: 1, hash: [8; 32], key_epoch: 2 };
+        let roster_generation = [1u8; 16];
         let generation = serde_json::from_value(serde_json::json!({
             "local":local, "peer":peer, "circle":circle, "version":1,
-            "roster":{"head":head,"generation":[1u8; 16]}, "selection":selection
+            "roster":{"head":head,"generation":roster_generation}, "selection":selection
         })).unwrap();
         // a peer's active publication of the item that carries no offer, and nothing of ours serves it: no delete record can be built
         catalogue.change(|state| {
