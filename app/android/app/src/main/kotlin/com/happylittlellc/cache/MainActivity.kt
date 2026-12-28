@@ -44,8 +44,33 @@ class MainActivity : FlutterActivity() {
     private var benchEmbedThreads: Int? = null  // cache_embed_threads: the search model's thread count (measurement)
     private var benchUbatch: Int? = null  // cache_ubatch: the chat context's n_ubatch (measurement)
 
+    // LiteRT build only (BuildConfig.CACHE_LITERT, which needs the test APK): the intent extra cache_litert_backend (cpu or gpu) is
+    // the last explicit backend choice. It is kept in SharedPreferences (the file and key LiteRtBridge reads at load; default cpu)
+    // and answered through the cache/bench map. Any other value is ignored.
+    private fun liteRtBackend(): String =
+        getSharedPreferences("cache_litert", Context.MODE_PRIVATE).getString("backend", "cpu") ?: "cpu"
+
+    private fun readLiteRtBackend(i: Intent) {
+        if (!BuildConfig.CACHE_LITERT || !i.hasExtra("cache_litert_backend")) return
+        val b = i.getStringExtra("cache_litert_backend")
+        if (b != "cpu" && b != "gpu") return
+        getSharedPreferences("cache_litert", Context.MODE_PRIVATE).edit().putString("backend", b).apply()
+    }
+
+    // The LiteRT-LM test engine (src/litert, merged only with -PcacheLiteRt=true): found by name so this source set compiles
+    // without it. In any other build the class is absent and this does nothing.
+    private fun liteRtRegister(flutterEngine: FlutterEngine) {
+        try {
+            Class.forName("com.happylittlellc.cache.litert.LiteRtBridge")
+                .getMethod("register", Context::class.java, io.flutter.plugin.common.BinaryMessenger::class.java)
+                .invoke(null, this, flutterEngine.dartExecutor.binaryMessenger)
+        } catch (_: ClassNotFoundException) {
+        }
+    }
+
     private fun readBenchExtras(i: Intent?) {
         if (!BuildConfig.TEST_APK || i == null) return
+        readLiteRtBackend(i)
         if (i.hasExtra("cache_preread_mbps")) benchPrereadMbps = i.getIntExtra("cache_preread_mbps", 0)
         if (i.hasExtra("cache_date_offset_days")) benchDateOffsetDays = i.getIntExtra("cache_date_offset_days", 0)
         if (i.hasExtra("cache_embed_threads")) benchEmbedThreads = i.getIntExtra("cache_embed_threads", 0)
@@ -511,6 +536,8 @@ class MainActivity : FlutterActivity() {
                         if (BuildConfig.TEST_APK && ub != null) out["cache_ubatch"] = ub
                         val et = benchEmbedThreads
                         if (BuildConfig.TEST_APK && et != null) out["cache_embed_threads"] = et
+                        // LiteRT build only: the last explicit choice (default cpu), also when this launch gave no extra.
+                        if (BuildConfig.CACHE_LITERT) out["cache_litert_backend"] = liteRtBackend()
                         result.success(out)
                     }
                     else -> result.notImplemented()
@@ -518,8 +545,9 @@ class MainActivity : FlutterActivity() {
             }
         // What this build was made with (cache/build) is answered by the engine itself, with or without this activity
         // (car/SharedEngine.kt).
+        if (BuildConfig.CACHE_LITERT) liteRtRegister(flutterEngine)
         // The whole-route picture during guidance (RouteSnapshot.kt).
-        routeSnapshot = RouteSnapshot(this, flutterEngine.dartExecutor.binaryMessenger)
+        routeSnapshot =RouteSnapshot(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {

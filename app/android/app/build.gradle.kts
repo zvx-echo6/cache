@@ -1,9 +1,18 @@
+import com.android.build.api.variant.HasUnitTest
 import java.util.Properties
 
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+// The LiteRT-LM engine for the Cache test APK only: its library, its source set (src/litert), its unit tests (src/litert/test) and its
+// manifest entries are in the build only with -PcacheLiteRt=true, and that needs -PcacheTestApk=true. Every other build, the Play
+// release included, has none of it. The engine version is the Gradle property litertlmVersion (gradle.properties).
+val liteRt = (project.findProperty("cacheLiteRt") as String?) == "true"
+if (liteRt && (project.findProperty("cacheTestApk") as String?) != "true") {
+    throw GradleException("cacheLiteRt=true needs cacheTestApk=true: LiteRT-LM is in the test APK only")
 }
 
 android {
@@ -30,6 +39,8 @@ android {
         manifestPlaceholders["appLabel"] = if (testApk) "Cache test" else "Cache"
         // True only in that test build: MainActivity reads the bench's intent extras (cache_preread_mbps) then.
         buildConfigField("boolean", "TEST_APK", testApk.toString())
+        // True only with cacheLiteRt=true: MainActivity guards its LiteRT hooks with it, so R8 drops them from every other build.
+        buildConfigField("boolean", "CACHE_LITERT", if (liteRt) "true" else "false")
         // Always true: Android Auto is in every build (the car manifest is always merged). Dart reads it through the cache/build channel.
         buildConfigField("boolean", "CACHE_ANDROID_AUTO", "true")
         // You can update the following values to match your application needs.
@@ -79,6 +90,7 @@ android {
             // One rule for the car screen (proguard-rules.pro). Flutter's Gradle plugin shrinks the release build and reads this
             // file by its name already; it is named here too so the rule does not depend on that.
             proguardFiles("proguard-rules.pro")
+            if (liteRt) proguardFiles("proguard-litert.pro")
         }
     }
 
@@ -114,6 +126,18 @@ if ((project.findProperty("cacheTestApk") as String?) == "true") {
     }
 }
 
+// LiteRT-LM (test APK only, -PcacheLiteRt=true): the bridge's source set, its manifest entries (libOpenCL.so and libvndksupport.so,
+// optional) and its JVM unit tests (CheckpointCacheTest).
+if (liteRt) {
+    androidComponents {
+        onVariants { variant ->
+            variant.sources.manifests.addStaticManifestFile("src/litert/AndroidManifest.xml")
+            (variant.sources.kotlin ?: variant.sources.java)?.addStaticSourceDirectory("src/litert/kotlin")
+            (variant as? HasUnitTest)?.unitTest?.sources?.kotlin?.addStaticSourceDirectory("src/litert/test/kotlin")
+        }
+    }
+}
+
 // The car screen's Robolectric tests read the merged assets, which the Flutter plugin's copy task writes: let it run first.
 tasks.configureEach {
     if (name == "packageDebugUnitTestForUnitTest") dependsOn("copyFlutterAssetsDebug")
@@ -133,6 +157,12 @@ dependencies {
     // (car/CarMapRenderer.kt) draws with the MapLibre artifact above.
     implementation("androidx.car.app:app:1.7.0")
     implementation("androidx.car.app:app-projected:1.7.0")
+
+    // The test APK's LiteRT-LM engine (src/litert): the JNI layer only, Google Maven. The version is one property, litertlmVersion.
+    if (liteRt) {
+        val litertlmVersion = project.findProperty("litertlmVersion") as String? ?: throw GradleException("litertlmVersion is not set (gradle.properties)")
+        implementation("com.google.ai.edge.litertlm:litertlm-android:$litertlmVersion")
+    }
 
     // Tests only, never in the APK (android-car.yml checks the release classpath): approved 2026-11-08.
     testImplementation("junit:junit:4.13.2")

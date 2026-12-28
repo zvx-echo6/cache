@@ -1,0 +1,489 @@
+package com.happylittlellc.cache.litert
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.InputData
+import com.google.ai.edge.litertlm.ResponseCallback
+import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.Session
+import com.google.ai.edge.litertlm.SessionConfig
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+
+/**
+ * The LiteRT-LM chat engine of the Cache test APK (never in the Play build: this source set is compiled only with
+ * -PcacheLiteRt=true, which needs -PcacheTestApk=true). Dart renders the prompt and parses the output (app/lib/litert/); this only
+ * prefills text, decodes it and streams the chunks back. MainActivity finds this class by name (reflection), so the main source
+ * set compiles without it.
+ *
+ * Channels (the contract in app/lib/litert/litert_runtime.dart; every offset is a UTF-16 String index):
+ * - MethodChannel "cache/litert": load, generate, warm, cancel, stop, unload.
+ * - EventChannel "cache/litert/stream": {id, chunk}, {id, done: true, ...}, {id, error, code?}.
+ *
+ * One worker thread runs load, generate, warm and unload in order, so a question queues behind a warm. cancel and stop act at
+ * once from the platform thread: they drop queued work and call cancelProcess on the running session.
+ *
+ * Prefix reuse ([CheckpointCache]): a checkpoint is a Session clone that holds exactly one text in its KV cache. A request clones
+ * the longest checkpoint that starts its head, prefills the difference, checkpoints the head, then streams the tail from the clone
+ * (the stream call cannot decode from empty input, so the tail is never empty). warm prefills a prefix into the pinned checkpoint.
+ *
+ * The backend (cpu or gpu) is the last explicit choice of the intent extra cache_litert_backend, kept in SharedPreferences by
+ * MainActivity (test APK only); the default is cpu.
+ */
+object LiteRtBridge {
+    private const val TAG = "CacheLiteRt"
+    private const val PREFS = "cache_litert"
+    private const val KEY_BACKEND = "backend"
+    private const val MAX_UNPINNED_CHECKPOINTS = 2
+
+    // Gemma's recommended nucleus settings, used when a request gives only a temperature.
+    private const val TOP_K = 64
+    private const val TOP_P = 0.95
+
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "CacheLiteRt").apply { isDaemon = true } }
+    private val main = Handler(Looper.getMainLooper())
+
+    @Volatile private var sink: EventChannel.EventSink? = null
+    private var engine: Engine? = null
+    private var backendName = "cpu"
+    private val checkpoints = CheckpointCache<Session>(MAX_UNPINNED_CHECKPOINTS) { closeQuietly(it) }
+    private var prefs: SharedPreferences? = null
+    private var registered: BinaryMessenger? = null
+
+    // Request bookkeeping. lock guards the four fields below it.
+    private val lock = Any()
+    private val queuedGenerates = LinkedHashSet<Int>()
+    private val queuedWarms = LinkedHashMap<Int, MethodChannel.Result>()
+    private var runningId = -1
+    private var working: Session? = null
+
+    @Volatile private var runCancelled = false
+
+    /** Called by MainActivity when the Flutter engine is configured. */
+    @JvmStatic
+    fun register(context: Context, messenger: BinaryMessenger) {
+        if (registered === messenger) return
+        registered = messenger
+        prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        MethodChannel(messenger, "cache/litert").setMethodCallHandler { call, result ->
+            when (call.method) {
+                "load" -> {
+                    val path = call.argument<String>("path")
+                    if (path == null) {
+                        result.error("bad_args", "no path", null)
+                    } else {
+                        val maxNum = call.argument<Int>("maxNumTokens") ?: 8192
+                        val cacheDir = call.argument<String>("cacheDir")
+                        val backend = prefs?.getString(KEY_BACKEND, "cpu") ?: "cpu"
+                        worker.execute { load(path, backend, maxNum, cacheDir, result) }
+                    }
+                }
+                "generate" -> {
+                    val id = call.argument<Int>("id")
+                    val prompt = call.argument<String>("prompt")
+                    if (id == null || prompt == null) {
+                        result.error("bad_args", "no id or prompt", null)
+                    } else {
+                        val split = call.argument<Int>("split") ?: 0
+                        val maxTokens = call.argument<Int>("maxTokens")
+                        val temperature = call.argument<Double>("temperature")
+                        synchronized(lock) { queuedGenerates.add(id) }
+                        worker.execute { runGenerate(id, prompt, split, maxTokens, temperature) }
+                        result.success(null)
+                    }
+                }
+                "warm" -> {
+                    val id = call.argument<Int>("id")
+                    val prefix = call.argument<String>("prefix")
+                    if (id == null || prefix == null) {
+                        result.error("bad_args", "no id or prefix", null)
+                    } else {
+                        val temperature = call.argument<Double>("temperature")
+                        val checkOnly = call.argument<Boolean>("checkOnly") ?: false
+                        synchronized(lock) { queuedWarms[id] = result }
+                        worker.execute { runWarm(id, prefix, temperature, checkOnly) }
+                    }
+                }
+                "cancel" -> {
+                    val id = call.argument<Int>("id")
+                    if (id != null) cancel(id)
+                    result.success(null)
+                }
+                "stop" -> {
+                    stopAll()
+                    result.success(null)
+                }
+                "unload" -> worker.execute {
+                    unload()
+                    main.post { result.success(null) }
+                }
+                else -> result.notImplemented()
+            }
+        }
+        EventChannel(messenger, "cache/litert/stream").setStreamHandler(object : EventChannel.StreamHandler {
+            override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                sink = events
+            }
+
+            override fun onCancel(arguments: Any?) {
+                sink = null
+            }
+        })
+    }
+
+    private fun emit(event: Map<String, Any?>) {
+        main.post { sink?.success(event) }
+    }
+
+    private fun emitDone(id: Int, prefillMs: Long, firstTokenMs: Long, totalMs: Long, reusedChars: Int, checkpoint: String, chunks: Int, cancelled: Boolean, contextCut: Boolean) {
+        val m = mutableMapOf<String, Any?>(
+            "id" to id, "done" to true, "prefillMs" to prefillMs, "firstTokenMs" to firstTokenMs, "totalMs" to totalMs,
+            "reusedChars" to reusedChars, "checkpoint" to checkpoint, "chunks" to chunks,
+        )
+        if (cancelled) m["cancelled"] = true
+        if (contextCut) m["contextCut"] = true
+        emit(m)
+    }
+
+    private fun reply(result: MethodChannel.Result, value: Any?) {
+        main.post { result.success(value) }
+    }
+
+    // ---- load / unload (on the worker) ----
+
+    private fun load(path: String, backendChoice: String, maxNum: Int, cacheDir: String?, result: MethodChannel.Result) {
+        try {
+            unload()
+            val t0 = SystemClock.elapsedRealtime()
+            val backend = if (backendChoice == "gpu") Backend.GPU() else Backend.CPU()
+            val e = Engine(EngineConfig(modelPath = path, backend = backend, maxNumTokens = maxNum, cacheDir = cacheDir))
+            e.initialize()
+            engine = e
+            backendName = if (backendChoice == "gpu") "gpu" else "cpu"
+            val ms = SystemClock.elapsedRealtime() - t0
+            Log.i(TAG, "load backend=$backendName maxNumTokens=$maxNum cacheDir=${cacheDir != null} loadMs=$ms path=$path")
+            main.post { result.success(mapOf("backend" to backendName, "loadMs" to ms)) }
+        } catch (t: Throwable) {
+            Log.e(TAG, "load failed: $t", t)
+            main.post { result.error("load_failed", t.message ?: t.toString(), null) }
+        }
+    }
+
+    private fun unload() {
+        checkpoints.clear()
+        engine?.let {
+            try {
+                it.close()
+            } catch (t: Throwable) {
+                Log.e(TAG, "engine close failed: $t")
+            }
+        }
+        engine = null
+    }
+
+    private fun closeQuietly(s: Session) {
+        try {
+            if (s.isAlive) s.close()
+        } catch (t: Throwable) {
+            Log.e(TAG, "session close failed: $t")
+        }
+    }
+
+    // ---- cancel / stop (on the platform thread) ----
+
+    private fun cancel(id: Int) {
+        var session: Session? = null
+        var dropGenerate = false
+        var dropWarm: MethodChannel.Result? = null
+        synchronized(lock) {
+            if (runningId == id) {
+                runCancelled = true
+                session = working
+            } else if (queuedGenerates.remove(id)) {
+                dropGenerate = true
+            } else {
+                dropWarm = queuedWarms.remove(id)
+            }
+        }
+        if (dropGenerate) emitDone(id, 0, -1, 0, 0, "none", 0, cancelled = true, contextCut = false)
+        dropWarm?.let { reply(it, mapOf("outcome" to "stopped")) }
+        cancelProcess(session)
+    }
+
+    private fun stopAll() {
+        var session: Session? = null
+        val generates: List<Int>
+        val warms: List<MethodChannel.Result>
+        synchronized(lock) {
+            generates = queuedGenerates.toList()
+            queuedGenerates.clear()
+            warms = queuedWarms.values.toList()
+            queuedWarms.clear()
+            if (runningId != -1) {
+                runCancelled = true
+                session = working
+            }
+        }
+        for (id in generates) emitDone(id, 0, -1, 0, 0, "none", 0, cancelled = true, contextCut = false)
+        for (r in warms) reply(r, mapOf("outcome" to "stopped"))
+        cancelProcess(session)
+    }
+
+    private fun cancelProcess(s: Session?) {
+        if (s == null) return
+        try {
+            s.cancelProcess()
+        } catch (t: Throwable) {
+            Log.e(TAG, "cancel failed: $t")
+        }
+    }
+
+    // ---- helpers (worker) ----
+
+    // null: the model's own sampling. 0 (or less): greedy. Otherwise the temperature with Gemma's top-k and top-p.
+    private fun samplerFor(temperature: Double?): SamplerConfig? = when {
+        temperature == null -> null
+        temperature <= 0.0 -> SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0)
+        else -> SamplerConfig(topK = TOP_K, topP = TOP_P, temperature = temperature)
+    }
+
+    private fun newSession(e: Engine, temperature: Double?): Session = e.createSession(SessionConfig(samplerConfig = samplerFor(temperature)))
+
+    private fun checkCancelled() {
+        if (runCancelled) throw CancellationException("cancelled")
+    }
+
+    private fun setWorking(s: Session?) {
+        synchronized(lock) { working = s }
+    }
+
+    // The tokens the engine reports for its last prefill, read by name because the benchmark API is experimental and
+    // differs between versions; null when it is not there or not enabled.
+    private fun lastPrefillTokens(s: Session): Int? = try {
+        val info = s.javaClass.getMethod("getBenchmarkInfo").invoke(s)
+        (info?.javaClass?.getMethod("getLastPrefillTokenCount")?.invoke(info) as? Number)?.toInt()
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun isContextLimit(t: Throwable): Boolean {
+        val m = (t.message ?: "").lowercase()
+        return m.contains("max_num_tokens") || m.contains("maxnumtokens") || m.contains("exceed") || m.contains("token limit")
+    }
+
+    // ---- generate (worker) ----
+
+    private fun runGenerate(id: Int, prompt: String, split: Int, maxTokens: Int?, temperature: Double?) {
+        val go = synchronized(lock) {
+            if (!queuedGenerates.remove(id)) {
+                false
+            } else {
+                runningId = id
+                runCancelled = false
+                true
+            }
+        }
+        if (!go) return
+        try {
+            generate(id, prompt, split, maxTokens, temperature)
+        } finally {
+            synchronized(lock) {
+                runningId = -1
+                working = null
+            }
+        }
+    }
+
+    private fun generate(id: Int, prompt: String, splitIn: Int, maxTokens: Int?, temperature: Double?) {
+        val e = engine
+        if (e == null) {
+            emit(mapOf("id" to id, "error" to "No LiteRT model is loaded"))
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        var session: Session? = null
+        var reused = 0
+        var checkpointKind = "none"
+        var prefillMs = 0L
+        var firstTokenMs = -1L
+        var chunks = 0
+        var evaluated: Int? = null
+        try {
+            val samplerKey = temperature?.toString() ?: "default"
+            // The stream call prefills its own input and cannot decode from none ("Input is empty"), so the prompt is cut at `split`,
+            // a token boundary where its last control token starts (the tail is normally "<|turn>model\n"). The head is prefilled
+            // and checkpointed; the tail is the stream's input. With no split the whole prompt is streamed on a fresh session.
+            var cut = if (splitIn in 1 until prompt.length) splitIn else 0
+            if (cut > 0 && Character.isLowSurrogate(prompt[cut]) && Character.isHighSurrogate(prompt[cut - 1])) cut -= 1
+            val head = prompt.substring(0, cut)
+            val tail = prompt.substring(cut)
+            val tPrefill = SystemClock.elapsedRealtime()
+            checkCancelled()
+            if (cut == 0) {
+                session = newSession(e, temperature)
+                setWorking(session)
+            } else {
+                val best = checkpoints.best(samplerKey, head)
+                reused = best?.text?.length ?: 0
+                checkpointKind = if (best == null) "none" else if (best.pinned) "pinned" else "chat"
+                session = best?.handle?.clone() ?: newSession(e, temperature)
+                setWorking(session)
+                checkCancelled()
+                if (head.length > reused) {
+                    session.runPrefill(listOf(InputData.Text(head.substring(reused))))
+                    checkCancelled()
+                    evaluated = lastPrefillTokens(session)
+                    // Taken before decoding, so the checkpoint holds exactly the head.
+                    checkpoints.put(head, samplerKey, session.clone(), null)
+                }
+            }
+            prefillMs = SystemClock.elapsedRealtime() - tPrefill
+
+            var failure: Throwable? = null
+            var capHit = false
+            val finished = CountDownLatch(1)
+            val s = session
+            s.generateContentStream(listOf(InputData.Text(tail)), object : ResponseCallback {
+                override fun onNext(response: String) {
+                    if (firstTokenMs < 0) firstTokenMs = SystemClock.elapsedRealtime() - t0
+                    chunks++
+                    emit(mapOf("id" to id, "chunk" to response))
+                    if (maxTokens != null && maxTokens > 0 && chunks >= maxTokens && !capHit) {
+                        capHit = true
+                        cancelProcess(s)
+                    }
+                }
+
+                override fun onDone() {
+                    finished.countDown()
+                }
+
+                override fun onError(throwable: Throwable) {
+                    // A cancel (cancel, stop, or the token cap) is a normal end.
+                    if (throwable !is CancellationException) failure = throwable
+                    finished.countDown()
+                }
+            })
+            finished.await()
+            val tailTokens = lastPrefillTokens(s)
+            if (tailTokens != null) evaluated = (evaluated ?: 0) + tailTokens
+            val cancelled = runCancelled
+            val f = failure
+            if (f != null && !cancelled && !(chunks > 0 && isContextLimit(f))) throw f
+            val totalMs = SystemClock.elapsedRealtime() - t0
+            logRequest(prompt.length, reused, evaluated, prefillMs, firstTokenMs, chunks, totalMs, if (cancelled) "cancelled" else if (f != null) "context" else "ok")
+            emitDone(id, prefillMs, firstTokenMs, totalMs, reused, checkpointKind, chunks, cancelled, f != null && !cancelled)
+        } catch (t: CancellationException) {
+            val totalMs = SystemClock.elapsedRealtime() - t0
+            logRequest(prompt.length, reused, evaluated, prefillMs, firstTokenMs, chunks, totalMs, "cancelled")
+            emitDone(id, prefillMs, firstTokenMs, totalMs, reused, checkpointKind, chunks, cancelled = true, contextCut = false)
+        } catch (t: Throwable) {
+            if (runCancelled) {
+                // A cancel that surfaced as another exception (for example from inside a prefill).
+                val totalMs = SystemClock.elapsedRealtime() - t0
+                logRequest(prompt.length, reused, evaluated, prefillMs, firstTokenMs, chunks, totalMs, "cancelled")
+                emitDone(id, prefillMs, firstTokenMs, totalMs, reused, checkpointKind, chunks, cancelled = true, contextCut = false)
+            } else {
+                Log.e(TAG, "generate failed: $t", t)
+                val m = mutableMapOf<String, Any?>("id" to id, "error" to (t.message ?: t.toString()))
+                if (isContextLimit(t)) m["code"] = "context_full"
+                emit(m)
+            }
+        } finally {
+            setWorking(null)
+            session?.let { closeQuietly(it) }
+        }
+    }
+
+    private fun logRequest(promptChars: Int, reusedChars: Int, evaluatedTokens: Int?, prefillMs: Long, firstTokenMs: Long, generated: Int, totalMs: Long, end: String) {
+        // Tokens are counted by the engine only where its benchmark info is there; Dart counts the prompt itself (vocab file).
+        Log.i(
+            TAG,
+            "request backend=$backendName promptChars=$promptChars reusedChars=$reusedChars evaluatedChars=${promptChars - reusedChars} " +
+                "evaluatedTokens=${evaluatedTokens ?: "n/a"} prefillMs=$prefillMs firstTokenMs=$firstTokenMs generated=$generated totalMs=$totalMs end=$end",
+        )
+    }
+
+    // ---- warm (worker) ----
+
+    private fun runWarm(id: Int, prefix: String, temperature: Double?, checkOnly: Boolean) {
+        val result: MethodChannel.Result? = synchronized(lock) {
+            val r = queuedWarms.remove(id)
+            if (r != null) {
+                runningId = id
+                runCancelled = false
+            }
+            r
+        }
+        if (result == null) return
+        try {
+            reply(result, warm(prefix, temperature, checkOnly))
+        } catch (t: Throwable) {
+            if (runCancelled) {
+                reply(result, mapOf("outcome" to "stopped"))
+            } else {
+                Log.e(TAG, "warm failed: $t", t)
+                main.post { result.error("warm_failed", t.message ?: t.toString(), null) }
+            }
+        } finally {
+            synchronized(lock) {
+                runningId = -1
+                working = null
+            }
+        }
+    }
+
+    private fun warm(prefix: String, temperature: Double?, checkOnly: Boolean): Map<String, Any?> {
+        val t0 = SystemClock.elapsedRealtime()
+        val e = engine ?: throw IllegalStateException("No LiteRT model is loaded")
+        val samplerKey = temperature?.toString() ?: "default"
+        val held = checkpoints.covers(samplerKey, prefix)
+        if (checkOnly) {
+            val outcome = if (held != null) "covered" else "read"
+            Log.i(TAG, "warm check backend=$backendName chars=${prefix.length} outcome=$outcome")
+            val m = mutableMapOf<String, Any?>("outcome" to outcome)
+            held?.tokens?.let { m["tokens"] = it }
+            return m
+        }
+        if (held != null || prefix.isEmpty()) {
+            val m = mutableMapOf<String, Any?>("outcome" to "read")
+            held?.tokens?.let { m["tokens"] = it }
+            return m
+        }
+        var session: Session? = null
+        var kept = false
+        try {
+            checkCancelled()
+            // Start from the longest checkpoint that already starts the prefix (a warm after a changed prompt reuses what it can).
+            val base = checkpoints.best(samplerKey, prefix)
+            val reused = base?.text?.length ?: 0
+            session = base?.handle?.clone() ?: newSession(e, temperature)
+            setWorking(session)
+            checkCancelled()
+            session.runPrefill(listOf(InputData.Text(prefix.substring(reused))))
+            checkCancelled()
+            val tokens = lastPrefillTokens(session)?.let { it + (base?.tokens ?: 0) }
+            checkpoints.putPinned(prefix, samplerKey, session, tokens)
+            kept = true
+            val ms = SystemClock.elapsedRealtime() - t0
+            Log.i(TAG, "warm backend=$backendName chars=${prefix.length} reusedChars=$reused evaluatedTokens=${tokens ?: "n/a"} ms=$ms")
+            val m = mutableMapOf<String, Any?>("outcome" to "read")
+            tokens?.let { m["tokens"] = it }
+            return m
+        } finally {
+            setWorking(null)
+            if (!kept) session?.let { closeQuietly(it) }
+        }
+    }
+}

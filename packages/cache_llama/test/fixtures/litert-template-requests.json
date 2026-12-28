@@ -1,0 +1,45 @@
+{
+  "plain": {
+    "messages": [
+      {"role": "system", "content": "Be brief."},
+      {"role": "user", "content": "Hi"}
+    ],
+    "enable_thinking": false
+  },
+  "tools_auto": {
+    "messages": [
+      {"role": "system", "content": "Be brief."},
+      {"role": "user", "content": "How do I purify water?"}
+    ],
+    "tools": [
+      {"type": "function", "function": {"name": "search", "description": "Search the library.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "What to search for."}}, "required": ["query"]}}},
+      {"type": "function", "function": {"name": "get_place", "description": "Look up a place.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Place name."}, "limit": {"type": "integer", "description": "Most results."}}, "required": ["name"]}}}
+    ],
+    "enable_thinking": false
+  },
+  "tools_none": {
+    "messages": [
+      {"role": "system", "content": "Be brief."},
+      {"role": "user", "content": "How do I purify water?"}
+    ],
+    "tools": [
+      {"type": "function", "function": {"name": "search", "description": "Search the library.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "What to search for."}}, "required": ["query"]}}},
+      {"type": "function", "function": {"name": "get_place", "description": "Look up a place.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Place name."}, "limit": {"type": "integer", "description": "Most results."}}, "required": ["name"]}}}
+    ],
+    "tool_choice": "none",
+    "enable_thinking": false
+  },
+  "tool_round": {
+    "messages": [
+      {"role": "system", "content": "Be brief."},
+      {"role": "user", "content": "How do I purify water?"},
+      {"role": "assistant", "content": "", "tool_calls": [{"id": "call_0", "type": "function", "function": {"name": "search", "arguments": "{\"query\":\"water purification\"}"}}]},
+      {"role": "tool", "tool_call_id": "call_0", "content": "Boil water for one minute."}
+    ],
+    "tools": [
+      {"type": "function", "function": {"name": "search", "description": "Search the library.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "description": "What to search for."}}, "required": ["query"]}}},
+      {"type": "function", "function": {"name": "get_place", "description": "Look up a place.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "description": "Place name."}, "limit": {"type": "integer", "description": "Most results."}}, "required": ["name"]}}}
+    ],
+    "enable_thinking": false
+  }
+}
