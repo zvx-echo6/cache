@@ -353,7 +353,7 @@ object LiteRtBridge {
             var failure: Throwable? = null
             var capHit = false
             val finished = CountDownLatch(1)
-            val s = session!!
+            val s = session
             s.generateContentStream(listOf(InputData.Text(tail)), object : ResponseCallback {
                 override fun onNext(response: String) {
                     if (firstTokenMs < 0) firstTokenMs = SystemClock.elapsedRealtime() - t0
