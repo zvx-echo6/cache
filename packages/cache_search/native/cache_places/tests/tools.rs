@@ -208,13 +208,12 @@ fn nearby_errors() {
 fn schema_is_filled_from_the_pack_and_absent_without_one() {
     let (_d, ts, _) = setup("n4");
     let sc = tool(&ts, "nearby").schema().unwrap();
-    assert_eq!(sc["function"]["description"], "nearby(category, near?, limit?) -> nearest places of one kind with straight-line distance and direction; no routes or times. Rows may have elevation_ft, about, wikipedia (read its number to open the article).");
+    assert_eq!(sc["function"]["description"], "nearby(category, near?, limit?) -> nearest places of one kind with straight-line distance and direction; no routes or times. Rows may have elevation_ft, about, wikipedia (read its number to open the article). Emergency hospital: emergency_room.");
     let cat = &sc["function"]["parameters"]["properties"]["category"];
     // Only categories with places in the pack; urgent_care has none.
     assert_eq!(cat["enum"], json!(["emergency_room", "hospital", "pharmacy", "fuel", "police", "water", "shelter", "town"]));
-    let d = cat["description"].as_str().unwrap();
-    assert!(d.contains("emergency_room = hospital emergency rooms; for a hospital in an emergency use emergency_room"), "{d}");
-    assert!(!d.contains("urgent_care"));
+    // category ids only: the pack's category descriptions are not sent to the model
+    assert!(cat.get("description").is_none(), "{cat}");
 
     let none = tools(&PlacesCfg { packs: vec!["/definitely/not/here/places.sqlite".into()], merged_dir: None, elevation_pmtiles: None });
     assert!(tool(&none, "nearby").schema().is_none());

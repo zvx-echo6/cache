@@ -74,11 +74,8 @@ fn the_categories_follow_the_packs_repeater_then_layers() {
     let ids: Vec<&str> = cat["enum"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     let n = ids.len();
     assert_eq!(ids[n - 3..], ["repeater", "layer_elk_camp", "layer_rally_points"]);
-    let d = cat["description"].as_str().unwrap();
-    assert!(
-        d.ends_with("; repeater = amateur radio repeaters from the user's imported lists; layer_elk_camp = Elk Camp: points in the user's own map layer; layer_rally_points = Rally Points: points in the user's own map layer."),
-        "{d}"
-    );
+    // category ids only: no category descriptions are sent to the model
+    assert!(cat.get("description").is_none(), "{cat}");
     // nothing imported: the categories are the pack's alone
     let (_d, ts, _) = setup("schema0", true, &[]);
     let s = tool(&ts, "nearby").schema().unwrap();

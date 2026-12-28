@@ -253,12 +253,11 @@ impl Tool for NearbyTool {
             return None;
         }
         let ids: Vec<&str> = cats.iter().map(|(id, _, _)| id.as_str()).collect();
-        let list: Vec<String> = cats.iter().map(|(id, _, d)| format!("{id} = {}", d.trim().trim_end_matches('.'))).collect();
         Some(json!({"type": "function", "function": {
             "name": "nearby",
-            "description": "nearby(category, near?, limit?) -> nearest places of one kind with straight-line distance and direction; no routes or times. Rows may have elevation_ft, about, wikipedia (read its number to open the article).",
+            "description": "nearby(category, near?, limit?) -> nearest places of one kind with straight-line distance and direction; no routes or times. Rows may have elevation_ft, about, wikipedia (read its number to open the article). Emergency hospital: emergency_room.",
             "parameters": {"type": "object", "properties": {
-                "category": {"type": "string", "enum": ids, "description": format!("{}.", list.join("; "))},
+                "category": {"type": "string", "enum": ids},
                 "near": {"type": "string", "minLength": 1, "maxLength": 200,
                          "description": "Town and state, or place name. Omit for the phone's location."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 10, "default": 5}},
