@@ -4,6 +4,7 @@ import '../app_state.dart';
 import '../chat/local_llama_backend.dart';
 import '../chat/model_backend.dart';
 import '../chat/prompt_read_ahead.dart';
+import '../chat/tools_text.dart';
 import 'litert_runtime.dart';
 import 'litert_vocab.dart';
 
@@ -16,7 +17,9 @@ bool activeModelIsLiteRt(AppState app) => app.liteRtEnabled && app.active != nul
 ({ModelBackend? backend, Stream<int?>? queuePosition}) chatBackendFor(AppState app) {
   if (app.active == null) return (backend: null, queuePosition: null);
   Map<String, dynamic> extras() => app.activeSettings.requestExtras;
-  if (activeModelIsLiteRt(app)) return (backend: LiteRtBackend(app.liteRt, extras: extras), queuePosition: null);
+  if (activeModelIsLiteRt(app)) {
+    return (backend: LiteRtBackend(app.liteRt, extras: extras, textTools: liteRtTextTools(app)), queuePosition: null);
+  }
   return (backend: LocalLlamaBackend(app.session, extras: extras), queuePosition: app.session.queuePosition);
 }
 
@@ -57,3 +60,7 @@ ReadAheadEngine readAheadEngineFor(AppState app, {required ReadAheadEngine llama
       liteRt: () => LiteRtReadAhead(app.liteRt, extras: () => app.activeSettings.requestExtras, busy: busy),
       useLiteRt: () => activeModelIsLiteRt(app),
     );
+
+/// The text tools switch (CACHE_TOOLS_TEXT) is on and the active model's call syntax is known: the same condition the Ask loop uses
+/// to leave `tools` out of its requests, so the LiteRT backend hands the model's call text on for the loop's parser.
+bool liteRtTextTools(AppState app) => toolsTextOn && ToolFamily.ofArchitecture(toolFamilyFor(app) ?? forcedToolFamily) != null;

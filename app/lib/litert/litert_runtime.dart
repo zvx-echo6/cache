@@ -175,7 +175,7 @@ class LiteRtRuntime {
   }
 
   /// Runs one generation: [request] is OpenAI style, as for the llama path. Emits the message parsed so far, then a final one.
-  Stream<PartialMessage> generate(Map<String, dynamic> request) {
+  Stream<PartialMessage> generate(Map<String, dynamic> request, {bool textTools = false}) {
     final tmpl = _tmpl;
     if (tmpl == null) return Stream.error(StateError('No model is loaded'));
     if (_gen != null) return Stream.error(StateError('The model is already answering'));
@@ -189,7 +189,7 @@ class LiteRtRuntime {
     });
     unawaited(() async {
       try {
-        await _run(tmpl, request, gen, c);
+        await _run(tmpl, request, gen, c, textTools: textTools);
       } catch (e) {
         if (!c.isClosed) c.addError(e is StateError || e is ContextFullException ? e : StateError(e.toString()));
       } finally {
@@ -202,7 +202,7 @@ class LiteRtRuntime {
     return c.stream;
   }
 
-  Future<void> _run(PromptTemplate tmpl, Map<String, dynamic> request, _Gen gen, StreamController<PartialMessage> c) async {
+  Future<void> _run(PromptTemplate tmpl, Map<String, dynamic> request, _Gen gen, StreamController<PartialMessage> c, {bool textTools = false}) async {
     final clock = Stopwatch()..start();
     final rendered = tmpl.render(request);
     if (rendered.promptTokens + kLiteRtAnswerReserve > _nCtx) {
@@ -215,6 +215,7 @@ class LiteRtRuntime {
     final max = request['max_tokens'];
     final temp = request['temperature'];
     final guard = ToolStreamGuard(cutAtOpen: rendered.stopOnToolOpen);
+    final raw = StringBuffer(); // the text the guard let through, as the engine wrote it (text tools only)
     final sub = _bus.stream.listen((e) {
       if (e['id'] != id || gen.done.isCompleted) return;
       if (e['error'] != null || e['done'] == true) {
@@ -224,7 +225,11 @@ class LiteRtRuntime {
       final chunk = e['chunk'];
       if (chunk is! String || c.isClosed) return;
       final step = guard.add(chunk);
-      if (step.feed.isNotEmpty) c.add(tmpl.feed(step.feed));
+      if (step.feed.isNotEmpty) {
+        raw.write(step.feed);
+        final m = tmpl.feed(step.feed);
+        c.add(textTools ? _asToolText(m, raw.toString(), done: false) : m);
+      }
       if (step.cancel) _call('cancel', {'id': id});
     });
     try {
@@ -250,7 +255,10 @@ class LiteRtRuntime {
         final msg = ev['error'].toString();
         throw ev['code'] == 'context_full' ? ContextFullException(msg) : StateError(msg);
       }
-      final fin = tmpl.finish(guard.flush());
+      final rest = guard.flush();
+      raw.write(rest);
+      final finMsg = tmpl.finish(rest);
+      final fin = textTools ? _asToolText(finMsg, raw.toString(), done: true) : finMsg;
       final reusedChars = math.max(0, (ev['reusedChars'] as int?) ?? 0);
       final reused = reusedChars == 0
           ? 0
@@ -397,15 +405,20 @@ class _Warm {
 
 /// The [ModelBackend] of a .litertlm model. [extras] are the loaded model's own request settings, as for the llama backend.
 class LiteRtBackend implements ModelBackend {
-  LiteRtBackend(this.runtime, {this.extras});
+  LiteRtBackend(this.runtime, {this.extras, this.textTools = false});
 
   final LiteRtRuntime runtime;
   final Map<String, dynamic> Function()? extras;
 
+  /// The text tools switch (CACHE_TOOLS_TEXT) is on for this model: the request carries no `tools`, the model writes its calls as text,
+  /// and the runtime hands that text on whole (call spans in the content, none in toolCalls) for the loop's own parser
+  /// ([withParsedToolCalls]).
+  final bool textTools;
+
   @override
   Stream<PartialMessage> generate(Map<String, dynamic> request) {
     final e = extras?.call();
-    return runtime.generate(e == null || e.isEmpty ? request : {...e, ...request});
+    return runtime.generate(e == null || e.isEmpty ? request : {...e, ...request}, textTools: textTools);
   }
 
   @override
@@ -437,4 +450,48 @@ class LiteRtReadAhead implements ReadAheadEngine {
 
   @override
   void cancelWarm() => runtime.cancelWarm();
+}
+
+/// Text tools: [m] (the template layer's message for the text so far) with the model's own tool-call text kept in the content and
+/// no calls in it. The call text goes to the loop's parser ([withParsedToolCalls]) as the model wrote it. [raw] is everything the
+/// guard let through. The template layer may take a call span out of the content (or read it into [PartialMessage.toolCalls]
+/// itself); then the span is put back, from the first opening in [raw] on. A final text whose last call has no
+/// closing gets it (an engine that stops at the closing token does not return it), as the template layer's own finish does.
+PartialMessage _asToolText(PartialMessage m, String raw, {required bool done}) {
+  const pairs = [('<|tool_call>', '<tool_call|>'), ('<|tool_call_start|>', '<|tool_call_end|>')];
+  var content = m.content;
+  if (!pairs.any((p) => content.contains(p.$1))) {
+    var first = -1;
+    for (final p in pairs) {
+      final i = raw.indexOf(p.$1);
+      if (i >= 0 && (first < 0 || i < first)) first = i;
+    }
+    if (first >= 0) content += raw.substring(first);
+  }
+  if (done) {
+    var best = -1;
+    String? close;
+    for (final p in pairs) {
+      final o = content.lastIndexOf(p.$1);
+      if (o > best) {
+        best = o;
+        close = p.$2;
+      }
+    }
+    if (close != null && !content.substring(best).contains(close)) content += close;
+  }
+  return PartialMessage(
+    content: content,
+    reasoning: m.reasoning,
+    isFinal: m.isFinal,
+    parseError: m.parseError,
+    promptTokens: m.promptTokens,
+    generatedTokens: m.generatedTokens,
+    reusedTokens: m.reusedTokens,
+    startMs: m.startMs,
+    firstTokenMs: m.firstTokenMs,
+    totalMs: m.totalMs,
+    prefixNote: m.prefixNote,
+    cutByContext: m.cutByContext,
+  );
 }
