@@ -427,6 +427,19 @@ void main() {
       expect(run.msgs.last.generatedTokens, 6);
     });
 
+    test('the model\'s own leading </think> after a closed prompt never reaches the answer', () async {
+      await loaded(t: FakeTemplate(endsWith: '<think>'));
+      final run = Run(rt.generate(chatRequest()));
+      await pump();
+      bridge.emit({'id': bridge.lastGenId, 'chunk': '</th'});
+      bridge.emit({'id': bridge.lastGenId, 'chunk': 'ink>Answer [1]'});
+      bridge.emit(doneEvent(bridge.lastGenId));
+      await run.done;
+      expect(tmpl.fed.join(), '</think>Answer [1]');
+      // the fake echoes what it is fed, including the runtime's own lead: the model's closer is not fed a second time
+      expect(tmpl.fed.where((f) => f.contains('</think>')).length, 1);
+    });
+
     test('Stop ends the generation with a final message of what was parsed', () async {
       await loaded();
       final run = Run(rt.generate(chatRequest()));

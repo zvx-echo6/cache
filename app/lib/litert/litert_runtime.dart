@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../chat/model_backend.dart';
 import '../chat/prompt_read_ahead.dart';
 import 'litert_debug_log.dart';
+import 'leading_close_think_stripper.dart';
 import 'litert_vocab.dart';
 import 'litertlm_header.dart';
 import 'prompt_template.dart';
@@ -219,10 +220,24 @@ class LiteRtRuntime {
     final id = gen.id;
     final max = request['max_tokens'];
     final temp = request['temperature'];
+    // The model also writes the closer as its first output: it is dropped before the guard, raw and the parser see it.
+    final stripper = fedClose ? LeadingCloseThinkStripper() : null;
     final guard = ToolStreamGuard(cutAtOpen: rendered.stopOnToolOpen);
     final raw = StringBuffer(); // the text the guard let through, as the engine wrote it (text tools only)
     final engineText = StringBuffer(); // debug log only: every chunk as received
     var chunkCount = 0;
+    void process(String text, int ci) {
+      if (text.isEmpty) return;
+      final step = guard.add(text);
+      _dbg.guard(id, ci, text, step.feed, step.cancel);
+      if (step.feed.isNotEmpty) {
+        raw.write(step.feed);
+        final m = tmpl.feed(step.feed);
+        c.add(textTools ? _asToolText(m, raw.toString(), done: false) : m);
+      }
+      if (step.cancel) _call('cancel', {'id': id});
+    }
+
     final sub = _bus.stream.listen((e) {
       if (e['id'] != id || gen.done.isCompleted) return;
       if (e['error'] != null || e['done'] == true) {
@@ -236,14 +251,7 @@ class LiteRtRuntime {
         engineText.write(chunk);
         _dbg.chunk(id, ci, chunk);
       }
-      final step = guard.add(chunk);
-      _dbg.guard(id, ci, chunk, step.feed, step.cancel);
-      if (step.feed.isNotEmpty) {
-        raw.write(step.feed);
-        final m = tmpl.feed(step.feed);
-        c.add(textTools ? _asToolText(m, raw.toString(), done: false) : m);
-      }
-      if (step.cancel) _call('cancel', {'id': id});
+      process(stripper == null ? chunk : stripper.add(chunk), ci);
     });
     _dbg.request(id: id, prompt: rendered.prompt, split: _chars(rendered.prompt, rendered.split), maxTokens: max, temperature: temp, fedCloseThink: fedClose);
     try {
@@ -272,6 +280,8 @@ class LiteRtRuntime {
         final msg = ev['error'].toString();
         throw ev['code'] == 'context_full' ? ContextFullException(msg) : StateError(msg);
       }
+      final held = stripper?.flush() ?? '';
+      if (held.isNotEmpty) process(held, chunkCount);
       final rest = guard.flush();
       raw.write(rest);
       _dbg.end(id, engineText: engineText.toString(), raw: raw.toString(), event: ev, chunks: chunkCount);
