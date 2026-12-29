@@ -30,6 +30,7 @@ String expandRoadRefs(String text, {bool Function(String lowercaseWord)? isWord}
       .replaceAllMapped(_idaho, (m) => 'Idaho ${m[1]}')
       .replaceAllMapped(_highway, (m) => 'Highway ${m[1]}')
       .replaceAllMapped(_county, (m) => 'County Road ${m[1]}')
+      .replaceAllMapped(_compass, (m) => _compassWords[m[0]]!)
       .replaceAllMapped(_stateAfterComma, (m) => '${m[0]!.split('').join('.')}.')
       .replaceAllMapped(_allCaps, (m) {
     final token = m[0]!;
@@ -38,8 +39,13 @@ String expandRoadRefs(String text, {bool Function(String lowercaseWord)? isWord}
   });
 }
 
-/// A US state code (the 50 states and DC, except NE: after a comma it is the compass point of an address, "4th St, NE", which keeps
-/// the compass wording, as NW, SE and SW do) right after a comma, as it ends an address-style place name ("Boise, ID", "Portland, OR"):
+/// A standalone NE, NW, SE or SW (a whole word: "4th St NE", "4th St, NE") is the compass point of an address and is said as the
+/// word, so no voice reads it as "nee" or as letters. (The app words a maneuver's own compass direction itself, in lowercase, from
+/// the core's field; this is for the text of a street name, in capitals as the map writes it.)
+final RegExp _compass = RegExp(r'(?<![A-Za-z0-9.])(?:NE|NW|SE|SW)(?![A-Za-z0-9.])');
+const Map<String, String> _compassWords = {'NE': 'Northeast', 'NW': 'Northwest', 'SE': 'Southeast', 'SW': 'Southwest'};
+
+/// A US state code (the 50 states and DC, except NE, which is read as the compass point above) right after a comma, as it ends an address-style place name ("Boise, ID", "Portland, OR"):
 /// always spelled, even when the word list has the word ("id", "or"). A state code with a number after it is a road reference
 /// ("ID 55") and was already expanded above; one with no comma before it ("Boise ID") is left to the rule below.
 final RegExp _stateAfterComma = RegExp(
@@ -49,7 +55,7 @@ final RegExp _stateAfterComma = RegExp(
 final RegExp _allCaps = RegExp(r'(?<![A-Za-z0-9.])[A-Z]{2,5}(?![A-Za-z0-9])');
 
 /// All-capital tokens other than names that keep the way they are already said: the compass points, and AM/PM of a clock time.
-const Set<String> _notSpelled = {'NE', 'NW', 'SE', 'SW', 'NNE', 'NNW', 'SSE', 'SSW', 'ENE', 'ESE', 'WNW', 'WSW', 'AM', 'PM'};
+const Set<String> _notSpelled = {'NNE', 'NNW', 'SSE', 'SSW', 'ENE', 'ESE', 'WNW', 'WSW', 'AM', 'PM'};
 
 final RegExp _idaho = RegExp(r'(?<![A-Za-z0-9.])ID(?:[ -]|(?=\d))(\d+)\b');
 final RegExp _highway = RegExp(r'(?<![A-Za-z0-9.])(?:Hwy|HWY)\.?[ -]?(\d+)\b');

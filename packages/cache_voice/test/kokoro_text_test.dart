@@ -139,9 +139,14 @@ void main() {
     expect(s('Turn left to Boise ID'), 'Turn left to Boise ID', reason: 'no comma: this rule does not apply, and "id" is a word');
     expect(s('Turn onto ID 55'), 'Turn onto Idaho 55');
     expect(s('Turn onto Main St, ID 55'), 'Turn onto Main St, Idaho 55', reason: 'a number after it makes it a road reference');
-    expect(s('Turn left onto 4th St, NE'), 'Turn left onto 4th St, NE', reason: 'a compass point after a comma stays as it is, for the compass wording');
-    expect(s('Turn left onto 4th St, NW and 5th St, SE and 6th St, SW'), 'Turn left onto 4th St, NW and 5th St, SE and 6th St, SW');
-    expect(s('Turn left onto 4th St, NE then Boise, ID and Portland, OR'), 'Turn left onto 4th St, NE then Boise, I.D. and Portland, O.R.');
+    expect(s('Turn left onto 4th St, NE'), 'Turn left onto 4th St, Northeast', reason: 'after a comma NE is the compass word, not Nebraska');
+    expect(s('Turn left onto 4th St NE'), 'Turn left onto 4th St Northeast');
+    expect(s('Turn left onto 4th St, NW and 5th St SE and 6th St, SW.'), 'Turn left onto 4th St, Northwest and 5th St Southeast and 6th St, Southwest.');
+    expect(s('Turn left onto 4th St, NE then Boise, ID and Portland, OR'), 'Turn left onto 4th St, Northeast then Boise, I.D. and Portland, O.R.');
+    expect(s('Turn left onto 4th St, ne then se and sw'), 'Turn left onto 4th St, ne then se and sw', reason: 'lowercase is untouched');
+    expect(s('Turn left onto 4th St, Ne'), 'Turn left onto 4th St, Ne', reason: 'mixed case is untouched');
+    expect(expandRoadRefs('Turn left onto 4th St NE'), 'Turn left onto 4th St Northeast', reason: 'no word list needed');
+    expect(s(s('Turn left onto 4th St, NE')), 'Turn left onto 4th St, Northeast');
     expect(s('Turn left to Boise, Idaho'), 'Turn left to Boise, Idaho');
     expect(s('Go to Fargo, ND and Washington, DC'), 'Go to Fargo, N.D. and Washington, D.C.');
     expect(expandRoadRefs('Turn left to Boise, ID'), 'Turn left to Boise, I.D.', reason: 'a format rule: no word list needed');
@@ -150,7 +155,7 @@ void main() {
     expect(x('Head to boise isr'), 'Head to boise isr', reason: 'lowercase is a word');
     expect(x('Head to BOISE'), 'Head to B.O.I.S.E.', reason: 'five letters that are not a word are spelled');
     expect(x('Head to ABCDEF'), 'Head to ABCDEF', reason: 'six capitals stay a word');
-    expect(x('Go NE then SW at 8 AM'), 'Go NE then SW at 8 AM', reason: 'compass points and AM/PM are left');
+    expect(x('Go NNE then SW at 8 AM'), 'Go NNE then Southwest at 8 AM', reason: 'a compass pair is the word, other compass points and AM/PM are left');
     expect(x('Turn onto U.S. 30 and I.S.R.'), 'Turn onto U.S. 30 and I.S.R.', reason: 'already spelled');
     expect(x(x('Go to ISR')), 'Go to I.S.R.');
     expect(x('Go to MyISR and ISRx'), 'Go to MyISR and ISRx');
