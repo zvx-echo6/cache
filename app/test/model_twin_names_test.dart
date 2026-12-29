@@ -45,10 +45,10 @@ class _Session implements LlamaSession {
   dynamic noSuchMethod(Invocation i) => null;
 }
 
-/// The real list (app/assets/models/recommended.json), read as the app's built-in copy.
+/// The old Gemma 1.0 list kept as a fixture (test/fixtures/models-recommended-gemma-1.0.json), read as the app's built-in copy.
 Future<RecommendedModels> _realList() async {
   final list = RecommendedModels(
-    builtIn: () async => File('assets/models/recommended.json').readAsStringSync(),
+    builtIn: () async => File('test/fixtures/models-recommended-gemma-1.0.json').readAsStringSync(),
     fetch: () async => throw const SocketException('offline'),
   );
   await list.load();
@@ -248,7 +248,7 @@ void main() {
     setUp(() {
       fetched = 0;
       cold = RecommendedModels(
-        builtIn: () async => File('assets/models/recommended.json').readAsStringSync(),
+        builtIn: () async => File('test/fixtures/models-recommended-gemma-1.0.json').readAsStringSync(),
         fetch: () async {
           fetched++;
           throw const SocketException('offline');

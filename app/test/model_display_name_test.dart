@@ -118,9 +118,9 @@ void main() {
     setUp(() => dir = Directory.systemTemp.createTempSync('display_name2'));
     tearDown(() => dir.deleteSync(recursive: true));
 
-    // The real list (app/assets/models/recommended.json), as the app's built-in copy.
+    // The old Gemma 1.0 list kept as a fixture (test/fixtures/models-recommended-gemma-1.0.json), as the app's built-in copy.
     RecommendedModels realList() => RecommendedModels(
-          builtIn: () async => File('assets/models/recommended.json').readAsStringSync(),
+          builtIn: () async => File('test/fixtures/models-recommended-gemma-1.0.json').readAsStringSync(),
           fetch: () async => throw const SocketException('offline'),
         );
 
