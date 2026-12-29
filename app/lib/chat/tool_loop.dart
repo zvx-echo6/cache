@@ -112,6 +112,39 @@ bool turnUsedSources(Iterable<Map<String, dynamic>> turn) {
   return false;
 }
 
+/// The line that ends a stub made by [compactForModel].
+const kEarlierResultStub = '(earlier result text not repeated)';
+
+final RegExp _numberedResultLine = RegExp(r'^\[(\d+)\] (.*?)(?: — .*)?$');
+
+/// What the model is sent: [messages] with the tool results of older turns shortened. A turn starts at each
+/// user message. The current turn and the most recent answered turn are sent as they are. In every older turn the
+/// question, the tool calls and the answer stay, and each tool message keeps its tool_call_id but its content
+/// becomes a stub: for a search result the `[n] title` lines (title cut to 80 characters) and a last line
+/// [kEarlierResultStub]; for any other tool content that single line. The input is not changed.
+List<Map<String, dynamic>> compactForModel(List<Map<String, dynamic>> messages) {
+  final users = [for (var i = 0; i < messages.length; i++) if (messages[i]['role'] == 'user') i];
+  if (users.length < 3) return messages;
+  final firstKept = users[users.length - 2];
+  String stub(Object? content) {
+    final lines = <String>[];
+    if (content is String) {
+      for (final line in content.split('\n')) {
+        final m = _numberedResultLine.firstMatch(line);
+        if (m == null) continue;
+        final title = m.group(2)!;
+        lines.add('[${m.group(1)}] ${title.length > 80 ? title.substring(0, 80) : title}');
+      }
+    }
+    return [...lines, kEarlierResultStub].join('\n');
+  }
+
+  return [
+    for (var i = 0; i < messages.length; i++)
+      if (i < firstKept && messages[i]['role'] == 'tool') {...messages[i], 'content': stub(messages[i]['content'])} else messages[i],
+  ];
+}
+
 /// Keep old routes in the stored conversation and filter their calls and replies from model history.
 Iterable<Map<String, dynamic>> _replayHistory(List<Map<String, dynamic>> history) sync* {
   bool isNavigationCall(dynamic call) {
@@ -254,7 +287,7 @@ class ToolLoop {
   /// it), for side questions such as a title. With [withTools] the request carries the same tool
   /// definitions as a normal turn, so the model's cached prompt start stays valid.
   Map<String, dynamic> requestWith(Map<String, dynamic> extra, {bool withTools = false}) =>
-      _request(_messages, withTools && _schemas.isNotEmpty, prompt: _prompt, extra: extra);
+      _request(compactForModel(_messages), withTools && _schemas.isNotEmpty, prompt: _prompt, extra: extra);
 
   /// The system prompt and tool schemas of the last turn are reused, so a side question keeps the model's cached
   /// prompt start.
@@ -378,7 +411,7 @@ class ToolLoop {
         // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with the
         // tools removed entirely (no `tools`, no `tool_choice`). It renders a different prompt start, so the engine reads the
         // prompt again; that cost is accepted because this happens only on this failure path.
-        final request = _request(_messages, _schemas.isNotEmpty && !withoutTools,
+        final request = _request(compactForModel(_messages), _schemas.isNotEmpty && !withoutTools,
             prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
 
         final roundClock = Stopwatch()..start();
