@@ -117,15 +117,26 @@ const kEarlierResultStub = '(earlier result text not repeated)';
 
 final RegExp _numberedResultLine = RegExp(r'^\[(\d+)\] (.*?)(?: — .*)?$');
 
-/// What the model is sent: [messages] with the tool results of older turns shortened. A turn starts at each
-/// user message. The current turn and the most recent answered turn are sent as they are. In every older turn the
-/// question, the tool calls and the answer stay, and each tool message keeps its tool_call_id but its content
-/// becomes a stub: for a search result the `[n] title` lines (title cut to 80 characters) and a last line
-/// [kEarlierResultStub]; for any other tool content that single line. The input is not changed.
-List<Map<String, dynamic>> compactForModel(List<Map<String, dynamic>> messages) {
+/// The history size (characters, see [compactForModel]) above which older tool results are shortened. The 8,192-token
+/// context is about 31,000 characters at about 3.8 characters per token (LFM2.5 and Gemma tokenizers measured on Cache
+/// prompts). The system prompt plus the tool text is about 5,200 characters and is not in the history. About 7,000
+/// characters are kept free for the current turn (search and read results plus the answer).
+/// 31,000 - 5,200 - 7,000 is about 18,800, rounded down to 18,000.
+const int kCompactAtChars = 18000;
+
+/// What the model is sent: [messages], unchanged until the history is nearly full. Then the tool results of the older
+/// turns are shortened once and stay shortened; later turns stay complete until the next time [compactAtChars] is
+/// crossed. So the start of the prompt is the same from turn to turn and both engines can reuse it.
+///
+/// A turn starts at each user message. From the third turn on, when the history up to that turn's question (with the
+/// shortening already done) is larger than [compactAtChars] characters (contents plus the JSON of the tool calls), every
+/// turn before the previous one is shortened. This depends only on [messages], so it is the same on every call and after
+/// a restart. In a shortened turn the question, the tool calls and the answer stay, and each tool message keeps its
+/// tool_call_id but its content becomes a stub: for a search result the `[n] title` lines (title cut to 80 characters)
+/// and a last line [kEarlierResultStub]; for any other tool content that single line. The input is not changed.
+List<Map<String, dynamic>> compactForModel(List<Map<String, dynamic>> messages, {int compactAtChars = kCompactAtChars}) {
   final users = [for (var i = 0; i < messages.length; i++) if (messages[i]['role'] == 'user') i];
   if (users.length < 3) return messages;
-  final firstKept = users[users.length - 2];
   String stub(Object? content) {
     final lines = <String>[];
     if (content is String) {
@@ -139,10 +150,26 @@ List<Map<String, dynamic>> compactForModel(List<Map<String, dynamic>> messages) 
     return [...lines, kEarlierResultStub].join('\n');
   }
 
-  return [
-    for (var i = 0; i < messages.length; i++)
-      if (i < firstKept && messages[i]['role'] == 'tool') {...messages[i], 'content': stub(messages[i]['content'])} else messages[i],
-  ];
+  Map<String, dynamic> sent(int i, int boundary) => i < boundary && messages[i]['role'] == 'tool'
+      ? {...messages[i], 'content': stub(messages[i]['content'])}
+      : messages[i];
+  int size(Map<String, dynamic> message) {
+    final content = message['content'];
+    final calls = message['tool_calls'];
+    return (content is String ? content.length : 0) + (calls == null ? 0 : jsonEncode(calls).length);
+  }
+
+  // The messages before this index are shortened. It only moves forward.
+  var boundary = 0;
+  for (var k = 2; k < users.length; k++) {
+    var total = 0;
+    for (var i = 0; i <= users[k]; i++) {
+      total += size(sent(i, boundary));
+    }
+    if (total > compactAtChars) boundary = users[k - 1];
+  }
+  if (boundary == 0) return messages;
+  return [for (var i = 0; i < messages.length; i++) sent(i, boundary)];
 }
 
 /// Keep old routes in the stored conversation and filter their calls and replies from model history.
