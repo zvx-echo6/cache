@@ -14,6 +14,11 @@
 ///   CR 12             ->  County Road 12
 ///
 /// The expansion is idempotent. The voices say "U.S." as the letters U and S (see KokoroPhonemizer for the Kokoro voice).
+///
+/// A short all-capital name (2 to 5 capital letters, as a saved place "ISR") is spelled out, as the dotted letters the voices
+/// already say one by one ("ISR" -> "I.S.R."), not read as a word ("isser"). The road references above are expanded first, so
+/// they keep their wording; the compass points and AM/PM (see [_notSpelled]) are left as they are, and so are mixed-case words,
+/// lowercase words and all-capital words of 6 letters or more.
 String expandRoadRefs(String text) {
   return text
       .replaceAllMapped(_us, (m) => 'U.S. ${m[1]}')
@@ -21,8 +26,15 @@ String expandRoadRefs(String text) {
       .replaceAllMapped(_state, (m) => 'State Highway ${m[1]}')
       .replaceAllMapped(_idaho, (m) => 'Idaho ${m[1]}')
       .replaceAllMapped(_highway, (m) => 'Highway ${m[1]}')
-      .replaceAllMapped(_county, (m) => 'County Road ${m[1]}');
+      .replaceAllMapped(_county, (m) => 'County Road ${m[1]}')
+      .replaceAllMapped(_allCaps, (m) => _notSpelled.contains(m[0]) ? m[0]! : '${m[0]!.split('').join('.')}.');
 }
+
+/// 2 to 5 capital letters standing alone (not part of a longer word, a dotted initialism or a number).
+final RegExp _allCaps = RegExp(r'(?<![A-Za-z0-9.])[A-Z]{2,5}(?![A-Za-z0-9])');
+
+/// All-capital tokens other than names that keep the way they are already said: the compass points, and AM/PM of a clock time.
+const Set<String> _notSpelled = {'NE', 'NW', 'SE', 'SW', 'NNE', 'NNW', 'SSE', 'SSW', 'ENE', 'ESE', 'WNW', 'WSW', 'AM', 'PM'};
 
 final RegExp _idaho = RegExp(r'(?<![A-Za-z0-9.])ID(?:[ -]|(?=\d))(\d+)\b');
 final RegExp _highway = RegExp(r'(?<![A-Za-z0-9.])(?:Hwy|HWY)\.?[ -]?(\d+)\b');

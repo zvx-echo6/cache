@@ -85,7 +85,7 @@ const List<(String, String)> _espeakToKokoro = [
 ];
 
 final RegExp _langSwitch = RegExp(r'\([^)]+\)');
-final RegExp _initialism = RegExp(r'^((?:[A-Za-z]\.){2,})([,;:!?"”)]*)$');
+final RegExp _initialism = RegExp(r'^((?:[A-Za-z]\.){2,})([,;:!?."”)]*)$');
 
 /// What a text became.
 class KokoroPhonemes {
@@ -154,7 +154,7 @@ class KokoroPhonemizer {
         var ended = false;
         for (final r in (initialism[2] ?? '').split('')) {
           current.write(_known(r));
-          if ('!?'.contains(r)) ended = true;
+          if ('!?.'.contains(r)) ended = true;
         }
         if (ended) {
           closeSentence();
