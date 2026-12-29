@@ -1,5 +1,5 @@
 use portable_atomic::AtomicU64;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque}; // cache: group-only-links (HashSet)
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -10,6 +10,9 @@ use tokio::sync::Notify;
 use prns_core::interfaces::bluetooth_auto::{AdvertisingMode, RadioMode, ScanningMode};
 use prns_core::interfaces::bluetooth_auto::{BleAddress, BleIdentity, PeerProtocol};
 
+use prns_core::interfaces::bluetooth_auto::{admit_sighting, MeetHandle}; // cache: group-only-links
+
+use super::meet::{encode_advert_blob, parse_scan_record, ADVERT_BLOB_MAX}; // cache: group-only-links
 use super::outbound::{BoundedByteQueue, BoundedMessageQueue};
 use super::{RADIO_ADVERTISING, RADIO_ENABLED, RADIO_SCANNING};
 
@@ -225,6 +228,8 @@ pub(super) struct PendingLink {
     pub(super) address: BleAddress,
     pub(super) rssi: Option<i8>,
     pub(super) dialed: bool,
+    pub(super) meet_code: Option<[u8; 4]>, // cache: group-only-links
+    pub(super) meet_nearby: bool, // cache: group-only-links
     pub(super) peer_protocol: PeerProtocol,
     pub(super) peer_identity: Option<BleIdentity>,
     pub(super) control_in: Receiver<Vec<u8>>,
@@ -288,7 +293,18 @@ pub(super) struct Shared {
     pub(super) l2cap_opens: Arc<Mutex<VecDeque<(u32, u16)>>>,
     work: Arc<WorkSignal>,
     ingress_pressure_events: AtomicU64,
+    /// cache: group-only-links. The circles of this device (set by the application), the fixed prefix of a circle UUID (for the scan
+    /// filter) and the code each admitted address showed, kept for the greeting of a dial.
+    meet: Mutex<Option<MeetHandle>>,
+    circle_uuid_prefix: Mutex<[u8; 12]>,
+    meet_seen: Mutex<HashMap<[u8; 6], [u8; 4]>>,
+    /// cache: group-only-links. The addresses admitted by the Nearby exception alone (no circle code).
+    nearby_seen: Mutex<HashSet<[u8; 6]>>,
 }
+
+/// cache: group-only-links. The most addresses whose code is remembered; a full table is cleared, and a device that is still in range
+/// shows its code again at its next sighting.
+const MEET_SEEN_CAP: usize = 64;
 
 impl Shared {
     fn close_incarnation(&self, conn_id: u32, incarnation: &Arc<()>) -> bool {
@@ -347,6 +363,10 @@ impl AndroidBleBridge {
                 l2cap_opens: Arc::new(Mutex::new(VecDeque::new())),
                 work: Arc::new(WorkSignal::default()),
                 ingress_pressure_events: AtomicU64::new(0),
+                meet: Mutex::new(None),                    // cache: group-only-links
+                circle_uuid_prefix: Mutex::new([0; 12]),   // cache: group-only-links
+                meet_seen: Mutex::new(HashMap::new()),     // cache: group-only-links
+                nearby_seen: Mutex::new(HashSet::new()),   // cache: group-only-links
             }),
         }
     }
@@ -368,6 +388,12 @@ impl AndroidBleBridge {
             .lock()
             .ok()
             .and_then(|slot| *slot);
+        // cache: group-only-links. With circles set, the identity a GATT client can read is this window's rotating one, never the
+        // stable one.
+        let identity = match self.shared.meet.lock().ok().and_then(|slot| slot.as_ref().and_then(MeetHandle::get)) {
+            Some(meet) => Some(meet.identity()),
+            None => identity,
+        };
         let Some(identity) = identity else {
             return 0;
         };
@@ -505,6 +531,103 @@ impl AndroidBleBridge {
         self.shared.events_ready.notify_one();
     }
 
+    /// cache: group-only-links. Sets the circles. From now on a scan result is dialled only when its record shows a code of one of
+    /// them ([`Self::sighting_record`]), and the advert is built from them ([`Self::advertisement`]).
+    pub fn set_meet_handle(&self, handle: MeetHandle) {
+        if let Ok(mut slot) = self.shared.meet.lock() {
+            *slot = Some(handle);
+        }
+        self.shared.work.wake();
+    }
+
+    /// cache: group-only-links. Sets the fixed prefix of a circle UUID, which the platform scan filter matches on.
+    pub fn set_circle_uuid_prefix(&self, prefix: [u8; 12]) {
+        if let Ok(mut slot) = self.shared.circle_uuid_prefix.lock() {
+            *slot = prefix;
+        }
+    }
+
+    /// cache: group-only-links. Writes the 12-byte circle UUID prefix to `out` and returns 12 (0 when `out` is too small).
+    pub fn circle_uuid_prefix(&self, out: &mut [u8]) -> usize {
+        let Some(slot) = out.get_mut(..12) else {
+            return 0;
+        };
+        match self.shared.circle_uuid_prefix.lock() {
+            Ok(prefix) => {
+                slot.copy_from_slice(&*prefix);
+                12
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// cache: group-only-links. The advert of this window, for the platform to advertise: written to `out` in the layout of
+    /// `meet::encode_advert_blob`, and its length returned. 0 means advertise nothing (no circles, or none set yet). The platform asks
+    /// again about once a second, so a window that turns or a change of circles shows at its next ask.
+    pub fn advertisement(&self, out: &mut [u8]) -> usize {
+        let meet = self.shared.meet.lock().ok().and_then(|slot| slot.as_ref().and_then(MeetHandle::get));
+        let Some(advert) = meet.and_then(|meet| meet.advertised()) else {
+            return 0;
+        };
+        let mut blob = [0u8; ADVERT_BLOB_MAX];
+        let len = encode_advert_blob(&advert, &mut blob);
+        match out.get_mut(..len) {
+            Some(slot) => {
+                slot.copy_from_slice(&blob[..len]);
+                len
+            }
+            None => 0,
+        }
+    }
+
+    /// cache: group-only-links. A scan result with its raw scan record (the main advert and, when the stack merged it, the scan
+    /// response). The sighting is queued, and its code kept for the greeting, only when the record shows a code of one of our circles;
+    /// otherwise it is dropped and never dialled. With no circles set, nothing is queued. Returns whether it was queued.
+    ///
+    /// Step 5: `address_wins` is the platform's address tie-break (only one end of a pair dials). A circle-admitted sighting is queued
+    /// only when it holds; a Nearby exception sighting (no code, the Nearby UUID and a marker, our page open, our marker the lower)
+    /// ignores it, because the markers decide who dials.
+    pub fn sighting_record(&self, address: [u8; 6], rssi: Option<i8>, record: &[u8], address_wins: bool) -> bool {
+        let meet = self.shared.meet.lock().ok().and_then(|slot| slot.as_ref().and_then(MeetHandle::get));
+        let Some(meet) = meet else {
+            return false;
+        };
+        let sighting = parse_scan_record(record);
+        let admitted = admit_sighting(&*meet, &sighting);
+        let nearby = admitted.is_none() && meet.nearby_exception(&sighting);
+        if let Ok(mut set) = self.shared.nearby_seen.lock() {
+            if nearby {
+                if set.len() >= MEET_SEEN_CAP {
+                    set.clear();
+                }
+                set.insert(address);
+            } else {
+                set.remove(&address);
+            }
+        }
+        if let Ok(mut seen) = self.shared.meet_seen.lock() {
+            match admitted {
+                Some(code) => {
+                    if seen.len() >= MEET_SEEN_CAP && !seen.contains_key(&address) {
+                        seen.clear();
+                    }
+                    seen.insert(address, code);
+                }
+                None => {
+                    seen.remove(&address);
+                }
+            }
+        }
+        if admitted.is_none() && !nearby {
+            return false;
+        }
+        if admitted.is_some() && !address_wins {
+            return false;
+        }
+        self.sighting(address, rssi);
+        true
+    }
+
     pub fn dial_failed(&self, address: [u8; 6]) -> bool {
         if let Ok(mut events) = self.shared.events.lock() {
             let address = BleAddress::new(address);
@@ -609,6 +732,15 @@ impl AndroidBleBridge {
                 address: BleAddress::new(address),
                 rssi,
                 dialed,
+                // cache: group-only-links. A dialled link greets with the code its advert showed.
+                meet_code: if dialed {
+                    self.shared.meet_seen.lock().ok().and_then(|seen| seen.get(&address).copied())
+                } else {
+                    None
+                },
+                meet_nearby: dialed
+                    && self.shared.meet_seen.lock().ok().is_some_and(|seen| !seen.contains_key(&address))
+                    && self.shared.nearby_seen.lock().ok().is_some_and(|seen| seen.contains(&address)),
                 peer_protocol,
                 peer_identity,
                 control_in: control_rx,

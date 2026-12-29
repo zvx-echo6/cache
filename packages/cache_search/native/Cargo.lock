@@ -1200,6 +1200,7 @@ dependencies = [
 name = "cache_store"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bao-tree",
  "blake3",
  "bytes",
@@ -1216,6 +1217,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "x25519-dalek",
 ]
 
 [[package]]

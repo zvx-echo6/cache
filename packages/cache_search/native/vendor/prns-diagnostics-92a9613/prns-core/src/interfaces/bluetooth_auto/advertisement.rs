@@ -22,8 +22,10 @@ const AD_INCOMPLETE_SERVICE_UUID128: u8 = 0x06;
 const AD_SERVICE_UUID128: u8 = 0x07;
 pub(super) const AD_MANUFACTURER_SPECIFIC: u8 = 0xff;
 const FLAGS_LE_GENERAL_DISCOVERABLE: u8 = 0x06;
-const EXPERIMENTAL_ROLE_COMPANY_ID: [u8; 2] = [0xff, 0xff];
+pub(super) const EXPERIMENTAL_ROLE_COMPANY_ID: [u8; 2] = [0xff, 0xff]; // cache: group-only-links (was private)
 pub(super) const EXPERIMENTAL_ROLE_VERSION: u8 = 0x03;
+/// cache: group-only-links. The version byte of a group-only advert's manufacturer data (circle codes follow it).
+pub const MEET_ADVERT_VERSION: u8 = 0x04;
 pub(super) const EXPERIMENTAL_ROLE_PERIPHERAL_ONLY: u8 = 0x01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +99,11 @@ pub fn columba_role_capabilities_from_manufacturer(
         || *data.first()? < EXPERIMENTAL_ROLE_VERSION
     {
         return None;
+    }
+    // cache: group-only-links. In a version-4 advert the bytes after the version are circle codes, not role flags; a Cache device is
+    // always dual-role.
+    if *data.first()? == MEET_ADVERT_VERSION {
+        return Some(BleRoleCapabilities::DualRole);
     }
     if data.get(1)? & EXPERIMENTAL_ROLE_PERIPHERAL_ONLY == 0 {
         Some(BleRoleCapabilities::DualRole)

@@ -43,6 +43,8 @@ async fn wifi_auto_detaches_and_attaches_again_with_the_same_interface_id() {
         pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
     };
     let node = RnsNode::start(cfg, Arc::new(Quiet)).await.unwrap();
+    // cache: group-only-links (step 3). Wi-Fi runs only with a circle to be in a group for.
+    node.set_circles(&[(cache_rns::CircleId::Group([7; 16]), cache_store::meet::group_circle_secret(&[7; 32]))]);
     until("the Wi-Fi supervisor is attached", 10, || node.test_wifi_auto_ids().len() == 1).await;
     let id = node.test_wifi_auto_ids()[0];
     let id_text = format!("{id:?}");

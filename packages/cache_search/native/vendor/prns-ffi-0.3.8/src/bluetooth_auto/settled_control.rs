@@ -27,6 +27,7 @@ impl GreetingExchange {
             Control::Welcome { identity, endpoint, capabilities, peer_rssi, discovery_groups } =>
                 (HandshakeRole::Listener, identity, endpoint, capabilities, peer_rssi, discovery_groups),
             Control::Close { .. } => return None,
+            Control::Meet(_) => return None, // cache: group-only-links (the circle proof is not a greeting; the phone backends come in a later step)
         };
         // Locally generated greetings carry the full configured group set. Never infer it
         // from an incoming peer or turn an incomplete/aborted handshake into a responder.
@@ -82,6 +83,7 @@ fn greeting_fields(control: Control) -> Option<(BleIdentity, Endpoint, LinkCapab
         Control::Welcome { identity, endpoint, capabilities, discovery_groups, .. } =>
             Some((identity, endpoint, capabilities, discovery_groups)),
         Control::Close { .. } => None,
+        Control::Meet(_) => None, // cache: group-only-links
     }
 }
 

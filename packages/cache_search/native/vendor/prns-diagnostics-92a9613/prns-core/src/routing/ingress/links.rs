@@ -1,6 +1,6 @@
 use super::classification::{DataPacket, DataPacketHash};
 use super::dispatch::IngressCryptoMode;
-use super::forward::PacketToForward;
+use super::forward::{source_may_relay, PacketToForward}; // cache: group-only-links (source_may_relay)
 #[cfg(test)]
 use super::outcome::LinkRttOwed;
 use super::outcome::{IgnoreReason, IngestPacketOutcome};
@@ -353,6 +353,12 @@ impl<S: StorageLayout> EngineState<S> {
         if !routed_through_us && !is_local_client_transit {
             return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
         }
+        // cache: group-only-links. A link request that arrives on a no-transport interface is never relayed.
+        // cache: group-only-links. A member's link request may be relayed from a hub onto a member link.
+        let from_hub = !source_may_relay(arrival.interfaces, arrival.source_interface);
+        if !super::forward::source_may_relay_for(arrival.interfaces, arrival.source_interface, &request.destination) {
+            return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
+        }
 
         match self.packet_hash_history.remember(arrival.packet_hash) {
             RememberPacketOutcome::AlreadyKnown => {
@@ -374,6 +380,10 @@ impl<S: StorageLayout> EngineState<S> {
             return IngestPacketOutcome::Ignored(IgnoreReason::NoRoute);
         };
         let fire_on = route.receiving_interface;
+        // cache: group-only-links. From a hub, only onto a member link (never hub to hub).
+        if from_hub && !arrival.interfaces.is_egress_eligible(fire_on, crate::interfaces::Egress::Transport) {
+            return IngestPacketOutcome::Ignored(IgnoreReason::NotForUs);
+        }
         let remaining_hops = route.hops.0;
         let forwarded_hops = self.hops_across_local_boundary(
             arrival.received_hops,

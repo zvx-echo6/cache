@@ -54,6 +54,52 @@ pub fn android_bridge(handle: u64) -> Option<AndroidBleBridge> {
     bridges().lock().unwrap().get(&handle).cloned()
 }
 
+/// cache: group-only-links. The scan record a nearby device would show for the advert `peer` is broadcasting now: what the platform
+/// merges from the advert and its scan response. Empty when it advertises nothing. For virtual-radio tests.
+#[doc(hidden)]
+pub fn scan_record_of(peer: &AndroidBleBridge) -> Vec<u8> {
+    let mut blob = [0u8; 64];
+    let n = peer.advertisement(&mut blob);
+    if n < 18 {
+        return Vec::new();
+    }
+    let main_len = usize::from(blob[16]);
+    let scan_at = 17 + main_len;
+    let scan_len = usize::from(blob[scan_at]);
+    let scan_end = scan_at + 1 + scan_len;
+    let mut uuids = vec![blob[..16].to_vec()];
+    if n >= scan_end + 16 {
+        uuids.push(blob[scan_end..scan_end + 16].to_vec());
+    }
+    let mut record = vec![2, 0x01, 0x06];
+    for uuid in uuids {
+        record.extend_from_slice(&[17, 0x07]);
+        record.extend(uuid.iter().rev());
+    }
+    for payload in [&blob[17..scan_at], &blob[scan_at + 1..scan_end]] {
+        if !payload.is_empty() {
+            record.extend_from_slice(&[u8::try_from(3 + payload.len()).unwrap_or(0), 0xff, 0xff, 0xff]);
+            record.extend_from_slice(payload);
+        }
+    }
+    record
+}
+
+/// cache: group-only-links. A dialer's scan sighting of `peer` at `address`, as the platform reports it; true when the dialer's
+/// circles (or its Nearby exception) admit it, so the dial that follows greets with what the sighting showed. Virtual-radio tests.
+#[doc(hidden)]
+pub fn see_advert(dialer: &AndroidBleBridge, peer: &AndroidBleBridge, address: [u8; 6]) -> bool {
+    dialer.sighting_record(address, None, &scan_record_of(peer), true)
+}
+
+/// cache: group-only-links. Gives two nodes one shared group circle, as two members of a group have. Virtual-radio tests.
+#[doc(hidden)]
+pub fn share_a_circle(a: &crate::RnsNode, b: &crate::RnsNode) {
+    let circles = [(crate::CircleId::Group([0x61; 16]), cache_store::meet::group_circle_secret(&[0x5a; 32]))];
+    a.set_circles(&circles);
+    b.set_circles(&circles);
+}
+
 /// A stable, opaque discovery identity, distinct from both the device public key and its Reticulum destination.
 fn identity(device: &SecretKey) -> BleIdentity {
     let hash = blake3::derive_key("cache_rns bluetooth discovery identity v1", &device.to_bytes());
@@ -86,12 +132,20 @@ impl AndroidSession {
         bridge.set_connector_observer(node.connector_observer());
         let identity = identity(device);
         bridge.set_local_identity(identity);
+        // cache: group-only-links. The session shares the node's circles with the bridge (which filters scan results and builds the
+        // advert) and with the supervisor (which checks every greeting). The circles are set by the engine ([`RnsNode::set_circles`]),
+        // normally before this session attaches; until they are set nothing is advertised and no scan result is dialled.
+        // Android enforces from attach, as Linux does: with no circles set it refuses everything but the Nearby exception.
+        let meet = node.meet_handle_enforcing();
+        bridge.set_meet_handle(meet.clone());
+        bridge.set_circle_uuid_prefix(cache_store::meet::circle_uuid_prefix());
         let supervisor = BluetoothAuto::<_, { AndroidBleBackend::MAX_PEERS }>::new(
             AndroidBleBackend::new(bridge.clone()), identity, Endpoint::Android(AndroidHost::Android),
             LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
         );
         let status = supervisor.status();
         status.set_connector_observer(node.connector_observer());
+        status.set_meet_handle(meet); // cache: group-only-links
         #[cfg(feature="internal-acceptance")]
         let fault=crate::internal_fault::FaultGate::new(crate::internal_fault::Kind::Bluetooth);
         #[cfg(feature="internal-acceptance")]
@@ -318,6 +372,58 @@ mod tests {
         node.stop();
     }
 
+    // cache: group-only-links. An Android session shares the node's real circles with its bridge: it advertises the circle UUID and a
+    // scan response of codes (never the public Prns UUID), dials only a scan record that shows one of its codes, and greets with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_android_session_advertises_and_dials_only_by_circle_codes() {
+        use cache_store::meet::{circle_uuid, circle_uuid_prefix, code, group_circle_secret, window};
+        fn record(uuid: [u8; 16], mfr: &[u8]) -> Vec<u8> {
+            let mut little = uuid;
+            little.reverse();
+            let mut out = vec![2, 0x01, 0x06, 17, 0x07];
+            out.extend_from_slice(&little);
+            out.extend_from_slice(&[u8::try_from(3 + mfr.len()).unwrap(), 0xff, 0xff, 0xff]);
+            out.extend_from_slice(mfr);
+            out
+        }
+        let key = SecretKey::generate();
+        let node = RnsNode::start(Config {
+            device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
+        }, Arc::new(NoRequests)).await.unwrap();
+        let session = AndroidSession::attach(&node, &key).unwrap();
+        let bridge = android_bridge(session.handle()).unwrap();
+        let mut buf = [0u8; 64];
+        // No circles yet: nothing is advertised and nothing is dialled.
+        let secret = group_circle_secret(&[5; 32]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mine = code(&secret, window(now));
+        assert_eq!(bridge.advertisement(&mut buf), 0);
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 1], None, &record(circle_uuid(mine), &[4]), true));
+        // With a group: the main advert's UUID is the circle UUID with the current code, and the scan response lists it.
+        node.set_circles(&[(crate::CircleId::Group([1; 16]), secret)]);
+        let n = bridge.advertisement(&mut buf);
+        assert_eq!(n, 16 + 1 + 1 + 1 + 5, "one circle: no second code");
+        assert_eq!(&buf[..16], &circle_uuid(mine)[..]);
+        assert_eq!((buf[16], buf[17], buf[18], buf[19]), (1, 4, 5, 4));
+        assert_eq!(&buf[20..n], &mine[..]);
+        let mut prefix = [0u8; 12];
+        assert_eq!(bridge.circle_uuid_prefix(&mut prefix), 12);
+        assert_eq!(prefix, circle_uuid_prefix());
+        // A member's code (in the UUID, or in manufacturer data) is dialled; a stranger's, and the public Prns advert, are not.
+        let stranger = code(&group_circle_secret(&[6; 32]), window(now));
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 2], None, &record(circle_uuid(stranger), &[4]), true));
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 2], None, &record([0x37; 16], &[3, 0]), true));
+        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 3], None, &record(circle_uuid(stranger), &[&[4u8][..], &stranger[..], &mine[..]].concat()), true));
+        assert!(bridge.sighting_record([2, 0, 0, 0, 0, 4], None, &record(circle_uuid(mine), &[4]), true));
+        // Two windows ago is no longer a member's code.
+        let stale = code(&secret, window(now) - 2);
+        assert_ne!(stale, mine);
+        assert!(!bridge.sighting_record([2, 0, 0, 0, 0, 5], None, &record(circle_uuid(stale), &[4]), true));
+        drop(session);
+        node.stop();
+    }
+
     struct Echo;
     impl Handler for Echo {
         fn request(&self, who: Asker, _: &str, bytes: Vec<u8>) -> BoxFut<Result<Vec<u8>>> {
@@ -340,12 +446,31 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
+        // cache: group-only-links. The synthetic iOS peer is a member of the phone's one circle and runs a real circle handshake
+        // (an Android session enforces its circles from attach, so a plain greeting is refused).
+        fn circle() -> (crate::CircleId, [u8; 32]) {
+            (crate::CircleId::Group([0x61; 16]), cache_store::meet::group_circle_secret(&[0x5a; 32]))
+        }
+        fn circle_code() -> [u8; 4] {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+            cache_store::meet::code(&circle().1, cache_store::meet::window(now))
+        }
+        /// The advert the synthetic peer shows: the circle UUID with its current code.
+        fn peer_record() -> Vec<u8> {
+            let mut uuid = cache_store::meet::circle_uuid(circle_code());
+            uuid.reverse();
+            let mut out = vec![2, 0x01, 0x06, 17, 0x07];
+            out.extend_from_slice(&uuid);
+            out.extend_from_slice(&[4, 0xff, 0xff, 0xff, 4]);
+            out
+        }
         async fn setup() -> (RnsNode, AndroidSession, AndroidBleBridge, BleIdentity) {
             let key = SecretKey::generate();
             let node = RnsNode::start(Config {
                 device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
                 paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
             }, Arc::new(NoRequests)).await.unwrap();
+            node.set_circles(&[circle()]); // cache: group-only-links
             let session = AndroidSession::attach(&node, &key).unwrap();
             let bridge = android_bridge(session.handle()).unwrap();
             wait("virtual radio requested", || bridge.radio_state() != 0).await;
@@ -366,24 +491,48 @@ mod tests {
             assert!(bridge.commit_control_out(id));
             message
         }
-        async fn greet(bridge: &AndroidBleBridge, id: u32, address: [u8; 6], peer: BleIdentity, dialed: bool) {
-            assert!(bridge.link_up(id, address, None, dialed));
-            if dialed {
-                assert!(matches!(outgoing(bridge, id).await, Control::Hello { .. }));
-            }
-            let endpoint = Endpoint::CoreBluetooth(AppleHost::Ios);
-            let capabilities = LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 };
-            let discovery_groups = PeerDiscoveryGroups::Explicit(DiscoveryGroupSet::reticulum().hashes());
-            let message = if dialed {
-                Control::Welcome { identity: peer, endpoint, capabilities, peer_rssi: None, discovery_groups }
-            } else {
-                Control::Hello { identity: peer, endpoint, capabilities, peer_rssi: None, discovery_groups }
-            };
+        fn send(bridge: &AndroidBleBridge, id: u32, message: &Control) {
             let mut bytes = [0; CONTROL_MAX_LEN];
             let len = message.encode(&mut bytes).unwrap();
             assert_eq!(bridge.control_in(id, &bytes[..len]), AndroidBleIngressAdmission::Accepted);
-            if !dialed {
-                assert!(matches!(outgoing(bridge, id).await, Control::Welcome { .. }));
+        }
+        fn peer_local(peer: BleIdentity) -> prns_core::interfaces::bluetooth_auto::LocalPeer {
+            prns_core::interfaces::bluetooth_auto::LocalPeer {
+                identity: peer,
+                endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
+                capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
+                discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+            }
+        }
+        async fn greet(bridge: &AndroidBleBridge, id: u32, address: [u8; 6], peer: BleIdentity, dialed: bool) {
+            use prns_core::interfaces::bluetooth_auto::{Handshake, HandshakeOutcome, HandshakeRole};
+            let circles = crate::CircleSet::new([circle()], &SecretKey::generate());
+            let local = peer_local(peer);
+            if dialed {
+                // The phone dials the peer: it must have seen the peer's code first, and greets with it.
+                assert!(bridge.sighting_record(address, None, &peer_record(), true));
+            }
+            assert!(bridge.link_up(id, address, None, dialed));
+            let (mut hs, open) = if dialed {
+                Handshake::begin_meet(HandshakeRole::Listener, local, None, circles, None)
+            } else {
+                Handshake::begin_meet(HandshakeRole::Dialer, local, None, circles, Some(circle_code()))
+            };
+            let mut pending: Vec<Control> = open.into_iter().collect();
+            let mut outcome = HandshakeOutcome::Pending;
+            while outcome == HandshakeOutcome::Pending {
+                for message in pending.drain(..) {
+                    send(bridge, id, &message);
+                }
+                let message = outgoing(bridge, id).await;
+                let reaction = hs.absorb(local, message);
+                pending.extend(reaction.reply);
+                pending.extend(hs.take_queued());
+                outcome = reaction.outcome;
+            }
+            assert!(matches!(outcome, HandshakeOutcome::Settled(_)), "the synthetic peer settles: {outcome:?}");
+            for message in pending {
+                send(bridge, id, &message);
             }
         }
 
@@ -435,8 +584,9 @@ mod tests {
         let address = [2, 0, 0, 0, 0, 11];
         greet(&bridge, 11, address, peer, false).await;
         wait("incumbent ready before failed handshake", || session.peers() == 1).await;
+        assert!(bridge.sighting_record(address, None, &peer_record(), true)); // cache: group-only-links
         assert!(bridge.link_up(12, address, None, true));
-        assert!(matches!(outgoing(&bridge, 12).await, Control::Hello { .. }));
+        assert!(matches!(outgoing(&bridge, 12).await, Control::Meet(_))); // the circle offer comes first, not a plain Hello
         let wrong_phase = Control::Hello {
             identity: peer, endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
             capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
@@ -459,6 +609,96 @@ mod tests {
         node.stop();
     }
 
+    // cache: group-only-links (step 5). An Android session enforces from attach, exactly as Linux does: with no circles set it refuses
+    // everything except the Nearby exception, and that is open only while its own Nearby page is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_android_session_with_no_circles_refuses_a_stranger_whose_page_is_not_open() {
+        use personal_rns::interfaces::bluetooth_auto::{AppleHost, Control, PeerDiscoveryGroups, CONTROL_MAX_LEN};
+        use personal_rns::interfaces::DiscoveryGroupSet;
+        fn nearby_record(marker: [u8; 4]) -> Vec<u8> {
+            let mut uuid = cache_store::meet::nearby_uuid();
+            uuid.reverse();
+            let mut out = vec![2, 0x01, 0x06, 17, 0x07];
+            out.extend_from_slice(&uuid);
+            out.extend_from_slice(&[8, 0xff, 0xff, 0xff, 5]);
+            out.extend_from_slice(&marker);
+            out
+        }
+        let key = SecretKey::generate();
+        let node = RnsNode::start(Config {
+            device: key.clone(), interfaces: vec![], peers: vec![], wifi_group: None,
+            paths: vec![], open_paths: vec![], max_bytes: 1024, blobs: None, pair_local_tcp: false, members: Vec::new(), transport: true, entry_mode_roaming: false, ingress_control: true, route_dir: None, route_bluetooth: false,
+        }, Arc::new(NoRequests)).await.unwrap();
+        let session = AndroidSession::attach(&node, &key).unwrap();
+        let bridge = android_bridge(session.handle()).unwrap();
+        let start = Instant::now();
+        while bridge.radio_state() == 0 {
+            assert!(start.elapsed() < Duration::from_secs(10), "virtual radio requested");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Attached with no circles ever set: the handle is already enforcing, and the device is silent and dials no one.
+        assert!(node.meet_handle().get().is_some(), "Android enforces from attach");
+        let mut buf = [0u8; 64];
+        assert_eq!(bridge.advertisement(&mut buf), 0);
+        let stranger = [2, 0, 0, 0, 0, 7];
+        assert!(!bridge.sighting_record(stranger, None, &nearby_record([0xff; 4]), true), "a Nearby advert is no invitation while our page is closed");
+        // A stranger that dials in with a plain greeting is refused and its connection closed.
+        assert!(bridge.link_up(3, stranger, None, false));
+        let hello = Control::Hello {
+            identity: BleIdentity::new([9; 16]), endpoint: Endpoint::CoreBluetooth(AppleHost::Ios),
+            capabilities: LinkCapabilities { l2cap: None, link_mtu: BLE_HW_MTU as u16 },
+            peer_rssi: None, discovery_groups: PeerDiscoveryGroups::Explicit(DiscoveryGroupSet::reticulum().hashes()),
+        };
+        let mut bytes = [0; CONTROL_MAX_LEN];
+        let len = hello.encode(&mut bytes).unwrap();
+        let admission = bridge.control_in(3, &bytes[..len]);
+        // The stranger is never greeted back (no Welcome, no Hello) and never becomes a peer, whatever the platform does with the
+        // connection afterwards.
+        assert_eq!(admission, AndroidBleIngressAdmission::Accepted);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1500) {
+            let mut out = [0u8; CONTROL_MAX_LEN];
+            let n = bridge.control_out(3, &mut out);
+            if n > 0 {
+                let sent = Control::decode(&out[..n]);
+                assert!(
+                    !matches!(sent, Some(Control::Welcome { .. } | Control::Hello { .. })),
+                    "a stranger is never greeted back: {sent:?}"
+                );
+                assert!(bridge.commit_control_out(3));
+            }
+            assert_eq!(session.peers(), 0, "a stranger is never a peer");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        bridge.disconnected(3);
+        assert_eq!(session.peers(), 0);
+        // With the page open the device advertises the Nearby advert (uuid | 5 | version 5, marker | 0) and dials only a higher marker.
+        node.nearby().open(crate::PairSelf::default(), crate::PairPageMode::Any).await.unwrap();
+        assert_eq!(bridge.advertisement(&mut buf), 16 + 1 + 5 + 1);
+        assert_eq!(&buf[..16], &cache_store::meet::nearby_uuid());
+        assert_eq!((buf[16], buf[17], buf[22]), (5, 5, 0));
+        let own: [u8; 4] = buf[18..22].try_into().unwrap();
+        assert!(!bridge.sighting_record(stranger, None, &nearby_record([0; 4]), true), "a lower marker is dialled by the other end");
+        assert!(!bridge.sighting_record(stranger, None, &record_without_marker(), true), "the Nearby UUID alone is not enough");
+        if own != [0xff; 4] {
+            assert!(bridge.sighting_record(stranger, None, &nearby_record([0xff; 4]), false), "the address tie-break plays no part");
+        }
+        // Closing the page ends it all at once: no advert, no dial.
+        node.nearby().close().await;
+        assert_eq!(bridge.advertisement(&mut buf), 0);
+        assert!(!bridge.sighting_record(stranger, None, &nearby_record([0xff; 4]), true));
+        drop(session);
+        node.stop();
+
+        fn record_without_marker() -> Vec<u8> {
+            let mut uuid = cache_store::meet::nearby_uuid();
+            uuid.reverse();
+            let mut out = vec![2, 0x01, 0x06, 17, 0x07];
+            out.extend_from_slice(&uuid);
+            out
+        }
+    }
+
     /// The native adapter boundary in software: two separate Android bridges joined by a virtual GATT link. Real Prns BLE
     /// negotiation, fragmentation and bounded queues carry Reticulum announces, identified links and a resource response.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -471,6 +711,7 @@ mod tests {
         };
         let a = RnsNode::start(config(&ka, &kb), Arc::new(Echo)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka), Arc::new(Echo)).await.unwrap();
+        share_a_circle(&a, &b); // cache: group-only-links
         let sa = AndroidSession::attach(&a, &ka).unwrap();
         let sb = AndroidSession::attach(&b, &kb).unwrap();
         let ab = android_bridge(sa.handle()).unwrap();
@@ -484,6 +725,7 @@ mod tests {
         ab.set_psm(0);
         bb.set_psm(0);
         assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+        assert!(see_advert(&bb, &ab, [2, 0, 0, 0, 0, 1]), "the dialer sees a code of its circle"); // cache: group-only-links
         assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
         let pump = tokio::spawn(async move {
             let mut bytes = vec![0; 4096];
@@ -539,6 +781,7 @@ mod tests {
         };
         let a = RnsNode::start(config(&ka, &kb, Some(source)), Arc::new(Echo)).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka, None), Arc::new(Echo)).await.unwrap();
+        share_a_circle(&a, &b); // cache: group-only-links
         let sa = AndroidSession::attach(&a, &ka).unwrap();
         let sb = AndroidSession::attach(&b, &kb).unwrap();
         let ab = android_bridge(sa.handle()).unwrap();
@@ -550,6 +793,7 @@ mod tests {
         }
         ab.set_psm(0); bb.set_psm(0);
         assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+        assert!(see_advert(&bb, &ab, [2, 0, 0, 0, 0, 1]), "the dialer sees a code of its circle"); // cache: group-only-links
         assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
         let pump = tokio::spawn(async move {
             let mut bytes = vec![0; 4096];
@@ -692,6 +936,7 @@ mod tests {
         let a = RnsNode::start(config(&ka, &kb), server.clone()).await.unwrap();
         let b = RnsNode::start(config(&kb, &ka), Arc::new(Echo)).await.unwrap();
         *server.ask_speeds.lock().unwrap() = Some(b.speeds());
+        share_a_circle(&a, &b); // cache: group-only-links
         let sa = AndroidSession::attach(&a, &ka).unwrap();
         let sb = AndroidSession::attach(&b, &kb).unwrap();
         let ab = android_bridge(sa.handle()).unwrap();
@@ -703,6 +948,7 @@ mod tests {
         }
         ab.set_psm(0); bb.set_psm(0);
         assert!(ab.link_up(1, [2, 0, 0, 0, 0, 2], None, false));
+        assert!(see_advert(&bb, &ab, [2, 0, 0, 0, 0, 1]), "the dialer sees a code of its circle"); // cache: group-only-links
         assert!(bb.link_up(1, [2, 0, 0, 0, 0, 1], None, true));
         let pump = tokio::spawn(async move {
             let mut bytes = vec![0; 4096];

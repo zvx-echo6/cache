@@ -40,6 +40,10 @@ use tracing::Instrument as _;
 pub use personal_rns::prelude::DestinationHash;
 
 pub mod blobs;
+pub mod circles;
+pub use circles::{CircleId, CircleSet, NearbyState};
+// cache: group-only-links (step 3). Wi-Fi discovery groups, one per circle.
+pub mod wifi_groups;
 #[cfg(feature="internal-acceptance")]
 pub mod internal_fault;
 #[cfg(feature="diagnostics")]
@@ -289,7 +293,8 @@ pub enum Via {
 }
 
 /// An entry point: an rnsd the person entered (an address and port, and for a private one its IFAC network name and passphrase).
-/// Cache connects to it as a TCP client, never relays for others (transport stays off), and announces on it only when it connects.
+/// Cache connects to it as a TCP client, never relays for others (its interface is a non-transport one: nothing that arrives on it is
+/// passed on and nothing of anyone else's is sent out on it, whatever [`Config::transport`] says), and announces on it only when it connects.
 #[derive(Clone)]
 pub struct EntryPoint {
     /// The entry's own id (16 random bytes in hex, made by whoever stores the list); the key every change is matched by.
@@ -350,6 +355,13 @@ pub enum Iface {
     /// An entry point the person entered (an rnsd). Attached at start like any other; the list can change later with
     /// [`RnsNode::set_entry_points`], which never restarts the node.
     Entry(EntryPoint),
+    /// Tests only: a TCP listener that relays for others the way a Wi-Fi or Bluetooth carrier does between circle members.
+    /// [`Iface::TcpListen`] is a hub and never relays (cache: group-only-links, step 4), and loopback Wi-Fi cannot make a chain.
+    #[cfg(feature = "test-hooks")]
+    TestRelayListen(String),
+    /// Tests only: the connecting end of [`Iface::TestRelayListen`].
+    #[cfg(feature = "test-hooks")]
+    TestRelayConnect(String),
     #[cfg(feature = "rnode")]
     /// An RNode (LoRa), by a name for the interface, where it is, and its radio settings ([`rnode`]).
     RNode { name: String, port: rnode::RNodePort, radio: rnode::Radio },
@@ -359,6 +371,8 @@ impl Iface {
     /// Whether attaching this carrier requires IP permission. A remote TCP radio still uses IP, unlike direct serial/BLE.
     pub fn uses_ip(&self) -> bool {
         match self {
+            #[cfg(feature = "test-hooks")]
+            Self::TestRelayListen(_) | Self::TestRelayConnect(_) => true,
             Self::TcpListen(_) | Self::TcpConnect(_) | Self::WifiAuto | Self::Entry(_) => true,
             #[cfg(feature = "rnode")]
             Self::RNode { port, .. } => matches!(port, rnode::RNodePort::Tcp(_)),
@@ -538,7 +552,9 @@ pub struct Config {
     pub interfaces: Vec<Iface>,
     /// Linked devices, each with its Reticulum destination when known (given when linking or by the link code).
     pub peers: Vec<(PublicKey, Option<DestinationHash>)>,
-    /// The Wi-Fi auto discovery group: `None` is Prns's default group.
+    /// The Wi-Fi auto discovery group. `None` (what the app gives) is one group per circle ([`RnsNode::set_circles`], [`wifi_groups`]),
+    /// and none while there are no circles: a device is never in Prns's default group. `Some` is an explicit group, used as it is
+    /// whatever the circles are (a test, or a Nearby page that has a shared name).
     pub wifi_group: Option<Vec<u8>>,
     /// Paths this device answers.
     pub paths: Vec<String>,
@@ -1265,7 +1281,8 @@ pub struct RnsNode {
     tcp_listeners: Vec<std::net::SocketAddr>,
     /// Shared with Nearby so live attachment also restores local pairing announces.
     wifi: Arc<Mutex<Option<AutoWifiStatus>>>,
-    wifi_group: Option<Vec<u8>>,
+    /// cache: group-only-links (step 3). The Wi-Fi discovery groups, one per circle ([`RnsNode::set_circles`]).
+    wifi_groups: Arc<wifi_groups::WifiGroups>,
     /// Nearby linking.
     nearby: Arc<nearby::Nearby>,
     /// The linked devices' stored destinations, as Nearby needs them (their announces are not pairing announces).
@@ -1295,6 +1312,10 @@ pub struct RnsNode {
     routes: Option<Arc<route_store::RouteFlusher>>,
     route_restore: route_store::RestoreReport,
     reactor: Mutex<Reactor>,
+    /// The circles the Bluetooth backends check every sighting and greeting against ([`RnsNode::set_circles`]).
+    meet: prns_core::interfaces::bluetooth_auto::MeetHandle,
+    /// cache: group-only-links (step 5). The Nearby page's marker and the one stranger-link slot, kept across [`RnsNode::set_circles`].
+    nearby_state: Arc<NearbyState>,
 }
 
 impl RnsNode {
@@ -1373,15 +1394,14 @@ impl RnsNode {
         let observer_tx = tx.clone();
         let recovery_tx = tx.clone();
         let ingress_control = cfg.ingress_control;
-        let clients: Vec<String> = cfg
+        let clients: Vec<(String, bool)> = cfg
             .interfaces
             .iter()
-            .filter_map(|i| {
-                if let Iface::TcpConnect(a) = i {
-                    Some(a.clone())
-                } else {
-                    None
-                }
+            .filter_map(|i| match i {
+                Iface::TcpConnect(a) => Some((a.clone(), false)),
+                #[cfg(feature = "test-hooks")]
+                Iface::TestRelayConnect(a) => Some((a.clone(), true)),
+                _ => None,
             })
             .collect();
         // RNodes: planned from RNS-style entries, so Prns's own bring-up, radio validation and reconnects are used.
@@ -1406,27 +1426,30 @@ impl RnsNode {
         let rnode_ids: Arc<Mutex<Vec<personal_rns::interfaces::InterfaceId>>> = Arc::default();
         #[cfg(feature = "rnode")]
         let rnode_ids_thread = rnode_ids.clone();
-        let wifi_auto = cfg
-            .interfaces
-            .iter()
-            .any(|i| matches!(i, Iface::WifiAuto))
-            .then(AutoWifi::new);
-        let wifi_status = wifi_auto.as_ref().map(|w| w.status());
-        if let (Some(status), Some(group)) = (&wifi_status, &cfg.wifi_group) {
-            if !status.set_group_id(group) {
-                bail!("the Wi-Fi discovery group is not valid");
-            }
-        }
-        let wifi_status = Arc::new(Mutex::new(wifi_status));
-        let listens: Vec<String> = cfg
-            .interfaces
-            .iter()
-            .filter_map(|i| {
-                if let Iface::TcpListen(a) = i {
-                    Some(a.clone())
-                } else {
-                    None
+        // cache: group-only-links (step 3). Wi-Fi is never in Prns's default group: the interface starts switched off in a group nobody is
+        // in, and joins one group per circle once the circles are given ([`RnsNode::set_circles`]).
+        let wifi_status: Arc<Mutex<Option<AutoWifiStatus>>> = Arc::default();
+        let nearby_state = NearbyState::new(); // cache: group-only-links
+        let wifi_groups = Arc::new(wifi_groups::WifiGroups::new(wifi_status.clone(), cfg.wifi_group.as_deref(), nearby_state.clone())?);
+        {
+            // The Nearby page opening or closing joins or leaves the Nearby Wi-Fi group (a weak reference: the state must not keep the groups alive).
+            let weak = Arc::downgrade(&wifi_groups);
+            nearby_state.set_on_change(Arc::new(move || {
+                if let Some(groups) = weak.upgrade() {
+                    groups.apply();
                 }
+            }));
+        }
+        let wifi_auto = if cfg.interfaces.iter().any(|i| matches!(i, Iface::WifiAuto)) { Some(wifi_groups.interface()?) } else { None };
+        *wifi_status.lock().unwrap() = wifi_auto.as_ref().map(|w| w.status());
+        let listens: Vec<(String, bool)> = cfg
+            .interfaces
+            .iter()
+            .filter_map(|i| match i {
+                Iface::TcpListen(a) => Some((a.clone(), false)),
+                #[cfg(feature = "test-hooks")]
+                Iface::TestRelayListen(a) => Some((a.clone(), true)),
+                _ => None,
             })
             .collect();
         // Prns's run loop is not Send, so the node lives on its own thread with a single-threaded runtime; its handle is
@@ -1582,15 +1605,11 @@ impl RnsNode {
                             let _ = tx.send(ev);
                         },
                         interfaces: move |node: &PrnsNodeHandle| {
-                            for a in &clients {
-                                if ingress_control {
-                                    node.attach(TcpClientInterface::new(a.clone()));
-                                } else {
-                                    let mut common = personal_rns::interfaces::InterfaceCommonPolicy::RNS_DEFAULT;
-                                    common.ingress_control.enabled = false;
-                                    let policy = personal_rns::interfaces::tcp::configured_policy(personal_rns::interfaces::ConfiguredInterfacePolicy { common: Some(common), ..Default::default() });
-                                    node.attach(TcpClientInterface::with_policy(a.clone(), policy, ReconnectPolicy::STANDARD));
-                                }
+                            for (a, relays) in &clients {
+                                // cache: group-only-links (step 4). A TCP hub is never relayed for (`relays` is true only for the test carriers
+                                // that stand in for Wi-Fi and Bluetooth).
+                                let policy = tcp_policy(!ingress_control, false, *relays);
+                                node.attach(TcpClientInterface::with_policy(a.clone(), policy, ReconnectPolicy::STANDARD));
                             }
                             if let Some(w) = wifi_auto {
                                 node.attach(w);
@@ -1648,10 +1667,12 @@ impl RnsNode {
                     let flusher = route_store.map(|store| Arc::new(route_store::RouteFlusher::new(handle.clone(), store)));
                     let mut guards = Vec::new();
                     let mut tcp_listeners = Vec::new();
-                    for a in &listens {
+                    for (a, relays) in &listens {
+                        // cache: group-only-links (step 4). A hub's connections are non-transport interfaces: nothing is relayed over them.
+                        let policy = tcp_policy(false, false, *relays);
                         let bound = tokio::select! {
                             _ = &mut stop_rx => return,
-                            result = TcpServer::bind(a.as_str()) => result,
+                            result = TcpServer::bind_with_policy(a.as_str(), policy) => result,
                         };
                         match bound {
                             Ok(s) => {
@@ -1749,6 +1770,7 @@ impl RnsNode {
         let peers_dest: Arc<Mutex<Vec<DestinationHash>>> =
             Arc::new(Mutex::new(cfg.peers.iter().filter_map(|(_, d)| *d).collect()));
         let nearby = nearby::Nearby::new(
+            nearby_state.clone(),
             handle.clone(),
             cfg.device.clone(),
             me,
@@ -2359,6 +2381,17 @@ impl RnsNode {
             tasks.push(tokio::spawn(entry_monitor(handle, state, me, lxmf_dest, schedule.clone(), schedule_generation, rnode_ids.clone())));
         }
 
+        // cache: group-only-links (step 3). The day turns without a call from anyone: the Wi-Fi groups are worked out again every so often.
+        {
+            let wifi_groups = wifi_groups.clone();
+            tasks.push(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(wifi_groups::REFRESH_EVERY).await;
+                    wifi_groups.apply();
+                }
+            }));
+        }
+
         let mut node = RnsNode {
             #[cfg(feature="diagnostics")]
             diagnostic_generation,
@@ -2370,7 +2403,7 @@ impl RnsNode {
             my_identity,
             device: cfg.device.clone(),
             wifi: wifi_status,
-            wifi_group: cfg.wifi_group.clone(),
+            wifi_groups,
             tcp_listeners,
             #[cfg(feature = "rnode")]
             rnode_ifaces: rnode_ids,
@@ -2393,11 +2426,29 @@ impl RnsNode {
             routes,
             route_restore,
             reactor: Mutex::new(reactor),
+            meet: prns_core::interfaces::bluetooth_auto::MeetHandle::new(),
+            nearby_state,
         };
         // Keeps each device's link on the best interface ([`link_supervisor`]).
         let linker = node.linker();
         node.tasks.push(tokio::spawn(link_supervisor::run(linker, me, lxmf_dest, node.schedule.clone(), schedule_generation)));
+        node.refresh_relay_allowlist(); // cache: group-only-links (members across a hub)
         Ok(node)
+    }
+
+    /// cache: group-only-links (members across a hub). Tells the router which destinations it may relay for across a TCP hub: the
+    /// node's own sync devices, the current group members' sync destinations and their lxmf.delivery destinations (group positions
+    /// are LXMF messages). Everything else that arrives on a hub is never relayed. Called whenever the peers, the members or the
+    /// circles change.
+    fn refresh_relay_allowlist(&self) {
+        let (scope, destinations): (u64, Vec<DestinationHash>) = {
+            let s = self.state.lock().unwrap();
+            let own = s.destination_of.values().copied();
+            let members = s.group_destinations.iter().filter_map(|d| DestinationHash::from_slice(d));
+            let delivery = s.member_by_delivery.keys().filter_map(|k| DestinationHash::from_slice(k));
+            (s.scope, own.chain(members).chain(delivery).collect())
+        };
+        prns_core::routing::links::establish::via::set_member_destinations(scope, &destinations);
     }
 
     /// Actual bound addresses of explicit TCP listeners, including the port
@@ -2476,6 +2527,7 @@ impl RnsNode {
         // recognised (to answer it "not linked") until `set_former` says whether it is remembered.
         s.link_to.retain(|k, _| keep.contains(k));
         drop(s);drop(registry);
+        self.refresh_relay_allowlist(); // cache: group-only-links
         for flight in retired{flight.retire();}
     }
 
@@ -2654,16 +2706,37 @@ impl RnsNode {
         if wifi.is_some() {
             return Ok(());
         }
-        let interface = AutoWifi::new();
+        // cache: group-only-links (step 3). The interface comes back in the groups of the circles, never in the default group.
+        let interface = self.wifi_groups.interface()?;
         let status = interface.status();
-        if let Some(group) = &self.wifi_group {
-            if !status.set_group_id(group) {
-                bail!("the Wi-Fi discovery group is not valid");
-            }
-        }
         self.handle.attach(interface);
         *wifi = Some(status);
+        drop(wifi);
+        self.wifi_groups.apply();
         Ok(())
+    }
+
+    /// The Wi-Fi discovery groups this device is in now: one per circle (and the neighbouring day's for 10 minutes either side of
+    /// midnight UTC), at most 4, none when there are no circles or Wi-Fi is not attached.
+    pub fn wifi_discovery_groups(&self) -> Vec<String> {
+        self.wifi_groups.groups()
+    }
+
+    /// Whether Wi-Fi discovery is attached and running (it is switched off while there are no circles).
+    pub fn wifi_running(&self) -> bool {
+        self.wifi_groups.is_on()
+    }
+
+    /// Works the Wi-Fi groups out again for the time now. The node does this every 15 seconds and whenever the circles change; a
+    /// caller needs it only to apply a change of the clock at once.
+    pub fn refresh_wifi_groups(&self) {
+        self.wifi_groups.apply();
+    }
+
+    /// Tests only: the clock the Wi-Fi groups follow (a fixed time makes the day turn on demand).
+    #[cfg(feature = "test-hooks")]
+    pub fn test_set_wifi_clock(&self, clock: circles::Clock) {
+        self.wifi_groups.set_clock(clock);
     }
 
     /// Takes the IP interfaces off the running node when IP permission is lost: Wi-Fi auto discovery (with its peers) and every entry
@@ -2702,13 +2775,8 @@ impl RnsNode {
 
     /// Turns Wi-Fi auto discovery on or off (when attached).
     pub fn set_wifi_enabled(&self, on: bool) {
-        if let Some(w) = self.wifi.lock().unwrap().as_ref() {
-            if on {
-                w.enable()
-            } else {
-                w.disable()
-            }
-        }
+        // cache: group-only-links (step 3). On means "allowed": it runs only while there is a circle to be in a group for.
+        self.wifi_groups.set_enabled(on);
     }
 
     /// What making a link needs, as the node holds it (the supervisor task holds the same).
@@ -3189,9 +3257,36 @@ impl RnsNode {
         let keep: HashSet<[u8; 32]> = s.members.keys().copied().collect();
         s.verified_members.retain(|_, (d, _)| keep.contains(d));
         drop(s);
+        self.refresh_relay_allowlist(); // cache: group-only-links
         for link in retired {
             let _ = self.handle.close_link(link);
         }
+    }
+
+    /// Replaces the circles of this device: each a group or a configured sync or share device, with its secret. From now on a
+    /// Bluetooth backend that has attached to this node dials only a device that advertises a code of one of them, advertises their
+    /// codes (nothing when there are none), and lets in only a device that proves it is in one. Call again whenever the groups,
+    /// their keys or the linked devices change.
+    pub fn set_circles(&self, circles: &[(CircleId, [u8; 32])]) {
+        self.meet.set(CircleSet::new_with_nearby(circles.iter().copied(), &self.device, self.nearby_state.clone()));
+        // cache: group-only-links (step 3). Wi-Fi follows the same circles: one discovery group each, none when there are none.
+        self.wifi_groups.set_circles(circles);
+        self.refresh_relay_allowlist(); // the allowlist follows the circles' devices too
+    }
+
+    /// The circles as a Bluetooth session that attaches reads them, enforcing from the start (cache: group-only-links): when none are
+    /// set yet, an empty set is set, so the device advertises nothing and links to no one, except through the Nearby exception
+    /// while its Nearby page is open. Linux and Android both attach through this.
+    pub fn meet_handle_enforcing(&self) -> prns_core::interfaces::bluetooth_auto::MeetHandle {
+        if self.meet.get().is_none() {
+            self.meet.set(CircleSet::new_with_nearby([], &self.device, self.nearby_state.clone()));
+        }
+        self.meet.clone()
+    }
+
+    /// The circles as the Bluetooth backends read them.
+    pub fn meet_handle(&self) -> prns_core::interfaces::bluetooth_auto::MeetHandle {
+        self.meet.clone()
     }
 
     /// Devices that left a roster but must still be asked once or twice by this device (told they were removed, or handed a leave
@@ -4266,17 +4361,32 @@ fn wire_of(e: &EntryPoint, roaming: bool) -> Wire {
     Wire { roaming, addr: entry_addr(e), ifac, name }
 }
 
+/// The policy of a TCP interface (a hub or an entry point). cache: group-only-links (step 4): it is a non-transport interface, so this
+/// device never relays for others over it (nothing that arrives on it is passed on, and nothing of anyone else's is sent out on it); its
+/// own announces, links and requests go over it as before. `relays` is for the test carriers that stand in for Wi-Fi and Bluetooth, which do
+/// relay between circle members. `roaming` is a phone's entry mode; `no_ingress_control` switches the announce flood guard off.
+fn tcp_policy(no_ingress_control: bool, roaming: bool, relays: bool) -> prns_core::interfaces::EffectiveInterfacePolicy {
+    use prns_core::interfaces::{EgressCapability, IngressCapability, InterfaceCapabilities, InterfaceCommonPolicy, InterfaceMode, TransportCapability};
+    let capabilities = (!relays).then_some(InterfaceCapabilities {
+        ingress: IngressCapability::Enabled,
+        egress: EgressCapability::Enabled(TransportCapability::NoTransport),
+    });
+    let common = no_ingress_control.then(|| {
+        let mut common = InterfaceCommonPolicy::RNS_DEFAULT;
+        common.ingress_control.enabled = false;
+        common
+    });
+    personal_rns::interfaces::tcp::configured_policy(personal_rns::interfaces::ConfiguredInterfacePolicy {
+        capabilities,
+        common,
+        bitrate: roaming.then_some(personal_rns::interfaces::tcp::TCP_BITRATE_ESTIMATE),
+        mode: roaming.then_some(InterfaceMode::Roaming),
+        ..Default::default()
+    })
+}
+
 fn attach_wire(handle: &PrnsNodeHandle, w: &Wire) -> InterfaceId {
-    let client = if w.roaming {
-        let policy = personal_rns::interfaces::tcp::configured_policy(personal_rns::interfaces::ConfiguredInterfacePolicy {
-            bitrate: Some(personal_rns::interfaces::tcp::TCP_BITRATE_ESTIMATE),
-            mode: Some(personal_rns::interfaces::InterfaceMode::Roaming),
-            ..Default::default()
-        });
-        TcpClientInterface::with_policy(w.addr.clone(), policy, ReconnectPolicy::STANDARD)
-    } else {
-        TcpClientInterface::new(w.addr.clone())
-    };
+    let client = TcpClientInterface::with_policy(w.addr.clone(), tcp_policy(false, w.roaming, false), ReconnectPolicy::STANDARD);
     let attached = match w.ifac.clone() {
         Some(ifac) => handle.attach_with_ifac_name(client, ifac, w.name.clone()),
         None => handle.attach(client),

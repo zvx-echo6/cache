@@ -34,6 +34,8 @@ fn diagnostic_object()->u64 {
 }
 
 const DIAL_TRACK: usize = 16;
+// cache: group-only-links. How often a stranger link checks that its Nearby page is still open.
+const NEARBY_WATCH_EVERY: Duration = Duration::from_millis(500);
 const RECENT_MEMBER_GRACE: Duration = Duration::from_secs(3);
 use prns_core::interfaces::{
     ConfiguredInterfacePolicy, ConnectionState, DiscoveryGroupApplyOutcome,
@@ -336,11 +338,16 @@ impl<Src: BleSource, Snk: BleSink> prns_core::interfaces::ReportsStatus
 
 struct MemberPolicy {
     policy: EffectiveInterfacePolicy,
+    // cache: group-only-links. The stranger-link slot, when this member is a Nearby exception link.
+    nearby: Option<contract::NearbyGuard>,
     #[cfg(feature="internal-acceptance")]
     data_filter: Option<AcceptanceFilter>,
 }
 
 struct TokioMember {
+    // cache: group-only-links. Holds the stranger-link slot for as long as the member lives.
+    #[allow(dead_code)]
+    nearby: Option<contract::NearbyGuard>,
     attached: AttachedInterface,
     status: TokioInterfaceStatus,
     address: BleAddress,
@@ -353,6 +360,11 @@ struct HandshakeDone<L: BleLink> {
     address: BleAddress,
     origin: Origin,
     outcome: Result<(EstablishedPeer, L), HandshakeFailure>,
+    // cache: group-only-links
+    /// The identity this device showed in the greeting (a rotating one when circles are set).
+    local_identity: BleIdentity,
+    /// The stranger-link slot, when this link is a Nearby exception link (a stranger with its page open).
+    nearby: Option<contract::NearbyGuard>,
 }
 
 type HandshakeQueue<L> = FuturesUnordered<Pin<Box<dyn Future<Output = HandshakeDone<L>>>>>;
@@ -489,6 +501,8 @@ struct BluetoothAutoShared {
     applied_discovery_groups: watch::Sender<DiscoveryGroupSet>,
     discovery_group_replacement: AsyncMutex<()>,
     connector_observer:Mutex<Option<ConnectorObserver>>,
+    // cache: group-only-links
+    meet: Mutex<contract::MeetHandle>,
     #[cfg(feature="internal-acceptance")]
     data_filter:Mutex<Option<AcceptanceFilter>>,
     up: AtomicBool,
@@ -515,6 +529,7 @@ impl BluetoothAutoStatus {
                 applied_discovery_groups: applied_groups,
                 discovery_group_replacement: AsyncMutex::new(()),
                 connector_observer:Mutex::new(None),
+                meet:Mutex::new(contract::MeetHandle::new()), // cache: group-only-links
                 #[cfg(feature="internal-acceptance")]
                 data_filter:Mutex::new(None),
                 up: AtomicBool::new(false),
@@ -530,6 +545,15 @@ impl BluetoothAutoStatus {
     pub fn set_data_filter(&self,filter:AcceptanceFilter){*self.shared.data_filter.lock().unwrap()=Some(filter);}
     #[cfg(feature="internal-acceptance")]
     fn data_filter(&self)->Option<AcceptanceFilter>{self.shared.data_filter.lock().unwrap().clone()}
+    /// cache: group-only-links. The circles this interface checks every greeting against (shared with the backend that checks
+    /// sightings). While none is set on the handle, greetings are not checked.
+    pub fn meet_handle(&self) -> contract::MeetHandle {
+        self.shared.meet.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+    /// cache: group-only-links. Uses `handle` as this interface's circles from the next greeting on.
+    pub fn set_meet_handle(&self, handle: contract::MeetHandle) {
+        *self.shared.meet.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = handle;
+    }
     pub fn set_connector_observer(&self,observer:Arc<dyn Fn(std::time::Instant)+Send+Sync>){*self.shared.connector_observer.lock().unwrap()=Some(observer);}
     fn connector_changed(&self,observed:std::time::Instant){let observer=self.shared.connector_observer.lock().unwrap().clone();if let Some(observer)=observer{observer(observed);}}
     fn mark_up(&self) {
@@ -871,6 +895,7 @@ where
                             address,
                             origin,
                             peer_rssi,
+                            status.meet_handle().get(), // cache: group-only-links
                         );
                         #[cfg(feature="cache-diagnostics")]
                         let work=work.instrument(tracing::info_span!(target:"cache::diagnostics","ble_admission",operationCode=4u64,objectKindCode=8u64,objectGeneration=_diagnostic_object));
@@ -890,6 +915,7 @@ where
                             address,
                             Origin::Accepted,
                             None,
+                            status.meet_handle().get(), // cache: group-only-links
                         );
                         #[cfg(feature="cache-diagnostics")]
                         let work=work.instrument(tracing::info_span!(target:"cache::diagnostics","ble_admission",operationCode=4u64,objectKindCode=8u64,objectGeneration=_diagnostic_object));
@@ -912,6 +938,8 @@ where
                     address,
                     origin,
                     outcome,
+                    local_identity, // cache: group-only-links
+                    nearby, // cache: group-only-links
                 }) => {
                     if outcome.is_ok() {
                         // A replacement may finish its handshake while the old member's actual
@@ -946,6 +974,8 @@ where
                                     closed, &mut manager, &mut pending, &mut members, &mut backend,
                                 ).await;
                             }
+                            // cache: group-only-links. The keeper decision uses this device's stable identity (the peer learns it after the proof).
+                            manager.set_local_identity(local_identity);
                             let settle=||manager.handle(
                                 PolicyInput::Settled {
                                     address,
@@ -968,6 +998,7 @@ where
                                 &mut backend,
                                 MemberPolicy {
                                     policy,
+                                    nearby, // cache: group-only-links
                                     #[cfg(feature="internal-acceptance")]
                                     data_filter: status.data_filter(),
                                 },
@@ -1139,7 +1170,7 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
     closed: &mpsc::UnboundedSender<PeerClosed>,
     members: &mut HashMap<BleIdentity, TokioMember>,
     backend: &mut B,
-    member_policy: MemberPolicy,
+    mut member_policy: MemberPolicy,
 ) where
     B: BleBackend<MAX_PEERS>,
     B::Link: 'static,
@@ -1160,15 +1191,46 @@ async fn apply_settle<B, const MAX_PEERS: usize>(
                     arm_fast_lane(&mut held, &lane).await;
                     let retirement_witness = Box::new(held.retirement_witness());
                     let (source, sink) = held.into_data();
-                    let member = BluetoothPeer::with_policy(identity, source, sink, member_policy.policy)
+                    // cache: group-only-links. A Nearby exception link allows no transport: nothing is forwarded to it, and what
+                    // arrives on it is never relayed (see the router's `source_may_relay`).
+                    let mut policy = member_policy.policy;
+                    let nearby = member_policy.nearby.take();
+                    if nearby.is_some() {
+                        policy.capabilities.egress =
+                            prns_core::interfaces::EgressCapability::Enabled(prns_core::interfaces::TransportCapability::NoTransport);
+                    }
+                    let member = BluetoothPeer::with_policy(identity, source, sink, policy)
                         .report_close_to(address, closed.clone());
                     #[cfg(feature="internal-acceptance")]
                     let member=member.with_filter(member_policy.data_filter.clone());
                     let status = member.status();
                     let attached = fleet.add(member);
+                    // cache: group-only-links. The link is dropped when its Nearby page closes (the pairing ending closes the page).
+                    if let Some(guard) = &nearby {
+                        let (watch, closed_tx, watched) = (guard.watch(), closed.clone(), status.clone());
+                        tokio::spawn(async move {
+                            loop {
+                                tokio::time::sleep(NEARBY_WATCH_EVERY).await;
+                                if watch.gone() || closed_tx.is_closed() {
+                                    break;
+                                }
+                                if !watch.keep() {
+                                    let _ = closed_tx.send(PeerClosed {
+                                        #[cfg(feature="cache-diagnostics")]
+                                        diagnostic_operation: None,
+                                        identity,
+                                        address,
+                                        status: watched,
+                                    });
+                                    break;
+                                }
+                            }
+                        });
+                    }
                     members.insert(
                         identity,
                         TokioMember {
+                            nearby,
                             attached,
                             status,
                             address,
@@ -1194,10 +1256,13 @@ async fn run_handshake_task<L: BleLink>(
     address: BleAddress,
     origin: Origin,
     measured_rssi: Option<i8>,
+    meet: Option<std::sync::Arc<dyn contract::Meet>>, // cache: group-only-links
 ) -> HandshakeDone<L> {
-    let outcome = drive_handshake(&mut link, role, local, measured_rssi)
-        .await
-        .map(|established| (established, link));
+    // cache: group-only-links. The stable identity stays this device's own for keeper arbitration and de-duplication; the greeting
+    // shows the window's value (see `drive_handshake_meet`), and the stable one goes only to a member that passed the proof.
+    let local_identity = local.identity;
+    let (outcome, nearby) = drive_handshake_nearby(&mut link, role, local, measured_rssi, meet).await;
+    let outcome = outcome.map(|established| (established, link));
     #[cfg(feature="cache-diagnostics")]
     match &outcome {
         Ok(_)=>tracing::info!(target:"cache::diagnostics",operationCode=4u64,phaseCode=6u64,outcomeCode=1u64,reasonCode=0u64),
@@ -1209,16 +1274,53 @@ async fn run_handshake_task<L: BleLink>(
         address,
         origin,
         outcome,
+        local_identity, // cache: group-only-links
+        nearby, // cache: group-only-links
     }
 }
 
+// cache: group-only-links (the plain greeting is now a wrapper of `drive_handshake_meet`, used by tests)
+#[cfg(test)]
 async fn drive_handshake<L: BleLink>(
     link: &mut L,
     role: HandshakeRole,
     local: LocalPeer,
     measured_rssi: Option<i8>,
 ) -> Result<EstablishedPeer, HandshakeFailure> {
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+    drive_handshake_meet(link, role, local, measured_rssi, None).await
+}
+
+// cache: group-only-links (the tests' name for the handshake that drops the Nearby guard)
+#[cfg(test)]
+async fn drive_handshake_meet<L: BleLink>(
+    link: &mut L,
+    role: HandshakeRole,
+    local: LocalPeer,
+    measured_rssi: Option<i8>,
+    meet: Option<std::sync::Arc<dyn contract::Meet>>, // cache: group-only-links
+) -> Result<EstablishedPeer, HandshakeFailure> {
+    drive_handshake_nearby(link, role, local, measured_rssi, meet).await.0
+}
+
+// cache: group-only-links
+/// [`drive_handshake_meet`], also giving back the stranger-link slot when the link was made under the Nearby exception.
+async fn drive_handshake_nearby<L: BleLink>(
+    link: &mut L,
+    role: HandshakeRole,
+    local: LocalPeer,
+    measured_rssi: Option<i8>,
+    meet: Option<std::sync::Arc<dyn contract::Meet>>,
+) -> (Result<EstablishedPeer, HandshakeFailure>, Option<contract::NearbyGuard>) {
+    let mut nearby = None;
+    let result = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        // cache: group-only-links. A device with circles talks only to a device that proves it is in one: a Columba peer cannot, and
+        // a dialer with no code of ours from the advert has no circle to name.
+        if meet.is_some() && link.peer_protocol() == PeerProtocol::Columba {
+            return Err(HandshakeFailure::Aborted(CloseReason::Incompatible));
+        }
+        if meet.is_some() && role == HandshakeRole::Dialer && link.meet_code().is_none() && !link.meet_nearby() {
+            return Err(HandshakeFailure::Aborted(CloseReason::Incompatible));
+        }
         if link.peer_protocol() == PeerProtocol::Columba {
             if !local
                 .discovery_groups
@@ -1241,7 +1343,21 @@ async fn drive_handshake<L: BleLink>(
                 peer_rssi: measured_rssi,
             });
         }
-        let (mut handshake, opening) = Handshake::begin(role, local, measured_rssi);
+        // cache: group-only-links. With circles set, the greeting shows this window's identity, never the stable one (`local` is the
+        // stable one, which the handshake keeps to send masked after the proof).
+        let stable_local = local;
+        let mut local = local;
+        if let Some(meet) = &meet {
+            local.identity = BleIdentity::new(meet.identity());
+        }
+        let (mut handshake, opening) = match &meet {
+            // cache: group-only-links. A dialer with no circle code but a Nearby advert opens with the Nearby message.
+            Some(meet) if role == HandshakeRole::Dialer && link.meet_code().is_none() && link.meet_nearby() => {
+                Handshake::begin_nearby(role, stable_local, measured_rssi, meet.clone())
+            }
+            Some(meet) => Handshake::begin_meet(role, stable_local, measured_rssi, meet.clone(), link.meet_code()), // cache: group-only-links
+            None => Handshake::begin(role, local, measured_rssi),
+        };
         if let Some(msg) = opening {
             link.control_send(&msg)
                 .await
@@ -1258,8 +1374,17 @@ async fn drive_handshake<L: BleLink>(
                     .await
                     .map_err(|_| HandshakeFailure::ReplySend)?;
             }
+            // cache: group-only-links. The dialer's greeting follows its confirmation at once.
+            if let Some(next) = handshake.take_queued() {
+                link.control_send(&next)
+                    .await
+                    .map_err(|_| HandshakeFailure::ReplySend)?;
+            }
             match reaction.outcome {
-                HandshakeOutcome::Settled(established) => return Ok(established),
+                HandshakeOutcome::Settled(established) => {
+                    nearby = handshake.take_nearby_guard(); // cache: group-only-links
+                    return Ok(established);
+                }
                 HandshakeOutcome::Aborted(reason) => return Err(HandshakeFailure::Aborted(reason)),
                 HandshakeOutcome::Pending => {}
             }
@@ -1269,7 +1394,8 @@ async fn drive_handshake<L: BleLink>(
     {
         Ok(result) => result,
         Err(_) => Err(HandshakeFailure::Timeout),
-    }
+    };
+    (result, nearby)
 }
 
 async fn arm_fast_lane<L: BleLink>(link: &mut L, lane: &L2capPlan) {
@@ -1404,6 +1530,10 @@ mod tests {
         control_rx: mpsc::Receiver<Control>,
         data_tx: mpsc::Sender<std::vec::Vec<u8>>,
         data_rx: mpsc::Receiver<std::vec::Vec<u8>>,
+        // cache: group-only-links (tests)
+        code: Option<[u8; 4]>,
+        nearby: bool,
+        sent: Arc<Mutex<std::vec::Vec<Control>>>,
     }
 
     struct LoopbackSource {
@@ -1566,7 +1696,18 @@ mod tests {
             self.address
         }
 
+        // cache: group-only-links (tests)
+        fn meet_code(&self) -> Option<[u8; 4]> {
+            self.code
+        }
+
+        // cache: group-only-links (tests)
+        fn meet_nearby(&self) -> bool {
+            self.nearby
+        }
+
         async fn control_send(&mut self, msg: &Control) -> Result<(), Closed> {
+            self.sent.lock().unwrap().push(*msg); // cache: group-only-links (tests)
             self.control_tx.send(*msg).await.map_err(|_| Closed)
         }
 
@@ -1683,6 +1824,9 @@ mod tests {
             control_rx: ctl_b_rx,
             data_tx: dat_a_tx,
             data_rx: dat_b_rx,
+            code: None,            // cache: group-only-links (tests)
+            nearby: false,         // cache: group-only-links (tests)
+            sent: Arc::default(),  // cache: group-only-links (tests)
         };
         let b = LoopbackLink {
             address: addr_a,
@@ -1690,6 +1834,9 @@ mod tests {
             control_rx: ctl_a_rx,
             data_tx: dat_b_tx,
             data_rx: dat_a_rx,
+            code: None,            // cache: group-only-links (tests)
+            nearby: false,         // cache: group-only-links (tests)
+            sent: Arc::default(),  // cache: group-only-links (tests)
         };
         (a, b)
     }
@@ -2404,7 +2551,7 @@ mod tests {
         let (incoming,control_rx)=mpsc::channel(8);let (control_tx,welcomes)=mpsc::channel(8);
         let (data,data_rx)=mpsc::channel(8);let(data_tx,_outbound)=mpsc::channel(8);
         incoming.try_send(Control::Hello{identity:BleIdentity::new([2;16]),endpoint:android(),capabilities:LinkCapabilities{l2cap:None,link_mtu:512},peer_rssi:None,discovery_groups:contract::PeerDiscoveryGroups::LegacyReticulum}).unwrap();
-        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx},gate,received,retirement:None},welcomes,data)
+        (ObservedLoopback{link:LoopbackLink{address:BleAddress::new([0x42;6]),control_tx,control_rx,data_tx,data_rx,code:None,nearby:false,sent:Arc::default()},gate,received,retirement:None},welcomes,data) // cache: group-only-links (tests: code, sent)
     }
 
     #[tokio::test]
@@ -2485,7 +2632,7 @@ mod tests {
         let (_data,data_rx)=mpsc::channel(8);let(data_tx,_out)=mpsc::channel(8);
         let peer=BluetoothPeer::with_policy(identity,LoopbackSource{data_rx},LoopbackSink{data_tx},contract::defaults_for_bitrate(contract::BLE_BITRATE_GUESS_BPS).configured(ConfiguredInterfacePolicy::default()));
         let current=peer.status();let old=TokioInterfaceStatus::new_unaccounted(current.id(),ConnectionState::Connected);
-        let attached=fleet.add(peer);let mut members=HashMap::from([(identity,TokioMember{attached,status:current.clone(),address,retirement_witness:Box::new(||false)})]);
+        let attached=fleet.add(peer);let mut members=HashMap::from([(identity,TokioMember{nearby:None,attached,status:current.clone(),address,retirement_witness:Box::new(||false)})]);
         let closed=PeerClosed{#[cfg(feature="cache-diagnostics")]diagnostic_operation:None,identity,address,status:old};
         apply_peer_closed::<_,7>(closed,&mut manager,&mut pending,&mut members,&mut backend).await;
         assert!(members[&identity].status.same_instance(&current));assert_eq!(closes.load(Ordering::SeqCst),0);
@@ -2497,4 +2644,248 @@ mod tests {
         assert!(members.is_empty());assert_eq!(closes.load(Ordering::SeqCst),1);
     }
 
+    // cache: group-only-links
+    const MEET_WINDOW: u64 = 3000;
+
+    /// Circles for tests: each circle is a secret byte, and its code in a window is the HMAC of the window under it.
+    struct StubMeet {
+        secrets: std::vec::Vec<u8>,
+        nonce: std::sync::atomic::AtomicU8,
+        identity: u8,
+        // cache: group-only-links. The Nearby marker while the page is open, and whether a stranger link holds the slot.
+        page: Arc<Mutex<Option<[u8; 4]>>>,
+        linked: Arc<AtomicBool>,
+    }
+
+    impl StubMeet {
+        fn new(secrets: &[u8], identity: u8) -> Arc<Self> {
+            Arc::new(Self {
+                secrets: secrets.to_vec(),
+                nonce: std::sync::atomic::AtomicU8::new(0x40),
+                identity,
+                page: Arc::default(),
+                linked: Arc::default(),
+            })
+        }
+        /// A device with its Nearby page open.
+        fn with_page(secrets: &[u8], identity: u8, marker: [u8; 4]) -> Arc<Self> {
+            let meet = Self::new(secrets, identity);
+            *meet.page.lock().unwrap() = Some(marker);
+            meet
+        }
+        fn code_of(secret: u8, window: u64) -> [u8; 4] {
+            prns_core::crypto::hmac_sha256(&[secret], &window.to_be_bytes())[..4].try_into().unwrap()
+        }
+        fn secret_for(&self, code: &[u8; 4]) -> Option<u8> {
+            self.secrets.iter().copied().find(|s| (MEET_WINDOW - 1..=MEET_WINDOW + 1).any(|w| &Self::code_of(*s, w) == code))
+        }
+    }
+
+    impl contract::Meet for StubMeet {
+        fn uuid_code(&self, _: &[u8; 16]) -> Option<[u8; 4]> {
+            None
+        }
+        fn matching_code(&self, seen: &[[u8; 4]]) -> Option<[u8; 4]> {
+            seen.iter().copied().find(|c| self.secret_for(c).is_some())
+        }
+        fn prove(&self, code: &[u8; 4], nd: &[u8; 16], nl: &[u8; 16], role: u8) -> Option<[u8; 32]> {
+            let secret = self.secret_for(code)?;
+            let mut message = nd.to_vec();
+            message.extend_from_slice(nl);
+            message.push(role);
+            Some(prns_core::crypto::hmac_sha256(&[secret], &message))
+        }
+        fn id_pad(&self, code: &[u8; 4], nd: &[u8; 16], nl: &[u8; 16], role: u8) -> Option<[u8; 16]> {
+            let secret = self.secret_for(code)?;
+            let mut message = b"id".to_vec();
+            message.extend_from_slice(nd);
+            message.extend_from_slice(nl);
+            message.push(role);
+            Some(prns_core::crypto::hmac_sha256(&[secret], &message)[..16].try_into().unwrap())
+        }
+        fn nonce(&self) -> [u8; 16] {
+            [self.nonce.fetch_add(1, Ordering::SeqCst); 16]
+        }
+        fn identity(&self) -> [u8; 16] {
+            [self.identity; 16]
+        }
+        fn advertised(&self) -> Option<contract::MeetAdvert> {
+            None
+        }
+        fn nearby_marker(&self) -> Option<[u8; 4]> {
+            *self.page.lock().unwrap()
+        }
+        fn nearby_claim(&self) -> Option<contract::NearbyGuard> {
+            let marker = self.nearby_marker()?;
+            if self.linked.swap(true, Ordering::SeqCst) {
+                return None;
+            }
+            let (page, linked) = (Arc::clone(&self.page), Arc::clone(&self.linked));
+            Some(contract::NearbyGuard::new(move || *page.lock().unwrap() == Some(marker), move || linked.store(false, Ordering::SeqCst)))
+        }
+    }
+
+    fn meet_local(identity: u8, endpoint: Endpoint) -> LocalPeer {
+        LocalPeer {
+            identity: BleIdentity::new([identity; 16]),
+            endpoint,
+            capabilities: caps(0),
+            discovery_groups: DiscoveryGroupSet::reticulum().hashes(),
+        }
+    }
+
+    /// Runs the dialer and listener greetings over a loopback link pair, each with its own circles.
+    async fn meet_pair(
+        dialer: Arc<StubMeet>,
+        listener: Arc<StubMeet>,
+        code: Option<[u8; 4]>,
+    ) -> (HandshakeDone<LoopbackLink>, HandshakeDone<LoopbackLink>, Arc<Mutex<std::vec::Vec<Control>>>, Arc<Mutex<std::vec::Vec<Control>>>) {
+        let (mut a, b) = link_pair(BleAddress::new([0xAA; 6]), BleAddress::new([0xBB; 6]));
+        a.code = code;
+        let (sent_a, sent_b) = (a.sent.clone(), b.sent.clone());
+        let d: Arc<dyn contract::Meet> = dialer;
+        let l: Arc<dyn contract::Meet> = listener;
+        let dialer_task = run_handshake_task(a, HandshakeRole::Dialer, meet_local(1, mac()), BleAddress::new([0xBB; 6]), Origin::Dialed, None, Some(d));
+        let listener_task = run_handshake_task(b, HandshakeRole::Listener, meet_local(2, linux()), BleAddress::new([0xAA; 6]), Origin::Accepted, None, Some(l));
+        let (done_a, done_b) = tokio::join!(dialer_task, listener_task);
+        (done_a, done_b, sent_a, sent_b)
+    }
+
+    #[tokio::test]
+    async fn circle_members_link_and_the_greeting_has_no_stable_identity() {
+        let code = StubMeet::code_of(2, MEET_WINDOW);
+        let (a, b, sent_a, sent_b) =
+            meet_pair(StubMeet::new(&[1, 2], 0xA1), StubMeet::new(&[2, 3], 0xB2), Some(code)).await;
+        let (peer_a, _) = a.outcome.expect("the dialer settles");
+        let (peer_b, _) = b.outcome.expect("the listener settles");
+        // Each end knows the other by its stable identity, learned after the proof (so a peer is one peer in every window).
+        assert_eq!(peer_a.identity, BleIdentity::new([2; 16]));
+        assert_eq!(peer_b.identity, BleIdentity::new([1; 16]));
+        assert_eq!(a.local_identity, BleIdentity::new([1; 16]));
+        assert_eq!(b.local_identity, BleIdentity::new([2; 16]));
+        // The greeting shows the window's identity only.
+        let shown = |sent: &Arc<Mutex<std::vec::Vec<Control>>>| {
+            sent.lock().unwrap().iter().find_map(|m| match m {
+                Control::Hello { identity, .. } | Control::Welcome { identity, .. } => Some(*identity),
+                _ => None,
+            })
+        };
+        assert_eq!(shown(&sent_a), Some(BleIdentity::new([0xA1; 16])));
+        assert_eq!(shown(&sent_b), Some(BleIdentity::new([0xB2; 16])));
+        // No message of either side carries the stable identity (1s or 2s) anywhere in its bytes.
+        for (sent, stable) in [(&sent_a, [1u8; 16]), (&sent_b, [2u8; 16])] {
+            let sent = sent.lock().unwrap();
+            assert!(sent.len() >= 2,"the proof messages and the greeting were sent");
+            for msg in sent.iter() {
+                let mut buf = [0u8; contract::CONTROL_MAX_LEN];
+                let n = msg.encode(&mut buf).unwrap();
+                assert!(!buf[..n].windows(16).any(|w| w == stable), "stable identity found in {msg:?}");
+            }
+        }
+        // The dialer opened with the offer, before any greeting.
+        assert!(matches!(sent_a.lock().unwrap()[0], Control::Meet(contract::MeetControl::Offer { .. })));
+        assert!(!sent_a.lock().unwrap().iter().any(|m| matches!(m, Control::Welcome { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_stranger_is_refused_by_a_member_and_is_told_nothing_about_it() {
+        // The dialer is not in the circle: it offers a code of a circle it does not hold, so it cannot prove it.
+        let stranger = StubMeet::new(&[77], 0xC3);
+        let code = StubMeet::code_of(2, MEET_WINDOW);
+        let (a, b, _, sent_b) = meet_pair(stranger.clone(), StubMeet::new(&[2], 0xB2), Some(code)).await;
+        assert!(matches!(b.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(matches!(a.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        // The member sent a nonce and a proof, and nothing that names it: no greeting.
+        assert!(sent_b.lock().unwrap().iter().all(|m| !matches!(m, Control::Welcome { .. } | Control::Hello { .. })));
+        // A code no circle of the member has is refused at the offer, before any answer.
+        let (a, b, _, sent_b) =
+            meet_pair(stranger, StubMeet::new(&[2], 0xB2), Some(StubMeet::code_of(77, MEET_WINDOW))).await;
+        assert!(matches!(b.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(matches!(a.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(sent_b.lock().unwrap().iter().all(|m| matches!(m, Control::Close { .. })));
+    }
+
+    #[tokio::test]
+    async fn a_dialer_without_a_code_and_a_columba_peer_are_refused_when_circles_are_set() {
+        let (a, b, sent_a, _) = meet_pair(StubMeet::new(&[2], 0xA1), StubMeet::new(&[2], 0xB2), None).await;
+        assert!(matches!(a.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(sent_a.lock().unwrap().is_empty(), "nothing is sent without a code to offer");
+        // The listener, which never hears from it, ends when the link closes.
+        assert!(b.outcome.is_err());
+        let meet: Arc<dyn contract::Meet> = StubMeet::new(&[2], 0xB2);
+        let mut columba = ColumbaLink { address: BleAddress::new([3; 6]), peer_identity: Some(BleIdentity::new([5; 16])), sent_identity: None };
+        let refused = drive_handshake_meet(&mut columba, HandshakeRole::Listener, meet_local(2, linux()), None, Some(meet)).await;
+        assert_eq!(refused, Err(HandshakeFailure::Aborted(CloseReason::Incompatible)));
+        // Without circles the same Columba peer still settles as before.
+        let open = drive_handshake_meet(&mut columba, HandshakeRole::Listener, meet_local(2, linux()), None, None).await;
+        assert!(open.is_ok());
+    }
+
+    // cache: group-only-links (step 5, the Nearby invite exception)
+    /// A dialer that saw only a Nearby advert (no circle code) greets a listener, each with its own meet.
+    async fn nearby_pair(
+        dialer: Arc<StubMeet>,
+        listener: Arc<StubMeet>,
+    ) -> (HandshakeDone<LoopbackLink>, HandshakeDone<LoopbackLink>, Arc<Mutex<std::vec::Vec<Control>>>, Arc<Mutex<std::vec::Vec<Control>>>) {
+        let (mut a, b) = link_pair(BleAddress::new([0xAA; 6]), BleAddress::new([0xBB; 6]));
+        a.nearby = true;
+        let (sent_a, sent_b) = (a.sent.clone(), b.sent.clone());
+        let d: Arc<dyn contract::Meet> = dialer;
+        let l: Arc<dyn contract::Meet> = listener;
+        let dialer_task = run_handshake_task(a, HandshakeRole::Dialer, meet_local(1, mac()), BleAddress::new([0xBB; 6]), Origin::Dialed, None, Some(d));
+        let listener_task = run_handshake_task(b, HandshakeRole::Listener, meet_local(2, linux()), BleAddress::new([0xAA; 6]), Origin::Accepted, None, Some(l));
+        let (done_a, done_b) = tokio::join!(dialer_task, listener_task);
+        (done_a, done_b, sent_a, sent_b)
+    }
+
+    #[tokio::test]
+    async fn two_open_nearby_pages_link_a_stranger_with_no_stable_identity_in_any_form() {
+        use contract::Meet as _;
+        let (a, b) = (StubMeet::with_page(&[], 0xA1, [1, 0, 0, 0]), StubMeet::with_page(&[], 0xB2, [2, 0, 0, 0]));
+        let (da, db, sent_a, sent_b) = nearby_pair(a.clone(), b.clone()).await;
+        let (peer_a, _) = da.outcome.expect("the dialer settles");
+        let (peer_b, _) = db.outcome.expect("the listener settles");
+        // Each end knows the other only by the window identity in its greeting; both hold the one slot.
+        assert_eq!(peer_a.identity, BleIdentity::new([0xB2; 16]));
+        assert_eq!(peer_b.identity, BleIdentity::new([0xA1; 16]));
+        assert!(da.nearby.is_some() && db.nearby.is_some());
+        assert!(a.nearby_claim().is_none() && b.nearby_claim().is_none(), "the slot is taken on both ends");
+        // No message carries the stable identity (1s or 2s), clear or masked, and none is a circle proof message.
+        for (sent, stable) in [(&sent_a, [1u8; 16]), (&sent_b, [2u8; 16])] {
+            for msg in sent.lock().unwrap().iter() {
+                let mut buf = [0u8; contract::CONTROL_MAX_LEN];
+                let n = msg.encode(&mut buf).unwrap();
+                assert!(!buf[..n].windows(16).any(|w| w == stable), "stable identity found in {msg:?}");
+                assert!(!matches!(
+                    msg,
+                    Control::Meet(contract::MeetControl::Offer { .. } | contract::MeetControl::Answer { .. } | contract::MeetControl::Confirm { .. } | contract::MeetControl::Id { .. })
+                ));
+            }
+        }
+        assert!(matches!(sent_a.lock().unwrap()[0], Control::Meet(contract::MeetControl::Nearby { marker: [1, 0, 0, 0] })));
+        // Dropping the links frees the slots.
+        drop(da.nearby);
+        drop(db.nearby);
+        assert!(a.nearby_claim().is_some() && b.nearby_claim().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_stranger_is_refused_when_the_page_is_closed_or_the_slot_is_taken() {
+        // The listener's page is closed: it refuses and sends no greeting.
+        let (da, db, _, sent_b) = nearby_pair(StubMeet::with_page(&[], 0xA1, [1, 0, 0, 0]), StubMeet::new(&[2], 0xB2)).await;
+        assert!(matches!(db.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(da.outcome.is_err());
+        assert!(sent_b.lock().unwrap().iter().all(|m| matches!(m, Control::Close { .. })));
+        // The dialer's own page is closed: it never opens, and nothing is sent but a close.
+        let (da, _, sent_a, _) = nearby_pair(StubMeet::new(&[], 0xA1), StubMeet::with_page(&[], 0xB2, [2, 0, 0, 0])).await;
+        assert!(da.outcome.is_err());
+        assert!(sent_a.lock().unwrap().iter().all(|m| matches!(m, Control::Close { .. })));
+        // A second stranger is refused while the slot is taken.
+        let b = StubMeet::with_page(&[], 0xB2, [2, 0, 0, 0]);
+        let first = nearby_pair(StubMeet::with_page(&[], 0xA1, [1, 0, 0, 0]), b.clone()).await;
+        assert!(first.0.outcome.is_ok() && first.1.outcome.is_ok());
+        let (second, second_listener, _, _) = nearby_pair(StubMeet::with_page(&[], 0xC3, [3, 0, 0, 0]), b).await;
+        assert!(matches!(second_listener.outcome, Err(HandshakeFailure::Aborted(CloseReason::Incompatible))));
+        assert!(second.outcome.is_err());
+    }
 }

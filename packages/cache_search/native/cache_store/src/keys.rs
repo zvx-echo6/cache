@@ -76,6 +76,12 @@ impl PublicKey {
         Ok(Self(key.to_bytes()))
     }
 
+    /// The same point as an X25519 public key (its Montgomery form), for the exchange with [`SecretKey::to_x25519_secret`].
+    pub fn to_x25519_public(&self) -> [u8; 32] {
+        // The bytes were checked to be a valid point when the key was made, so this cannot fail.
+        VerifyingKey::from_bytes(&self.0).map(|k| k.to_montgomery().to_bytes()).unwrap_or([0; 32])
+    }
+
     /// Whether `signature` is this key's (strict) signature over `message`.
     pub fn verify(&self, message: &[u8], signature: &Signature) -> Result<(), SignatureError> {
         let key = VerifyingKey::from_bytes(&self.0).map_err(|_| SignatureError)?;
@@ -194,6 +200,12 @@ impl SecretKey {
     /// A signature over `msg`.
     pub fn sign(&self, msg: &[u8]) -> Signature {
         Signature(self.0.sign(msg))
+    }
+    /// The X25519 secret that goes with [`PublicKey::to_x25519_public`]: the first half of SHA-512 of the seed. These bytes are
+    /// unclamped; `x25519_dalek::StaticSecret::from` clamps them when it does the exchange. Use them only for that exchange, and
+    /// keep them as secret as the key itself.
+    pub fn to_x25519_secret(&self) -> [u8; 32] {
+        self.0.to_scalar_bytes()
     }
 }
 impl Debug for SecretKey {
@@ -326,5 +338,24 @@ mod tests {
         assert_eq!(bytes, public.as_bytes());
         assert!("foobarbaz".parse::<PublicKey>().is_err());
         assert!(PublicKey::try_from(&[1u8; 31][..]).is_err());
+    }
+
+    /// The X25519 form of a key pair: pinned values, the public half is the secret's own X25519 public key, and the exchange agrees both ways.
+    #[test]
+    fn x25519_conversion_known_answer_and_agreement() {
+        use x25519_dalek::{PublicKey as XPublic, StaticSecret};
+        let a = SecretKey::from_bytes(&[7; 32]);
+        let b = SecretKey::from_bytes(&[9; 32]);
+        let hex = |b: &[u8]| data_encoding::HEXLOWER.encode(b);
+        assert_eq!(hex(&a.to_x25519_secret()), "2fad39fefd7fa3e200a9c626eef599e61a2d055c48a8288a4e7e4c4bca3928f8");
+        assert_eq!(hex(&a.public().to_x25519_public()), "761d88ec830413919dfe9d4d1d56f17e653c8c994082df5b137b90a0ae6edf74");
+        for k in [&a, &b] {
+            let x = StaticSecret::from(k.to_x25519_secret());
+            assert_eq!(XPublic::from(&x).to_bytes(), k.public().to_x25519_public());
+        }
+        let ab = StaticSecret::from(a.to_x25519_secret()).diffie_hellman(&XPublic::from(b.public().to_x25519_public()));
+        let ba = StaticSecret::from(b.to_x25519_secret()).diffie_hellman(&XPublic::from(a.public().to_x25519_public()));
+        assert_eq!(ab.as_bytes(), ba.as_bytes());
+        assert_ne!(ab.as_bytes(), &[0u8; 32]);
     }
 }

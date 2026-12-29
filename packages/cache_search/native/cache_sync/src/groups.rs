@@ -1703,6 +1703,23 @@ impl Inner {
         self.net.group_rid().ok_or_else(|| anyhow!(NO_RETICULUM))
     }
 
+    /// The circle of every group is given to the network again (after a change of the rosters or of a key). A group's circle comes from
+    /// its current epoch's key only: a removed member never receives the next key, so its codes stop matching at once. A group with no
+    /// key for its current epoch (a member that missed a rotation) has no circle until the key arrives.
+    pub(crate) fn groups_circles_changed(&self) {
+        let rows: Vec<([u8; 16], [u8; 32])> = {
+            let s = self.groups.saved.lock().unwrap();
+            s.groups
+                .iter()
+                .filter_map(|g| {
+                    let key = g.keys.get(g.chain.head().epoch)?;
+                    Some((g.id(), cache_store::meet::group_circle_secret(&key.key)))
+                })
+                .collect()
+        };
+        self.net.group_set_circles(rows);
+    }
+
     /// The members of every group are given to the network again (after any change of the rosters).
     pub(crate) fn groups_members_changed(&self) {
         let me = self.device.public();
@@ -1728,6 +1745,7 @@ impl Inner {
             }
         }
         self.net.group_set_members(rows.into_iter().map(|(dev, (rid, groups))| (dev.to_string(), rid, groups)).collect());
+        self.groups_circles_changed();
         if self.group_exchange {
             if let Err(error) = self.reconcile_group_routes() {
                 self.note(format!("Could not retire group sync routes: {error:#}"));
@@ -3727,6 +3745,8 @@ impl Inner {
                 }
                 g.keys.accept(key, &g.chain).map_err(|e| anyhow!("the group key was refused: {e}"))?;
                 self.groups.save(&s)?;
+                drop(s);
+                self.groups_circles_changed();
                 Ok(b"ok".to_vec())
             }
             None => {
@@ -3809,6 +3829,8 @@ impl Inner {
                         if r.key.epoch == epoch && current.epoch == epoch && current.member(&peer).is_some()
                             && g.keys.accept(r.key, &g.chain).is_ok() {
                             let _ = inner.groups.save(&s);
+                            drop(s);
+                            inner.groups_circles_changed();
                             return;
                         }
                     }

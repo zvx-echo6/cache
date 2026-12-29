@@ -322,6 +322,10 @@ pub trait Transport: Send + Sync + 'static {
     /// The devices of the groups this device is in, each with its public identity and its groups: who may use the group paths
     /// without being linked. An empty group list means roster recovery only for a former member in retained history.
     fn group_set_members(&self, _rows: Vec<GroupMemberRow>) {}
+    /// The circle of every group this device is in: the group id and the circle secret from the group's current epoch key (the whole
+    /// list each time). With the circle of each linked device (which the transport computes itself) these are what a Bluetooth link may
+    /// be made with ([`cache_rns::RnsNode::set_circles`]).
+    fn group_set_circles(&self, _circles: Vec<([u8; 16], [u8; 32])>) {}
     /// Devices that just left a roster and must still be reached by this device's own requests (told they were removed, or handed a
     /// leave note): not members, so nothing they send is answered. The whole list each time.
     fn group_set_departing(&self, _rows: Vec<GroupMemberRow>) {}

@@ -16,6 +16,7 @@ pub use announce::{
 };
 pub use classification::{ClassifiedInboundPacket, DataPacket, DataPacketHash, Ingress};
 pub use forward::PacketToForward;
+pub(crate) use forward::{hub_may_carry, hub_may_carry_packet}; // cache: group-only-links (members across a hub)
 pub use links::ForwardedLinkRequestBody;
 pub(crate) use outcome::{AcceptedAnnounceEffect, IngestEffects};
 pub use outcome::{
