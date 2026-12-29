@@ -15,11 +15,14 @@
 ///
 /// The expansion is idempotent. The voices say "U.S." as the letters U and S (see KokoroPhonemizer for the Kokoro voice).
 ///
-/// A short all-capital name (2 to 5 capital letters, as a saved place "ISR") is spelled out, as the dotted letters the voices
-/// already say one by one ("ISR" -> "I.S.R."), not read as a word ("isser"). The road references above are expanded first, so
-/// they keep their wording; the compass points and AM/PM (see [_notSpelled]) are left as they are, and so are mixed-case words,
-/// lowercase words and all-capital words of 6 letters or more.
-String expandRoadRefs(String text) {
+/// A short all-capital name (2 to 5 capital letters, as a saved place "ISR") that is not a word is spelled out, as the dotted
+/// letters the voices already say one by one ("ISR" -> "I.S.R."), not read as a word ("isser"). Whether it is a word is for
+/// [isWord] to say (given the lowercase token; the big pronunciation lexicon of the Kokoro voice): "HOME", "WORK", "GYM" and "MOM"
+/// are words and stay as typed. Without [isWord] (the lexicon is not on the phone yet) nothing is spelled and the token goes on to
+/// the voice's own handling. The road references above are expanded first, so they keep their wording; the compass points and
+/// AM/PM (see [_notSpelled]) are left as they are, and so are mixed-case words, lowercase words and all-capital words of 6 letters
+/// or more.
+String expandRoadRefs(String text, {bool Function(String lowercaseWord)? isWord}) {
   return text
       .replaceAllMapped(_us, (m) => 'U.S. ${m[1]}')
       .replaceAllMapped(_interstate, (m) => 'Interstate ${m[1]}')
@@ -27,7 +30,11 @@ String expandRoadRefs(String text) {
       .replaceAllMapped(_idaho, (m) => 'Idaho ${m[1]}')
       .replaceAllMapped(_highway, (m) => 'Highway ${m[1]}')
       .replaceAllMapped(_county, (m) => 'County Road ${m[1]}')
-      .replaceAllMapped(_allCaps, (m) => _notSpelled.contains(m[0]) ? m[0]! : '${m[0]!.split('').join('.')}.');
+      .replaceAllMapped(_allCaps, (m) {
+    final token = m[0]!;
+    if (isWord == null || _notSpelled.contains(token) || isWord(token.toLowerCase())) return token;
+    return '${token.split('').join('.')}.';
+  });
 }
 
 /// 2 to 5 capital letters standing alone (not part of a longer word, a dotted initialism or a number).

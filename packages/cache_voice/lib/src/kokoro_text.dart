@@ -130,7 +130,7 @@ class KokoroPhonemizer {
       current = StringBuffer();
     }
 
-    for (final chunk in expandRoadRefs(text).split(RegExp(r'\s+'))) {
+    for (final chunk in expandRoadRefs(text, isWord: lexicon.contains).split(RegExp(r'\s+'))) {
       if (chunk.isEmpty) continue;
       // An initialism ("U.S.") is its letters, said one by one; its dots are not the end of a sentence.
       final initialism = _initialism.firstMatch(chunk);

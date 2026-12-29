@@ -113,29 +113,41 @@ void main() {
     expect(expandRoadRefs('Turn onto Hwy 20.'), 'Turn onto Highway 20.');
     expect(expandRoadRefs('Turn onto HWY 20.'), 'Turn onto Highway 20.');
     expect(expandRoadRefs('Turn onto CR 12.'), 'Turn onto County Road 12.');
-    expect(expandRoadRefs('Bring your id 55 times and the ID card.'), 'Bring your id 55 times and the I.D. card.', reason: 'a short all-capital word is spelled');
+    expect(expandRoadRefs('Bring your id 55 times and the ID card.'), 'Bring your id 55 times and the ID card.', reason: 'without a word list nothing is spelled');
     expect(expandRoadRefs('Give it to us. Come with us 5 minutes later. I was there.'), 'Give it to us. Come with us 5 minutes later. I was there.');
     expect(expandRoadRefs('Turn onto U.S. 30.'), 'Turn onto U.S. 30.', reason: 'already expanded: nothing changes');
     expect(expandRoadRefs(expandRoadRefs('US 30 and I-84')), 'U.S. 30 and Interstate 84');
   });
 
-  test('short all-capital names (2 to 5 letters) are spelled letter by letter, for both voices', () {
-    expect(expandRoadRefs('Turn left to ISR.'), 'Turn left to I.S.R..');
-    expect(expandRoadRefs('Turn left to ISR on US 95'), 'Turn left to I.S.R. on U.S. 95');
-    expect(expandRoadRefs('Take I-84 to ISR'), 'Take Interstate 84 to I.S.R.');
-    expect(expandRoadRefs('Head to Boise'), 'Head to Boise', reason: 'mixed case is a word');
-    expect(expandRoadRefs('Head to boise isr'), 'Head to boise isr', reason: 'lowercase is a word');
-    expect(expandRoadRefs('Head to BOISE'), 'Head to B.O.I.S.E.', reason: 'five letters are spelled');
-    expect(expandRoadRefs('Head to ABCDEF'), 'Head to ABCDEF', reason: 'six capitals stay a word');
-    expect(expandRoadRefs('Go NE then SW at 8 AM'), 'Go NE then SW at 8 AM', reason: 'compass points and AM/PM are left');
-    expect(expandRoadRefs('Turn onto ID 55'), 'Turn onto Idaho 55', reason: 'road references keep their wording');
-    expect(expandRoadRefs('Turn onto U.S. 30 and I.S.R.'), 'Turn onto U.S. 30 and I.S.R.', reason: 'already spelled');
-    expect(expandRoadRefs(expandRoadRefs('Go to ISR')), 'Go to I.S.R.');
-    expect(expandRoadRefs('Go to MyISR and ISRx'), 'Go to MyISR and ISRx');
+  test('short all-capital names that are not words are spelled letter by letter; words, and everything without a word list, stay', () {
+    // The word list stands in for the big Kokoro lexicon: "home", "work", "gym", "mom" are words, "isr" and "boise" are not, "id" is not.
+    const words = {'home', 'work', 'gym', 'mom', 'turn', 'left', 'to', 'on', 'at', 'then'};
+    bool isWord(String w) => words.contains(w);
+    String x(String t) => expandRoadRefs(t, isWord: isWord);
+    expect(x('Turn left to ISR.'), 'Turn left to I.S.R..');
+    expect(x('Turn left to ISR on US 95'), 'Turn left to I.S.R. on U.S. 95');
+    expect(x('Take I-84 to ISR'), 'Take Interstate 84 to I.S.R.');
+    expect(x('Turn left to HOME'), 'Turn left to HOME', reason: 'a word typed in capitals stays a word');
+    expect(x('Go to WORK, GYM or MOM'), 'Go to WORK, GYM or MOM');
+    expect(x('Turn left to Boise, ID'), 'Turn left to Boise, I.D.', reason: 'ID is letters');
+    expect(x('Turn onto ID 55'), 'Turn onto Idaho 55', reason: 'road references keep their wording');
+    expect(x('Head to Boise'), 'Head to Boise', reason: 'mixed case is a word');
+    expect(x('Head to boise isr'), 'Head to boise isr', reason: 'lowercase is a word');
+    expect(x('Head to BOISE'), 'Head to B.O.I.S.E.', reason: 'five letters that are not a word are spelled');
+    expect(x('Head to ABCDEF'), 'Head to ABCDEF', reason: 'six capitals stay a word');
+    expect(x('Go NE then SW at 8 AM'), 'Go NE then SW at 8 AM', reason: 'compass points and AM/PM are left');
+    expect(x('Turn onto U.S. 30 and I.S.R.'), 'Turn onto U.S. 30 and I.S.R.', reason: 'already spelled');
+    expect(x(x('Go to ISR')), 'Go to I.S.R.');
+    expect(x('Go to MyISR and ISRx'), 'Go to MyISR and ISRx');
+    // No word list (the big lexicon is not on the phone yet): nothing is spelled, the token goes on to the voice as it is.
+    expect(expandRoadRefs('Turn left to ISR.'), 'Turn left to ISR.');
+    expect(expandRoadRefs('Turn left to ISR on US 95'), 'Turn left to ISR on U.S. 95');
   });
 
-  test('a spelled name is its letters to Kokoro and ends the sentence when a period follows', () {
-    final l = lexicon()..addFile('i ˈI\ns ˈɛs\nr ˈɑɹ\nisr ˈɪsɚ\nturn tˈɜɹn\nleft lˈɛft\nto tˈu\n');
+  test('a spelled name is its letters to Kokoro and ends the sentence when a period follows; a word typed in capitals is read as the word', () {
+    final l = lexicon()..addFile('i ˈI\ns ˈɛs\nr ˈɑɹ\nhome hˈOm\nto tˈu\n');
+    final home = KokoroPhonemizer(lexicon: l, tokens: tokens, espeak: _FakeEspeak({})).phonemize('Turn left to HOME.');
+    expect(_decode(home.sentences.single), contains('hˈOm'), reason: 'a word in the lexicon is said as the word');
     final p = KokoroPhonemizer(lexicon: l, tokens: tokens, espeak: _FakeEspeak({}));
     final r = p.phonemize('Turn left to ISR. Turn left.');
     expect(r.sentences, hasLength(2));
@@ -143,6 +155,7 @@ void main() {
     expect(s, contains('ˈI ˈɛs ˈɑɹ'), reason: 'the letters I, S and R');
     expect(s, isNot(contains('ˈɪsɚ')), reason: 'not the word');
     expect(r.silent, 0);
+    expect(r.words, greaterThanOrEqualTo(5));
   });
 
   test('"U.S." is the letters U and S, and its dots do not end the sentence', () {
