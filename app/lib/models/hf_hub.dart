@@ -23,7 +23,10 @@ class HfModel {
 /// One downloadable model file (a single .gguf): in a Hugging Face repository, or at a direct address ([url]: a file Cache
 /// publishes itself, such as its tuned models). Either way it is checked against its SHA-256 when one is given.
 class HfFile {
-  const HfFile({required this.repo, required this.path, required this.size, this.sha256, this.revision = 'main', this.url});
+  const HfFile({required this.repo, required this.path, required this.size, this.sha256, this.revision = 'main', this.url, this.vocab});
+
+  /// The vocabulary sidecar downloaded with a `.litertlm` model in the same task (saved beside it as `<model file>.vocab`).
+  final HfFile? vocab;
 
   /// A file at a direct address (https) instead of in [repo]; [repo] is then empty.
   final Uri? url;

@@ -306,7 +306,8 @@ class ModelDownloads extends ChangeNotifier {
     current = f;
     await _moveOldPart(f);
     done = partBytes(f);
-    total = f.size;
+    final vocab = f.vocab;
+    total = f.size + (vocab?.size ?? 0);
     verifying = false;
     _cancel = CancelToken();
     notifyListeners();
@@ -322,7 +323,7 @@ class ModelDownloads extends ChangeNotifier {
         cancel: _cancel,
         onProgress: (d, t) {
           done = d;
-          total = t;
+          total = t + (vocab?.size ?? 0);
           _gotBytes = true;
           notifyListeners();
         },
@@ -332,13 +333,44 @@ class ModelDownloads extends ChangeNotifier {
         },
       );
       final dest = File('${app.modelsDir!.path}${Platform.pathSeparator}${f.fileName}');
+      // A .litertlm model's vocabulary comes in the same task (one progress, one cancel), checked against its sha-256. Nothing is
+      // put in the models folder until both files are verified; a failure here leaves only the partial files in .partial.
+      final vocabPart = vocab == null ? null : _partFor(vocab);
+      if (vocab != null && vocabPart != null) {
+        verifying = false;
+        await vocabPart.parent.create(recursive: true);
+        await downloader.download(
+          url: hub.downloadUrl(vocab),
+          part: vocabPart,
+          expectedSha256: vocab.sha256,
+          cancel: _cancel,
+          onProgress: (d, t) {
+            done = f.size + d;
+            total = f.size + t;
+            _gotBytes = true;
+            notifyListeners();
+          },
+          onVerifying: () {
+            verifying = true;
+            notifyListeners();
+          },
+        );
+      }
       final published = diagnosticBegin(recording, DiagnosticOperation.publish, suboperation: DiagnosticSuboperation.modelPublish);
       try {
+        // The sidecar first: the model, which is what the lists show, appears only when its vocabulary is already beside it.
+        if (vocabPart != null) await renameOver(vocabPart, '${dest.path}.vocab');
         await renameOver(part, dest.path);
         published?.event(DiagnosticPhase.published, flags: {DiagnosticFlag.published: true, DiagnosticFlag.verified: downloaded.verified});
         published?.end(DiagnosticOutcome.succeeded);
       } catch (_) {
         published?.end(DiagnosticOutcome.failed, reason: DiagnosticReason.io);
+        // No sidecar without its model.
+        if (vocabPart != null && !dest.existsSync()) {
+          try {
+            File('${dest.path}.vocab').deleteSync();
+          } catch (_) {}
+        }
         rethrow;
       }
       await app.refreshModels();
@@ -475,7 +507,7 @@ class ModelDownloads extends ChangeNotifier {
       unawaited(_removeRemote(f));
       return;
     }
-    for (final p in [_partFor(f), _oldPartFor(f)]) {
+    for (final p in [_partFor(f), _oldPartFor(f), if (f.vocab != null) _partFor(f.vocab!)]) {
       try {
         if (p.existsSync()) p.deleteSync();
       } catch (_) {}

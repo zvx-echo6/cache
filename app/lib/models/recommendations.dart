@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart' show rootBundle;
 
+import '../litert/litert_flag.dart';
 import '../net/fetch.dart';
 import 'hf_hub.dart';
 
@@ -104,7 +105,11 @@ class ModelRecommendation {
     this.licence,
     this.settings = ModelSettings.none,
     this.uncensored = false,
+    this.vocab,
   });
+
+  /// The vocabulary sidecar of a `.litertlm` model (saved beside it as `<file>.vocab`); null for a `.gguf`.
+  final HfFile? vocab;
 
   /// An uncensored model: its row carries the "Uncensored" tag (an Experimental entry is not uncensored by being there).
   final bool uncensored;
@@ -137,16 +142,32 @@ class ModelRecommendation {
   /// One plain line about the model.
   final String note;
 
-  HfFile get hfFile => HfFile(repo: repo, path: file, size: size, sha256: sha256, revision: revision, url: url);
+  HfFile get hfFile => HfFile(repo: repo, path: file, size: size, sha256: sha256, revision: revision, url: url, vocab: vocab);
 
-  /// Null when an entry lacks what a download needs or has a kind this app does not know.
-  static ModelRecommendation? fromJson(Object? j) {
+  /// The vocabulary sidecar of a `.litertlm` entry: `{"url": https, "size": int > 0, "sha256": 64 hex}`, a direct address with its
+  /// checksum like any direct model file. Null when it is not that; it is saved beside the model as `<model file>.vocab`.
+  static HfFile? _vocabFromJson(Object? v, String modelFile) {
+    if (v is! Map) return null;
+    final url = v['url'] is String ? Uri.tryParse(v['url'] as String) : null;
+    final size = v['size'], sha = v['sha256'];
+    if (url == null || url.scheme != 'https' || url.host.isEmpty) return null;
+    if (size is! int || size <= 0 || sha is! String || !RegExp(r'^[0-9a-f]{64}$').hasMatch(sha)) return null;
+    return HfFile(repo: '', path: '$modelFile.vocab', size: size, sha256: sha, url: url);
+  }
+
+  /// Null when an entry lacks what a download needs or has a kind this app does not know. A `.litertlm` entry is taken only when
+  /// [liteRt] (the app has LiteRT built in) and it carries a valid `vocab`.
+  static ModelRecommendation? fromJson(Object? j, {bool liteRt = kLiteRt}) {
     if (j is! Map) return null;
     final name = j['name'], repo = j['repo'], file = j['file'], size = j['size'], sha = j['sha256'], note = j['note'];
     final kind = RecommendationKind.byId(j['kind']);
     final url = j['url'] is String ? Uri.tryParse(j['url'] as String) : null;
     final direct = url != null && url.scheme == 'https' && url.host.isNotEmpty;
-    if (name is! String || file is! String || !file.toLowerCase().endsWith('.gguf')) return null;
+    if (name is! String || file is! String) return null;
+    final isLiteRtFile = file.toLowerCase().endsWith('.litertlm');
+    if (!file.toLowerCase().endsWith('.gguf') && !(isLiteRtFile && liteRt)) return null;
+    final vocab = isLiteRtFile ? _vocabFromJson(j['vocab'], file) : null;
+    if (isLiteRtFile && vocab == null) return null;
     if (!direct && (repo is! String || !repo.contains('/'))) return null;
     if (j['url'] != null && !direct) return null;
     if (size is! int || size <= 0 || kind == null) return null;
@@ -168,6 +189,7 @@ class ModelRecommendation {
       licence: j['licence'] is String ? j['licence'] as String : null,
       settings: ModelSettings.fromJson(j['settings']),
       uncensored: j['uncensored'] == true,
+      vocab: vocab,
     );
   }
 }
@@ -182,14 +204,18 @@ class ModelRecommendation {
 ///   {"name": "...", "url": "https://...", "file": "x.gguf", "size": 123, "sha256": "required", ...}]}
 /// ```
 ///
+/// A `.litertlm` entry is `{"name": "...", "url": "https://...", "file": "x.litertlm", "size": 123, "sha256": "required", "kind": "...",
+/// "vocab": {"url": "https://...", "size": 123, "sha256": "required"}, ...}`; it is left out by an app without LiteRT built in
+/// ([liteRt]; the build's CACHE_LITERT by default) and when its `vocab` is missing or invalid.
+///
 /// Null when the text is not a file of [kRecommendationsFormat]. Entries this app cannot use are left out.
-List<ModelRecommendation>? parseRecommendations(String text) {
+List<ModelRecommendation>? parseRecommendations(String text, {bool liteRt = kLiteRt}) {
   try {
     final j = jsonDecode(text);
     if (j is! Map || (j['format'] != kRecommendationsFormat && j['format'] != 1) || j['models'] is! List) return null;
     return [
       for (final m in j['models'] as List)
-        ?ModelRecommendation.fromJson(m),
+        ?ModelRecommendation.fromJson(m, liteRt: liteRt),
     ];
   } catch (_) {
     return null;
@@ -198,9 +224,12 @@ List<ModelRecommendation>? parseRecommendations(String text) {
 
 /// The recommended models: the built-in copy at first, then the published list once it has been read (once per run).
 class RecommendedModels extends ChangeNotifier {
-  RecommendedModels({Future<String> Function()? builtIn, Future<String> Function()? fetch})
+  RecommendedModels({Future<String> Function()? builtIn, Future<String> Function()? fetch, this.liteRt = kLiteRt})
     : _builtIn = builtIn ?? (() => rootBundle.loadString(kRecommendedModelsAsset)),
       _fetch = fetch ?? _fetchPublished;
+
+  /// LiteRT is built into the app: `.litertlm` entries are taken (see [parseRecommendations]).
+  final bool liteRt;
 
   /// The app's list, made when first asked for; tests put their own here.
   static RecommendedModels get shared => _shared ??= RecommendedModels();
@@ -230,7 +259,7 @@ class RecommendedModels extends ChangeNotifier {
   Future<void> loadBuiltIn() async {
     if (models.isNotEmpty || _loading != null) return;
     try {
-      final b = parseRecommendations(await _builtIn());
+      final b = parseRecommendations(await _builtIn(), liteRt: liteRt);
       if (b != null && models.isEmpty) {
         models = b;
         notifyListeners();
@@ -243,7 +272,7 @@ class RecommendedModels extends ChangeNotifier {
 
   Future<void> _load() async {
     try {
-      final b = parseRecommendations(await _builtIn());
+      final b = parseRecommendations(await _builtIn(), liteRt: liteRt);
       if (b != null) {
         models = b;
         notifyListeners();
@@ -251,7 +280,7 @@ class RecommendedModels extends ChangeNotifier {
     } catch (_) {}
     if (!_builtInRead.isCompleted) _builtInRead.complete();
     try {
-      final r = parseRecommendations(await _fetch());
+      final r = parseRecommendations(await _fetch(), liteRt: liteRt);
       if (r != null) {
         models = r;
         fromNetwork = true;
