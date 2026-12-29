@@ -139,6 +139,9 @@ void main() {
     expect(s('Turn left to Boise ID'), 'Turn left to Boise ID', reason: 'no comma: this rule does not apply, and "id" is a word');
     expect(s('Turn onto ID 55'), 'Turn onto Idaho 55');
     expect(s('Turn onto Main St, ID 55'), 'Turn onto Main St, Idaho 55', reason: 'a number after it makes it a road reference');
+    expect(s('Turn left onto 4th St, NE'), 'Turn left onto 4th St, NE', reason: 'a compass point after a comma stays as it is, for the compass wording');
+    expect(s('Turn left onto 4th St, NW and 5th St, SE and 6th St, SW'), 'Turn left onto 4th St, NW and 5th St, SE and 6th St, SW');
+    expect(s('Turn left onto 4th St, NE then Boise, ID and Portland, OR'), 'Turn left onto 4th St, NE then Boise, I.D. and Portland, O.R.');
     expect(s('Turn left to Boise, Idaho'), 'Turn left to Boise, Idaho');
     expect(s('Go to Fargo, ND and Washington, DC'), 'Go to Fargo, N.D. and Washington, D.C.');
     expect(expandRoadRefs('Turn left to Boise, ID'), 'Turn left to Boise, I.D.', reason: 'a format rule: no word list needed');
