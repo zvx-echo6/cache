@@ -247,6 +247,21 @@ void main() {
     expect(find.text('Apache-2.0 (Gemma 4 E2B), fine-tuned by Cache'), findsOneWidget);
   });
 
+  testWidgets('a resting model shows as chosen, an active one as Active', (tester) async {
+    File('${app.modelsDir!.path}/gemma-4-E2B-it-Q4_K_M.gguf').writeAsBytesSync(List.filled(2048, 1));
+    await tester.runAsync(app.init);
+    app.resting = app.models.single;
+    await show(tester, ModelsScreen(app: app, memory: 8 * _gb));
+    expect(find.textContaining('Chosen · loads when you ask'), findsOneWidget);
+    expect(find.textContaining('Tap to use'), findsNothing);
+    expect(find.textContaining('Active'), findsNothing);
+    app.resting = null;
+    app.active = app.models.single;
+    await show(tester, ModelsScreen(app: app, memory: 8 * _gb));
+    expect(find.textContaining('Active'), findsOneWidget);
+    expect(find.textContaining('Chosen · loads when you ask'), findsNothing);
+  });
+
   testWidgets('the active model can be unloaded; Ask then says no model is loaded, with Load', (tester) async {
     File('${app.modelsDir!.path}/gemma-4-E2B-it-Q4_K_M.gguf').writeAsBytesSync(List.filled(2048, 1));
     await tester.runAsync(app.init);

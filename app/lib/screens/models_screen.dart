@@ -269,6 +269,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
     final k = context.t;
     final isActive = app.active?.path == m.path;
     final isLoading = app.loading?.path == m.path;
+    final isResting = app.active == null && app.failed == null && app.resting?.path == m.path;
     final unsupported = app.isUnsupported(m);
     String status;
     Color statusColor;
@@ -277,6 +278,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
       statusColor = k.secondary;
     } else if (isActive) {
       status = 'Active';
+      statusColor = k.ok;
+    } else if (isResting) {
+      status = 'Chosen · loads when you ask';
       statusColor = k.ok;
     } else if (unsupported) {
       status = 'Not supported: Cache needs a model that can use tools';
@@ -292,7 +296,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         borderRadius: BorderRadius.circular(16),
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
-          onTap: (unsupported || isActive || app.loading != null) ? null : () => app.activate(m),
+          onTap: (unsupported || isActive || app.loading != null) ? null : (isResting ? () => app.wake(force: true) : () => app.activate(m)),
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 56),
             child: Padding(
