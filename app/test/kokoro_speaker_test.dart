@@ -335,6 +335,15 @@ void main() {
   });
 
   group('PieceBuilder', () {
+    test('nearestWanted gives the prepared pieces closest in wording, best first', () {
+      final b = PieceBuilder(build: (p) async => PcmAudio(Int16List(10), 24000), canBuild: () => false);
+      b.want(['In 800 feet,', 'In half a mile,', 'In a quarter mile,', 'In 500 feet,', 'Turn left.']);
+      expect(b.nearestWanted('In 600 feet,'), unorderedEquals(['In 800 feet,', 'In 500 feet,']));
+      expect(b.nearestWanted('In 500 feet,', n: 1), ['In 500 feet,']);
+      expect(b.nearestWanted('x'), hasLength(2));
+      expect(PieceBuilder(build: (p) async => PcmAudio(Int16List(10), 24000), canBuild: () => false).nearestWanted('x'), isEmpty);
+    });
+
     test('the audio held is bounded: nothing more is built ahead at the byte limit, and abort lets everything go', () async {
       final built = <String>[];
       final logs = <String>[];

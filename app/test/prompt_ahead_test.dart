@@ -145,6 +145,32 @@ void main() {
       expect(g.promptsFor(nr).groups[1].prompts.first, startsWith('In half a mile, '));
     });
 
+    test('the second prompt is prepared as it is spoken at the first fix, for starts close to the first turn and at rounding boundaries', () {
+      MapRoute startingAt(double m) {
+        final j = Map<String, dynamic>.from(json);
+        final mans = [for (final x in (json['maneuvers'] as List).cast<Map<String, dynamic>>()) Map<String, dynamic>.from(x)];
+        mans[0]['distance_m'] = m;
+        j['maneuvers'] = mans;
+        return MapRoute.fromJson(j);
+      }
+
+      for (final unit in [UnitSystem.imperial, UnitSystem.metric]) {
+        final fmt = Fmt(unit);
+        // Starts shorter than the nearest distance the later prompts are built for (240 m), and ones at boundaries of the wordings:
+        // 150 ft, 125 ft, 1000 ft, a quarter mile, 150 m, 95 m, 75 m.
+        for (final start in [45.0, 76.2, 91.44, 95.0, 114.3, 150.0, 152.4, 152.5, 200.0, 240.0, 304.8, 322.0, 322.5, 700.0]) {
+          final nr = startingAt(start);
+          final g = GuidanceEngine(fmt: fmt, mode: 'drive', destination: 'X', maneuvers: nr.maneuvers);
+          final prompts = g.promptsFor(nr).groups.first.prompts.toSet();
+          // The first fix is anywhere from the start to 60 m along; its prompt is the one the live engine says at that distance.
+          for (var along = 0.0; along <= 60 && along < start; along += 0.25) {
+            final d = start - along;
+            expect(prompts, contains('In ${fmt.spoken(d)}, turn left onto Road 1.'), reason: '$unit start $start m, first fix at $d m');
+          }
+        }
+      }
+    });
+
     test('metric and walking have their own distances', () {
       final metric = GuidanceEngine(fmt: const Fmt(UnitSystem.metric), mode: 'drive', destination: 'X', maneuvers: r.maneuvers).promptsFor(r);
       expect(metric.groups.first.prompts, containsAll(['In 800 meters, turn left onto Road 1.', 'In 300 meters, turn left onto Road 1.']));

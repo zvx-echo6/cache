@@ -52,6 +52,26 @@ class PieceBuilder {
   /// Whether [piece] is in the prepared set (the pieces wanted for later).
   bool isWanted(String piece) => _wanted.contains(piece);
 
+  /// The [n] prepared pieces closest in wording to [piece] (fewest single-character edits first), to see why it was not among
+  /// them. Only the text of prompts, which holds no coordinates.
+  List<String> nearestWanted(String piece, {int n = 2}) {
+    final scored = <(int, String)>[for (final p in _wanted.toSet()) (_edits(piece, p), p)]..sort((a, b) => a.$1.compareTo(b.$1));
+    return [for (final s in scored.take(n)) s.$2];
+  }
+
+  static int _edits(String a, String b) {
+    var prev = List<int>.generate(b.length + 1, (j) => j);
+    for (var i = 1; i <= a.length; i++) {
+      final cur = List<int>.filled(b.length + 1, 0)..[0] = i;
+      for (var j = 1; j <= b.length; j++) {
+        final cost = a.codeUnitAt(i - 1) == b.codeUnitAt(j - 1) ? 0 : 1;
+        cur[j] = [prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost].reduce((x, y) => x < y ? x : y);
+      }
+      prev = cur;
+    }
+    return prev[b.length];
+  }
+
   /// Where [piece] stands in the queue of pieces still to build: 1 is the next one built. Null when it is not wanted, or already
   /// built or failed (it is not waiting).
   int? wantedRank(String piece) {

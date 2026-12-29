@@ -144,7 +144,7 @@ class GuidanceEngine {
     // The first maneuver comes up at once when the drive starts close to it: the distance it will be said at is the first one
     // built (then the nearest to it), so the second prompt of the drive is ready as the opening is.
     final startToFirstM = ms.first.distanceM;
-    final nearFirst = startToFirstM < stages.first ? _spokenDistances(nearestTo: startToFirstM) : distances;
+    final nearFirst = startToFirstM < stages.first ? _spokenDistancesFromStart(startToFirstM) : distances;
     for (final m in ms.skip(1)) {
       final p = at(m);
       final clause = clauseFor(p);
@@ -200,6 +200,26 @@ class GuidanceEngine {
     final out = <String>[];
     for (final d in at) {
       final s = fmt.spoken(d);
+      if (!out.contains(s)) out.add(s);
+    }
+    return out;
+  }
+
+  /// How far into the first leg the first fix may already be when the second prompt of a drive is worked out, in metres.
+  static const double _firstFixSlackM = 60;
+
+  /// The wordings the second prompt of a drive can be said at when the start is [startToFirstM] from the maneuver it is for
+  /// (closer than the far stage, so it is due at the first fix). The prompt says the distance as it is when that fix is made:
+  /// the leg's length less what the first fix is along it, worded by the same [Fmt.spoken] the prompt is made with. Every metre
+  /// of that span is worded here, nearest the start first, so the text prepared is the text spoken even when the start is closer
+  /// than the nearest distance the later prompts are built for; then the usual wordings follow.
+  List<String> _spokenDistancesFromStart(double startToFirstM) {
+    final out = <String>[];
+    for (var d = startToFirstM; d >= math.max(0, startToFirstM - _firstFixSlackM); d -= 1) {
+      final s = fmt.spoken(d);
+      if (!out.contains(s)) out.add(s);
+    }
+    for (final s in _spokenDistances(nearestTo: startToFirstM)) {
       if (!out.contains(s)) out.add(s);
     }
     return out;

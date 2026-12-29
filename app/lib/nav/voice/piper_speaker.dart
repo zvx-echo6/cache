@@ -324,11 +324,14 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
       if (b.isReady(parts[i])) {
         readyAtOnce++;
       } else {
-        // Why this piece was not ready: counts only, never the words.
+        // Why this piece was not ready. A piece outside the prepared set also says its text and the two prepared pieces nearest it
+        // (prompt wording only: never a location).
         final rank = b.wantedRank(parts[i]);
         final words = parts[i].trim().split(RegExp(r'\s+')).length;
+        final queued = b.isWanted(parts[i]) && rank != null;
+        final near = queued ? '' : '; the piece is "${parts[i]}", the nearest prepared: ${b.nearestWanted(parts[i]).map((p) => '"$p"').join(', ')}';
         missed.add('piece ${i + 1} of ${parts.length} ($words word${words == 1 ? '' : 's'}) was not ready: '
-            '${b.isWanted(parts[i]) && rank != null ? '${_ordinal(rank)} in the queue, not built yet' : 'not in the prepared set'}');
+            '${queued ? '${_ordinal(rank!)} in the queue, not built yet' : 'not in the prepared set$near'}');
       }
       final f = b.need(parts[i]);
       futures.add(f);
