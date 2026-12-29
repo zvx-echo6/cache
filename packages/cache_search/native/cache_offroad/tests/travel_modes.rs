@@ -41,7 +41,7 @@ fn flat_world() -> MemPack {
 }
 
 fn env<'a>(pack: &'a MemPack, v: &'a Recorder) -> Env<'a> {
-    Env { pack, elevation: pack, valhalla: v, options: RouteOptions::default(), namer: None, version: "t".into() }
+    Env { pack, elevation: pack, valhalla: v, options: RouteOptions::default(), namer: None, version: "t".into(), track_grade: false }
 }
 
 #[test]

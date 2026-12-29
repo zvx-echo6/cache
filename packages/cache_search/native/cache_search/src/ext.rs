@@ -125,6 +125,9 @@ impl cache_navigate::TileStream for RegionStream {
     fn region_name(&self) -> Option<String> {
         self.0.region_names()
     }
+    fn track_grade(&self) -> bool {
+        self.0.track_grade()
+    }
 }
 
 /// The regions engine as the places core's feed: before a search it fetches and merges the places tiles around the

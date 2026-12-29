@@ -182,7 +182,7 @@ class RoutePanel extends StatelessWidget {
                       child: _RouteCard(index: i, route: nav.routes[i], selected: i == nav.routeIndex, fmt: fmt, onTap: () => nav.selectRoute(i)),
                     ),
                   if (nav.routes.isNotEmpty && elevation != null) elevation!,
-                  if (nav.route?.hasOffroad ?? false) _OffroadNote(route: nav.route!, fmt: fmt),
+                  if (nav.route case final r? when _OffroadNote.has(r)) _OffroadNote(route: r, fmt: fmt),
                   if (nav.route case final r? when r.notes.isNotEmpty) _RouteNotes(notes: r.notes),
                 ],
               ),
@@ -580,20 +580,29 @@ class _RouteCard extends StatelessWidget {
   }
 }
 
-/// What an off-road route asks of the person, before they start.
+/// What an off-road route asks of the person, before they start; also what a drive over unpaved road or track that may need 4WD says.
 class _OffroadNote extends StatelessWidget {
   const _OffroadNote({required this.route, required this.fmt});
 
   final MapRoute route;
   final Fmt fmt;
 
+  /// Whether the route has anything to say here.
+  static bool has(MapRoute r) => r.hasOffroad || r.totals.unpavedM > 0 || r.totals.hov3M > 0;
+
   @override
   Widget build(BuildContext context) {
     final k = context.t;
     final t = route.totals;
     final parts = <String>[
-      'Part of this route is off-road: ${fmt.distance(t.offroadM)}, shown dashed.',
-      if (t.ascentM > 0 || t.descentM > 0) 'Climb ${fmt.height(t.ascentM)}, descent ${fmt.height(t.descentM)}.',
+      if (route.hasOffroad) 'Part of this route is off-road: ${fmt.distance(t.offroadM)}, shown dashed.',
+      // A drive that goes on foot past the road end says how far (the long walk), in the person's units.
+      if (t.footM > 0) '${fmt.distance(t.footM)} on foot.',
+      if (route.hasOffroad && (t.ascentM > 0 || t.descentM > 0)) 'Climb ${fmt.height(t.ascentM)}, descent ${fmt.height(t.descentM)}.',
+      // A drive says how much of it is unpaved road, and how much is track that may need 4WD or high clearance (the latter only on
+      // tiles with track grade data), in the person's units. Advisories: the route is never cut or refused for them.
+      if (t.unpavedM > 0) 'Includes ${fmt.distance(t.unpavedM)} of unpaved road.',
+      if (t.hov3M > 0) 'Includes ${fmt.distance(t.hov3M)} of track that may need 4WD or high clearance.',
     ];
     return Padding(
       padding: const EdgeInsets.only(bottom: 6),

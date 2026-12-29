@@ -4,6 +4,12 @@
 //! D4 (Yellow Pine) and D6 (track to track) are pure Valhalla road routes: steps, summary and shape must be
 //! identical. D1 (wilderness start, 40 km) has an off-road lead leg whose cells differ by the layer-alignment
 //! effect (DESIGN-OFFROAD.md); its totals must agree to 2% and the road part is the same.
+//!
+//! Documented exception (2026-12-27): the reference server's Drive adds an off-road tail with its own mixed modes (vehicle, 4w, 2w,
+//! foot) past the road end. Cache's Drive now ends by geometry (a drivable road within `DRIVE_END_ROAD_M` of the destination is a plain
+//! road drive) and otherwise goes on foot after the road end, vehicle then foot only. No recorded case here has such a tail: D4 and D6
+//! are road to road, and D1's off-road part is a lead at the start, which keeps the old rule. A recorded Drive case with a tail at the
+//! destination would diverge from the reference by design (see tests/drive_geometry_end.rs).
 #![cfg(feature = "shim")]
 use cache_offroad::directions::*;
 use cache_offroad::shim::{config_for_tiles, ShimValhalla};
@@ -22,7 +28,7 @@ fn run(from: (f64, f64), to: (f64, f64)) -> Option<(Value, Directions)> {
     let pack = SqlitePack::open(Path::new(&pack)).unwrap();
     let elev = PmtilesElevation::open(Path::new(&elev)).unwrap();
     let v = ShimValhalla::load(Path::new(&lib), &config_for_tiles(Path::new(&tiles))).unwrap();
-    let e = Env { pack: &pack, elevation: &elev, valhalla: &v, options: RouteOptions::default(), namer: None, version: "test".into() };
+    let e = Env { pack: &pack, elevation: &elev, valhalla: &v, options: RouteOptions::default(), namer: None, version: "test".into(), track_grade: false };
     let d = e.directions(&DirectionsRequest::new(from, to, TravelMode::Drive));
     Some((d.to_json(), d))
 }

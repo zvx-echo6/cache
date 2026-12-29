@@ -1517,7 +1517,7 @@ class _CacheAppState extends State<CacheApp> {
     openUrl: hub.openUrl,
   );
   // The navigation voice: Joe on Android and iPhone (the phone's own voice says what it cannot), the phone's own voice elsewhere (nav/voice).
-  late final NavVoice _navVoice = NavVoice.forApp(phoneVoice: FlutterTtsSpeaker(), piper: plat.isAndroid || plat.isIOS, supportDir: () async => Directory(await appSupportPath()), policy: policy);
+  late final NavVoice _navVoice = NavVoice.forApp(phoneVoice: FlutterTtsSpeaker(), piper: plat.isAndroid || plat.isIOS, kokoro: plat.isAndroid, supportDir: () async => Directory(await appSupportPath()), policy: policy);
   // The map's search, routes and turn-by-turn guidance: on the core when it has them, on recorded answers for screenshots
   // (--dart-define=CACHE_NAV_DEMO=<folder>), never both.
   late final NavState nav = NavState(
@@ -1629,7 +1629,15 @@ class _CacheAppState extends State<CacheApp> {
     // Making a ZIM's PDFs searchable on this device.
     pdfIndexShared = pdfIndex;
     _guidanceAwake;
-    _navVoice.start(nav: nav, guiding: () => nav.guiding, routeShown: () => nav.routes.isNotEmpty);
+    _navVoice.start(
+      nav: nav,
+      guiding: () => nav.guiding,
+      routeShown: () => nav.routes.isNotEmpty,
+      routeKey: () => nav.route,
+      promptPlan: nav.promptPlan,
+      nextManeuver: () => nav.guiding ? nav.progress?.next?.index : null,
+      planRevision: () => nav.voiceNotesRevision,
+    );
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
     _lifecycle = AppLifecycleListener(

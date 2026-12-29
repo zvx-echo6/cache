@@ -8,6 +8,7 @@ import 'units.dart';
 import 'voice_guidance/voice_level.dart' show VoiceTravelGroup;
 import 'voice_guidance/voice_scheduler.dart';
 import 'voice_guidance/voice_tail.dart';
+import 'voice/prompt_ahead.dart';
 
 /// The picture for a maneuver: Valhalla's maneuver type names (and "via" for a stop) choose it.
 enum TurnIcon { start, straight, slightLeft, left, sharpLeft, slightRight, right, sharpRight, uTurn, roundabout, merge, ramp, exit, ferry, via, arrive, offroad }
@@ -47,9 +48,9 @@ String _sentence(String clause) => clause.isEmpty ? clause : '${clause[0].toUppe
 /// distance to it falls through three stages (far, near, at it), a stage is never said twice, and a stage that was already
 /// passed when the first fix came is skipped. Off-road legs are announced when they begin, with the way to head.
 class GuidanceEngine {
-  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice, this.maneuvers = const []}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)] {
+  GuidanceEngine({required this.fmt, required this.mode, required this.destination, this.voice, this.maneuvers = const [], this.dry = false}) : _steps = [for (final m in maneuvers) AheadStep.fromManeuver(m)] {
     final v = voice;
-    if (v == null) return;
+    if (v == null || dry) return;
     // The road notes need to know the way of travel and where the maneuvers and their turn prompts fall along the route.
     v.group = VoiceTravelGroup.of(mode);
     final points = <double>[];
@@ -72,6 +73,10 @@ class GuidanceEngine {
   /// The voice layer (landmarks and, later, the other notes). Null: the prompts are exactly the plain ones. It outlives a
   /// re-route (a new engine is made, the same scheduler is kept), so what was said stays said.
   final VoiceScheduler? voice;
+
+  /// A read-only engine, made only to work out the lines the voice may say ([promptsFor]): it never sets up the shared [voice]
+  /// (the maneuver points and way of travel the live engine owns) and nothing it asks of it is recorded.
+  final bool dry;
 
   /// The route's maneuvers, for the "then" tail of an at-turn prompt (the next one that needs action, with its lanes and the distance
   /// and time to it). Empty: the tail looks one maneuver ahead, at the progress answer's `then`.
@@ -120,6 +125,84 @@ class GuidanceEngine {
     final where = summary(route);
     final firstStep = first.isOffroad ? _sentence(clauseFor(first)) : _sentence(_asClause(first.spokenInstruction));
     return '$lead $where $firstStep';
+  }
+
+  /// Every prompt a drive along [route] can say, for the voice to have ready: the opening, and for each maneuver after the start
+  /// the far and near prompts at each distance they can be said at ([_spokenDistances]: "in half a mile", "in a quarter mile",
+  /// ...), then the at-turn prompt (and, for the arrival, the arrival line). These are the plain wordings ([update] with no voice
+  /// layer); a line the voice layer adds to ("... past the Shell station") shares its first piece with them.
+  RoutePrompts promptsFor(MapRoute route) {
+    ProgressManeuver at(Maneuver m) => ProgressManeuver(
+          index: m.index, kind: m.kind, type: m.type, instruction: m.instruction, streetNames: m.streetNames, streets: m.streets,
+          beginStreets: m.beginStreets, travel: m.travel, lat: m.lat, lon: m.lon, distanceM: 0, lengthM: m.distanceM, cardinal: m.cardinal,
+          bearingDeg: m.bearingDeg, elevGainM: m.elevGainM, elevLossM: m.elevLossM, gradeClass: m.gradeClass, lanes: m.lanes,
+        );
+    final ms = route.maneuvers;
+    if (ms.isEmpty) return const RoutePrompts();
+    final groups = <PromptGroup>[];
+    final distances = _spokenDistances();
+    // The first maneuver comes up at once when the drive starts close to it: the distance it will be said at is the first one
+    // built (then the nearest to it), so the second prompt of the drive is ready as the opening is.
+    final startToFirstM = ms.first.distanceM;
+    final nearFirst = startToFirstM < stages.first ? _spokenDistances(nearestTo: startToFirstM) : distances;
+    for (final m in ms.skip(1)) {
+      final p = at(m);
+      final clause = clauseFor(p);
+      final prompts = [for (final d in identical(m, ms[1]) ? nearFirst : distances) _sentence('in $d, $clause')];
+      if (m.type.startsWith('destination')) {
+        prompts.add(_sentence(_asClause(p.spokenInstruction)));
+        prompts.add('You have arrived${destination.isEmpty ? '' : ' at $destination'}.');
+      } else {
+        prompts.add(_sentence(clause));
+      }
+      prompts.addAll(_voicedLines(p, clause, identical(m, ms[1]) ? nearFirst : distances));
+      groups.add(PromptGroup(m.index, prompts));
+    }
+    return RoutePrompts(opening: [opening(route, at(ms.first))], groups: groups);
+  }
+
+  /// The lines the voice layer says for [p] beyond the plain ones (a lane clause or landmark on the near prompt, a "then ..." tail
+  /// and landmark on the at-turn prompt), made by the same code that makes them when they are said ([VoiceScheduler.nearPrompt],
+  /// [atLineForms]) and asked in a way that records nothing. The far prompt is always the plain line. Empty without a voice layer.
+  List<String> _voicedLines(ProgressManeuver p, String clause, List<String> distances) {
+    final v = voice;
+    if (v == null || !v.voiceOn) return const [];
+    final out = <String>[];
+    final lane = p.isArrival ? null : spokenLaneClause(p.lanes);
+    final nearWords = p.isArrival ? _arrivalClause(p, false) : clause;
+    for (final d in distances) {
+      out.add(v.nearPrompt(next: p, clause: nearWords, distance: d, plain: _sentence('in $d, $clause'), laneClause: lane));
+    }
+    final forms = atLineForms(
+      clause: p.isArrival ? _arrivalClause(p, true) : clause,
+      landmark: v.landmarkToPrepare(p),
+      tail: tailFor(p, null),
+      arrival: p.isArrival,
+    );
+    for (final f in forms) {
+      out.add(f.line);
+    }
+    return out;
+  }
+
+  /// Each way the distance to a maneuver is said, from the far stage down to a little under the near stage (a late fix says the near prompt a few tens of metres after its stage).
+  /// With [nearestTo], the wordings of the distances nearest to it come first (the order they are built in), not far to near.
+  List<String> _spokenDistances({double? nearestTo}) {
+    final st = stages;
+    final at = <double>[];
+    for (var d = st.first; d >= st[1] - 60; d -= 5) {
+      at.add(d);
+    }
+    if (nearestTo != null) {
+      final target = nearestTo.clamp(st[1] - 60, st.first).toDouble();
+      at.sort((a, b) => (a - target).abs().compareTo((b - target).abs()));
+    }
+    final out = <String>[];
+    for (final d in at) {
+      final s = fmt.spoken(d);
+      if (!out.contains(s)) out.add(s);
+    }
+    return out;
   }
 
   /// Seconds until the next turn prompt is due at [speedMps] (null: none ahead or not moving), for the voice layer's spacing.
@@ -182,7 +265,7 @@ class GuidanceEngine {
 
   /// The "then" that ends the at-turn prompt of [next]: the next maneuver that needs action (see [nextAction]), worded by
   /// [tailClause]. Null for an arrival, an off-road leg, or when nothing needing action follows.
-  Tail? tailFor(ProgressManeuver next, MapProgress p) {
+  Tail? tailFor(ProgressManeuver next, MapProgress? p) {
     if (next.isArrival || next.isOffroad) return null;
     final at = _steps.indexWhere((s) => s.index == next.index);
     final AheadStep from;
@@ -191,7 +274,7 @@ class GuidanceEngine {
       from = _steps[at];
       following = _steps.skip(at + 1);
     } else {
-      final then = p.then;
+      final then = p?.then;
       if (then == null) return null;
       from = AheadStep.fromProgress(next, lengthM: then.distanceM);
       following = [AheadStep.fromProgress(then, lengthM: 0)];

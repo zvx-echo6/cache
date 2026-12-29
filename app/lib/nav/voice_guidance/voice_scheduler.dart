@@ -51,6 +51,32 @@ class AtFit {
   final bool shortest;
 }
 
+/// One form an at-turn line can take: the [tail] wording in it (null: none), whether its [landmark] is in it, and the [line] itself.
+typedef AtForm = ({Tail? tail, bool landmark, String line});
+
+/// Every form the at-turn line of a maneuver can take, longest first (tail forms with the landmark, the shortest tail without it).
+/// [fitAtLine] picks one of these by speed, and the voice preparer builds the audio of all of them, so the same code produces the
+/// line that is said and the lines that are prepared.
+List<AtForm> atLineForms({required String clause, VoiceNote? landmark, Tail? tail, bool arrival = false}) {
+  final c = tail == null ? clause : firstSentence(clause);
+  final forms = tail == null ? <Tail?>[null] : <Tail?>[...tail.forms];
+  // A landmark that would take the line with its full tail past maxAtWords is left out for good.
+  final lmOk = landmark != null && (tail == null || wordCount(atLine(c, landmark, tail: tail.text)) <= maxAtWords);
+  final cands = <(Tail?, bool)>[
+    if (lmOk) ...[for (final f in forms) (f, true), (forms.last, false)] else for (final f in forms) (f, false),
+  ];
+  AtForm build((Tail?, bool) k) {
+    final String line;
+    if (k.$2) {
+      line = arrival ? _capital('$c, ${landmarkTail(landmark!)}') : atLine(c, landmark!, tail: k.$1?.text);
+    } else {
+      line = _capital(k.$1 == null ? c : '$c, ${k.$1!.text}');
+    }
+    return (tail: k.$1, landmark: k.$2, line: line);
+  }
+  return [for (final k in cands) build(k)];
+}
+
 /// The one rule for what an at-turn line says (Build plan 1b): it must finish before the maneuver point at the speed, by the
 /// spoken-duration estimate [duration]: [speedMps] times its length, and [marginM], within the room [latestM] (as far out as the
 /// line can start). Built and shortened in this order until it fits:
@@ -71,17 +97,7 @@ AtFit fitAtLine({
   double marginM = atTurnMarginM,
   required SpokenDuration duration,
 }) {
-  final c = tail == null ? clause : firstSentence(clause);
-  final forms = tail == null ? <Tail?>[null] : <Tail?>[...tail.forms];
-  // A landmark that would take the line with its full tail past maxAtWords is left out for good.
-  final lmOk = landmark != null && (tail == null || wordCount(atLine(c, landmark, tail: tail.text)) <= maxAtWords);
-  final cands = <(Tail?, bool)>[
-    if (lmOk) ...[for (final f in forms) (f, true), (forms.last, false)] else for (final f in forms) (f, false),
-  ];
-  String build((Tail?, bool) k) {
-    if (k.$2) return arrival ? _capital('$c, ${landmarkTail(landmark!)}') : atLine(c, landmark!, tail: k.$1?.text);
-    return _capital(k.$1 == null ? c : '$c, ${k.$1!.text}');
-  }
+  final cands = atLineForms(clause: clause, landmark: landmark, tail: tail, arrival: arrival);
   var pick = cands.length - 1;
   var fits = speedMps == null;
   for (var i = 0; i < cands.length; i++) {
@@ -89,7 +105,7 @@ AtFit fitAtLine({
       pick = 0;
       break;
     }
-    final travel = speedMps * duration(build(cands[i])).inMicroseconds / 1e6;
+    final travel = speedMps * duration(cands[i].line).inMicroseconds / 1e6;
     if (travel < latestM && travel + marginM <= latestM) {
       pick = i;
       fits = true;
@@ -97,7 +113,7 @@ AtFit fitAtLine({
     }
   }
   final k = cands[pick];
-  return AtFit(line: build(k), tail: k.$1, landmark: k.$2, fits: fits, shortest: pick == cands.length - 1);
+  return AtFit(line: k.line, tail: k.tail, landmark: k.landmark, fits: fits, shortest: pick == cands.length - 1);
 }
 
 
@@ -403,16 +419,16 @@ class VoiceScheduler {
 
   bool get _landmarksOn => voiceOn && level.index >= VoiceLevel.landmarks.index;
 
-  VoiceNote? _noteFor(ProgressManeuver m, double alongM, {bool record = true}) {
+  VoiceNote? _noteFor(ProgressManeuver m, double? alongM, {bool record = true}) {
     VoiceNote? best;
     for (final n in _notes) {
       final mine = m.isArrival ? n.isArrivalLandmark : (n.isTurnLandmark && n.maneuverIndex == m.index);
       if (!mine || !noteIsWordable(n)) continue;
-      if (alongM > n.toM) {
+      if (alongM != null && alongM > n.toM) {
         if (record && _late.add(n.id)) dropped++;
         continue;
       }
-      if (!n.windowHas(alongM)) continue;
+      if (alongM != null && !n.windowHas(alongM)) continue;
       if (best == null || n.priority < best.priority || (n.priority == best.priority && n.fromM < best.fromM)) best = n;
     }
     return best;
@@ -428,7 +444,7 @@ class VoiceScheduler {
     return end != null && end.isAfter(now) ? end.difference(now) : Duration.zero;
   }
 
-  VoiceNote? _landmarkFor(ProgressManeuver next, double alongM, {required bool record}) {
+  VoiceNote? _landmarkFor(ProgressManeuver next, double? alongM, {required bool record}) {
     if (!_landmarksOn) return null;
     final chosen = _chosen[next.index];
     if (chosen != null) return chosen;
@@ -439,7 +455,7 @@ class VoiceScheduler {
 
   /// Compose the near prompt for both timing and playback. A preview leaves
   /// [spokenAt] unset so it cannot consume a hazard or commit a landmark.
-  String nearPrompt({required ProgressManeuver next, required double alongM, required String clause, required String distance,
+  String nearPrompt({required ProgressManeuver next, double? alongM, required String clause, required String distance,
       required String plain, String? laneClause, DateTime? spokenAt}) {
     final extra = _hazardClauseFor(next, PromptStage.near, record: spokenAt != null) ?? laneClause;
     if (extra != null) return _capital('in $distance, $clause, $extra');
@@ -450,6 +466,10 @@ class VoiceScheduler {
     if (spokenAt != null) _landmarkSaid(note, next, spokenAt);
     return line;
   }
+
+  /// The landmark the turn [next] would carry, for preparing its lines ahead of the drive: the best wordable one whatever the
+  /// distance (the window is not checked). Nothing is recorded.
+  VoiceNote? landmarkToPrepare(ProgressManeuver next) => _landmarkFor(next, null, record: false);
 
   /// The at-turn line as it would be said now, for the engine to time it (nothing is recorded): [fitAtLine]'s choice at [speedMps].
   AtFit atFitPreview({required ProgressManeuver next, required double alongM, required String clause, Tail? tail,

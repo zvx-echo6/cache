@@ -478,9 +478,12 @@ class Maneuver {
 }
 
 class RouteTotals {
-  const RouteTotals({required this.distanceM, required this.durationS, required this.roadM, required this.offroadM, required this.ascentM, required this.descentM});
+  const RouteTotals({required this.distanceM, required this.durationS, required this.roadM, required this.offroadM, required this.ascentM, required this.descentM, this.footM = 0, this.unpavedM = 0, this.hov3M = 0});
 
   factory RouteTotals.fromJson(Map<String, dynamic> j) => RouteTotals(
+        footM: _d(j['foot_m']) ?? 0,
+        unpavedM: _d(j['unpaved_m']) ?? 0,
+        hov3M: _d(j['hov3_m']) ?? 0,
         distanceM: _d(j['distance_m']) ?? 0,
         durationS: _i(j['duration_s']) ?? 0,
         roadM: _d(j['road_m']) ?? 0,
@@ -495,6 +498,15 @@ class RouteTotals {
   final double offroadM;
   final int ascentM;
   final int descentM;
+
+  /// A Drive route that goes on foot past the road end: the distance on foot, in metres (0 when it has no foot part).
+  final double footM;
+
+  /// A Drive on tiles with track grade data: the unpaved road the route includes, in metres (0 when none or not known).
+  final double unpavedM;
+
+  /// A Drive on tiles with track grade data: the track that may need 4WD or high clearance the route includes, in metres (0 when none or not known).
+  final double hov3M;
 }
 
 class RouteWarning {

@@ -59,7 +59,7 @@ impl PackSource for Nowhere {
 }
 
 fn env<'a>(pack: &'a dyn PackSource, elev: &'a MemPack, v: &'a Counting) -> Env<'a> {
-    Env { pack, elevation: elev, valhalla: v, options: RouteOptions::default(), namer: None, version: "t".into() }
+    Env { pack, elevation: elev, valhalla: v, options: RouteOptions::default(), namer: None, version: "t".into(), track_grade: false }
 }
 
 #[test]
