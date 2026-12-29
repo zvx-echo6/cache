@@ -129,8 +129,20 @@ void main() {
     expect(x('Take I-84 to ISR'), 'Take Interstate 84 to I.S.R.');
     expect(x('Turn left to HOME'), 'Turn left to HOME', reason: 'a word typed in capitals stays a word');
     expect(x('Go to WORK, GYM or MOM'), 'Go to WORK, GYM or MOM');
-    expect(x('Turn left to Boise, ID'), 'Turn left to Boise, I.D.', reason: 'ID is letters');
     expect(x('Turn onto ID 55'), 'Turn onto Idaho 55', reason: 'road references keep their wording');
+    // A state code after a comma ends an address-style name and is letters, even where the word list has the word ("id", "or").
+    bool lexicon(String w) => const {'id', 'or', 'in', 'me', 'boise', 'portland', 'ontario', 'to', 'turn', 'left', 'then'}.contains(w);
+    String s(String t) => expandRoadRefs(t, isWord: lexicon);
+    expect(s('Turn left to Boise, ID'), 'Turn left to Boise, I.D.');
+    expect(s('Turn left to Portland, OR.'), 'Turn left to Portland, O.R..');
+    expect(s('Turn left to Ontario, OR then Boise, ID'), 'Turn left to Ontario, O.R. then Boise, I.D.');
+    expect(s('Turn left to Boise ID'), 'Turn left to Boise ID', reason: 'no comma: this rule does not apply, and "id" is a word');
+    expect(s('Turn onto ID 55'), 'Turn onto Idaho 55');
+    expect(s('Turn onto Main St, ID 55'), 'Turn onto Main St, Idaho 55', reason: 'a number after it makes it a road reference');
+    expect(s('Turn left to Boise, Idaho'), 'Turn left to Boise, Idaho');
+    expect(s('Go to Fargo, ND and Washington, DC'), 'Go to Fargo, N.D. and Washington, D.C.');
+    expect(expandRoadRefs('Turn left to Boise, ID'), 'Turn left to Boise, I.D.', reason: 'a format rule: no word list needed');
+    expect(expandRoadRefs(expandRoadRefs('Boise, ID')), 'Boise, I.D.');
     expect(x('Head to Boise'), 'Head to Boise', reason: 'mixed case is a word');
     expect(x('Head to boise isr'), 'Head to boise isr', reason: 'lowercase is a word');
     expect(x('Head to BOISE'), 'Head to B.O.I.S.E.', reason: 'five letters that are not a word are spelled');

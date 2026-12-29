@@ -30,12 +30,19 @@ String expandRoadRefs(String text, {bool Function(String lowercaseWord)? isWord}
       .replaceAllMapped(_idaho, (m) => 'Idaho ${m[1]}')
       .replaceAllMapped(_highway, (m) => 'Highway ${m[1]}')
       .replaceAllMapped(_county, (m) => 'County Road ${m[1]}')
+      .replaceAllMapped(_stateAfterComma, (m) => '${m[0]!.split('').join('.')}.')
       .replaceAllMapped(_allCaps, (m) {
     final token = m[0]!;
     if (isWord == null || _notSpelled.contains(token) || isWord(token.toLowerCase())) return token;
     return '${token.split('').join('.')}.';
   });
 }
+
+/// A US state code (the 50 states and DC) right after a comma, as it ends an address-style place name ("Boise, ID", "Portland, OR"):
+/// always spelled, even when the word list has the word ("id", "or"). A state code with a number after it is a road reference
+/// ("ID 55") and was already expanded above; one with no comma before it ("Boise ID") is left to the rule below.
+final RegExp _stateAfterComma = RegExp(
+    r'(?<=, )(?:A[LKZR]|C[AOT]|D[CE]|FL|GA|HI|I[DLNA]|K[SY]|LA|M[EDAINSOT]|N[EVHJMYCD]|O[HKR]|PA|RI|S[CD]|T[NX]|UT|V[AT]|W[AIVY])(?![A-Za-z0-9])');
 
 /// 2 to 5 capital letters standing alone (not part of a longer word, a dotted initialism or a number).
 final RegExp _allCaps = RegExp(r'(?<![A-Za-z0-9.])[A-Z]{2,5}(?![A-Za-z0-9])');

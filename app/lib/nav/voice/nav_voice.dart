@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:cache_voice/prepare.dart' show KokoroLexicon;
 import 'package:flutter/foundation.dart';
 
 import '../../platform/app_log.dart';
@@ -12,6 +11,7 @@ import 'piper_speaker.dart';
 import 'prompt_ahead.dart';
 import 'voice_engine.dart';
 import 'voice_fetcher.dart';
+import 'word_list.dart';
 import 'voice_manager.dart';
 
 /// Connects the installed directions voice to route previews and guidance playback.
@@ -41,15 +41,13 @@ class NavVoice {
       downloadsBlocked: policy.blocksDownload,
       log: logInfo,
     );
-    KokoroVoiceManager? kokoroFiles;
     final joe = PiperSpeaker(
       fallback: phoneVoice,
       engine: newSpeechEngine(),
       player: newPcmPlayer(),
       voice: () => manager.prepared,
       log: logInfo,
-      // The big lexicon is only on the phone once the Kokoro voice is downloaded: before that, nothing is spelled.
-      wordCheck: () => _lexiconWordCheck(kokoroFiles?.prepared?.kokoro?.lexiconPaths),
+      wordCheck: bundledWordCheck,
     );
     if (!kokoro) return NavVoice(speaker: joe, manager: manager, piper: joe);
     final kokoroManager = KokoroVoiceManager(
@@ -58,7 +56,6 @@ class NavVoice {
       downloadsBlocked: policy.blocksDownload,
       log: logInfo,
     );
-    kokoroFiles = kokoroManager;
     final kokoroSpeaker = PiperSpeaker(
       fallback: joe,
       engine: newKokoroEngine(),
@@ -69,23 +66,6 @@ class NavVoice {
       openingWait: const Duration(seconds: 3),
     );
     return NavVoice(speaker: kokoroSpeaker, manager: manager, piper: joe, kokoro: kokoroSpeaker, kokoroManager: kokoroManager, log: logInfo);
-  }
-
-  static List<String>? _lexiconLoadedFrom;
-  static KokoroLexicon? _lexicon;
-
-  /// A word check over the Kokoro lexicon files (read once, kept), or null when they are not on the phone.
-  static bool Function(String)? _lexiconWordCheck(List<String>? paths) {
-    if (paths == null || paths.isEmpty || !paths.every((p) => File(p).existsSync())) return null;
-    if (_lexicon == null || _lexiconLoadedFrom?.join('|') != paths.join('|')) {
-      final lexicon = KokoroLexicon();
-      for (final p in paths) {
-        lexicon.addFile(File(p).readAsStringSync());
-      }
-      _lexicon = lexicon;
-      _lexiconLoadedFrom = List.of(paths);
-    }
-    return _lexicon!.contains;
   }
 
   /// What the guidance speaks with.
