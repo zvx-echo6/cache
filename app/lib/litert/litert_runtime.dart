@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 
 import '../chat/model_backend.dart';
 import '../chat/prompt_read_ahead.dart';
+import 'litert_debug_log.dart';
 import 'litert_vocab.dart';
 import 'litertlm_header.dart';
 import 'prompt_template.dart';
@@ -49,12 +50,15 @@ class LiteRtRuntime {
     LiteRtLmHeader Function(String path)? readHeader,
     String? Function(String modelPath, Iterable<String> extraGgufs)? findVocab,
     this.unloadWait = const Duration(seconds: 3),
-  })  : _channel = channel ?? const MethodChannel('cache/litert'),
+    LiteRtDebugLog? debugLog,
+  })  : _dbg = debugLog ?? LiteRtDebugLog(),
+        _channel = channel ?? const MethodChannel('cache/litert'),
         _events = events ?? const EventChannel('cache/litert/stream'),
         _loadTemplate = loadTemplate ?? NativePromptTemplate.load,
         _readHeader = readHeader ?? LiteRtLmHeader.fromFile,
         _findVocab = findVocab ?? ((p, g) => findLiteRtVocab(p, extraGgufs: g));
 
+  final LiteRtDebugLog _dbg; // off unless CACHE_LITERT_DEBUG_LOG
   final MethodChannel _channel;
   final EventChannel _events;
   final PromptTemplate Function(String vocabGguf, String? template) _loadTemplate;
@@ -210,12 +214,15 @@ class LiteRtRuntime {
     }
     // The r3 LFM2.5 template ends the prompt with an open <think> even with thinking off: the parser takes text as reasoning until
     // it sees the close, so it is told the model's output follows it.
-    if (rendered.prompt.trimRight().endsWith('<think>')) tmpl.feed('</think>');
+    final fedClose = rendered.prompt.trimRight().endsWith('<think>');
+    if (fedClose) tmpl.feed('</think>');
     final id = gen.id;
     final max = request['max_tokens'];
     final temp = request['temperature'];
     final guard = ToolStreamGuard(cutAtOpen: rendered.stopOnToolOpen);
     final raw = StringBuffer(); // the text the guard let through, as the engine wrote it (text tools only)
+    final engineText = StringBuffer(); // debug log only: every chunk as received
+    var chunkCount = 0;
     final sub = _bus.stream.listen((e) {
       if (e['id'] != id || gen.done.isCompleted) return;
       if (e['error'] != null || e['done'] == true) {
@@ -224,7 +231,13 @@ class LiteRtRuntime {
       }
       final chunk = e['chunk'];
       if (chunk is! String || c.isClosed) return;
+      final ci = chunkCount++;
+      if (_dbg.enabled) {
+        engineText.write(chunk);
+        _dbg.chunk(id, ci, chunk);
+      }
       final step = guard.add(chunk);
+      _dbg.guard(id, ci, chunk, step.feed, step.cancel);
       if (step.feed.isNotEmpty) {
         raw.write(step.feed);
         final m = tmpl.feed(step.feed);
@@ -232,6 +245,7 @@ class LiteRtRuntime {
       }
       if (step.cancel) _call('cancel', {'id': id});
     });
+    _dbg.request(id: id, prompt: rendered.prompt, split: _chars(rendered.prompt, rendered.split), maxTokens: max, temperature: temp, fedCloseThink: fedClose);
     try {
       try {
         await _channel.invokeMethod<void>('generate', {
@@ -247,6 +261,9 @@ class LiteRtRuntime {
         throw StateError(e.message ?? 'The LiteRT engine did not start the answer');
       }
       final ev = await gen.done.future;
+      if (ev['alone'] == true || ev['error'] != null) {
+        _dbg.end(id, engineText: engineText.toString(), raw: raw.toString(), event: ev, chunks: chunkCount);
+      }
       if (ev['alone'] == true) {
         c.add(const PartialMessage(isFinal: true)); // as a stop before the first token ends a question on the llama path
         return;
@@ -257,6 +274,7 @@ class LiteRtRuntime {
       }
       final rest = guard.flush();
       raw.write(rest);
+      _dbg.end(id, engineText: engineText.toString(), raw: raw.toString(), event: ev, chunks: chunkCount);
       final finMsg = tmpl.finish(rest);
       final fin = textTools ? _asToolText(finMsg, raw.toString(), done: true) : finMsg;
       final reusedChars = math.max(0, (ev['reusedChars'] as int?) ?? 0);
