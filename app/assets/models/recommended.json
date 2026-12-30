@@ -24,6 +24,28 @@
       }
     },
     {
+      "name": "LFM2.5 2.6B · uncensored · LiteRT (faster)",
+      "url": "https://data.cached.info/models/cache-1.5/lfm2.5-2.6b-uncensored-cache-r3-tied-c8k-pf128-zfix.litertlm",
+      "file": "lfm2.5-2.6b-uncensored-cache-r3-tied-c8k-pf128-zfix.litertlm",
+      "size": 1641201664,
+      "sha256": "854eb270bff3ce600ad429c740c1d4b6015b84b4633310071495efe407309383",
+      "kind": "tuned_for_cache",
+      "section": "experimental",
+      "note": "The same model with its refusals removed. Answers what it is asked.",
+      "settings": {
+        "temp": 0.1,
+        "top_k": 50,
+        "repeat_penalty": 1.1,
+        "n_ctx": 8192
+      },
+      "vocab": {
+        "url": "https://data.cached.info/models/cache-1.5/lfm2.5-2.6b-uncensored-cache-r3-tied-c8k-pf128-zfix.litertlm.vocab",
+        "size": 8222528,
+        "sha256": "a280c2d6df6bc5d4b97089b9536de6d01912ff36ed954d16d27c0d524be7fbbb"
+      },
+      "uncensored": true
+    },
+    {
       "name": "LFM2.5 2.6B · tuned for Cache · GGUF (older builds)",
       "url": "https://data.cached.info/models/cache-1.5/LFM2.5-2.6B-cache-r3-Q4_K_M.gguf",
       "file": "LFM2.5-2.6B-cache-r3-Q4_K_M.gguf",
@@ -31,14 +53,14 @@
       "sha256": "dc827fc60b79362043ced2fff24e228c443a57d58007f0b97d9451d44594470a",
       "kind": "tuned_for_cache",
       "section": "recommended",
-      "twin": "lfm2.5-2.6b-cache-r3-tied-c8k-pf128-zfix.litertlm",
       "note": "Small and quick, and tuned to answer from your sources.",
       "settings": {
         "temp": 0.1,
         "top_k": 50,
         "repeat_penalty": 1.1,
         "n_ctx": 8192
-      }
+      },
+      "twin": "lfm2.5-2.6b-cache-r3-tied-c8k-pf128-zfix.litertlm"
     },
     {
       "name": "LFM2.5 2.6B · uncensored · GGUF",
@@ -55,7 +77,8 @@
         "top_k": 50,
         "repeat_penalty": 1.1,
         "n_ctx": 8192
-      }
+      },
+      "twin": "lfm2.5-2.6b-uncensored-cache-r3-tied-c8k-pf128-zfix.litertlm"
     }
   ]
 }
