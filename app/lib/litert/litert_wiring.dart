@@ -30,6 +30,9 @@ String? toolFamilyFor(AppState app) {
   return a == null ? null : (architectureOf(a.path) ?? ggufArchitecture(a.path));
 }
 
+/// The family the chat is given: only a LiteRT model may use the text tools. A GGUF model keeps its structured `tools` field.
+String? chatToolFamilyFor(AppState app) => activeModelIsLiteRt(app) ? toolFamilyFor(app) : null;
+
 /// The prompt read ahead's engine: the LiteRT runtime's while the active model is a `.litertlm` file, else [llama] (the engine
 /// as it was). The choice is made at each call, so a model change takes effect at once.
 class ChoosingReadAhead implements ReadAheadEngine {

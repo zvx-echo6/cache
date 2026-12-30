@@ -561,6 +561,19 @@ void main() {
       expect(phases.last, TurnPhase.done);
     });
 
+    test('text tools requested with no family (a GGUF model): structured tools are sent and a native call is run', () async {
+      final backend = FakeBackend([(_) => toolCall('a'), (_) => answer('Final [1].')]);
+      final search = FakeSearch([[r('T', 'S')]]);
+      final loop = ToolLoop(backend: backend, tools: [search], toolsText: true);
+      final updates = await loop.ask('q').toList();
+      for (final request in backend.requests) {
+        expect(request['tools'], isA<List>());
+        expect(((request['messages'] as List).first as Map)['content'], isNot(contains('Tools:')));
+      }
+      expect(search.calls, 1);
+      expect(updates.last.text, 'Final [1].');
+    });
+
     test('unknown tool name is reported to the model, not thrown', () async {
       final backend = FakeBackend([
         (_) => const PartialMessage(isFinal: true, toolCalls: [ToolCall(id: 'z', name: 'nope', arguments: '{}')]),
