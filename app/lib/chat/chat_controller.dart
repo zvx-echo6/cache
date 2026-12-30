@@ -194,6 +194,7 @@ class ChatController extends ChangeNotifier {
     unawaited(_queueSub?.cancel());
     _queueSub = queuePosition?.listen(_onQueuePosition);
     _modelName = modelName;
+    onInterrupted?.call();
     _dropLoop();
     _turn = null;
     _preparing = false;
@@ -245,6 +246,7 @@ class ChatController extends ChangeNotifier {
   }
 
   void newChat() {
+    onInterrupted?.call();
     _dropLoop();
     _epoch++;
     _turn = null;
@@ -431,6 +433,23 @@ class ChatController extends ChangeNotifier {
     }
   }
 
+  /// Called when an answer has finished in the open chat (the app reads a compacted history ahead then).
+  void Function()? onAnswered;
+
+  /// Called when what [onAnswered] started is out of date: a question is sent, or the chat or model changes.
+  void Function()? onInterrupted;
+
+  /// The request for reading ahead the compacted history of the open chat ([ToolLoop.compactedWarmRequest]), or null when there is
+  /// nothing to read: no chat, a turn running, or a next request that keeps the history as it is.
+  Future<Map<String, dynamic>?> compactedWarmRequest({bool Function()? isCancelled}) async {
+    final loop = _loop;
+    if (loop == null || _backend == null || busy) return null;
+    final request = await loop.compactedWarmRequest();
+    if (request == null || busy || !identical(loop, _loop) || (isCancelled?.call() ?? false)) return null;
+    // The read replaces the chat's checkpoint in the LiteRT engine (read by the runtime's warm).
+    return {...request, 'cache_chat_checkpoint': true};
+  }
+
   /// Asks the last question again in place of its failed answer (Try again).
   Future<void> retryLast() async {
     if (busy || messages.length < 2 || messages.last.isUser || messages.last.error == null) return;
@@ -448,6 +467,7 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     if (text.isEmpty || backend == null || !canSend) return;
     logContent('Ask: $text');
+    onInterrupted?.call();
     busy = true;
     final epoch = _epoch;
     final turn = _turn = Object();
@@ -570,6 +590,7 @@ class ChatController extends ChangeNotifier {
       if (epoch == _epoch) busy = false;
       notifyListeners();
     }
+    if (epoch == _epoch && identical(_loop, loop) && loop != null && reply.error == null && !reply.chatFull) onAnswered?.call();
     if (epoch == _epoch && identical(_loop, loop) && start == 1 && loop != null && convId != null && reply.error == null && reply.text.isNotEmpty) {
       _titleJob = _writeTitle(convId, generation, loop, backend);
     }
@@ -624,6 +645,7 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     if (card.state != ConfirmState.open || !canSend || backend == null) return;
     card.state = ConfirmState.running;
+    onInterrupted?.call();
     busy = true;
     final epoch = _epoch;
     final turn = _turn = Object();
@@ -736,6 +758,7 @@ class ChatController extends ChangeNotifier {
       if (epoch == _epoch) busy = false;
       notifyListeners();
     }
+    if (epoch == _epoch && loop != null && identical(_loop, loop) && reply.error == null && !reply.chatFull) onAnswered?.call();
   }
 
   /// An `act` step with the title of the action it runs, from the installed definitions.

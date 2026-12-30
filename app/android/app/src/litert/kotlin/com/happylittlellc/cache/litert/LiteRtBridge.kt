@@ -42,7 +42,7 @@ import java.util.concurrent.Executors
  * prompt; after that each head replaces it. With the leading </think> fixed, each round's head extends the previous one, so one
  * checkpoint keeps the reuse. A miss (a compaction crossing, a new conversation) has no fallback to the system prompt: the whole
  * prompt is read. A warm for a new chat (fresh) counts only the prefix itself as held, so it replaces the previous chat's
- * checkpoint. A side question (generate with checkpoint false) reuses the checkpoint but does not take one.
+ * checkpoint. A warm with chat set reads the chat's compacted history after an answer; its entry is a chat one. A side question (generate with checkpoint false) reuses the checkpoint but does not take one.
  *
  * The backend (cpu or gpu) is the last explicit choice of the intent extra cache_litert_backend, kept in SharedPreferences by
  * MainActivity (test APK only); the default is cpu.
@@ -119,8 +119,9 @@ object LiteRtBridge {
                         val temperature = call.argument<Double>("temperature")
                         val checkOnly = call.argument<Boolean>("checkOnly") ?: false
                         val fresh = call.argument<Boolean>("fresh") ?: false
+                        val chat = call.argument<Boolean>("chat") ?: false
                         synchronized(lock) { queuedWarms[id] = result }
-                        worker.execute { runWarm(id, prefix, temperature, checkOnly, fresh) }
+                        worker.execute { runWarm(id, prefix, temperature, checkOnly, fresh, chat) }
                     }
                 }
                 "cancel" -> {
@@ -425,7 +426,7 @@ object LiteRtBridge {
 
     // ---- warm (worker) ----
 
-    private fun runWarm(id: Int, prefix: String, temperature: Double?, checkOnly: Boolean, fresh: Boolean) {
+    private fun runWarm(id: Int, prefix: String, temperature: Double?, checkOnly: Boolean, fresh: Boolean, chat: Boolean) {
         val result: MethodChannel.Result? = synchronized(lock) {
             val r = queuedWarms.remove(id)
             if (r != null) {
@@ -436,7 +437,7 @@ object LiteRtBridge {
         }
         if (result == null) return
         try {
-            reply(result, warm(prefix, temperature, checkOnly, fresh))
+            reply(result, warm(prefix, temperature, checkOnly, fresh, chat))
         } catch (t: Throwable) {
             if (runCancelled) {
                 reply(result, mapOf("outcome" to "stopped"))
@@ -452,7 +453,7 @@ object LiteRtBridge {
         }
     }
 
-    private fun warm(prefix: String, temperature: Double?, checkOnly: Boolean, fresh: Boolean): Map<String, Any?> {
+    private fun warm(prefix: String, temperature: Double?, checkOnly: Boolean, fresh: Boolean, chat: Boolean): Map<String, Any?> {
         val t0 = SystemClock.elapsedRealtime()
         val e = engine ?: throw IllegalStateException("No LiteRT model is loaded")
         val samplerKey = temperature?.toString() ?: "default"
@@ -482,10 +483,10 @@ object LiteRtBridge {
             session.runPrefill(listOf(InputData.Text(prefix.substring(reused))))
             checkCancelled()
             val tokens = lastPrefillTokens(session)?.let { it + (base?.tokens ?: 0) }
-            checkpoints.put(prefix, samplerKey, session, tokens, warm = true)
+            checkpoints.put(prefix, samplerKey, session, tokens, warm = !chat)
             kept = true
             val ms = SystemClock.elapsedRealtime() - t0
-            Log.i(TAG, "warm backend=$backendName chars=${prefix.length} reusedChars=$reused evaluatedTokens=${tokens ?: "n/a"} ms=$ms")
+            Log.i(TAG, "warm backend=$backendName chat=$chat chars=${prefix.length} reusedChars=$reused evaluatedTokens=${tokens ?: "n/a"} ms=$ms")
             val m = mutableMapOf<String, Any?>("outcome" to "read")
             tokens?.let { m["tokens"] = it }
             return m

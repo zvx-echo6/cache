@@ -352,6 +352,22 @@ class ToolLoop {
     return _request(const [], _schemas.isNotEmpty, prompt: systemPrompt?.call() ?? kSystemPrompt);
   }
 
+  /// The request to read ahead after an answer when the next question's history will be compacted: the system prompt and the
+  /// history as [compactForModel] will send it then, with no new question. Null when the next request keeps the history as it
+  /// is (the engine's checkpoint of the last turn is still good). The next question is not known yet, so it is sized as an empty
+  /// one (its time line only): a crossing that only the question's own length causes is not predicted.
+  Future<Map<String, dynamic>?> compactedWarmRequest() async {
+    await _loadSchemas();
+    final now = compactForModel(_messages);
+    final next = compactForModel([..._messages, userMessage('')]).sublist(0, _messages.length);
+    var same = true;
+    for (var i = 0; i < next.length; i++) {
+      if (next[i]['content'] != now[i]['content']) same = false;
+    }
+    if (same) return null;
+    return _request(next, _schemas.isNotEmpty, prompt: systemPrompt?.call() ?? kSystemPrompt);
+  }
+
   /// [noToolCalls]: the tools stay in the request, so the rendered prompt start is the same as in the rounds before, but the
   /// model may not call them (`tool_choice` "none": no tool-call grammar, and the engine stops at a tool-call opening).
   Map<String, dynamic> _request(List<Map<String, dynamic>> messages, bool withTools,

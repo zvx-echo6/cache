@@ -129,4 +129,17 @@ class CheckpointCacheTest {
         assertEquals("h", c.best("s", text + "tail")!!.handle)
         assertNull(c.best("s", "a\uD83D"))
     }
+
+    @Test
+    fun aReadOfTheCompactedHistoryReplacesTheChatCheckpointInTheOneSlot() {
+        val c = cache(1)
+        c.put("sys old-history q1", "s", "h-head", tokens = 30)
+        // The bridge's warm with chat set: the compacted history, kept as a chat entry (warm = false).
+        c.put("sys stub-history ", "s", "h-compacted", tokens = 20, warm = false)
+        assertEquals(listOf("sys stub-history "), c.texts())
+        assertEquals(listOf("h-head"), evicted)
+        val next = c.best("s", "sys stub-history q2")!!
+        assertEquals("h-compacted", next.handle)
+        assertEquals(false, next.warm)
+    }
 }

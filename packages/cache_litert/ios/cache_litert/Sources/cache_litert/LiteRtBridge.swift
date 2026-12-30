@@ -124,8 +124,9 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       }
       let checkOnly = args["checkOnly"] as? Bool ?? false
       let fresh = args["fresh"] as? Bool ?? false
+      let chat = args["chat"] as? Bool ?? false
       locked { queuedWarms.append((id: id, result: result)) }
-      worker.async { self.runWarm(id, prefix, temperature, checkOnly, fresh) }
+      worker.async { self.runWarm(id, prefix, temperature, checkOnly, fresh, chat) }
     case "cancel":
       if let id { cancel(id) }
       result(nil)
@@ -480,7 +481,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
 
   // ---- warm (worker) ----
 
-  private func runWarm(_ id: Int, _ prefix: String, _ temperature: Double?, _ checkOnly: Bool, _ fresh: Bool) {
+  private func runWarm(_ id: Int, _ prefix: String, _ temperature: Double?, _ checkOnly: Bool, _ fresh: Bool, _ chat: Bool) {
     let queued: FlutterResult? = locked {
       guard let i = queuedWarms.firstIndex(where: { $0.id == id }) else { return nil }
       let r = queuedWarms.remove(at: i).result
@@ -496,7 +497,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       }
     }
     do {
-      let answer = try warm(prefix, temperature, checkOnly, fresh)
+      let answer = try warm(prefix, temperature, checkOnly, fresh, chat)
       reply(result, answer)
     } catch {
       if error is LiteRtCancelled || cancelledNow {
@@ -509,7 +510,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
     }
   }
 
-  private func warm(_ prefix: String, _ temperature: Double?, _ checkOnly: Bool, _ fresh: Bool) throws -> [String: Any] {
+  private func warm(_ prefix: String, _ temperature: Double?, _ checkOnly: Bool, _ fresh: Bool, _ chat: Bool) throws -> [String: Any] {
     let t0 = nowMs()
     guard let engine else { throw LiteRtError(message: "No LiteRT model is loaded") }
     let key = samplerKey(temperature)
@@ -553,10 +554,10 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       if runCancelled { throw LiteRtCancelled() }
       working = nil
     }
-    checkpoints.put(units, key, live, tokens: tokens, warm: true)
+    checkpoints.put(units, key, live, tokens: tokens, warm: !chat)
     kept = true
     let counted = tokens.map { String($0) } ?? "n/a"
-    note("warm backend=\(backendName) chars=\(units.count) reusedChars=\(reused) evaluatedTokens=\(counted) ms=\(nowMs() - t0) \(memoryNote())")
+    note("warm backend=\(backendName) chat=\(chat) chars=\(units.count) reusedChars=\(reused) evaluatedTokens=\(counted) ms=\(nowMs() - t0) \(memoryNote())")
     var answer: [String: Any] = ["outcome": "read"]
     if let tokens { answer["tokens"] = tokens }
     return answer

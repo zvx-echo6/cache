@@ -37,6 +37,7 @@ import 'chat/ask_focus.dart';
 import 'chat/chat_controller.dart';
 import 'chat/chat_location.dart';
 import 'chat/prompt_read_ahead.dart';
+import 'litert/litert_runtime.dart';
 import 'litert/litert_wiring.dart';
 import 'chat/system_prompt.dart' show isoWithOffset;
 import 'discover/discover_state.dart' show kDiscoverUrl;
@@ -1247,7 +1248,13 @@ class _CacheAppState extends State<CacheApp> {
   late final LayoutState layout = LayoutState();
   /// Held while Ask generates an answer: background work (sync, downloads, indexing) starts nothing new meanwhile (chat/ask_focus.dart).
   late final AskFocus askFocus = AskFocus();
-  late final ChatController chat = ChatController(
+  late final ChatController chat = _makeChat()
+    ..onAnswered = () {
+      // LiteRT only: its checkpoint cannot be rewound, so a compacted history is read ahead while the person reads.
+      if (activeModelIsLiteRt(app)) unawaited(compactionReadAhead.start());
+    }
+    ..onInterrupted = () => compactionReadAhead.cancel('the chat moved on');
+  ChatController _makeChat() => ChatController(
     diagnostics: _diagnostics,
     focus: askFocus,
     // No Dart tools: the model only ever gets the core's. A question asked while the core starts waits for it.
@@ -1281,6 +1288,17 @@ class _CacheAppState extends State<CacheApp> {
     },
     waitForFix: chatLocation.waitForFix,
     readsNewChat: () => activeModelIsLiteRt(app),
+  );
+  /// After an answer whose next question will find the history compacted, reads that history into the model's cache in the
+  /// background (the same heat rule as [promptReadAhead]).
+  late final PromptReadAhead compactionReadAhead = PromptReadAhead(
+    label: 'Compaction read ahead',
+    engine: LiteRtReadAhead(app.liteRt, extras: () => app.activeSettings.requestExtras, busy: () => chat.busy),
+    request: (cancelled) => chat.compactedWarmRequest(isCancelled: cancelled),
+    isHot: () async {
+      await indexThrottle.read();
+      return indexThrottle.hot;
+    },
   );
   // What the assistant can do through the act tool: each module's actions, handed back by the core for read and open (host_run) and
   // run by a tap on a confirm card for change. The chat installs a conversation's definitions in the core when it starts.
@@ -1676,6 +1694,7 @@ class _CacheAppState extends State<CacheApp> {
           case AppLifecycleState.paused:
             if (!plat.isWeb && _recoveryReady) recentlyDeleted.pause();
             promptReadAhead.toBackground();
+            compactionReadAhead.toBackground();
             _modelRelease.toBackground();
             // A join request or change that came while Cache was in front and was not answered: told in the notifications now.
             groupChangeNotices?.onBack();
@@ -2093,6 +2112,7 @@ class _CacheAppState extends State<CacheApp> {
     logInfo('The car has left and the phone screen is not open: Cache goes to the back');
     searchModel.onLifecycle(AppLifecycleState.paused);
     promptReadAhead.toBackground();
+    compactionReadAhead.toBackground();
     _modelRelease.toBackground();
     _foregroundUpdates.back();
     indexing.setOpen(false);
