@@ -286,10 +286,7 @@ object LiteRtBridge {
         null
     }
 
-    private fun isContextLimit(t: Throwable): Boolean {
-        val m = (t.message ?: "").lowercase()
-        return m.contains("max_num_tokens") || m.contains("maxnumtokens") || m.contains("exceed") || m.contains("token limit")
-    }
+    private fun isContextLimit(t: Throwable): Boolean = isContextLimitMessage(t.message)
 
     // ---- generate (worker) ----
 

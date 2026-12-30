@@ -335,11 +335,12 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
     return tokens
   }
 
-  // The engine's own messages. "max number of tokens" is how the C API ends a stream that filled the context.
+  // The engine's own messages, the same texts as Android's isContextLimitMessage. "max number of tokens" is how the C API ends a
+  // stream that filled the context.
   private func isContextLimit(_ message: String) -> Bool {
     let m = message.lowercased()
     return m.contains("max_num_tokens") || m.contains("maxnumtokens") || m.contains("exceed") || m.contains("token limit")
-      || m.contains("max number of tokens")
+      || m.contains("max number of tokens") || m.contains("maximum kv-cache size")
   }
 
   private func samplerKey(_ temperature: Double?) -> String {
