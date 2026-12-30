@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../chat/litert_test_options.dart';
 import '../chat/model_backend.dart';
 import '../chat/prompt_read_ahead.dart';
+import '../platform/app_log.dart';
 import 'litert_debug_log.dart';
 import 'leading_close_think_stripper.dart';
 import 'litert_vocab.dart';
@@ -36,6 +37,9 @@ class LiteRtEngineLoadError extends StateError {
 ///   runs on the bridge's one worker thread, behind any warm in flight, and answers on the event channel. `split` is where the
 ///   last control token starts (0: none): the head before it is prefilled into a checkpoint, the tail is streamed.
 ///   `checkpoint` false (a side question; default true): an existing checkpoint is reused, the head is not kept as a new one.
+/// - `generateBanned {id: int, prompt: String, banIds: List<int>, maxTokens: int?, temperature: double?}` -> as `generate`, for the
+///   final try: the text goes whole through a Conversation whose template adds nothing, with those token ids suppressed. No
+///   checkpoint is reused or kept.
 /// - `warm {id: int, prefix: String, temperature: double?, checkOnly: bool, fresh: bool, chat: bool}` -> `{outcome: 'covered'|'read'|'stopped', tokens: int?}`
 ///   after the work is done (checkOnly: at once, in worker order). `prefix` is prefilled into the bridge's one checkpoint slot (later
 ///   question heads replace it). 'covered': the checkpoint holds it already, alone or extended. 'read': checkOnly says it still
@@ -61,6 +65,7 @@ class LiteRtRuntime {
     PromptTemplate Function(String vocabGguf, String? template)? loadTemplate,
     LiteRtLmHeader Function(String path)? readHeader,
     String? Function(String modelPath, Iterable<String> extraGgufs)? findVocab,
+    List<int> Function(String vocabGguf)? findBanIds,
     this.unloadWait = const Duration(seconds: 3),
     LiteRtDebugLog? debugLog,
   })  : _dbg = debugLog ?? LiteRtDebugLog(),
@@ -68,7 +73,8 @@ class LiteRtRuntime {
         _events = events ?? const EventChannel('cache/litert/stream'),
         _loadTemplate = loadTemplate ?? NativePromptTemplate.load,
         _readHeader = readHeader ?? LiteRtLmHeader.fromFile,
-        _findVocab = findVocab ?? ((p, g) => findLiteRtVocab(p, extraGgufs: g));
+        _findVocab = findVocab ?? ((p, g) => findLiteRtVocab(p, extraGgufs: g)),
+        _findBanIds = findBanIds ?? ((v) => ggufTokenIds(v, _kToolCallTokens));
 
   final LiteRtDebugLog _dbg; // off unless CACHE_LITERT_DEBUG_LOG
   final MethodChannel _channel;
@@ -76,6 +82,16 @@ class LiteRtRuntime {
   final PromptTemplate Function(String vocabGguf, String? template) _loadTemplate;
   final LiteRtLmHeader Function(String path) _readHeader;
   final String? Function(String modelPath, Iterable<String> extraGgufs) _findVocab;
+  final List<int> Function(String vocabGguf) _findBanIds;
+
+  /// The loaded model's tool-call start and end tokens (looked up in its vocabulary), and whether the engine puts a start token in
+  /// front of the text it is given.
+  List<int> _banIds = const [];
+  bool _hasStartToken = false;
+  static final Set<String> _kToolCallTokens = {...ToolStreamGuard.openMarkers, ...ToolStreamGuard.closeMarkers};
+
+  /// How many tokens the final try suppresses for the loaded model.
+  int get bannedTokenCount => _tmpl == null ? 0 : _banIds.length;
 
   /// How long an unload waits for a stopped generation to end before it frees the template anyway.
   final Duration unloadWait;
@@ -149,6 +165,8 @@ class LiteRtRuntime {
     }
     _tmpl = tmpl;
     _nCtx = nCtx;
+    _banIds = _findBanIds(vocabFile);
+    _hasStartToken = header.hasStartToken;
     final stem = path.split(RegExp(r'[\\/]')).last.replaceFirst(RegExp(r'\.litertlm$', caseSensitive: false), '');
     return ModelInfo(description: stem, nCtx: nCtx, chatFormat: 'litert', supportsTools: true);
   }
@@ -178,6 +196,7 @@ class LiteRtRuntime {
   void stop() {
     if (_tmpl == null) return;
     final g = _gen;
+    g?.stopped = true;
     if (_policy.onStop() == StopAction.cancelQuestion && g != null && g.joined) {
       _call('cancel', {'id': g.id});
       g.cancelAlone();
@@ -208,7 +227,7 @@ class LiteRtRuntime {
     });
     unawaited(() async {
       try {
-        await _run(tmpl, request, gen, c, textTools: textTools);
+        await _answer(tmpl, request, gen, c, textTools: textTools);
       } catch (e) {
         if (!c.isClosed) c.addError(e is StateError || e is ContextFullException ? e : StateError(e.toString()));
       } finally {
@@ -221,7 +240,29 @@ class LiteRtRuntime {
     return c.stream;
   }
 
-  Future<void> _run(PromptTemplate tmpl, Map<String, dynamic> request, _Gen gen, StreamController<PartialMessage> c, {bool textTools = false}) async {
+  /// The final try ([kBanCallsKey]) with the model's tool-call tokens suppressed; if the engine cannot do that, the plain request.
+  Future<void> _answer(PromptTemplate tmpl, Map<String, dynamic> request, _Gen gen, StreamController<PartialMessage> c, {required bool textTools}) async {
+    final ban = request[kBanCallsKey] == true ? _banIds : const <int>[];
+    if (ban.isNotEmpty) {
+      try {
+        return await _run(tmpl, request, gen, c, textTools: textTools, banIds: ban);
+      } on ContextFullException {
+        rethrow;
+      } catch (e) {
+        logError('LiteRT: the final try with suppressed tokens failed, trying without: $e');
+      }
+      if (gen.stopped) {
+        c.add(const PartialMessage(isFinal: true));
+        return;
+      }
+      gen
+        ..id = _nextId++
+        ..done = Completer();
+    }
+    await _run(tmpl, request, gen, c, textTools: textTools);
+  }
+
+  Future<void> _run(PromptTemplate tmpl, Map<String, dynamic> request, _Gen gen, StreamController<PartialMessage> c, {bool textTools = false, List<int> banIds = const []}) async {
     final clock = Stopwatch()..start();
     final rendered = tmpl.render(request);
     if (rendered.promptTokens + kLiteRtAnswerReserve > _nCtx) {
@@ -232,7 +273,9 @@ class LiteRtRuntime {
     final fedClose = rendered.prompt.trimRight().endsWith('<think>');
     if (fedClose) tmpl.feed('</think>');
     // The test-only final try: the closing marker goes into the prompt too, so the model starts in answer text.
-    final prompt = fedClose && request[kCloseThinkKey] == true ? '${rendered.prompt}</think>' : rendered.prompt;
+    var prompt = fedClose && request[kCloseThinkKey] == true ? '${rendered.prompt}</think>' : rendered.prompt;
+    // The engine adds its own start token: a second one from the template breaks the output.
+    if (banIds.isNotEmpty && _hasStartToken) prompt = prompt.replaceFirst(RegExp(r'^(<\|startoftext\|>|<bos>)'), '');
     final id = gen.id;
     final max = request['max_tokens'];
     final temp = request['temperature'];
@@ -269,16 +312,17 @@ class LiteRtRuntime {
       }
       process(stripper == null ? chunk : stripper.add(chunk), ci);
     });
-    _dbg.request(id: id, prompt: prompt, split: _chars(prompt, rendered.split), maxTokens: max, temperature: temp, fedCloseThink: fedClose);
+    final split = banIds.isEmpty ? _chars(prompt, rendered.split) : 0;
+    _dbg.request(id: id, prompt: prompt, split: split, maxTokens: max, temperature: temp, fedCloseThink: fedClose);
     try {
       try {
-        await _channel.invokeMethod<void>('generate', {
+        await _channel.invokeMethod<void>(banIds.isEmpty ? 'generate' : 'generateBanned', {
           'id': id,
           'prompt': prompt,
-          'split': _chars(prompt, rendered.split),
+          if (banIds.isEmpty) 'split': split else 'banIds': banIds,
           'maxTokens': max is int && max > 0 ? max : null,
           'temperature': temp is num ? temp.toDouble() : null,
-          'checkpoint': request['cache_side_request'] != true,
+          if (banIds.isEmpty) 'checkpoint': request['cache_side_request'] != true,
         });
       } on MissingPluginException {
         throw StateError('This build has no LiteRT engine');
@@ -432,13 +476,16 @@ class LiteRtRuntime {
 
 class _Gen {
   _Gen(this.id);
-  final int id;
+  int id;
+
+  /// Stop was asked for.
+  bool stopped = false;
 
   /// A question sent behind a read ahead in flight.
   bool joined = false;
 
   /// The bridge's end event, or the local end of a question cancelled alone.
-  final Completer<Map<Object?, Object?>> done = Completer();
+  Completer<Map<Object?, Object?>> done = Completer();
   final Completer<void> finished = Completer();
 
   void cancelAlone() {
@@ -452,7 +499,7 @@ class _Warm {
 }
 
 /// The [ModelBackend] of a .litertlm model. [extras] are the loaded model's own request settings, as for the llama backend.
-class LiteRtBackend implements ModelBackend {
+class LiteRtBackend implements CallBanBackend {
   LiteRtBackend(this.runtime, {this.extras, this.textTools = false});
 
   final LiteRtRuntime runtime;
@@ -471,6 +518,9 @@ class LiteRtBackend implements ModelBackend {
 
   @override
   void stop() => runtime.stop();
+
+  @override
+  int get bannedTokenCount => runtime.bannedTokenCount;
 }
 
 /// The read ahead's engine for a .litertlm model: the runtime, with the loaded model's own request settings put into the request as a

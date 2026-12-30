@@ -701,6 +701,10 @@ class ToolLoop {
             : _request(compactForModel(_messages), toolsInPrompt,
                 prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
         if (flatten && mode.closesThink) request[kCloseThinkKey] = true;
+        // Text tools have no tool_choice: on the final try the engine also suppresses the tool-call tokens, when it can.
+        if (flatten) request[kBanCallsKey] = true;
+        final engine = backend;
+        final banned = flatten && engine is CallBanBackend ? engine.bannedTokenCount : 0;
         // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
         // (the retry too), which leaves the chat's earlier checkpoint in place.
         if (capped) request['cache_side_request'] = true;
@@ -711,7 +715,7 @@ class ToolLoop {
         logInfo('Ask round $requestNumber starts: messages=${(request['messages'] as List).length}, '
             'system_chars=${((request['messages'] as List).first as Map)['content'].toString().length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
             'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none' || (capped && _textTools)}, '
-            'tools_in_prompt=$toolsInPrompt, flattened=$flatten, backend=${backendName?.call() ?? 'unknown'}, final_try=${mode.logName}');
+            'tools_in_prompt=$toolsInPrompt, flattened=$flatten, banned_tokens=$banned, backend=${backendName?.call() ?? 'unknown'}, final_try=${mode.logName}');
         PartialMessage? last;
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {
@@ -730,6 +734,13 @@ class ToolLoop {
               yield const TurnUpdate(phase: TurnPhase.thinking);
             }
           }
+        } on ContextFullException {
+          rethrow;
+        } catch (e) {
+          // The final try failed: the turn ends with no answer text, so what was found is shown (the safety net).
+          if (!flatten) rethrow;
+          logError('Ask: the final try failed: $e');
+          last = const PartialMessage(isFinal: true);
         } finally {
           diagnostics?.stop();
         }

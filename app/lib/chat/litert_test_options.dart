@@ -25,3 +25,6 @@ enum FinalTry {
 
 /// The request key that asks the LiteRT runtime to close the prompt's open think block ([FinalTry.closesThink]).
 const String kCloseThinkKey = 'cache_close_think';
+
+/// The request key that asks the LiteRT runtime to suppress the model's tool-call tokens: the final try with text tools.
+const String kBanCallsKey = 'cache_ban_calls';

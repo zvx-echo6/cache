@@ -37,11 +37,21 @@ private let liteRtStreamCallback: LiteRtLmStreamCallback = { data, chunk in
   if isFinal { state.finished.signal() }
 }
 
+// Renders the one user message as its own text, nothing added (the content arrives as a list of parts).
+private let kPassThroughTemplate = "{% for p in messages[0]['content'] %}{{ p['text'] }}{% endfor %}"
+
+/// The text parts of a Conversation's JSON message chunk; empty for anything else.
+private func messageText(_ json: String) -> String {
+  guard let object = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+        let parts = object["content"] as? [[String: Any]] else { return "" }
+  return parts.compactMap { $0["text"] as? String }.joined()
+}
+
 /// The LiteRT-LM chat engine of a Cache iPhone test build, the counterpart of Android's LiteRtBridge.kt, over the LiteRT-LM C API.
 /// Dart renders the prompt and parses the output (app/lib/litert/); this only prefills text, decodes it and streams the chunks back.
 ///
 /// Channels (the contract in app/lib/litert/litert_runtime.dart; every offset is a UTF-16 String index):
-/// - MethodChannel "cache/litert": load, generate, warm, cancel, stop, unload.
+/// - MethodChannel "cache/litert": load, generate, generateBanned, warm, cancel, stop, unload.
 /// - EventChannel "cache/litert/stream": {id, chunk}, {id, done: true, ...}, {id, error, code?}.
 ///
 /// One serial queue runs load, generate, warm and unload in order, so a question queues behind a warm. cancel and stop act at once
@@ -65,6 +75,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
   private var queuedWarms: [(id: Int, result: FlutterResult)] = []
   private var runningId = -1
   private var working: OpaquePointer?
+  private var workingConversation: OpaquePointer?
   private var runCancelled = false
 
   private func locked<T>(_ body: () throws -> T) rethrows -> T {
@@ -116,6 +127,16 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       let checkpoint = args["checkpoint"] as? Bool ?? true
       locked { queuedGenerates.append(id) }
       worker.async { self.runGenerate(id, prompt, split, maxTokens, temperature, checkpoint) }
+      result(nil)
+    case "generateBanned":
+      guard let id, let prompt = args["prompt"] as? String, let banIds = args["banIds"] as? [NSNumber] else {
+        result(FlutterError(code: "bad_args", message: "no id, prompt or banIds", details: nil))
+        return
+      }
+      let maxTokens = (args["maxTokens"] as? NSNumber)?.intValue
+      let ids = banIds.map { $0.int32Value }
+      locked { queuedGenerates.append(id) }
+      worker.async { self.runBanned(id, prompt, ids, maxTokens, temperature) }
       result(nil)
     case "warm":
       guard let id, let prefix = args["prefix"] as? String else {
@@ -231,6 +252,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       if runningId == id {
         runCancelled = true
         cancelProcess(working)
+        cancelConversation(workingConversation)
       } else if let i = queuedGenerates.firstIndex(of: id) {
         queuedGenerates.remove(at: i)
         dropGenerate = true
@@ -253,6 +275,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       if runningId != -1 {
         runCancelled = true
         cancelProcess(working)
+        cancelConversation(workingConversation)
       }
     }
     for id in generates { emitDone(id, cancelled: true) }
@@ -263,6 +286,12 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
   private func cancelProcess(_ session: OpaquePointer?) {
     guard let session else { return }
     let status = litert_lm_session_cancel_process(session)
+    if status != kLiteRtLmStatusOk { log.error("cancel failed: status \(status.rawValue)") }
+  }
+
+  private func cancelConversation(_ conversation: OpaquePointer?) {
+    guard let conversation else { return }
+    let status = litert_lm_conversation_cancel_process(conversation)
     if status != kLiteRtLmStatusOk { log.error("cancel failed: status \(status.rawValue)") }
   }
 
@@ -296,13 +325,13 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
   }
 
   // nil: the model's own sampling. 0 (or less): greedy. Otherwise the temperature with Gemma's top-k and top-p. The sampler type
-  // is top-p in both cases, as Android's binding sets it.
-  private func newSession(_ engine: OpaquePointer, _ temperature: Double?) throws -> OpaquePointer {
+  // is top-p in both cases, as Android's binding sets it. The caller deletes the config.
+  private func makeSessionConfig(_ temperature: Double?) throws -> OpaquePointer? {
+    guard let temperature else { return nil }
+    let greedy = temperature <= 0
     var config: OpaquePointer?
-    defer { if let config { litert_lm_session_config_delete(config) } }
-    if let temperature {
-      let greedy = temperature <= 0
-      try check(litert_lm_session_config_create(&config), "session config")
+    try check(litert_lm_session_config_create(&config), "session config")
+    do {
       var params: OpaquePointer?
       try check(litert_lm_sampler_params_create(kLiteRtLmSamplerTypeTopP, &params), "sampler")
       defer { litert_lm_sampler_params_delete(params) }
@@ -311,7 +340,16 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       try check(litert_lm_sampler_params_set_temperature(params, greedy ? 0 : Float(temperature)), "temperature")
       try check(litert_lm_sampler_params_set_seed(params, 0), "seed")
       try check(litert_lm_session_config_set_sampler_params(config, params), "session sampler")
+    } catch {
+      litert_lm_session_config_delete(config)
+      throw error
     }
+    return config
+  }
+
+  private func newSession(_ engine: OpaquePointer, _ temperature: Double?) throws -> OpaquePointer {
+    let config = try makeSessionConfig(temperature)
+    defer { if let config { litert_lm_session_config_delete(config) } }
     var session: OpaquePointer?
     try check(litert_lm_engine_create_session(engine, config, &session), "create session")
     guard let session else { throw LiteRtError(message: "create session: no session") }
@@ -505,6 +543,114 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
     line += " evaluatedChars=\(promptChars - reusedChars) evaluatedTokens=\(tokens) prefillMs=\(prefillMs)"
     line += " firstTokenMs=\(firstTokenMs) generated=\(generated) totalMs=\(totalMs) end=\(end) \(memoryNote())"
     note(line)
+  }
+
+  // ---- generate with tokens suppressed (worker) ----
+
+  // The final try: the text Dart rendered goes whole, as one user message, through a Conversation whose template adds nothing, so
+  // the engine can suppress the given token ids (the Session API cannot). The engine puts its start token in front, as for a
+  // Session. No checkpoint is used. The stream's chunks are JSON messages; their text parts are the model's text.
+  private func runBanned(_ id: Int, _ prompt: String, _ banIds: [Int32], _ maxTokens: Int?, _ temperature: Double?) {
+    let go: Bool = locked {
+      guard let i = queuedGenerates.firstIndex(of: id) else { return false }
+      queuedGenerates.remove(at: i)
+      runningId = id
+      runCancelled = false
+      return true
+    }
+    if !go { return }
+    defer {
+      locked {
+        runningId = -1
+        workingConversation = nil
+      }
+    }
+    banned(id, prompt, banIds, maxTokens, temperature)
+  }
+
+  private func banned(_ id: Int, _ prompt: String, _ banIds: [Int32], _ maxTokens: Int?, _ temperature: Double?) {
+    guard let engine else {
+      emit(["id": id, "error": "No LiteRT model is loaded"])
+      return
+    }
+    let t0 = nowMs()
+    var conversation: OpaquePointer?
+    var firstTokenMs = -1
+    var chunks = 0
+    defer {
+      locked { workingConversation = nil }
+      if let conversation { litert_lm_conversation_delete(conversation) }
+    }
+    func done(_ end: String, cancelled: Bool, contextCut: Bool) {
+      let totalMs = nowMs() - t0
+      logRequest(prompt.utf16.count, 0, nil, 0, firstTokenMs, chunks, totalMs, "\(end) bannedTokens=\(banIds.count)")
+      emitDone(id, firstTokenMs: firstTokenMs, totalMs: totalMs, chunks: chunks, cancelled: cancelled, contextCut: contextCut)
+    }
+    do {
+      try checkCancelled()
+      var config: OpaquePointer?
+      try check(litert_lm_conversation_config_create(&config), "conversation config")
+      defer { litert_lm_conversation_config_delete(config) }
+      let sessionConfig = try makeSessionConfig(temperature)
+      defer { if let sessionConfig { litert_lm_session_config_delete(sessionConfig) } }
+      if let sessionConfig {
+        try check(litert_lm_conversation_config_set_session_config(config, sessionConfig), "conversation session config")
+      }
+      try check(litert_lm_conversation_config_set_prompt_template(config, kPassThroughTemplate), "prompt template")
+      var created: OpaquePointer?
+      try check(litert_lm_conversation_create(engine, config, &created), "create conversation")
+      guard let live = created else { throw LiteRtError(message: "create conversation: no conversation") }
+      conversation = live
+      locked { workingConversation = live }
+      try checkCancelled()
+
+      var suppress: OpaquePointer?
+      try check(litert_lm_suppress_tokens_config_create(&suppress), "suppress config")
+      defer { litert_lm_suppress_tokens_config_delete(suppress) }
+      try banIds.withUnsafeBufferPointer {
+        try check(litert_lm_suppress_tokens_config_set_suppress_tokens(suppress, $0.baseAddress, $0.count), "suppress tokens")
+      }
+      var optional: OpaquePointer?
+      try check(litert_lm_conversation_optional_args_create(&optional), "optional args")
+      defer { litert_lm_conversation_optional_args_delete(optional) }
+      try check(litert_lm_conversation_optional_args_set_suppress_tokens_config(optional, suppress), "set suppress tokens")
+      if let maxTokens, maxTokens > 0 {
+        try check(litert_lm_conversation_optional_args_set_max_output_tokens(optional, Int32(maxTokens)), "max output tokens")
+      }
+      let data = try JSONSerialization.data(withJSONObject: ["role": "user", "content": prompt])
+      let message = String(decoding: data, as: UTF8.self)
+
+      let state = StreamState()
+      // Runs on a library thread; the worker reads these again only after `finished`.
+      state.onText = { [unowned self] json in
+        let text = messageText(json)
+        if text.isEmpty { return }
+        if firstTokenMs < 0 { firstTokenMs = self.nowMs() - t0 }
+        chunks += 1
+        self.emit(["id": id, "chunk": text])
+      }
+      try withExtendedLifetime(state) {
+        try check(litert_lm_conversation_send_message_stream(
+          live, message, nil, optional, liteRtStreamCallback, Unmanaged.passUnretained(state).toOpaque()), "generate")
+        state.finished.wait()
+      }
+      let cancelled = cancelledNow
+      var failure = state.error
+      if failure?.hasPrefix("CANCELLED") == true { failure = nil }
+      if let f = failure, !cancelled, !(chunks > 0 && isContextLimit(f)) { throw LiteRtError(message: f) }
+      let contextCut = failure != nil && !cancelled
+      done(cancelled ? "cancelled" : contextCut ? "context" : "ok", cancelled: cancelled, contextCut: contextCut)
+    } catch {
+      if error is LiteRtCancelled || cancelledNow {
+        done("cancelled", cancelled: true, contextCut: false)
+      } else {
+        let message = (error as? LiteRtError)?.message ?? "\(error)"
+        log.error("generate with suppressed tokens failed: \(message, privacy: .public)")
+        var event: [String: Any] = ["id": id, "error": message]
+        if isContextLimit(message) { event["code"] = "context_full" }
+        emit(event)
+      }
+    }
   }
 
   // ---- warm (worker) ----

@@ -9,3 +9,9 @@ abstract class ModelBackend {
   /// Ends the running generation early (the final message still arrives).
   void stop();
 }
+
+/// A backend that can suppress the tool-call tokens of a request that asks for it (kBanCallsKey, litert_test_options).
+abstract class CallBanBackend implements ModelBackend {
+  /// How many tokens such a request suppresses; 0 when the model has no tool-call tokens.
+  int get bannedTokenCount;
+}

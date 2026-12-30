@@ -6,13 +6,19 @@ import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
+import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.InputData
+import com.google.ai.edge.litertlm.Message
+import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.ResponseCallback
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.Session
 import com.google.ai.edge.litertlm.SessionConfig
+import com.google.ai.edge.litertlm.SuppressTokensConfig
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
@@ -26,7 +32,7 @@ import java.util.concurrent.Executors
  * class by name (reflection), so the main source set compiles without it.
  *
  * Channels (the contract in app/lib/litert/litert_runtime.dart; every offset is a UTF-16 String index):
- * - MethodChannel "cache/litert": load, generate, warm, cancel, stop, unload.
+ * - MethodChannel "cache/litert": load, generate, generateBanned, warm, cancel, stop, unload.
  * - EventChannel "cache/litert/stream": {id, chunk}, {id, done: true, ...}, {id, error, code?}.
  *
  * One worker thread runs load, generate, warm and unload in order, so a question queues behind a warm. cancel and stop act at
@@ -52,6 +58,9 @@ object LiteRtBridge {
     private const val TOP_K = 64
     private const val TOP_P = 0.95
 
+    // Renders the one user message as its own text, nothing added (the content arrives as a list of parts).
+    private const val PASS_THROUGH_TEMPLATE = "{% for p in messages[0]['content'] %}{{ p['text'] }}{% endfor %}"
+
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "CacheLiteRt").apply { isDaemon = true } }
     private val main = Handler(Looper.getMainLooper())
 
@@ -67,6 +76,7 @@ object LiteRtBridge {
     private val queuedWarms = LinkedHashMap<Int, MethodChannel.Result>()
     private var runningId = -1
     private var working: Session? = null
+    private var workingConversation: Conversation? = null
 
     @Volatile private var runCancelled = false
 
@@ -100,6 +110,20 @@ object LiteRtBridge {
                         val checkpoint = call.argument<Boolean>("checkpoint") ?: true
                         synchronized(lock) { queuedGenerates.add(id) }
                         worker.execute { runGenerate(id, prompt, split, maxTokens, temperature, checkpoint) }
+                        result.success(null)
+                    }
+                }
+                "generateBanned" -> {
+                    val id = call.argument<Int>("id")
+                    val prompt = call.argument<String>("prompt")
+                    val banIds = call.argument<List<Int>>("banIds")
+                    if (id == null || prompt == null || banIds == null) {
+                        result.error("bad_args", "no id, prompt or banIds", null)
+                    } else {
+                        val maxTokens = call.argument<Int>("maxTokens")
+                        val temperature = call.argument<Double>("temperature")
+                        synchronized(lock) { queuedGenerates.add(id) }
+                        worker.execute { runBanned(id, prompt, banIds, maxTokens, temperature) }
                         result.success(null)
                     }
                 }
@@ -206,12 +230,14 @@ object LiteRtBridge {
 
     private fun cancel(id: Int) {
         var session: Session? = null
+        var conversation: Conversation? = null
         var dropGenerate = false
         var dropWarm: MethodChannel.Result? = null
         synchronized(lock) {
             if (runningId == id) {
                 runCancelled = true
                 session = working
+                conversation = workingConversation
             } else if (queuedGenerates.remove(id)) {
                 dropGenerate = true
             } else {
@@ -221,10 +247,12 @@ object LiteRtBridge {
         if (dropGenerate) emitDone(id, 0, -1, 0, 0, "none", 0, cancelled = true, contextCut = false)
         dropWarm?.let { reply(it, mapOf("outcome" to "stopped")) }
         cancelProcess(session)
+        cancelConversation(conversation)
     }
 
     private fun stopAll() {
         var session: Session? = null
+        var conversation: Conversation? = null
         val generates: List<Int>
         val warms: List<MethodChannel.Result>
         synchronized(lock) {
@@ -235,11 +263,22 @@ object LiteRtBridge {
             if (runningId != -1) {
                 runCancelled = true
                 session = working
+                conversation = workingConversation
             }
         }
         for (id in generates) emitDone(id, 0, -1, 0, 0, "none", 0, cancelled = true, contextCut = false)
         for (r in warms) reply(r, mapOf("outcome" to "stopped"))
         cancelProcess(session)
+        cancelConversation(conversation)
+    }
+
+    private fun cancelConversation(c: Conversation?) {
+        if (c == null) return
+        try {
+            c.cancelProcess()
+        } catch (t: Throwable) {
+            Log.e(TAG, "cancel failed: $t")
+        }
     }
 
     private fun cancelProcess(s: Session?) {
@@ -412,6 +451,110 @@ object LiteRtBridge {
             "request backend=$backendName promptChars=$promptChars reusedChars=$reusedChars evaluatedChars=${promptChars - reusedChars} " +
                 "evaluatedTokens=${evaluatedTokens ?: "n/a"} prefillMs=$prefillMs firstTokenMs=$firstTokenMs generated=$generated totalMs=$totalMs end=$end",
         )
+    }
+
+    // ---- generate with tokens suppressed (worker) ----
+
+    // The final try: the text Dart rendered goes whole, as one user message, through a Conversation whose template adds nothing, so
+    // the engine can suppress the given token ids (the Session API cannot). The engine puts its start token in front, as for a
+    // Session. No checkpoint is used. Channels are off, so the stream is the model's text as written.
+    private fun runBanned(id: Int, prompt: String, banIds: List<Int>, maxTokens: Int?, temperature: Double?) {
+        val go = synchronized(lock) {
+            if (!queuedGenerates.remove(id)) {
+                false
+            } else {
+                runningId = id
+                runCancelled = false
+                true
+            }
+        }
+        if (!go) return
+        try {
+            banned(id, prompt, banIds, maxTokens, temperature)
+        } finally {
+            synchronized(lock) {
+                runningId = -1
+                workingConversation = null
+            }
+        }
+    }
+
+    private fun banned(id: Int, prompt: String, banIds: List<Int>, maxTokens: Int?, temperature: Double?) {
+        val e = engine
+        if (e == null) {
+            emit(mapOf("id" to id, "error" to "No LiteRT model is loaded"))
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        var conversation: Conversation? = null
+        var firstTokenMs = -1L
+        var chunks = 0
+        fun done(end: String, cancelled: Boolean, contextCut: Boolean) {
+            val totalMs = SystemClock.elapsedRealtime() - t0
+            logRequest(prompt.length, 0, null, 0, firstTokenMs, chunks, totalMs, "$end bannedTokens=${banIds.size}")
+            emitDone(id, 0, firstTokenMs, totalMs, 0, "none", chunks, cancelled, contextCut)
+        }
+        try {
+            checkCancelled()
+            val c = e.createConversation(
+                ConversationConfig(
+                    samplerConfig = samplerFor(temperature),
+                    automaticToolCalling = false,
+                    channels = emptyList(),
+                    chatTemplate = PASS_THROUGH_TEMPLATE,
+                ),
+            )
+            conversation = c
+            synchronized(lock) { workingConversation = c }
+            checkCancelled()
+            var failure: Throwable? = null
+            val finished = CountDownLatch(1)
+            c.sendMessageAsync(
+                Message.user(prompt),
+                object : MessageCallback {
+                    override fun onMessage(message: Message) {
+                        val text = message.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }
+                        if (text.isEmpty()) return
+                        if (firstTokenMs < 0) firstTokenMs = SystemClock.elapsedRealtime() - t0
+                        chunks++
+                        emit(mapOf("id" to id, "chunk" to text))
+                    }
+
+                    override fun onDone() {
+                        finished.countDown()
+                    }
+
+                    override fun onError(throwable: Throwable) {
+                        if (throwable !is CancellationException) failure = throwable
+                        finished.countDown()
+                    }
+                },
+                suppressTokensConfig = SuppressTokensConfig(banIds),
+                maxOutputToken = maxTokens?.takeIf { it > 0 },
+            )
+            finished.await()
+            val cancelled = runCancelled
+            val f = failure
+            if (f != null && !cancelled && !(chunks > 0 && isContextLimit(f))) throw f
+            val contextCut = f != null && !cancelled
+            done(if (cancelled) "cancelled" else if (contextCut) "context" else "ok", cancelled, contextCut)
+        } catch (t: Throwable) {
+            if (t is CancellationException || runCancelled) {
+                done("cancelled", cancelled = true, contextCut = false)
+            } else {
+                Log.e(TAG, "generate with suppressed tokens failed: $t", t)
+                val m = mutableMapOf<String, Any?>("id" to id, "error" to (t.message ?: t.toString()))
+                if (isContextLimit(t)) m["code"] = "context_full"
+                emit(m)
+            }
+        } finally {
+            synchronized(lock) { workingConversation = null }
+            try {
+                conversation?.close()
+            } catch (t: Throwable) {
+                Log.e(TAG, "conversation close failed: $t")
+            }
+        }
     }
 
     // ---- warm (worker) ----

@@ -10,13 +10,16 @@ import 'dart:typed_data';
 /// section's begin and end offset in the file and its type; type 5 is the LlmMetadata protobuf
 /// (runtime/proto/llm_metadata.proto): field 3 prompt_templates, field 7 jinja_prompt_template.
 class LiteRtLmHeader {
-  const LiteRtLmHeader({required this.jinjaTemplate, required this.hasPromptTemplates});
+  const LiteRtLmHeader({required this.jinjaTemplate, required this.hasPromptTemplates, this.hasStartToken = false});
 
   /// The chat template, or null when the file has none.
   final String? jinjaTemplate;
 
   /// The metadata has prompt_templates (field 3).
   final bool hasPromptTemplates;
+
+  /// The metadata names a start token (field 1): the engine puts it in front of the text it is given.
+  final bool hasStartToken;
 
   static const int _llmMetadataSection = 5;
 
@@ -93,6 +96,7 @@ class LiteRtLmHeader {
 
     String? jinja;
     var templates = false;
+    var start = false;
     while (i < b.length) {
       final key = varint();
       final field = key >> 3, wire = key & 7;
@@ -106,6 +110,7 @@ class LiteRtLmHeader {
           if (i + n > b.length) throw const FormatException('The .litertlm metadata is cut off');
           if (field == 7) jinja = const Utf8Decoder().convert(b, i, i + n);
           if (field == 3) templates = true;
+          if (field == 1) start = true;
           i += n;
         case 5:
           i += 4;
@@ -113,6 +118,6 @@ class LiteRtLmHeader {
           throw FormatException('The .litertlm metadata has an unknown field type ($wire)');
       }
     }
-    return LiteRtLmHeader(jinjaTemplate: jinja, hasPromptTemplates: templates);
+    return LiteRtLmHeader(jinjaTemplate: jinja, hasPromptTemplates: templates, hasStartToken: start);
   }
 }

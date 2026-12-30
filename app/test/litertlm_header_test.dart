@@ -112,6 +112,7 @@ void main() {
     final h = _read(file);
     expect(h.jinjaTemplate, template);
     expect(h.hasPromptTemplates, isFalse);
+    expect(h.hasStartToken, isTrue);
   });
 
   test('a multi-byte template survives', () {
