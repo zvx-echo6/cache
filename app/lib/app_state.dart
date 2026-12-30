@@ -148,6 +148,9 @@ class AppState extends ChangeNotifier {
     return liteRtBackendSetting?.call() ?? (!_android || internalAcceptance || benchOptions.testApk ? 'gpu' : 'cpu');
   }
 
+  /// Cache came to the front, or left it: a GPU load still going then does not count against the GPU ([GpuLoadGuard]).
+  void liteRtLifecycle({required bool front}) => front ? _gpuGuard?.front() : _gpuGuard?.away();
+
   /// The backend setting changed: a loaded LiteRT model is let go, so the next question loads it on the new backend.
   Future<void> liteRtBackendChanged() async {
     _backendChosen = true;
@@ -375,6 +378,8 @@ class AppState extends ChangeNotifier {
         logInfo('LiteRT: GPU load did not finish last time; using CPU');
         _gpuCrashed = true;
         liteRtNote = _gpuNote;
+      } else if (guard.retrying) {
+        logInfo('LiteRT: GPU load was interrupted last time; trying the GPU again');
       }
     }
     logInfo('App startup: preferences read ${clock.elapsedMilliseconds} ms');

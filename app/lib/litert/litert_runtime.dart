@@ -58,6 +58,7 @@ class LiteRtEngineLoadError extends StateError {
 /// - `{id, done: true, prefillMs: int, firstTokenMs: int (-1: none), totalMs: int, reusedChars: int, checkpoint: 'warm'|'chat'|'none',
 ///   chunks: int, cancelled: bool?, contextCut: bool?}`: the end (also after a cancel or the token cap).
 /// - `{id, error: String, code: String?}`: the end by failure; `code` 'context_full' when the model's token limit was reached.
+/// - `{log: String, level: 'info'|'warning'}` (no id): a line of the bridge's own, for the app log.
 class LiteRtRuntime {
   LiteRtRuntime({
     MethodChannel? channel,
@@ -152,7 +153,11 @@ class LiteRtRuntime {
     }
     try {
       _eventSub ??= _events.receiveBroadcastStream().listen((e) {
-        if (e is Map) _bus.add(e);
+        if (e is! Map) return;
+        final line = e['log'];
+        if (line is! String) return _bus.add(e);
+        // The bridge's own lines (load, Metal steps, failures, requests): into the app log as they come, so a run that dies keeps them.
+        e['level'] == 'warning' ? logWarning('LiteRT native: $line') : logInfo('LiteRT native: $line');
       });
       final r = await _channel.invokeMapMethod<String, dynamic>('load', {'path': path, 'maxNumTokens': nCtx, 'cacheDir': cacheDir, 'backend': ?backend});
       _backend = (r?['backend'] as String?) ?? 'cpu';

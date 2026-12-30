@@ -1702,6 +1702,7 @@ class _CacheAppState extends State<CacheApp> {
       // search box does (SearchModel.aboutToSearch).
       onStateChange: (state) {
         searchModel.onLifecycle(state);
+        if (!plat.isWeb) app.liteRtLifecycle(front: state == AppLifecycleState.resumed);
         // The chat model is let go after a grace period in the back with no answer being written; back in front cancels it.
         switch (state) {
           case AppLifecycleState.hidden:

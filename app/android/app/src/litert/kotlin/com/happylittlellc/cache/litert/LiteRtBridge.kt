@@ -168,6 +168,17 @@ object LiteRtBridge {
         })
     }
 
+    /** A short line of the bridge's own: to logcat, and to Dart for the app log. */
+    private fun note(line: String) {
+        Log.i(TAG, line)
+        emit(mapOf("log" to line, "level" to "info"))
+    }
+
+    private fun warn(line: String, t: Throwable? = null) {
+        if (t == null) Log.e(TAG, line) else Log.e(TAG, line, t)
+        emit(mapOf("log" to line, "level" to "warning"))
+    }
+
     private fun emit(event: Map<String, Any?>) {
         main.post { sink?.success(event) }
     }
@@ -192,16 +203,24 @@ object LiteRtBridge {
         try {
             unload()
             val t0 = SystemClock.elapsedRealtime()
+            // Step lines for a GPU load: one that never returns shows how far it got.
+            fun step(line: String) {
+                if (backendChoice == "gpu") note("gpu load: $line atMs=${SystemClock.elapsedRealtime() - t0}")
+            }
             val backend = if (backendChoice == "gpu") Backend.GPU() else Backend.CPU()
+            step("Engine create start backend=GPU cacheDir=${cacheDir ?: "none"}")
             val e = Engine(EngineConfig(modelPath = path, backend = backend, maxNumTokens = maxNum, cacheDir = cacheDir))
+            step("Engine created, initialize start")
             e.initialize()
+            step("Engine initialized")
             engine = e
             backendName = if (backendChoice == "gpu") "gpu" else "cpu"
             val ms = SystemClock.elapsedRealtime() - t0
-            Log.i(TAG, "load backend=$backendName maxNumTokens=$maxNum cacheDir=${cacheDir != null} loadMs=$ms path=$path")
+            note("load backend=$backendName maxNumTokens=$maxNum cacheDir=${cacheDir != null} loadMs=$ms")
+            Log.i(TAG, "load path=$path")
             main.post { result.success(mapOf("backend" to backendName, "loadMs" to ms)) }
         } catch (t: Throwable) {
-            Log.e(TAG, "load failed: $t", t)
+            warn("load failed: $t", t)
             main.post { result.error("load_failed", t.message ?: t.toString(), null) }
         }
     }
@@ -212,7 +231,7 @@ object LiteRtBridge {
             try {
                 it.close()
             } catch (t: Throwable) {
-                Log.e(TAG, "engine close failed: $t")
+                warn("engine close failed: $t")
             }
         }
         engine = null
@@ -222,7 +241,7 @@ object LiteRtBridge {
         try {
             if (s.isAlive) s.close()
         } catch (t: Throwable) {
-            Log.e(TAG, "session close failed: $t")
+            warn("session close failed: $t")
         }
     }
 
@@ -277,7 +296,7 @@ object LiteRtBridge {
         try {
             c.cancelProcess()
         } catch (t: Throwable) {
-            Log.e(TAG, "cancel failed: $t")
+            warn("cancel failed: $t")
         }
     }
 
@@ -286,7 +305,7 @@ object LiteRtBridge {
         try {
             s.cancelProcess()
         } catch (t: Throwable) {
-            Log.e(TAG, "cancel failed: $t")
+            warn("cancel failed: $t")
         }
     }
 
@@ -433,7 +452,7 @@ object LiteRtBridge {
                 logRequest(prompt.length, reused, evaluated, prefillMs, firstTokenMs, chunks, totalMs, "cancelled")
                 emitDone(id, prefillMs, firstTokenMs, totalMs, reused, checkpointKind, chunks, cancelled = true, contextCut = false)
             } else {
-                Log.e(TAG, "generate failed: $t", t)
+                warn("generate failed: $t", t)
                 val m = mutableMapOf<String, Any?>("id" to id, "error" to (t.message ?: t.toString()))
                 if (isContextLimit(t)) m["code"] = "context_full"
                 emit(m)
@@ -446,8 +465,7 @@ object LiteRtBridge {
 
     private fun logRequest(promptChars: Int, reusedChars: Int, evaluatedTokens: Int?, prefillMs: Long, firstTokenMs: Long, generated: Int, totalMs: Long, end: String) {
         // Tokens are counted by the engine only where its benchmark info is there; Dart counts the prompt itself (vocab file).
-        Log.i(
-            TAG,
+        note(
             "request backend=$backendName promptChars=$promptChars reusedChars=$reusedChars evaluatedChars=${promptChars - reusedChars} " +
                 "evaluatedTokens=${evaluatedTokens ?: "n/a"} prefillMs=$prefillMs firstTokenMs=$firstTokenMs generated=$generated totalMs=$totalMs end=$end",
         )
@@ -542,7 +560,7 @@ object LiteRtBridge {
             if (t is CancellationException || runCancelled) {
                 done("cancelled", cancelled = true, contextCut = false)
             } else {
-                Log.e(TAG, "generate with suppressed tokens failed: $t", t)
+                warn("generate with suppressed tokens failed: $t", t)
                 val m = mutableMapOf<String, Any?>("id" to id, "error" to (t.message ?: t.toString()))
                 if (isContextLimit(t)) m["code"] = "context_full"
                 emit(m)
@@ -552,7 +570,7 @@ object LiteRtBridge {
             try {
                 conversation?.close()
             } catch (t: Throwable) {
-                Log.e(TAG, "conversation close failed: $t")
+                warn("conversation close failed: $t")
             }
         }
     }
@@ -575,7 +593,7 @@ object LiteRtBridge {
             if (runCancelled) {
                 reply(result, mapOf("outcome" to "stopped"))
             } else {
-                Log.e(TAG, "warm failed: $t", t)
+                warn("warm failed: $t", t)
                 main.post { result.error("warm_failed", t.message ?: t.toString(), null) }
             }
         } finally {
@@ -593,7 +611,7 @@ object LiteRtBridge {
         val held = checkpoints.covers(samplerKey, prefix, exact = fresh)
         if (checkOnly) {
             val outcome = if (held != null) "covered" else "read"
-            Log.i(TAG, "warm check backend=$backendName chars=${prefix.length} outcome=$outcome")
+            note("warm check backend=$backendName chars=${prefix.length} outcome=$outcome")
             val m = mutableMapOf<String, Any?>("outcome" to outcome)
             held?.tokens?.let { m["tokens"] = it }
             return m
@@ -619,7 +637,7 @@ object LiteRtBridge {
             checkpoints.put(prefix, samplerKey, session, tokens, warm = !chat)
             kept = true
             val ms = SystemClock.elapsedRealtime() - t0
-            Log.i(TAG, "warm backend=$backendName chat=$chat chars=${prefix.length} reusedChars=$reused evaluatedTokens=${tokens ?: "n/a"} ms=$ms")
+            note("warm backend=$backendName chat=$chat chars=${prefix.length} reusedChars=$reused evaluatedTokens=${tokens ?: "n/a"} ms=$ms")
             val m = mutableMapOf<String, Any?>("outcome" to "read")
             tokens?.let { m["tokens"] = it }
             return m

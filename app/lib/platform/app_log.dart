@@ -296,6 +296,9 @@ void logError(String what, {Object? error, StackTrace? stack, String? detail, St
   if (stack != null && d) appLog.add(LogLevel.detailed, 'ERROR', '$stack', job: job);
 }
 
+/// Something went wrong that the app carries on from: written at every level.
+void logWarning(String what) => appLog.add(LogLevel.minimal, 'WARNING', what);
+
 /// What the app does (Standard): no file names or content. [detail] (names, links) is added from Detailed.
 void logInfo(String what, {String? detail, String? job}) =>
     appLog.add(LogLevel.standard, 'INFO', detail != null && appLog.writes(LogLevel.detailed) ? '$what: $detail' : what, job: job);

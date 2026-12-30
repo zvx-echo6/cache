@@ -189,23 +189,33 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
     do {
       unload()
       let t0 = nowMs()
-      if backend == "gpu" { registerMetalAccelerator() }
+      // Step lines for a GPU load: one that never returns shows how far it got.
+      let step: (String) -> Void = { [unowned self] line in
+        if backend == "gpu" { self.note("gpu load: \(line) atMs=\(self.nowMs() - t0)") }
+      }
+      if backend == "gpu" { registerMetalAccelerator(step) }
       var settings: OpaquePointer?
+      step("engine_settings_create start")
       try check(litert_lm_engine_settings_create(path, backend, nil, nil, &settings), "engine settings")
       defer { litert_lm_engine_settings_delete(settings) }
+      step("engine_settings_create done")
       try check(litert_lm_engine_settings_set_max_num_tokens(settings, Int32(maxNum)), "max num tokens")
       if let cacheDir { try check(litert_lm_engine_settings_set_cache_dir(settings, cacheDir), "cache dir") }
+      step("set_cache_dir \(cacheDir ?? "none")")
       try check(litert_lm_engine_settings_enable_benchmark(settings), "benchmark")
       var created: OpaquePointer?
+      step("engine_create start")
       try check(litert_lm_engine_create(settings, &created), "engine create")
+      step("engine_create done")
       engine = created
       backendName = backend
       let ms = nowMs() - t0
-      note("load backend=\(backend) maxNumTokens=\(maxNum) cacheDir=\(cacheDir != nil) loadMs=\(ms) \(memoryNote()) path=\(path)")
+      note("load backend=\(backend) maxNumTokens=\(maxNum) cacheDir=\(cacheDir != nil) loadMs=\(ms) \(memoryNote())")
+      log.notice("load path=\(path, privacy: .public)")
       reply(result, ["backend": backend, "loadMs": ms] as [String: Any])
     } catch {
       let message = (error as? LiteRtError)?.message ?? "\(error)"
-      log.error("load failed: \(message, privacy: .public)")
+      warn("load failed: \(message)")
       reply(result, FlutterError(code: "load_failed", message: message, details: nil))
     }
   }
@@ -216,23 +226,34 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
   /// own search by name may not find it there, so it is loaded by its full path and handed to the engine's slot for a linked
   /// accelerator (LiteRtStaticLinkedAcceleratorGpuDef, exported by CLiteRTLM). Failure is only logged: the GPU load then fails
   /// or finds it itself, and Dart falls back to the CPU.
-  private func registerMetalAccelerator() {
-    if metalRegistered { return }
-    guard let frameworks = Bundle.main.privateFrameworksPath else { return }
-    let path = frameworks + "/LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator"
-    guard let handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL) else {
-      let why = dlerror().map { String(cString: $0) } ?? "unknown"
-      log.error("Metal accelerator not loaded: \(why, privacy: .public)")
+  private func registerMetalAccelerator(_ step: (String) -> Void) {
+    if metalRegistered {
+      step("Metal accelerator already loaded")
       return
     }
+    guard let frameworks = Bundle.main.privateFrameworksPath else {
+      warn("Metal accelerator: no frameworks folder")
+      return
+    }
+    let path = frameworks + "/LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator"
+    step("dlopen start path=\(path) exists=\(FileManager.default.fileExists(atPath: path))")
+    guard let handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL) else {
+      let why = dlerror().map { String(cString: $0) } ?? "unknown"
+      warn("Metal accelerator not loaded: \(why)")
+      return
+    }
+    step("dlopen done")
     let everywhere = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
-    guard let definition = dlsym(handle, "LiteRtAcceleratorImpl"),
-          let slot = dlsym(everywhere, "LiteRtStaticLinkedAcceleratorGpuDef") else {
-      log.error("Metal accelerator: symbol not found")
+    let definition = dlsym(handle, "LiteRtAcceleratorImpl")
+    let slot = dlsym(everywhere, "LiteRtStaticLinkedAcceleratorGpuDef")
+    step("dlsym LiteRtAcceleratorImpl=\(definition != nil) LiteRtStaticLinkedAcceleratorGpuDef=\(slot != nil)")
+    guard let definition, let slot else {
+      warn("Metal accelerator: symbol not found")
       return
     }
     slot.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee = UnsafeRawPointer(definition)
     metalRegistered = true
+    step("accelerator slot written")
     note("Metal accelerator loaded")
   }
 
@@ -286,21 +307,28 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
   private func cancelProcess(_ session: OpaquePointer?) {
     guard let session else { return }
     let status = litert_lm_session_cancel_process(session)
-    if status != kLiteRtLmStatusOk { log.error("cancel failed: status \(status.rawValue)") }
+    if status != kLiteRtLmStatusOk { warn("cancel failed: status \(status.rawValue)") }
   }
 
   private func cancelConversation(_ conversation: OpaquePointer?) {
     guard let conversation else { return }
     let status = litert_lm_conversation_cancel_process(conversation)
-    if status != kLiteRtLmStatusOk { log.error("cancel failed: status \(status.rawValue)") }
+    if status != kLiteRtLmStatusOk { warn("cancel failed: status \(status.rawValue)") }
   }
 
   // ---- helpers (worker) ----
 
   private func nowMs() -> Int { Int(DispatchTime.now().uptimeNanoseconds / 1_000_000) }
 
+  /// A short line of the bridge's own: to os_log, and to Dart for the app log.
   private func note(_ line: String) {
     log.notice("\(line, privacy: .public)")
+    emit(["log": line, "level": "info"])
+  }
+
+  private func warn(_ line: String) {
+    log.error("\(line, privacy: .public)")
+    emit(["log": line, "level": "warning"])
   }
 
   /// This app's physical footprint now and at its peak, the figures iOS's memory limit goes by.
@@ -528,7 +556,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
         done("cancelled", cancelled: true, contextCut: false)
       } else {
         let message = (error as? LiteRtError)?.message ?? "\(error)"
-        log.error("generate failed: \(message, privacy: .public)")
+        warn("generate failed: \(message)")
         var event: [String: Any] = ["id": id, "error": message]
         if isContextLimit(message) { event["code"] = "context_full" }
         emit(event)
@@ -645,7 +673,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
         done("cancelled", cancelled: true, contextCut: false)
       } else {
         let message = (error as? LiteRtError)?.message ?? "\(error)"
-        log.error("generate with suppressed tokens failed: \(message, privacy: .public)")
+        warn("generate with suppressed tokens failed: \(message)")
         var event: [String: Any] = ["id": id, "error": message]
         if isContextLimit(message) { event["code"] = "context_full" }
         emit(event)
@@ -678,7 +706,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
         reply(result, ["outcome": "stopped"])
       } else {
         let message = (error as? LiteRtError)?.message ?? "\(error)"
-        log.error("warm failed: \(message, privacy: .public)")
+        warn("warm failed: \(message)")
         reply(result, FlutterError(code: "warm_failed", message: message, details: nil))
       }
     }

@@ -290,6 +290,14 @@ void main() {
       expect(File('${dir.path}/${GpuLoadGuard.fileName}').readAsStringSync(), isNot(contains('gpu_load_pending')));
     });
 
+    test('a GPU load interrupted by leaving the front tries the GPU again', () async {
+      File('${dir.path}/${GpuLoadGuard.fileName}').writeAsStringSync('{"gpu_load_pending":"/old/place/a.litertlm","interrupted":true}');
+      final a = await start();
+      expect(a.liteRtNote, isNull);
+      await a.activate(a.models.single);
+      expect(loads, ['gpu']);
+    });
+
     test('a marker left behind means the CPU, said once, until the backend is chosen by hand', () async {
       File('${dir.path}/${GpuLoadGuard.fileName}').writeAsStringSync('{"gpu_load_pending":"/old/place/a.litertlm"}');
       final a = await start();
