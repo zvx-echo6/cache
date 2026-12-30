@@ -490,6 +490,7 @@ jobs:
         env:
           CACHE_READER_RULES_FILE: ${{ runner.temp }}/reader-rules.json
           LITERT: ${{ inputs.litert }}
+          GROUP: ${{ inputs.group }}
         run: |
           flutter --version
           flutter pub get
@@ -498,6 +499,10 @@ jobs:
           litert_defines=()
           if [[ "$LITERT" == false ]]; then
             litert_defines=(--dart-define=CACHE_LITERT=false)
+          fi
+          # Test (Family) builds log the LiteRT path while the iPhone engine is being diagnosed; other groups do not.
+          if [[ "$GROUP" == Family ]]; then
+            litert_defines+=(--dart-define=CACHE_LITERT_DEBUG_LOG=true)
           fi
           flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.ios_build_number }} --dart-define=CACHE_INTERNAL_ACCEPTANCE="$CACHE_INTERNAL_ACCEPTANCE" "${litert_defines[@]}"
           python3 ../packages/cache_search/ios/core_build_receipt.py verify --xcconfig ios/Flutter/Generated.xcconfig --mode "$(python3 ../packages/cache_search/ios/core_build_receipt.py mode)"
