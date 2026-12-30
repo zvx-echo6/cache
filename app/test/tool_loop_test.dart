@@ -287,7 +287,7 @@ void main() {
       await loop.ask('x?').toList();
       expect(backend.requests, hasLength(2));
       for (final r in backend.requests) {
-        expect(r['max_tokens'], 2048);
+        expect(r['max_tokens'], 1200);
       }
     });
 

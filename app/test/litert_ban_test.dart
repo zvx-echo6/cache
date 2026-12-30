@@ -186,6 +186,6 @@ void main() {
     expect([for (final r in backend.requests) r[kBanCallsKey]], [null, null, null, null, true]);
     expect(last.error, isNull);
     expect(last.text, isEmpty);
-    expect(last.cited.single.result.snippet, 'Boil it.');
+    expect(last.cited.first.result.snippet, 'Boil it.');
   });
 }

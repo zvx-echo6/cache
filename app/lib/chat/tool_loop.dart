@@ -10,6 +10,7 @@ import 'litert_test_options.dart';
 import 'citations.dart';
 import 'model_backend.dart';
 import 'progress_steps.dart';
+import 'runaway_guard.dart';
 import 'navigation_action.dart';
 import 'system_prompt.dart';
 import 'tool.dart';
@@ -717,12 +718,26 @@ class ToolLoop {
             'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none' || (capped && _textTools)}, '
             'tools_in_prompt=$toolsInPrompt, flattened=$flatten, banned_tokens=$banned, backend=${backendName?.call() ?? 'unknown'}, final_try=${mode.logName}');
         PartialMessage? last;
+        String? runaway; // the text kept when the reply was stopped as a loop
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {
           final family = _textTools ? _toolFamily : null;
           await for (final raw in backend.generate(request)) {
             final p = family == null ? raw : withParsedToolCalls(raw, family);
+            if (runaway != null) {
+              // Stopped as a loop: only the end of the generation is still wanted, for its counts.
+              last = p;
+              if (p.isFinal) break;
+              continue;
+            }
             last = p;
+            runaway = cutRunaway(p.content);
+            if (runaway != null) {
+              if (!p.isFinal) backend.stop();
+              yield TurnUpdate(phase: TurnPhase.answering, text: _clean(runaway));
+              if (p.isFinal) break;
+              continue;
+            }
             if (p.isFinal) break;
             if (p.hasToolCalls) {
               yield TurnUpdate(phase: TurnPhase.searching, text: _clean(p.content), activeTool: p.toolCalls.first.name);
@@ -738,14 +753,32 @@ class ToolLoop {
           rethrow;
         } catch (e) {
           // The final try failed: the turn ends with no answer text, so what was found is shown (the safety net).
-          if (!flatten) rethrow;
-          logError('Ask: the final try failed: $e');
-          last = const PartialMessage(isFinal: true);
+          if (!flatten && runaway == null) rethrow;
+          logError('Ask: the generation failed: $e');
+          if (runaway == null) last = const PartialMessage(isFinal: true);
         } finally {
           diagnostics?.stop();
         }
+        if (runaway != null) {
+          // The turn ends normally with one copy of the repeated text; a looping reply's calls are not run.
+          last = PartialMessage(
+            content: runaway,
+            isFinal: true,
+            promptTokens: last!.promptTokens,
+            generatedTokens: last.generatedTokens,
+            reusedTokens: last.reusedTokens,
+            startMs: last.startMs,
+            firstTokenMs: last.firstTokenMs,
+            totalMs: last.totalMs,
+            prefixNote: last.prefixNote,
+          );
+          logInfo('Ask round $requestNumber stopped: runaway=repeat generated=${last.generatedTokens}');
+        }
         if (last == null || !last.isFinal) {
           throw StateError('The model stopped without an answer');
+        }
+        if (runaway == null && last.generatedTokens >= kMaxTokens - 8) {
+          logInfo('Ask round $requestNumber stopped: runaway=length generated=${last.generatedTokens}');
         }
         if (!last.hasToolCalls && _clean(last.content).trim().isNotEmpty) {
           firstTextMs ??= roundClock.elapsedMilliseconds;
