@@ -290,6 +290,24 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
 const KEYWORD_ONLY_SLOTS: [usize; 2] = [2, 4];
 const KEYWORD_ONLY_BLOCK: usize = 5;
 
+/// A keyword-only hit takes a reserved position only when its keyword score (the raw engine score) is at least this share
+/// of the best raw score of its own source for the query (`best_in_group`). Raw scores of different sources are not
+/// comparable (libzim gives a percentage, a Tantivy index BM25, whose scale depends on the corpus). A weaker hit keeps
+/// its place in the fusion's order.
+const RESERVE_MIN_SHARE: f32 = 0.6;
+
+/// Whether a keyword-only hit with keyword score `raw` may take a reserved position, `best` being the best keyword score
+/// of the group it is compared with.
+fn takes_reserved_slot(raw: f32, best: f32) -> bool {
+    raw >= RESERVE_MIN_SHARE * best
+}
+
+/// For each list, the best raw score among the lists of its group; `group[list]` names what a hit is compared with (its
+/// source, a ZIM and its Tantivy PDF index together, as in the keyword merge).
+fn best_in_group(lists: &[Vec<KwItem>], group: &[usize]) -> Vec<f32> {
+    group.iter().map(|g| lists.iter().zip(group).filter(|(_, x)| *x == g).flat_map(|(l, _)| l.iter().map(|h| h.raw)).fold(0.0, f32::max)).collect()
+}
+
 /// The entries in the order they are offered for the result list: `main` is the fusion's order, `reserved` the
 /// keyword-only entries (indexes into `main`) in keyword order. Each entry is offered once.
 struct SlotQueue<T> {
@@ -959,7 +977,14 @@ impl Handle {
                     .map(|(i, (a, s))| json!({"rank": i + 1, "address": a, "fused": s, "keyword_raw": kw_raw.get(a.as_str()), "dense_score": dense.get(a.as_str())}))
                     .collect();
             }
-            let kw_rank: HashMap<&str, usize> = merged.iter().enumerate().map(|(i, m)| (m.addr.as_str(), i)).collect();
+            let best_raw = best_in_group(&lists, &group);
+            // keyword rank of every hit strong enough for a reserved position
+            let kw_rank: HashMap<&str, usize> = merged
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| takes_reserved_slot(m.raw, best_raw[m.si]))
+                .map(|(i, m)| (m.addr.as_str(), i))
+                .collect();
             // The guide is left out: its keyword hits do not take reserved positions from the user's sources.
             let keyword_only_entry = |e: &Entry| match e {
                 Entry::Zim(..) | Entry::Pdf(..) | Entry::Kw(..) => true,
@@ -1621,6 +1646,27 @@ mod tests {
         assert_eq!(offered(vec![(Some(0), "z1"), (None, "a"), (None, "b"), (None, "c"), (Some(1), "z2")]), ["z1", "a", "z2", "b", "c"]);
         // none: the fusion's order
         assert_eq!(offered(vec![(None, "a"), (None, "b"), (None, "c"), (None, "d")]), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_weak_keyword_only_hit_does_not_take_a_reserved_position() {
+        let best = 20.0;
+        let ranked = |raw: f32| {
+            let mut r: Vec<(Option<usize>, &str)> = ["a", "b", "c", "d", "e", "f"].iter().map(|s| (None, *s)).collect();
+            r.push((takes_reserved_slot(raw, best).then_some(1), "z"));
+            r
+        };
+        // far below the best keyword score: it stays where the fusion put it
+        assert_eq!(offered(ranked(best * RESERVE_MIN_SHARE * 0.5)), ["a", "b", "c", "d", "e", "f", "z"]);
+        // near the best: the third position
+        assert_eq!(offered(ranked(best * 0.95)), ["a", "b", "z", "c", "d", "e", "f"]);
+    }
+
+    #[test]
+    fn a_keyword_score_is_compared_within_its_group() {
+        let lists = vec![vec![item(100.0, 1.0, "z".into()), item(40.0, 1.0, "y".into())], vec![item(8.0, 1.0, "b".into())], vec![item(12.0, 1.0, "p".into())]];
+        assert_eq!(best_in_group(&lists, &[0, 1, 2]), [100.0, 8.0, 12.0]);
+        assert_eq!(best_in_group(&lists, &[0, 1, 1]), [100.0, 12.0, 12.0]);
     }
 
     #[test]
