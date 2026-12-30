@@ -56,7 +56,8 @@ class ChatMessage {
   String? activeTool;
 
   /// The tool call running now, and the ones that finished in this answer (the trail above the progress line). Kept with the
-  /// message while the app runs, like [toolNotes]; not stored and never sent to the model.
+  /// message while the app runs, like [toolNotes]; a reopened chat rebuilds the finished ones from its stored calls
+  /// ([StoredSteps]). Never sent to the model.
   ToolStep? activeStep;
   List<ToolStep> steps = const [];
   List<NumberedResult> sources = const [];
@@ -272,6 +273,12 @@ class ChatController extends ChangeNotifier {
     final inTranscript = [for (var i = 0; i < stored.length; i++) if (stored[i].inTranscript) i];
     final cards = cardsInTranscript([for (final i in inTranscript) stored[i].message]);
     final pending = <ConfirmCard>[];
+    // the answers' steps, rebuilt from the stored calls and results
+    final steps = StoredSteps({
+      for (final m in stored)
+        for (final c in m.citations)
+          c.n: SourceResult(title: c.title, snippet: c.snippet, address: c.address, link: c.link, time: c.time, pdfPage: c.pdfPage, quote: c.quote, timeEnd: c.timeEnd, lang: c.lang),
+    });
     // the transcript of the turn so far (after its question): whether it searched or read the sources
     final turn = <Map<String, dynamic>>[];
     for (var i = 0, t = 0; i < stored.length; i++) {
@@ -282,12 +289,15 @@ class ChatController extends ChangeNotifier {
       }
       if (m.role == 'user') {
         turn.clear();
+        steps.clear();
       } else if (m.inTranscript) {
         turn.add(m.message);
+        steps.add(m.message);
       }
       if (!m.shown) continue;
       final shown = ChatMessage.stored(m);
       if (!shown.isUser) shown.searchedSources = turnUsedSources(turn);
+      if (!shown.isUser) shown.steps = [for (final s in steps.take(shown.navigationActions)) _withActionTitle(s)!];
       if (!shown.isUser && pending.isNotEmpty) {
         shown.confirms = List.of(pending);
         pending.clear();
