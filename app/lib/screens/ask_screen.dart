@@ -12,7 +12,7 @@ import '../chat/chat_location.dart';
 import '../actions/setup_status.dart' show setupGuideTitle;
 import '../chat/ask_target.dart';
 import '../chat/progress_steps.dart' show ToolStep, nearbyQuery, stepQuery;
-import '../chat/tool.dart' show SourceResult;
+import '../chat/tool.dart' show NumberedResult, SourceResult;
 import '../chat/navigation_action.dart';
 import '../desktop/ask_column.dart';
 import '../desktop/desktop.dart';
