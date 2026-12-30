@@ -401,6 +401,8 @@ class ToolLoop {
     // Set once, when the capped request gave no answer: the one extra request then carries no tools at all.
     var withoutTools = false;
     var searched = false;
+    // The calls this turn has run ([_callKey]).
+    final ran = <String>{};
     final cautions = <String>{};
     Future<void> addResult(ToolCall call) async {
       final caution = await _addResult(call);
@@ -420,6 +422,7 @@ class ToolLoop {
       if (seed != null) {
         if (usesSources(seed.name)) searched = true;
         final call = _numbered(seed.name, seed.arguments);
+        ran.add(_callKey(call));
         final step = _stepOf(call);
         yield TurnUpdate(phase: TurnPhase.searching, activeTool: seed.name, step: step);
         _messages.add({'role': 'assistant', 'content': null, 'tool_calls': [call.toJson()]});
@@ -444,6 +447,9 @@ class ToolLoop {
         // prompt again; that cost is accepted because this happens only on this failure path.
         final request = _request(compactForModel(_messages), _schemas.isNotEmpty && !withoutTools,
             prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
+        // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
+        // (the tools-removed retry too), which leaves the chat's earlier checkpoint in place.
+        if (capped) request['cache_side_request'] = true;
 
         final roundClock = Stopwatch()..start();
         final requestNumber = ++modelRequests;
@@ -489,14 +495,15 @@ class ToolLoop {
         promptTokens += last.promptTokens;
         generatedTokens += last.generatedTokens;
 
-        // The cap is enforced here too, not only by tool_choice "none": once kMaxToolRounds rounds have run, a tool call the
-        // model returns anyway is ignored. Its text, if any, is the answer; with none, one more request goes out to get one.
-        if (last.hasToolCalls && !_stopped && rounds >= kMaxToolRounds) {
-          if (last.content.trim().isEmpty && !finalAnswer) {
+        // The cap is enforced here too, not only by tool_choice "none": a tool call the capped request returns anyway is
+        // ignored. Its text, if any, is the answer; with none, the tools-removed request below goes out (the capped request
+        // is not re-sent: the identical request gives the same output).
+        if (last.hasToolCalls && !_stopped && !capped) {
+          // Nothing but calls this turn has run already: the same calls give the same results, so straight to the answer.
+          if (last.toolCalls.every((c) => ran.contains(_callKey(c)))) {
             finalAnswer = true;
             continue;
           }
-        } else if (last.hasToolCalls && !_stopped) {
           final calls = [for (final c in last.toolCalls) _numbered(c.name, c.arguments)];
           _messages.add({...last.toMessage(), 'tool_calls': [for (final c in calls) c.toJson()]});
           yield TurnUpdate(phase: TurnPhase.searching, activeTool: calls.first.name, completedToolText: _clean(last.content).trim());
@@ -504,6 +511,7 @@ class ToolLoop {
             final step = _stepOf(call);
             yield TurnUpdate(phase: TurnPhase.searching, activeTool: call.name, step: step);
             if (usesSources(call.name)) searched = true;
+            ran.add(_callKey(call));
             await addResult(call);
             yield TurnUpdate(phase: TurnPhase.thinking, finishedStep: _finished(step));
           }
@@ -542,6 +550,16 @@ class ToolLoop {
     } catch (e) {
       yield TurnUpdate(phase: TurnPhase.done, text: withCautions(''), error: e.toString().replaceFirst('Bad state: ', ''));
     }
+  }
+
+  /// A call's name and arguments as one text, the same for the same arguments in any key order.
+  String _callKey(ToolCall call) {
+    Object? sorted(Object? v) => switch (v) {
+          Map() => {for (final k in v.keys.cast<String>().toList()..sort()) k: sorted(v[k])},
+          List() => [for (final x in v) sorted(x)],
+          _ => v,
+        };
+    return jsonEncode([call.name, sorted(call.argumentsMap)]);
   }
 
   /// [call] as the progress line shows it. A `read` carries the title of the earlier result it opens (null when that number is not
