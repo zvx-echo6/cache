@@ -48,13 +48,17 @@ const String _kAnswerFromSources =
     'Answer the question now in plain text, using only the sources above, and cite them by their numbers in square brackets, like [1]. '
     'No tools are available: do not call any tool.';
 
+/// [_kAnswerFromSources] for the final try that does not mention tools ([FinalTry.dropsTools]).
+const String _kAnswerFromSourcesPlain =
+    'Answer the question now in plain text, using only the sources above, and cite them by their numbers in square brackets, like [1].';
+
 /// The most calls the one-time read allowance runs after the cap.
 const int _kAllowedReads = 2;
 
 /// The messages of the flattened retry (text tools only), with no call or result turn in them: a model that sees earlier call
 /// turns goes on calling. The earlier questions and answers of [messages] stay as they are; one last user message holds this
 /// turn's tool results as the tools wrote them (with their [n] numbers), then this turn's question and the request to answer.
-List<Map<String, dynamic>> _flattened(List<Map<String, dynamic>> messages) {
+List<Map<String, dynamic>> _flattened(List<Map<String, dynamic>> messages, {String closing = _kAnswerFromSources}) {
   final at = messages.lastIndexWhere((m) => m['role'] == 'user');
   return [
     for (var i = 0; i < messages.length; i++)
@@ -66,7 +70,7 @@ List<Map<String, dynamic>> _flattened(List<Map<String, dynamic>> messages) {
         for (final m in messages.skip(at + 1))
           if (m['role'] == 'tool') '${m['content']}',
         if (at >= 0) 'Question: ${messages[at]['content']}',
-        _kAnswerFromSources,
+        closing,
       ].join('\n\n'),
     },
   ];
@@ -623,7 +627,7 @@ class ToolLoop {
             ? _request(
                 mode.dropsTools
                     ? [
-                        for (final m in _flattened(_messages))
+                        for (final m in _flattened(_messages, closing: _kAnswerFromSourcesPlain))
                           m['role'] == 'user' ? {...m, 'content': withoutToolTimeSentence('${m['content']}')} : m,
                       ]
                     : _flattened(_messages),

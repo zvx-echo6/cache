@@ -5,6 +5,7 @@ import 'package:cache/chat/chat_controller.dart';
 import 'package:cache/chat/litert_test_options.dart';
 import 'package:cache/chat/system_prompt.dart';
 import 'package:cache/chat/tool_loop.dart';
+import 'package:cache/litert/gpu_load_guard.dart';
 import 'package:cache/litert/litert_runtime.dart';
 import 'package:cache/litert/litert_wiring.dart';
 import 'package:cache/litert/litertlm_header.dart';
@@ -72,7 +73,8 @@ void main() {
     test('no tools: the other prompt and time line', () async {
       final requests = await run(FinalTry.noTools);
       expect(system(requests.last), buildNoToolsSystemPrompt());
-      expect(text(requests.last), isNot(contains('the tools use it')));
+      expect(text(requests.last).toLowerCase(), isNot(contains('tool')));
+      expect('${(requests.last['messages'] as List).last}', contains('using only the sources above'));
       expect(requests.last.containsKey(kCloseThinkKey), isFalse);
       // Only the last try changes.
       expect(system(requests.first), startsWith(buildSystemPrompt()));
@@ -85,6 +87,7 @@ void main() {
       final both = (await run(FinalTry.noToolsPrefill)).last;
       expect(system(both), buildNoToolsSystemPrompt());
       expect(both[kCloseThinkKey], isTrue);
+      expect(text(both).toLowerCase(), isNot(contains('tool')));
     });
 
     test('native tools are not affected', () async {
@@ -235,6 +238,75 @@ void main() {
       expect(loads.sublist(loads.length - 2), ['gpu', 'cpu']);
       expect(a.active, isNotNull);
       expect(a.liteRtNote, 'GPU not available: using CPU');
+    });
+  });
+
+  group('the GPU crash guard', () {
+    late Directory dir;
+    late List<String?> loads;
+    late List<bool> markerDuringLoad;
+
+    setUp(() {
+      dir = Directory.systemTemp.createTempSync('litert-guard');
+      Directory('${dir.path}/models').createSync();
+      File('${dir.path}/models/a.litertlm').writeAsBytesSync([1, 2, 3, 4]);
+      loads = [];
+      markerDuringLoad = [];
+      final m = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      m.setMockMethodCallHandler(const MethodChannel('cache/litert'), (c) async {
+        if (c.method != 'load') return null;
+        final backend = (c.arguments as Map)['backend'] as String?;
+        loads.add(backend);
+        final marker = File('${dir.path}/${GpuLoadGuard.fileName}');
+        markerDuringLoad.add(marker.existsSync() && marker.readAsStringSync().contains('gpu_load_pending'));
+        return {'backend': backend, 'loadMs': 1};
+      });
+      m.setMockStreamHandler(const EventChannel('cache/litert/stream'), MockStreamHandler.inline(onListen: (a, s) {}, onCancel: (a) {}));
+    });
+    tearDown(() => dir.deleteSync(recursive: true));
+
+    Future<AppState> start() async {
+      final a = AppState(
+        settingsDirOverride: dir,
+        modelsDirOverride: Directory('${dir.path}/models'),
+        liteRtEnabled: true,
+        android: false,
+        bench: () async => BenchOptions.off,
+        liteRt: LiteRtRuntime(
+          loadTemplate: (v, t) => FakeTemplate(),
+          readHeader: (_) => const LiteRtLmHeader(jinjaTemplate: null, hasPromptTemplates: false),
+          findVocab: (p, g) => '$p.vocab',
+        ),
+      )..liteRtCacheDir = (() async => '${dir.path}/cache');
+      await a.init();
+      return a;
+    }
+
+    test('the marker is there during a GPU load and gone when it returns', () async {
+      final a = await start();
+      await a.activate(a.models.single);
+      expect(loads, ['gpu']);
+      expect(markerDuringLoad, [true]);
+      expect(File('${dir.path}/${GpuLoadGuard.fileName}').readAsStringSync(), isNot(contains('gpu_load_pending')));
+    });
+
+    test('a marker left behind means the CPU, said once, until the backend is chosen by hand', () async {
+      File('${dir.path}/${GpuLoadGuard.fileName}').writeAsStringSync('{"gpu_load_pending":"/old/place/a.litertlm"}');
+      final a = await start();
+      expect(a.liteRtNote, 'GPU not available: using CPU');
+      await a.activate(a.models.single);
+      expect(loads, ['cpu']);
+      expect(a.liteRtNote, 'GPU not available: using CPU');
+
+      // It sticks over another start, without the message again.
+      final b = await start();
+      expect(b.liteRtNote, isNull);
+      await b.activate(b.models.single);
+      expect(loads.last, 'cpu');
+
+      await b.liteRtBackendChanged();
+      await b.activate(b.models.single);
+      expect(loads.last, 'gpu');
     });
   });
 
