@@ -266,7 +266,7 @@ void main() {
       expect(a.loadError, contains('engine creation failed'));
       expect(a.failed?.fileName, 'bad.litertlm');
       expect(a.active?.fileName, 'good.litertlm');
-      expect(log.events.where((e) => e == 'litert.load').length, 3, reason: 'good, bad, good again');
+      expect(log.events.where((e) => e == 'litert.load').length, 4, reason: 'good, bad on the GPU then the CPU, good again');
     });
 
     test('a .gguf model with LiteRT never used makes no LiteRT call at all', () async {
@@ -310,7 +310,7 @@ void main() {
       expect((await memoryNeedForFile(path, fallbackBytes: 1000))!.total, 1000 + 512 * _mb);
       expect((await memoryNeedForFile(path, fallbackBytes: 1000, gpu: true))!.total, 1000 + 1024 * _mb);
       final a = await started();
-      expect((await a.needOf(a.models.single))!.total, 1000 + 512 * _mb);
+      expect((await a.needOf(a.models.single))!.total, 1000 + 1024 * _mb, reason: 'the GPU is the default backend');
     });
   });
 

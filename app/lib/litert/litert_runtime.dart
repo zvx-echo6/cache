@@ -18,6 +18,11 @@ import 'tool_stream_guard.dart';
 /// Tokens a request keeps free for the answer: a prompt that leaves less than this in the context is refused up front.
 const int kLiteRtAnswerReserve = 512;
 
+/// The engine itself refused a load (not the file or the prompt template before it).
+class LiteRtEngineLoadError extends StateError {
+  LiteRtEngineLoadError(super.message);
+}
+
 /// The LiteRT-LM chat path (Android and iOS, unless built with CACHE_LITERT=false; see litert_flag.dart). A .litertlm
 /// model is rendered by the native template layer ([PromptTemplate], cl_tmpl_*, over a vocabulary-only GGUF), decoded by the LiteRT
 /// engine behind the `cache/litert` channel (android/app/src/litert), and its output is parsed by the same layer, so the Ask loop
@@ -137,7 +142,7 @@ class LiteRtRuntime {
       _backend = (r?['backend'] as String?) ?? 'cpu';
     } on PlatformException catch (e) {
       tmpl.dispose();
-      throw StateError(e.message ?? 'The LiteRT engine did not load the model');
+      throw LiteRtEngineLoadError(e.message ?? 'The LiteRT engine did not load the model');
     } on MissingPluginException {
       tmpl.dispose();
       throw StateError('This build has no LiteRT engine');

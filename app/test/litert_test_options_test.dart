@@ -16,6 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'litert_runtime_test.dart' show FakeTemplate;
+import 'support/act_core_stand_in.dart';
 import 'tool_loop_test.dart';
 
 const _toolWords = ['tool', 'search', 'Read a source'];
@@ -154,7 +155,7 @@ void main() {
         await tester.pumpWidget(MaterialApp(
           home: Scaffold(
             body: SingleChildScrollView(
-              child: LiteRtTestOptions(settings: AppSettings(testOptions: on), app: app, chat: ChatController(tools: const [])),
+              child: LiteRtTestOptions(settings: AppSettings(testOptions: on), app: app, chat: ChatController(actCore: const ActCoreStandIn(), tools: const [])),
             ),
           ),
         ));

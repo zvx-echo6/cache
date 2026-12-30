@@ -745,7 +745,7 @@ class AppState extends ChangeNotifier {
       liteRtNote = null;
       try {
         return await load(want);
-      } on StateError catch (e) {
+      } on LiteRtEngineLoadError catch (e) {
         if (want != 'gpu') rethrow;
         logInfo('LiteRT GPU load failed, using CPU: ${e.message}');
         final info = await load('cpu');
