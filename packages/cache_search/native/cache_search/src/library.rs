@@ -888,6 +888,10 @@ pub struct LibHit {
     pub score: f32,
     pub title: String,
     pub snippet: String,
+    /// The passage text the snippet was cut from (the text the search shows a window of; `read` does not use it).
+    pub text: String,
+    /// The book (document) the passage is from: the mapped document value, else the title without the page.
+    pub book: String,
     pub page: Value,
     /// The key duplicates collapse on: document value + title when a document field is mapped and set,
     /// else title + snippet.
@@ -1028,7 +1032,10 @@ impl LibSlot {
             Some(d) => format!("d\u{1}{d}\u{1}{title}"),
             None => format!("t\u{1}{title}\u{1}{snippet}"),
         };
-        LibHit { address: self.address(id), score, title, snippet, page: self.page_value(p), key, cite: self.cite(p), exempt_from_strong_match: false }
+        let f = &self.settings.fields;
+        let text = self.text_field(p, &f.summary).or_else(|| get_path(p, &f.text).and_then(scalar_text)).unwrap_or_default();
+        let book = self.text_field(p, &f.document).unwrap_or_else(|| self.base_title(p));
+        LibHit { address: self.address(id), score, title, snippet, text, book, page: self.page_value(p), key, cite: self.cite(p), exempt_from_strong_match: false }
     }
 
     /// The hit for a point found by the keyword index, read from the shard payload. `None` when the point is

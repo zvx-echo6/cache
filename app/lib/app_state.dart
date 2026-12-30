@@ -607,9 +607,20 @@ class AppState extends ChangeNotifier {
       logError('Model did not load', error: e, detail: entry.fileName);
       failed = entry;
       failure = loadFailureOf(loadError!);
+      // The failed load already let go of the engine that held the previous model, so that model is loaded again: Ask keeps working
+      // and the error stays on the model that did not load. Only when it cannot come back is nothing active.
       active = null;
       activeInfo = null;
-      modelGeneration++;
+      if (previous != null && previous.path != entry.path) {
+        try {
+          activeInfo = await _loadModel(previous.path, (settingsFor?.call(previous) ?? ModelSettings.none).nCtx ?? kContextTokens);
+          active = previous;
+        } catch (e2) {
+          logError('The previous model did not load again', error: e2, detail: previous.fileName);
+          activeInfo = null;
+        }
+      }
+      if (active?.path != previous?.path) modelGeneration++;
     } finally {
       loading = null;
       notifyListeners();

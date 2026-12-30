@@ -34,6 +34,7 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
     this.openingWait = const Duration(milliseconds: 1500),
     bool prepareAhead = false,
     int ahead = 4,
+    this.wordCheck,
   })  : _clock = clock ?? DateTime.now,
         _ahead = AheadQueue(ahead: ahead) {
     final f = fallback;
@@ -42,6 +43,12 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
       pieces = PieceBuilder(build: (piece) => engine.synthesize(expandRoadRefs(piece)), canBuild: () => engine.isLoaded, log: log);
     }
   }
+
+  /// Gives the check that says whether a lowercase token is a word of the big pronunciation lexicon (the copy bundled with the
+  /// app), or null when there is none. With it, a short all-capital name that is not a word is spelled out ([expandRoadRefs]);
+  /// without it nothing of that kind is spelled and the token goes to the voice as it is. Kokoro checks the words itself against
+  /// the same file, so this is for Joe.
+  final Future<bool Function(String lowercaseWord)?> Function()? wordCheck;
 
   /// Builds and keeps the audio of prompt pieces ahead of time (null for a voice that makes each prompt when it is said, as Joe
   /// does). Prompts are split into pieces ([splitPrompt]); a prompt whose pieces are ready plays at once, and one that is not
@@ -294,7 +301,10 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
       return _viaFallback(r.fallbackText!, live, guarded: isCurrent != null);
     } else {
       try {
-        final audio = await engine.synthesize(expandRoadRefs(text));
+        final check = wordCheck;
+        final isWord = check == null ? null : await check();
+        if (!live()) return false;
+        final audio = await engine.synthesize(expandRoadRefs(text, isWord: isWord));
         if (!live() || audio.isEmpty) return false;
         return await player.play(audio);
       } catch (e) {

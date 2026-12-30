@@ -64,6 +64,10 @@ struct Config {
     min_term_coverage: f32,
     #[serde(default = "default_min_rel")]
     min_relevance: f32,
+    /// Lowest fused (rank fusion) score a hit needs when keyword and meaning lists are fused; weaker hits are dropped.
+    /// Default 0.0 = off. A hit at rank 1 of one list scores about 0.0164; in both lists, up to about 0.033.
+    #[serde(default)]
+    min_fused_score: f64,
     /// Open libzim on every ZIM source that has a built-in index, on background threads, as soon as the sources are
     /// set, so the first search does not pay for the opens (default `true`, but `false` on Android). Only as many
     /// archives are opened as fit in `zim_budget_mb`, smallest first. `false` leaves them to the first search.
@@ -424,6 +428,8 @@ pub struct Handle {
     pub candidates_per_list: u32,
     pub min_term_coverage: f32,
     pub min_relevance: f32,
+    /// See the `min_fused_score` config key (0.0 = off).
+    pub min_fused_score: f64,
     pub last_error: Option<Error>,
     /// The tools registered by the host (see `tools.rs`); `search` and `read` are built in and not listed here.
     pub tools: Vec<Box<dyn Tool>>,
@@ -471,6 +477,7 @@ impl Handle {
             candidates_per_list: 50,
             min_term_coverage: 0.5,
             min_relevance: 0.5,
+            min_fused_score: 0.0,
             last_error: None,
             tools: Vec::new(),
             places: Box::new(NoSavedPlaces),
@@ -695,6 +702,7 @@ impl Handle {
         self.candidates_per_list = cfg.candidates_per_list;
         self.min_term_coverage = cfg.min_term_coverage;
         self.min_relevance = cfg.min_relevance;
+        self.min_fused_score = cfg.min_fused_score;
         let caps = budget::Caps {
             dirent_cache: cfg.zim_dirent_cache.unwrap_or(budget::DEFAULT_DIRENT_CACHE),
             cluster_cache: cfg.zim_cluster_cache_mb.unwrap_or(budget::DEFAULT_CLUSTER_CACHE_MB).saturating_mul(budget::MIB),
