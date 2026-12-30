@@ -106,7 +106,12 @@ class ModelRecommendation {
     this.settings = ModelSettings.none,
     this.uncensored = false,
     this.vocab,
+    this.twin,
   });
+
+  /// On a `.gguf` entry: the file of the `.litertlm` entry that is the same model. Where that entry is in the list (an app with
+  /// LiteRT), this one is not offered ([offeredRecommendations]).
+  final String? twin;
 
   /// The vocabulary sidecar of a `.litertlm` model (saved beside it as `<file>.vocab`); null for a `.gguf`.
   final HfFile? vocab;
@@ -190,8 +195,19 @@ class ModelRecommendation {
       settings: ModelSettings.fromJson(j['settings']),
       uncensored: j['uncensored'] == true,
       vocab: vocab,
+      twin: !isLiteRtFile && j['twin'] is String ? j['twin'] as String : null,
     );
   }
+}
+
+/// The entries of [models] offered for download: all but a `.gguf` whose [ModelRecommendation.twin] is in [models]. The others stay
+/// in the list itself, so a `.gguf` already on the device keeps its name and settings.
+List<ModelRecommendation> offeredRecommendations(List<ModelRecommendation> models) {
+  final files = {for (final m in models) m.file};
+  return [
+    for (final m in models)
+      if (m.twin == null || !files.contains(m.twin)) m,
+  ];
 }
 
 /// The recommendations file:
@@ -201,8 +217,11 @@ class ModelRecommendation {
 ///   "sha256": "... or null", "kind": "tuned_for_cache" | "works_not_tuned", "section": "recommended" | "experimental",
 ///   "licence": "optional line", "note": "one line", "uncensored": true (optional), "settings": {"temp": 1.0, "top_k": 64, "top_p": 0.95, "min_p": 0.05,
 ///   "repeat_penalty": 1.0, "n_ctx": 8192, "max_tokens": 2048, "stop": [], "fetch_first": false} (every setting optional)},
-///   {"name": "...", "url": "https://...", "file": "x.gguf", "size": 123, "sha256": "required", ...}]}
+///   {"name": "...", "url": "https://...", "file": "x.gguf", "size": 123, "sha256": "required", "twin": "x.litertlm" (optional), ...}]}
 /// ```
+///
+/// `twin` on a `.gguf` entry names the file of the `.litertlm` entry of the same model: an app that takes that entry does not offer
+/// the `.gguf` one ([offeredRecommendations]).
 ///
 /// A `.litertlm` entry is `{"name": "...", "url": "https://...", "file": "x.litertlm", "size": 123, "sha256": "required", "kind": "...",
 /// "vocab": {"url": "https://...", "size": 123, "sha256": "required"}, ...}`; it is left out by an app without LiteRT
@@ -241,6 +260,9 @@ class RecommendedModels extends ChangeNotifier {
   final Future<String> Function() _fetch;
 
   List<ModelRecommendation> models = const [];
+
+  /// The entries of [models] offered for download ([offeredRecommendations]).
+  List<ModelRecommendation> get offered => offeredRecommendations(models);
 
   /// True once the published list has replaced the built-in one.
   bool fromNetwork = false;

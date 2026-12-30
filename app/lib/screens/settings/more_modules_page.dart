@@ -224,7 +224,7 @@ class AskModule {
   /// when the memory is not known). Null when no list is known (offline with no built-in copy).
   Future<ModelRecommendation?> _pick() async {
     await _recommended.ready();
-    final all = [for (final r in _recommended.models) if (r.section == RecommendationSection.recommended) r];
+    final all = [for (final r in _recommended.offered) if (r.section == RecommendationSection.recommended) r];
     if (all.isEmpty) return null;
     final memory = await totalMemoryBytes();
     return all.firstWhere((r) => ModelFit.of(r.size, memory) != ModelFit.tooBig, orElse: () => all.first);

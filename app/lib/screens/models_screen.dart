@@ -116,11 +116,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
                           style: TextStyle(fontSize: 13, color: k.secondary),
                         ),
                       ),
-                      for (final r in _recommended.models)
+                      for (final r in _recommended.offered)
                         if (r.section == RecommendationSection.recommended) _recommendedTile(context, downloads, r),
                       const SizedBox(height: 8),
                     ],
-                    if (downloads != null && _recommended.models.any((r) => r.section == RecommendationSection.experimental)) ...[
+                    if (downloads != null && _recommended.offered.any((r) => r.section == RecommendationSection.experimental)) ...[
                       const GroupLabel('Experimental'),
                       Padding(
                         padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
@@ -130,7 +130,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                           style: TextStyle(fontSize: 13, color: k.secondary),
                         ),
                       ),
-                      for (final r in _recommended.models)
+                      for (final r in _recommended.offered)
                         if (r.section == RecommendationSection.experimental) _recommendedTile(context, downloads, r),
                       const SizedBox(height: 8),
                     ],
