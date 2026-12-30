@@ -115,6 +115,23 @@ class StoppableBackend implements ModelBackend {
   }
 }
 
+/// The retry after a capped request: the same system prompt, earlier messages, `tools` and `tool_choice`, still a side
+/// request; only the trailing nudge is the firmer one.
+void expectSameShape(Map<String, dynamic> capped, Map<String, dynamic> retry) {
+  final before = capped['messages'] as List, after = retry['messages'] as List;
+  expect(after, hasLength(before.length));
+  expect((after.first as Map)['content'], (before.first as Map)['content']);
+  expect(jsonEncode(after.sublist(0, after.length - 1)), jsonEncode(before.sublist(0, before.length - 1)));
+  expect(jsonEncode(retry['tools']), jsonEncode(capped['tools']));
+  expect(retry['tool_choice'], capped['tool_choice']);
+  expect(retry['cache_side_request'], isTrue);
+  expect((before.last as Map)['content'], 'Answer now from the tool results above. No more tools are available.');
+  expect(after.last, {
+    'role': 'user',
+    'content': 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.',
+  });
+}
+
 void main() {
   group('citation check', () {
     test('keeps known markers, removes unknown ones', () {
@@ -378,7 +395,7 @@ void main() {
       expect(loop.messages.first, {'role': 'user', 'content': '${buildTimeLine(now: times[0], locationKnown: true)}\n\nfirst?'});
     });
 
-    test('after the cap, a tool call with no text is not re-sent identically: one request without tools follows', () async {
+    test('after the cap, a tool call with no text is not re-sent identically: one retry in the same shape with a firmer nudge follows', () async {
       final backend = FakeBackend([
         (_) => toolCall('a'),
         (_) => toolCall('b'),
@@ -392,14 +409,14 @@ void main() {
       expect(search.calls, 3);
       expect(backend.requests.length, 5);
       expect(backend.requests[3]['tool_choice'], 'none');
-      expect(backend.requests[4].containsKey('tools'), isFalse);
+      expectSameShape(backend.requests[3], backend.requests[4]);
       // The nudge is sent but not kept in the conversation.
       expect((backend.requests[4]['messages'] as List).last['role'], 'user');
       expect(loop.messages.where((m) => m['role'] == 'user').length, 1);
       expect(updates.last.text, 'Done [1].');
     });
 
-    test('a tool call from the tools-removed request is ignored too: no further request', () async {
+    test('a tool call from the retry is ignored too: no further request', () async {
       final backend = FakeBackend([(_) => toolCall('a'), (_) => toolCall('b'), (_) => toolCall('c'), (_) => toolCall('d')]);
       final search = FakeSearch([[r('T', 'S')]]);
       final loop = ToolLoop(backend: backend, tools: [search]);
@@ -410,7 +427,7 @@ void main() {
       expect(updates.last.text, isEmpty);
     });
 
-    test('the capped request and the tools-removed retry are side requests; normal rounds are not', () async {
+    test('the capped request and the retry are side requests; normal rounds are not', () async {
       final backend = FakeBackend([
         (_) => toolCall('a'),
         (_) => toolCall('b'),
@@ -446,7 +463,7 @@ void main() {
       expect(updates.last.text, 'From the page [1].');
     });
 
-    test('a capped request after a repeat that returns a call gets the tools-removed one, not another round', () async {
+    test('a capped request after a repeat that returns a call gets the retry, not another round', () async {
       final backend = FakeBackend([(_) => toolCall('a'), (_) => toolCall('a'), (_) => toolCall('b'), (_) => answer('Done.')]);
       final search = FakeSearch([[r('T', 'S')]]);
       final loop = ToolLoop(backend: backend, tools: [search]);
@@ -454,7 +471,7 @@ void main() {
       expect(search.calls, 1);
       expect(backend.requests, hasLength(4));
       expect(backend.requests[2]['tool_choice'], 'none');
-      expect(backend.requests[3].containsKey('tools'), isFalse);
+      expectSameShape(backend.requests[2], backend.requests[3]);
       expect(updates.last.text, 'Done.');
     });
 
@@ -472,17 +489,14 @@ void main() {
               [PartialMessage Function(Map<String, dynamic>)? extra]) =>
           [(_) => toolCall('a'), (_) => toolCall('b'), (_) => toolCall('c'), capped, ?extra];
 
-      test('an empty capped answer gets one more request with no tools and no tool_choice', () async {
+      test('an empty capped answer gets one more request with the same tools and the firmer nudge', () async {
         final backend = FakeBackend(threeRoundsThen((_) => answer(''), (_) => answer('Final [1].')));
         final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])]);
         final updates = await loop.ask('q').toList();
         expect(backend.requests, hasLength(5));
         expect(backend.requests[3]['tool_choice'], 'none');
         expect(backend.requests[3]['tools'], isNotNull);
-        final extra = backend.requests[4];
-        expect(extra.containsKey('tools'), isFalse);
-        expect(extra.containsKey('tool_choice'), isFalse);
-        expect(((extra['messages'] as List).last as Map)['content'], 'Answer now from the tool results above. No more tools are available.');
+        expectSameShape(backend.requests[3], backend.requests[4]);
         expect(loop.messages.where((m) => m['role'] == 'user').length, 1, reason: 'the nudge is not kept');
         expect(updates.last.text, 'Final [1].');
       });
@@ -493,7 +507,7 @@ void main() {
           final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])]);
           final updates = await loop.ask('q').toList();
           expect(backend.requests, hasLength(5), reason: marker);
-          expect(backend.requests[4].containsKey('tools'), isFalse);
+          expectSameShape(backend.requests[3], backend.requests[4]);
           expect(updates.last.text, 'Final [1].');
           for (final u in updates) {
             expect(u.text, isNot(contains('tool_call')));
@@ -519,6 +533,18 @@ void main() {
         expect(updates.last.text, isEmpty);
         expect(updates.last.error, isNull);
       });
+    });
+
+    test('with text tools the retry keeps the system prompt with the tool list and changes only the nudge', () async {
+      PartialMessage call(String q) => answer('<|tool_call_start|>[search(query="$q")]<|tool_call_end|>');
+      final backend = FakeBackend([(_) => call('a'), (_) => call('b'), (_) => call('c'), (_) => call('d'), (_) => answer('Final [1].')]);
+      final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])], toolsText: true, toolFamily: 'lfm2');
+      final updates = await loop.ask('q').toList();
+      expect(backend.requests, hasLength(5));
+      expect(backend.requests[4].containsKey('tools'), isFalse);
+      expect(((backend.requests[4]['messages'] as List).first as Map)['content'], contains('search'));
+      expectSameShape(backend.requests[3], backend.requests[4]);
+      expect(updates.last.text, 'Final [1].');
     });
 
     test('the LFM markers are stripped like the Gemma ones', () {

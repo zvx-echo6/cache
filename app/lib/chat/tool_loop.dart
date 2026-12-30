@@ -33,6 +33,14 @@ const Map<String, dynamic> _kAnswerNow = {
   'content': 'Answer now from the tool results above. No more tools are available.',
 };
 
+/// The nudge of the one retry after a capped request that gave no answer. Only this trailing message differs from the capped
+/// request: the prompt start is identical, so the engine reuses its checkpoint instead of reading the prompt again. With native
+/// tools `tool_choice` "none" still stops calls; with text tools only this wording does.
+const Map<String, dynamic> _kAnswerPlain = {
+  'role': 'user',
+  'content': 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.',
+};
+
 enum TurnPhase {
   /// The search core is still starting; the question waits for it (it is never answered without the core's tools).
   starting,
@@ -398,8 +406,8 @@ class ToolLoop {
     var promptTokens = 0, generatedTokens = 0;
     final prompt = _lastPrompt = systemPrompt?.call() ?? kSystemPrompt;
     var finalAnswer = false;
-    // Set once, when the capped request gave no answer: the one extra request then carries no tools at all.
-    var withoutTools = false;
+    // Set once, when the capped request gave no answer: the one extra request then ends with the firmer nudge.
+    var retried = false;
     var searched = false;
     // The calls this turn has run ([_callKey]).
     final ran = <String>{};
@@ -442,13 +450,13 @@ class ToolLoop {
         // After kMaxToolRounds rounds the same tool schemas are still sent (a request without them renders a different prompt,
         // which the engine would read again from the tool schemas on), with tool calls switched off and the nudge.
         final capped = rounds >= kMaxToolRounds || finalAnswer;
-        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with the
-        // tools removed entirely (no `tools`, no `tool_choice`). It renders a different prompt start, so the engine reads the
-        // prompt again; that cost is accepted because this happens only on this failure path.
-        final request = _request(compactForModel(_messages), _schemas.isNotEmpty && !withoutTools,
-            prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
+        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out in the same
+        // shape (same system prompt, tools and `tool_choice`), so the prompt start is identical and the engine reuses its
+        // checkpoint; only the trailing nudge is firmer.
+        final request = _request(compactForModel(_messages), _schemas.isNotEmpty,
+            prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
         // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
-        // (the tools-removed retry too), which leaves the chat's earlier checkpoint in place.
+        // (the retry too), which leaves the chat's earlier checkpoint in place.
         if (capped) request['cache_side_request'] = true;
 
         final roundClock = Stopwatch()..start();
@@ -496,7 +504,7 @@ class ToolLoop {
         generatedTokens += last.generatedTokens;
 
         // The cap is enforced here too, not only by tool_choice "none": a tool call the capped request returns anyway is
-        // ignored. Its text, if any, is the answer; with none, the tools-removed request below goes out (the capped request
+        // ignored. Its text, if any, is the answer; with none, the retry below goes out (the capped request
         // is not re-sent: the identical request gives the same output).
         if (last.hasToolCalls && !_stopped && !capped) {
           // Nothing but calls this turn has run already: the same calls give the same results, so straight to the answer.
@@ -520,11 +528,11 @@ class ToolLoop {
         }
 
         // The capped request gave no answer: nothing, or only a tool-call marker (Gemma stops at the opening of a call when calls
-        // are off; LFM writes its marker as text). One more request, without the tools; if that gives nothing too, the empty
+        // are off; LFM writes its marker as text). One more request, with the firmer nudge; if that gives nothing too, the empty
         // answer below stands.
         final noAnswer = _clean(last.content).trim().isEmpty;
-        if (capped && noAnswer && !withoutTools && !_stopped) {
-          withoutTools = true;
+        if (capped && noAnswer && !retried && !_stopped) {
+          retried = true;
           continue;
         }
 
