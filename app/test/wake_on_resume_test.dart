@@ -19,6 +19,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'nav_fakes.dart';
+import 'support/fake_native_chat.dart';
 import 'support/settings_rig.dart';
 
 const _file = 'gemma-4-E2B-it-Q4_K_M.gguf';
@@ -30,6 +31,7 @@ class _CountingEngine implements ReadAheadEngine {
   _CountingEngine(this.app);
   final AppState app;
   final checks = <bool>[];
+  final requests = <Map<String, dynamic>>[];
 
   @override
   bool get isLoaded => app.active != null;
@@ -38,6 +40,7 @@ class _CountingEngine implements ReadAheadEngine {
   @override
   Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) async {
     checks.add(checkOnly);
+    requests.add(request);
     return const WarmResult(WarmOutcome.covered);
   }
 
@@ -127,7 +130,7 @@ void main() {
       }
     }
 
-    Future<void> setUpShell(WidgetTester tester, {void Function(bool shown)? onAskShown}) async {
+    Future<void> setUpShell(WidgetTester tester, {void Function(bool shown)? onAskShown, bool liteRtNewChat = false}) async {
       r = await SettingsRig.create(tester, appFactory: makeApp);
       final dir = Directory('${r.dir.path}/layout')..createSync();
       PanePrefs.testDir = dir;
@@ -147,7 +150,7 @@ void main() {
       addTearDown(tester.view.reset);
       await tester.pumpWidget(MaterialApp(
         theme: buildTheme(CacheThemeId.light),
-        home: Shell(app: r.app, chat: r.chat, sources: r.sources, location: r.location, maps: r.maps, video: r.video, browse: r.browse, nav: nav, layout: layout, hub: r.hub, readAhead: PromptReadAhead(engine: engine, request: (_) async => {'messages': []}, isHot: () async => hot), railPrefs: RailPrefs(dirOverride: Directory('${r.dir.path}/layout')), onAskShown: onAskShown),
+        home: Shell(app: r.app, chat: r.chat, sources: r.sources, location: r.location, maps: r.maps, video: r.video, browse: r.browse, nav: nav, layout: layout, hub: r.hub, readAhead: PromptReadAhead(engine: engine, request: (cancelled) async => liteRtNewChat ? await r.chat.warmRequest(isCancelled: cancelled) : {'messages': []}, isHot: () async => hot, readsNewChat: () => liteRtNewChat), railPrefs: RailPrefs(dirOverride: Directory('${r.dir.path}/layout')), onAskShown: onAskShown),
       ));
       await settle(tester);
     }
@@ -307,6 +310,21 @@ void main() {
       await tester.runAsync(r.app.wake); // the model is loaded again (a new generation), Ask never closed
       await until(tester, () => engine.checks.isNotEmpty);
       expect(engine.checks, [true], reason: 'a new model: one read');
+      await tearDownShell(tester);
+    });
+
+    testWidgets('New chat with Ask open sends a fresh warm request', (tester) async {
+      await setUpShell(tester, liteRtNewChat: true);
+      r.chat.setBackend(FakeNativeChat());
+      await openAsk(tester);
+      await until(tester, () => engine.checks.isNotEmpty);
+      await settle(tester);
+      engine.checks.clear();
+      engine.requests.clear();
+      await tester.tap(find.byTooltip('New chat'));
+      await until(tester, () => engine.requests.isNotEmpty);
+      expect(engine.checks, [true]);
+      expect(engine.requests.single['cache_fresh_chat'], isTrue);
       await tearDownShell(tester);
     });
 

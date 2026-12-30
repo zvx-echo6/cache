@@ -69,6 +69,7 @@ class PromptReadAhead {
     this.isHot,
     this.waitForFix,
     this.fixWait = kReadAheadFixWait,
+    this.readsNewChat,
   });
 
   final ReadAheadEngine engine;
@@ -82,6 +83,9 @@ class PromptReadAhead {
   /// Waits for the phone's position ([ChatLocation.waitForFix]); null: no waiting.
   final Future<FixWait> Function(Duration timeout)? waitForFix;
   final Duration fixWait;
+
+  /// The engine in use reads ahead again for a new chat (LiteRT, whose one checkpoint holds the previous chat); null: never.
+  final bool Function()? readsNewChat;
 
   _Read? _current;
 
@@ -103,6 +107,11 @@ class PromptReadAhead {
     } finally {
       if (identical(_current, read)) _current = null;
     }
+  }
+
+  /// A new chat was started with Ask shown: read its prompt start ahead, where the engine needs that ([readsNewChat]).
+  Future<void> newChat() async {
+    if (readsNewChat?.call() ?? false) await start();
   }
 
   /// Cache went to the background: a read in flight is given up (the native stop aborts the one decoding). The model's release

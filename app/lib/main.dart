@@ -1280,6 +1280,7 @@ class _CacheAppState extends State<CacheApp> {
       return indexThrottle.hot;
     },
     waitForFix: chatLocation.waitForFix,
+    readsNewChat: () => activeModelIsLiteRt(app),
   );
   // What the assistant can do through the act tool: each module's actions, handed back by the core for read and open (host_run) and
   // run by a tap on a confirm card for change. The chat installs a conversation's definitions in the core when it starts.
