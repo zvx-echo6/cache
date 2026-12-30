@@ -37,6 +37,9 @@ import java.util.concurrent.Executors
  * Prefix reuse ([CheckpointCache]): a checkpoint is a Session clone that holds exactly one text in its KV cache. A request clones
  * the longest checkpoint that starts its head, prefills the difference, checkpoints the head, then streams the tail from the clone
  * (the stream call cannot decode from empty input, so the tail is never empty). warm prefills a prefix into the pinned checkpoint.
+ * Held: the pinned prompt-start checkpoint plus one chat checkpoint. Each held clone keeps its own copy of the KV cache once the
+ * live session moves on, so fewer means less memory. With the leading </think> fixed, each round's head extends the previous one,
+ * so one chat checkpoint keeps the reuse. A side question (generate with checkpoint false) reuses one but does not take one.
  *
  * The backend (cpu or gpu) is the last explicit choice of the intent extra cache_litert_backend, kept in SharedPreferences by
  * MainActivity (test APK only); the default is cpu.
@@ -45,7 +48,7 @@ object LiteRtBridge {
     private const val TAG = "CacheLiteRt"
     private const val PREFS = "cache_litert"
     private const val KEY_BACKEND = "backend"
-    private const val MAX_UNPINNED_CHECKPOINTS = 2
+    private const val MAX_UNPINNED_CHECKPOINTS = 1
 
     // Gemma's recommended nucleus settings, used when a request gives only a temperature.
     private const val TOP_K = 64
@@ -98,8 +101,9 @@ object LiteRtBridge {
                         val split = call.argument<Int>("split") ?: 0
                         val maxTokens = call.argument<Int>("maxTokens")
                         val temperature = call.argument<Double>("temperature")
+                        val checkpoint = call.argument<Boolean>("checkpoint") ?: true
                         synchronized(lock) { queuedGenerates.add(id) }
-                        worker.execute { runGenerate(id, prompt, split, maxTokens, temperature) }
+                        worker.execute { runGenerate(id, prompt, split, maxTokens, temperature, checkpoint) }
                         result.success(null)
                     }
                 }
@@ -284,7 +288,7 @@ object LiteRtBridge {
 
     // ---- generate (worker) ----
 
-    private fun runGenerate(id: Int, prompt: String, split: Int, maxTokens: Int?, temperature: Double?) {
+    private fun runGenerate(id: Int, prompt: String, split: Int, maxTokens: Int?, temperature: Double?, checkpoint: Boolean) {
         val go = synchronized(lock) {
             if (!queuedGenerates.remove(id)) {
                 false
@@ -296,7 +300,7 @@ object LiteRtBridge {
         }
         if (!go) return
         try {
-            generate(id, prompt, split, maxTokens, temperature)
+            generate(id, prompt, split, maxTokens, temperature, checkpoint)
         } finally {
             synchronized(lock) {
                 runningId = -1
@@ -305,7 +309,7 @@ object LiteRtBridge {
         }
     }
 
-    private fun generate(id: Int, prompt: String, splitIn: Int, maxTokens: Int?, temperature: Double?) {
+    private fun generate(id: Int, prompt: String, splitIn: Int, maxTokens: Int?, temperature: Double?, checkpoint: Boolean) {
         val e = engine
         if (e == null) {
             emit(mapOf("id" to id, "error" to "No LiteRT model is loaded"))
@@ -344,8 +348,8 @@ object LiteRtBridge {
                     session.runPrefill(listOf(InputData.Text(head.substring(reused))))
                     checkCancelled()
                     evaluated = lastPrefillTokens(session)
-                    // Taken before decoding, so the checkpoint holds exactly the head.
-                    checkpoints.put(head, samplerKey, session.clone(), null)
+                    // Taken before decoding, so the checkpoint holds exactly the head. A side question takes none.
+                    if (checkpoint) checkpoints.put(head, samplerKey, session.clone(), null)
                 }
             }
             prefillMs = SystemClock.elapsedRealtime() - tPrefill

@@ -258,6 +258,16 @@ void main() {
       }
     });
 
+    test('only a side question\'s request is marked cache_side_request', () async {
+      final backend = FakeBackend([(_) => answer('Done.')]);
+      final loop = ToolLoop(backend: backend, tools: [FakeSearch([[]])]);
+      await loop.ask('x?').toList();
+      expect(backend.requests.single.containsKey('cache_side_request'), isFalse);
+      final side = loop.requestWith({'role': 'user', 'content': 'Title?'}, withTools: true);
+      expect(side['cache_side_request'], isTrue);
+      expect((side['messages'] as List).last, {'role': 'user', 'content': 'Title?'});
+    });
+
     test('empty search gives No results and no sources', () async {
       final backend = FakeBackend([(_) => toolCall('x'), (_) => answer('Not in your sources.')]);
       final loop = ToolLoop(backend: backend, tools: [FakeSearch([[]])]);

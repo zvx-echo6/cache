@@ -313,8 +313,12 @@ class ToolLoop {
   /// A request for the model made of this conversation plus [extra] (one more message that is not kept in
   /// it), for side questions such as a title. With [withTools] the request carries the same tool
   /// definitions as a normal turn, so the model's cached prompt start stays valid.
+  /// `cache_side_request` is read by the LiteRT runtime so the side question does not take a prefix checkpoint.
   Map<String, dynamic> requestWith(Map<String, dynamic> extra, {bool withTools = false}) =>
-      _request(compactForModel(_messages), withTools && _schemas.isNotEmpty, prompt: _prompt, extra: extra);
+      {
+        ..._request(compactForModel(_messages), withTools && _schemas.isNotEmpty, prompt: _prompt, extra: extra),
+        'cache_side_request': true,
+      };
 
   /// The system prompt and tool schemas of the last turn are reused, so a side question keeps the model's cached
   /// prompt start.

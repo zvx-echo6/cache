@@ -369,6 +369,20 @@ void main() {
       await run.done;
     });
 
+    test('a normal request takes a checkpoint; a side question (cache_side_request) does not', () async {
+      await loaded();
+      var run = Run(rt.generate(chatRequest()));
+      await pump();
+      expect(bridge.args('generate')['checkpoint'], isTrue);
+      bridge.emit(doneEvent(bridge.lastGenId));
+      await run.done;
+      run = Run(rt.generate({...chatRequest(), 'cache_side_request': true}));
+      await pump();
+      expect(bridge.args('generate')['checkpoint'], isFalse);
+      bridge.emit(doneEvent(bridge.lastGenId));
+      await run.done;
+    });
+
     test('a second generate while one answers is refused; after the first ends it is allowed', () async {
       await loaded();
       final first = Run(rt.generate(chatRequest()));

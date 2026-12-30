@@ -26,9 +26,10 @@ const int kLiteRtAnswerReserve = 512;
 ///
 /// MethodChannel `cache/litert`
 /// - `load {path: String, maxNumTokens: int, cacheDir: String}` -> `{backend: 'cpu'|'gpu', loadMs: int}`; PlatformException on failure.
-/// - `generate {id: int, prompt: String, split: int, maxTokens: int?, temperature: double?}` -> null at once (queued); the work
+/// - `generate {id: int, prompt: String, split: int, maxTokens: int?, temperature: double?, checkpoint: bool?}` -> null at once (queued); the work
 ///   runs on the bridge's one worker thread, behind any warm in flight, and answers on the event channel. `split` is where the
 ///   last control token starts (0: none): the head before it is prefilled into a checkpoint, the tail is streamed.
+///   `checkpoint` false (a side question; default true): an existing checkpoint is reused, the head is not kept as a new one.
 /// - `warm {id: int, prefix: String, temperature: double?, checkOnly: bool}` -> `{outcome: 'covered'|'read'|'stopped', tokens: int?}`
 ///   after the work is done (checkOnly: at once, in worker order). `prefix` is prefilled into the pinned checkpoint (never evicted;
 ///   one per sampler). 'covered': a checkpoint holds it already. 'read': checkOnly says it still has to be read, otherwise it was
@@ -262,6 +263,7 @@ class LiteRtRuntime {
           'split': _chars(rendered.prompt, rendered.split),
           'maxTokens': max is int && max > 0 ? max : null,
           'temperature': temp is num ? temp.toDouble() : null,
+          'checkpoint': request['cache_side_request'] != true,
         });
       } on MissingPluginException {
         throw StateError('This build has no LiteRT engine');
