@@ -1787,3 +1787,78 @@ fn the_highest_generation_is_picked_only_for_an_own_library_whatever_copies_json
     assert_eq!(snapshot_in_use(h), "zz-generation-1", "an own library takes the highest generation");
     unsafe { cs_close(h) };
 }
+
+/// A library with vectors (`t`, 12 passages) and one whose vectors the query cannot use (`k`, keyword-only, 3 passages), each
+/// with its keyword index, open in one handle.
+fn mixed_fixture(name: &str) -> (TempDir, *mut Handle) {
+    ensure_init();
+    let tmp = TempDir::new(name);
+    let source = |id: &str, model: &str, title: &str, n: u64| -> Value {
+        let dir = tmp.0.join(format!("shard-{id}"));
+        let idx = tmp.0.join(format!("index-{id}"));
+        let cfg = EdgeConfig::builder().vector("", EdgeVectorParamsBuilder::new(DIMS, Distance::Cosine).build()).build();
+        let shard = EdgeShard::new(&dir, cfg).unwrap();
+        let words = if id == "t" { "ceramic filter and a telescope" } else { "ceramic filter" };
+        upsert(&shard, (1..=n).map(|i| PointStruct::new(i, cluster_vec(i), json!({
+            "title": format!("{title} {i}"), "content": format!("A {words}, part {i} of the {title}."),
+            "doc_hash": format!("{id}{i}"), "_start_page": 1, "source_type": "book",
+        }))).collect());
+        shard.flush().unwrap();
+        drop(shard);
+        assert_eq!(build_index(&dir, &idx, 100)["state"], "done");
+        let mut s = settings(default_leave_out(), true);
+        s["library_id"] = json!(id);
+        s["title"] = json!(title);
+        s["embedding"]["model"] = json!(model);
+        json!({"kind":"library","path":dir.to_str().unwrap(),"index_dir":idx.to_str().unwrap(),"settings":s})
+    };
+    let cfg = json!({"sources":[source("t", MODEL, "Manual", 12), source("k", "other.gguf", "Almanac", 3)]});
+    let h = unsafe { cs_open(cstr(&cfg.to_string()).as_ptr()) };
+    assert!(!h.is_null(), "cs_open failed: {:?}", take(unsafe { cs_last_error(ptr::null_mut()) }));
+    wait_ready(h);
+    (tmp, h)
+}
+
+fn hybrid(h: *mut Handle, q: &str, k: usize, offset: usize) -> Value {
+    let opts = json!({"k":k,"offset":offset,"explain":true,"query_vector":{"model":MODEL,"vector":cluster_vec(1)}});
+    let r = take(unsafe { cs_search(h, cstr(q).as_ptr(), cstr(&opts.to_string()).as_ptr()) });
+    serde_json::from_str(&r.expect("search result")).unwrap()
+}
+
+/// The library of each result, in order.
+fn libs_of(a: &[String]) -> String {
+    a.iter().map(|x| if x.starts_with("lib:k/") { 'k' } else { 't' }).collect()
+}
+
+fn fused_addrs(r: &Value) -> Vec<String> {
+    r["explain"].as_array().unwrap().iter().map(|x| x["address"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn keyword_only_hits_take_reserved_positions_and_pages_continue_the_pattern() {
+    let (_tmp, h) = mixed_fixture("keyword-only-slots");
+    let first = hybrid(h, "ceramic filter", 5, 0);
+    assert_eq!(first["keyword_only_sources"], json!(["k"]));
+    // the fusion alone puts every passage found by both lists first
+    assert_eq!(libs_of(&fused_addrs(&first)[..5]), "ttttt");
+    assert_eq!(libs_of(&addrs(&first)), "ttktk", "{first}");
+    let second = addrs(&hybrid(h, "ceramic filter", 5, 5));
+    assert_eq!(libs_of(&second), "ttktt", "{second:?}");
+    let mut all = addrs(&first);
+    all.extend(second);
+    assert_eq!(all, addrs(&hybrid(h, "ceramic filter", 10, 0)));
+    let mut unique = all.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), all.len(), "{all:?}");
+    unsafe { cs_close(h) };
+}
+
+#[test]
+fn without_a_keyword_only_match_the_order_is_the_fusions() {
+    let (_tmp, h) = mixed_fixture("keyword-only-none");
+    let r = hybrid(h, "telescope", 12, 0);
+    assert_eq!(addrs(&r).len(), 12);
+    assert_eq!(addrs(&r), fused_addrs(&r)[..12]);
+    unsafe { cs_close(h) };
+}

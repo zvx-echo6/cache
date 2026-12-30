@@ -14,7 +14,7 @@ use crate::qbuild;
 use crate::zimx::{clean_snippet, XHit};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::Query;
 use tantivy::schema::{Field, IndexRecordOption, Value as _};
@@ -278,6 +278,52 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
         let score_vote = first_vote * (hit.score / best + 0.5);
         vote + hit.proximity * (score_vote - vote)
     })
+}
+
+/// The positions (0-based, in every block of [`KEYWORD_ONLY_BLOCK`] results) that go to hits of keyword-only sources in a
+/// fused (keyword plus meaning) list: 2 of every 5, the 3rd and the 5th. A source with no meaning list (ZIMs, their PDF,
+/// caption and EPUB indexes, a library without usable vectors) gets one vote in the fusion where a passage found by both
+/// lists gets two, so without reserved positions its hits almost never reach the top. Positions 1 and 2 stay with the
+/// fusion's best, and a page of 3 already holds one keyword-only hit. The position is counted from the start of the whole
+/// list, not of the page, so later pages continue the pattern. A position with no keyword-only hit left is filled in the
+/// fusion's order.
+const KEYWORD_ONLY_SLOTS: [usize; 2] = [2, 4];
+const KEYWORD_ONLY_BLOCK: usize = 5;
+
+/// The entries in the order they are offered for the result list: `main` is the fusion's order, `reserved` the
+/// keyword-only entries (indexes into `main`) in keyword order. Each entry is offered once.
+struct SlotQueue<T> {
+    main: Vec<Option<T>>,
+    reserved: VecDeque<usize>,
+    next_main: usize,
+}
+
+impl<T> SlotQueue<T> {
+    /// `ranked`: the fusion's order; `Some(keyword rank)` marks a keyword-only hit.
+    fn new(ranked: Vec<(Option<usize>, T)>) -> Self {
+        let mut reserved: Vec<(usize, usize)> = ranked.iter().enumerate().filter_map(|(i, (r, _))| r.map(|r| (r, i))).collect();
+        reserved.sort_unstable();
+        SlotQueue { main: ranked.into_iter().map(|(_, e)| Some(e)).collect(), reserved: reserved.into_iter().map(|(_, i)| i).collect(), next_main: 0 }
+    }
+
+    /// The next entry to try for the result at `position` (0-based). An entry the caller turns down does not take the
+    /// position: ask again with the same one.
+    fn next_for(&mut self, position: usize) -> Option<T> {
+        if KEYWORD_ONLY_SLOTS.contains(&(position % KEYWORD_ONLY_BLOCK)) {
+            while let Some(i) = self.reserved.pop_front() {
+                if let Some(e) = self.main[i].take() {
+                    return Some(e);
+                }
+            }
+        }
+        while self.next_main < self.main.len() {
+            self.next_main += 1;
+            if let Some(e) = self.main[self.next_main - 1].take() {
+                return Some(e);
+            }
+        }
+        None
+    }
 }
 
 /// The most passages of one book (library `src_i`, document `book`) a result list shows.
@@ -872,7 +918,9 @@ impl Handle {
         // Fuse keyword and meaning by rank, with a bounded bonus for proximity in relevant passage bodies.
         // A point found by both uses the vector list's payload.
         let mut explain_rows: Vec<Value> = Vec::new();
-        let order: Vec<Entry> = if libs.is_empty() {
+        // Each entry comes with its rank in the keyword list when it is a hit of a keyword-only source in a fused list (see
+        // `KEYWORD_ONLY_SLOTS`).
+        let order: Vec<(Option<usize>, Entry)> = if libs.is_empty() {
             if opts.explain {
                 explain_rows = merged
                     .iter()
@@ -881,7 +929,7 @@ impl Handle {
                     .map(|(i, m)| json!({"rank": i + 1, "address": m.addr, "fused": m.score, "keyword_raw": m.raw, "dense_score": Value::Null}))
                     .collect();
             }
-            merged.iter().map(entry_of).collect()
+            merged.iter().map(|m| (None, entry_of(m))).collect()
         } else {
             let mut by_addr: HashMap<String, Entry> = HashMap::new();
             let mut rank_lists: Vec<Vec<(String, f32)>> = Vec::new();
@@ -911,9 +959,24 @@ impl Handle {
                     .map(|(i, (a, s))| json!({"rank": i + 1, "address": a, "fused": s, "keyword_raw": kw_raw.get(a.as_str()), "dense_score": dense.get(a.as_str())}))
                     .collect();
             }
+            let kw_rank: HashMap<&str, usize> = merged.iter().enumerate().map(|(i, m)| (m.addr.as_str(), i)).collect();
+            // The guide is left out: its keyword hits do not take reserved positions from the user's sources.
+            let keyword_only_entry = |e: &Entry| match e {
+                Entry::Zim(..) | Entry::Pdf(..) | Entry::Kw(..) => true,
+                Entry::Lib(..) => false,
+                Entry::LibKw(ki, _) => {
+                    let src_i = lib_kw[*ki].src_i;
+                    !libs.iter().any(|(i, _)| *i == src_i)
+                        && !matches!(&self.sources[src_i], Source::Library(l) if l.id().eq_ignore_ascii_case(GUIDE_LIBRARY_ID))
+                }
+            };
             apply_fused_floor(fused, self.min_fused_score)
                 .into_iter()
-                .filter_map(|(a, _)| by_addr.remove(&a))
+                .filter_map(|(a, _)| {
+                    let e = by_addr.remove(&a)?;
+                    let rank = if keyword_only_entry(&e) { kw_rank.get(a.as_str()).copied() } else { None };
+                    Some((rank, e))
+                })
                 .collect()
         };
 
@@ -939,7 +1002,7 @@ impl Handle {
                 (best < min).then_some(*src_i)
             })
             .collect();
-        let order = demote_guide(order, gate_score, GUIDE_GATE, |e| match e {
+        let order = demote_guide(order, gate_score, GUIDE_GATE, |(_, e)| match e {
             Entry::Zim(..) | Entry::Pdf(..) | Entry::Kw(..) => false,
             Entry::Lib(li, _) => is_guide(libs[*li].0),
             Entry::LibKw(ki, _) => is_guide(lib_kw[*ki].src_i),
@@ -962,10 +1025,9 @@ impl Handle {
         let mut shown: Vec<Shown> = Vec::new();
         // a few more than asked for: results that repeat an earlier one (same title, same snippet) are dropped below
         let cap = need + opts.k.max(5);
-        for e in order {
-            if shown.len() >= cap {
-                break;
-            }
+        let mut queue = SlotQueue::new(order);
+        while shown.len() < cap {
+            let Some(e) = queue.next_for(shown.len()) else { break };
             match e {
                 Entry::Zim(si, hi) => shown.push(Shown::Zim(si, hi)),
                 Entry::Pdf(pi, hi) => {
@@ -1537,6 +1599,36 @@ mod tests {
         let lists = [keyword, vector];
         assert_eq!(rrf(&lists)[0].0, "catalogue");
         assert_eq!(rank_hybrid(&lists, &merged)[0].0, "guide");
+    }
+
+    fn offered(ranked: Vec<(Option<usize>, &'static str)>) -> Vec<&'static str> {
+        let mut q = SlotQueue::new(ranked);
+        let mut out = Vec::new();
+        while let Some(e) = q.next_for(out.len()) {
+            out.push(e);
+        }
+        out
+    }
+
+    #[test]
+    fn keyword_only_hits_get_the_third_and_fifth_of_every_five_positions() {
+        let mut ranked: Vec<(Option<usize>, &str)> = ["a", "b", "c", "d", "e", "f", "g", "h"].iter().map(|s| (None, *s)).collect();
+        ranked.extend([(Some(3), "z1"), (Some(5), "z2"), (Some(8), "z3")]);
+        assert_eq!(offered(ranked), ["a", "b", "z1", "c", "z2", "d", "e", "z3", "f", "g", "h"]);
+        // one keyword-only hit: the other reserved position is the fusion's
+        assert_eq!(offered(vec![(None, "a"), (None, "b"), (None, "c"), (None, "d"), (None, "e"), (Some(0), "z")]), ["a", "b", "z", "c", "d", "e"]);
+        // one already placed by the fusion is not offered twice
+        assert_eq!(offered(vec![(Some(0), "z1"), (None, "a"), (None, "b"), (None, "c"), (Some(1), "z2")]), ["z1", "a", "z2", "b", "c"]);
+        // none: the fusion's order
+        assert_eq!(offered(vec![(None, "a"), (None, "b"), (None, "c"), (None, "d")]), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn a_turned_down_entry_does_not_use_up_its_position() {
+        let mut q = SlotQueue::new(vec![(None, "a"), (None, "b"), (Some(0), "z1"), (Some(1), "z2")]);
+        assert_eq!(q.next_for(2), Some("z1"));
+        assert_eq!(q.next_for(2), Some("z2"));
+        assert_eq!(q.next_for(2), Some("a"));
     }
 
     #[test]
