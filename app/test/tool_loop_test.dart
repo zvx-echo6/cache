@@ -535,16 +535,42 @@ void main() {
       });
     });
 
-    test('with text tools the retry keeps the system prompt with the tool list and changes only the nudge', () async {
+    group('with text tools after the cap', () {
       PartialMessage call(String q) => answer('<|tool_call_start|>[search(query="$q")]<|tool_call_end|>');
-      final backend = FakeBackend([(_) => call('a'), (_) => call('b'), (_) => call('c'), (_) => call('d'), (_) => answer('Final [1].')]);
-      final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]])], toolsText: true, toolFamily: 'lfm2');
-      final updates = await loop.ask('q').toList();
-      expect(backend.requests, hasLength(5));
-      expect(backend.requests[4].containsKey('tools'), isFalse);
-      expect(((backend.requests[4]['messages'] as List).first as Map)['content'], contains('search'));
-      expectSameShape(backend.requests[3], backend.requests[4]);
-      expect(updates.last.text, 'Final [1].');
+      const plain = 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.';
+      String system(Map<String, dynamic> request) => ((request['messages'] as List).first as Map)['content'] as String;
+      ToolLoop textLoop(FakeBackend backend, FakeSearch search) =>
+          ToolLoop(backend: backend, tools: [search], toolsText: true, toolFamily: 'lfm2');
+
+      test('the capped request keeps the tool signatures; the retry leaves them out, with the plain nudge, as a side request', () async {
+        final backend = FakeBackend([(_) => call('a'), (_) => call('b'), (_) => call('c'), (_) => call('d'), (_) => answer('Final [1].')]);
+        final updates = await textLoop(backend, FakeSearch([[r('T', 'S')]])).ask('q').toList();
+        expect(backend.requests, hasLength(5));
+        final first = backend.requests[0], capped = backend.requests[3], retry = backend.requests[4];
+        expect(system(first), startsWith(kSystemPrompt));
+        expect(system(first).length, greaterThan(kSystemPrompt.length));
+        expect(system(capped), system(first));
+        expect(system(retry), kSystemPrompt);
+        expect(retry.containsKey('tools'), isFalse);
+        expect(retry.containsKey('tool_choice'), isFalse);
+        expect(retry['cache_side_request'], isTrue);
+        expect((retry['messages'] as List).last, {'role': 'user', 'content': plain});
+        // The earlier calls and results are as they were.
+        final before = capped['messages'] as List, after = retry['messages'] as List;
+        expect(jsonEncode(after.sublist(1, after.length - 1)), jsonEncode(before.sublist(1, before.length - 1)));
+        expect(updates.last.text, 'Final [1].');
+      });
+
+      test('a retry that returns a call again runs no tool and ends with no answer', () async {
+        final backend = FakeBackend([(_) => call('a'), (_) => call('b'), (_) => call('c'), (_) => call('d'), (_) => call('e')]);
+        final search = FakeSearch([[r('T', 'S')]]);
+        final updates = await textLoop(backend, search).ask('q').toList();
+        expect(search.calls, 3);
+        expect(backend.requests, hasLength(5));
+        expect(updates.last.phase, TurnPhase.done);
+        expect(updates.last.text, isEmpty);
+        expect(updates.last.error, isNull);
+      });
     });
 
     test('the LFM markers are stripped like the Gemma ones', () {

@@ -33,9 +33,10 @@ const Map<String, dynamic> _kAnswerNow = {
   'content': 'Answer now from the tool results above. No more tools are available.',
 };
 
-/// The nudge of the one retry after a capped request that gave no answer. Only this trailing message differs from the capped
-/// request: the prompt start is identical, so the engine reuses its checkpoint instead of reading the prompt again. With native
-/// tools `tool_choice` "none" still stops calls; with text tools only this wording does.
+/// The nudge of the one retry after a capped request that gave no answer. With native tools only this trailing message differs
+/// from the capped request: the prompt start is identical, so the engine reuses its checkpoint, and `tool_choice` "none" still
+/// stops calls. With text tools nothing but wording stops a call while the tool signatures are in the system prompt, so the retry
+/// leaves them out (see the loop).
 const Map<String, dynamic> _kAnswerPlain = {
   'role': 'user',
   'content': 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.',
@@ -470,10 +471,13 @@ class ToolLoop {
         // After kMaxToolRounds rounds the same tool schemas are still sent (a request without them renders a different prompt,
         // which the engine would read again from the tool schemas on), with tool calls switched off and the nudge.
         final capped = rounds >= kMaxToolRounds || finalAnswer;
-        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out in the same
-        // shape (same system prompt, tools and `tool_choice`), so the prompt start is identical and the engine reuses its
-        // checkpoint; only the trailing nudge is firmer.
-        final request = _request(compactForModel(_messages), _schemas.isNotEmpty,
+        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with a
+        // firmer nudge. With native tools it has the same shape (same system prompt, tools and `tool_choice`), so the prompt
+        // start is identical and the engine reuses its checkpoint. With text tools it goes without the tool signatures: there is
+        // no `tool_choice` to stop calls, and a model that ignores the nudge calls again as long as it sees them. The engine then
+        // reads the prompt again from the system prompt on; that cost is accepted, as this is the failure path only.
+        final toolsInPrompt = _schemas.isNotEmpty && !(retried && _textTools);
+        final request = _request(compactForModel(_messages), toolsInPrompt,
             prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
         // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
         // (the retry too), which leaves the chat's earlier checkpoint in place.
@@ -484,7 +488,8 @@ class ToolLoop {
         int? firstTextMs;
         logInfo('Ask round $requestNumber starts: messages=${(request['messages'] as List).length}, '
             'system_chars=${prompt.length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
-            'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none'}');
+            'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none' || (capped && _textTools)}, '
+            'tools_in_prompt=$toolsInPrompt');
         PartialMessage? last;
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {
