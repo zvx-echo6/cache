@@ -2,16 +2,20 @@ import 'dart:convert';
 
 import 'package:cache_llama/cache_llama.dart';
 
-/// Test switch (measurement only, default off): the tools are given to the model as one-line signatures in the system prompt instead
-/// of a `tools` field, and the model's own tool-call text is parsed here instead of by the engine.
+/// Text tools (on by default): the tools are given to the model as one-line signatures in the system prompt instead of a `tools`
+/// field, and the model's own tool-call text is parsed here instead of by the engine. In the app only a LiteRT model has a family
+/// here (chatToolFamilyFor), so a GGUF model keeps the structured `tools` path.
 ///
-/// `--dart-define=CACHE_TOOLS_TEXT=true`: on; the model family comes from the active model (the app) .
+/// Nothing, or `--dart-define=CACHE_TOOLS_TEXT=true`: on; the model family comes from the active model (the app).
 /// `--dart-define=CACHE_TOOLS_TEXT=lfm2` or `=gemma4`: on, with that family forced (the eval harness, which has no active model).
-/// Anything else, or nothing: off, the structured `tools` path is unchanged.
+/// Anything else (`false`): off, the structured `tools` path for every model.
 const String kToolsText = String.fromEnvironment('CACHE_TOOLS_TEXT');
 
-/// Whether [kToolsText] turns the text tools on.
-bool get toolsTextOn => kToolsText == 'true' || kToolsText == 'lfm2' || kToolsText == 'gemma4';
+/// Whether the switch value [value] leaves the text tools on.
+bool toolsTextFor(String value) => value.isEmpty || value == 'true' || value == 'lfm2' || value == 'gemma4';
+
+/// Whether [kToolsText] leaves the text tools on.
+bool get toolsTextOn => toolsTextFor(kToolsText);
 
 /// The family [kToolsText] forces, or null.
 String? get forcedToolFamily => kToolsText == 'lfm2' || kToolsText == 'gemma4' ? kToolsText : null;

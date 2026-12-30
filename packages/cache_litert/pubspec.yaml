@@ -1,5 +1,5 @@
 name: cache_litert
-description: "Cache's LiteRT-LM chat engine on iPhone, for test builds made with CACHE_LITERT. Added to app/pubspec.yaml by ios-testflight.yml (input litert) only; no other build links it."
+description: "Cache's LiteRT-LM chat engine on iPhone (app/lib/litert, on unless built with CACHE_LITERT=false)."
 version: 0.0.1
 publish_to: 'none'
 

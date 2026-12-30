@@ -17,7 +17,7 @@ import 'tool_stream_guard.dart';
 /// Tokens a request keeps free for the answer: a prompt that leaves less than this in the context is refused up front.
 const int kLiteRtAnswerReserve = 512;
 
-/// The LiteRT-LM chat path of the Cache test APK (Android; compiled in only with CACHE_LITERT, see litert_flag.dart). A .litertlm
+/// The LiteRT-LM chat path (Android and iOS, unless built with CACHE_LITERT=false; see litert_flag.dart). A .litertlm
 /// model is rendered by the native template layer ([PromptTemplate], cl_tmpl_*, over a vocabulary-only GGUF), decoded by the LiteRT
 /// engine behind the `cache/litert` channel (android/app/src/litert), and its output is parsed by the same layer, so the Ask loop
 /// sees the same messages as with llama.cpp.

@@ -232,6 +232,7 @@ class ToolLoop {
   })
       : _tools = {for (final t in tools) t.name: t},
         _toolsTextRequested = toolsText ?? toolsTextOn,
+        _toolsTextExplicit = toolsText == true || kToolsText.isNotEmpty,
         _toolFamily = ToolFamily.ofArchitecture(toolFamily ?? forcedToolFamily) {
     // A conversation reopened from storage: its transcript and the results already numbered in it.
     _messages.addAll(_replayHistory(history));
@@ -264,6 +265,9 @@ class ToolLoop {
 
   /// The text tools switch ([kToolsText]) asked for: the tools as signatures in the system prompt, the model's call text parsed here.
   final bool _toolsTextRequested;
+
+  /// Asked for by the build's switch or the caller, not only by the default: then an unknown family is worth a log line.
+  final bool _toolsTextExplicit;
   final ToolFamily? _toolFamily;
   bool _toolsTextLogged = false;
 
@@ -272,7 +276,7 @@ class ToolLoop {
   bool get _textTools {
     if (!_toolsTextRequested) return false;
     if (_toolFamily != null) return true;
-    if (!_toolsTextLogged) {
+    if (_toolsTextExplicit && !_toolsTextLogged) {
       _toolsTextLogged = true;
       logInfo('Ask text tools requested, but the model family is not known: the structured tools field is used');
     }

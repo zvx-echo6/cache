@@ -43,6 +43,10 @@ dependencies:
     path: ../packages/cache_llama
   cache_search:
     path: ../packages/cache_search
+  # The LiteRT-LM chat engine on iPhone (its Swift package fetches the pinned LiteRT-LM xcframework). iOS only; Android's is in
+  # android/app.
+  cache_litert:
+    path: ../packages/cache_litert
   # Add PDF: reading scanned pages on the phone (Apple Vision on iPhone and iPad, ML Kit's bundled Latin model on Android).
   cache_ocr:
     path: ../packages/cache_ocr

@@ -1,4 +1,14 @@
-/// True only in a test build made with `--dart-define=CACHE_LITERT=true`: an Android test APK (built locally with
-/// tools/android-test-apk.sh and CACHE_TEST_LITERT=1) or an iPhone TestFlight build (ios-testflight.yml, its litert input). With it
-/// false nothing of the LiteRT-LM path runs: no .litertlm files are listed and no channel is called.
-const bool kLiteRt = bool.fromEnvironment('CACHE_LITERT');
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+
+/// The build's LiteRT switch: on unless built with `--dart-define=CACHE_LITERT=false`. An Android build turned off this way also takes
+/// the Gradle property `cacheLiteRt=false`, which leaves the engine out of the package.
+const bool kLiteRtBuild = bool.fromEnvironment('CACHE_LITERT', defaultValue: true);
+
+/// Whether LiteRT runs: the build has it on and the platform has a bridge (Android and iOS only; not the web, Linux, macOS or Windows).
+bool liteRtFor({required bool build, required bool web, required bool android, required bool ios}) => build && !web && (android || ios);
+
+/// Whether this app runs LiteRT ([liteRtFor] of this build and platform). With it false nothing of the LiteRT-LM path runs: no
+/// .litertlm files are listed, offered or loaded, and no channel is called.
+final bool kLiteRt = liteRtFor(build: kLiteRtBuild, web: kIsWeb, android: !kIsWeb && Platform.isAndroid, ios: !kIsWeb && Platform.isIOS);

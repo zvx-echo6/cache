@@ -5,9 +5,9 @@
 #
 # Usage:  android-test-apk.sh <full 40-char sha> <test build number 100001..2100000000>
 #
-# Optional: CACHE_TEST_LITERT=1 in the environment builds the LiteRT-LM test APK (Gradle property cacheLiteRt=true and
-# --dart-define=CACHE_LITERT=true; the engine version is litertlmVersion in app/android/gradle.properties). Unset, the build is
-# unchanged. info.txt says which it was.
+# LiteRT-LM is in the build by default (the engine version is litertlmVersion in app/android/gradle.properties). Optional:
+# CACHE_TEST_LITERT=0 in the environment builds without it (Gradle property cacheLiteRt=false and
+# --dart-define=CACHE_LITERT=false). info.txt says which it was.
 #
 # Run it from a job folder: /srv/build/work/cache/<date>-<job>/ holding a JOB.md and this script (copy it in; nothing is kept on
 # Sherman between runs). The script clones the repo into <job>/src, builds there, and writes <job>/out/apk-<sha8>/ (APK, a
@@ -28,10 +28,10 @@ sha=${1:-}; bn=${2:-}
 [[ $bn =~ ^[0-9]{1,10}$ ]] && (( bn > 100000 && bn <= 2100000000 )) || { echo "ERROR: test build number must be 100001..2100000000" >&2; exit 2; }
 
 REPO_URL=${CACHE_REPO_URL:-https://github.com/zvx-echo6/cache.git}
-LITERT=${CACHE_TEST_LITERT:-}
-[[ -z $LITERT || $LITERT == 1 ]] || { echo "ERROR: CACHE_TEST_LITERT must be 1 or unset" >&2; exit 2; }
+LITERT=${CACHE_TEST_LITERT:-1}
+[[ $LITERT == 0 || $LITERT == 1 ]] || { echo "ERROR: CACHE_TEST_LITERT must be 0, 1 or unset" >&2; exit 2; }
 litert_env=(); litert_defs=()
-if [[ $LITERT == 1 ]]; then litert_env=(ORG_GRADLE_PROJECT_cacheLiteRt=true); litert_defs=(--dart-define=CACHE_LITERT=true); fi
+if [[ $LITERT == 0 ]]; then litert_env=(ORG_GRADLE_PROJECT_cacheLiteRt=false); litert_defs=(--dart-define=CACHE_LITERT=false); fi
 # The upload certificate SHA-256 the signer must have (lower case hex, no colons).
 UPLOAD_CERT_SHA256=9fddd1f830a36434571db9c75dbf08708be5d5be4eccfe5b6bee23a7a8db3191
 SHIM_DIR=/srv/build/data/cache/valhalla-android-3.7.0

@@ -7,13 +7,10 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
-// The LiteRT-LM engine for the Cache test APK only: its library, its source set (src/litert), its unit tests (src/litert/test) and its
-// manifest entries are in the build only with -PcacheLiteRt=true, and that needs -PcacheTestApk=true. Every other build, the Play
-// release included, has none of it. The engine version is the Gradle property litertlmVersion (gradle.properties).
-val liteRt = (project.findProperty("cacheLiteRt") as String?) == "true"
-if (liteRt && (project.findProperty("cacheTestApk") as String?) != "true") {
-    throw GradleException("cacheLiteRt=true needs cacheTestApk=true: LiteRT-LM is in the test APK only")
-}
+// The LiteRT-LM engine: its library, its source set (src/litert), its unit tests (src/litert/test) and its manifest entries are in
+// every build, the Play release included, unless built with -PcacheLiteRt=false (then also pass Dart's CACHE_LITERT=false, see
+// lib/litert/litert_flag.dart). The engine version is the Gradle property litertlmVersion (gradle.properties).
+val liteRt = (project.findProperty("cacheLiteRt") as String?) != "false"
 
 android {
     namespace = "com.happylittlellc.cache"
@@ -39,7 +36,7 @@ android {
         manifestPlaceholders["appLabel"] = if (testApk) "Cache test" else "Cache"
         // True only in that test build: MainActivity reads the bench's intent extras (cache_preread_mbps) then.
         buildConfigField("boolean", "TEST_APK", testApk.toString())
-        // True only with cacheLiteRt=true: MainActivity guards its LiteRT hooks with it, so R8 drops them from every other build.
+        // False only with cacheLiteRt=false: MainActivity guards its LiteRT hooks with it, so R8 drops them from such a build.
         buildConfigField("boolean", "CACHE_LITERT", if (liteRt) "true" else "false")
         // Always true: Android Auto is in every build (the car manifest is always merged). Dart reads it through the cache/build channel.
         buildConfigField("boolean", "CACHE_ANDROID_AUTO", "true")
@@ -126,7 +123,7 @@ if ((project.findProperty("cacheTestApk") as String?) == "true") {
     }
 }
 
-// LiteRT-LM (test APK only, -PcacheLiteRt=true): the bridge's source set, its manifest entries (libOpenCL.so and libvndksupport.so,
+// LiteRT-LM (unless -PcacheLiteRt=false): the bridge's source set, its manifest entries (libOpenCL.so and libvndksupport.so,
 // optional) and its JVM unit tests (CheckpointCacheTest).
 if (liteRt) {
     androidComponents {
@@ -158,7 +155,7 @@ dependencies {
     implementation("androidx.car.app:app:1.7.0")
     implementation("androidx.car.app:app-projected:1.7.0")
 
-    // The test APK's LiteRT-LM engine (src/litert): the JNI layer only, Google Maven. The version is one property, litertlmVersion.
+    // The LiteRT-LM engine (src/litert): the JNI layer only, Google Maven. The version is one property, litertlmVersion.
     if (liteRt) {
         val litertlmVersion = project.findProperty("litertlmVersion") as String? ?: throw GradleException("litertlmVersion is not set (gradle.properties)")
         implementation("com.google.ai.edge.litertlm:litertlm-android:$litertlmVersion")

@@ -44,7 +44,7 @@ class MainActivity : FlutterActivity() {
     private var benchEmbedThreads: Int? = null  // cache_embed_threads: the search model's thread count (measurement)
     private var benchUbatch: Int? = null  // cache_ubatch: the chat context's n_ubatch (measurement)
 
-    // LiteRT build only (BuildConfig.CACHE_LITERT, which needs the test APK): the intent extra cache_litert_backend (cpu or gpu) is
+    // Test APK with LiteRT only (BuildConfig.TEST_APK and CACHE_LITERT): the intent extra cache_litert_backend (cpu or gpu) is
     // the last explicit backend choice. It is kept in SharedPreferences (the file and key LiteRtBridge reads at load; default cpu)
     // and answered through the cache/bench map. Any other value is ignored.
     private fun liteRtBackend(): String =
@@ -57,8 +57,8 @@ class MainActivity : FlutterActivity() {
         getSharedPreferences("cache_litert", Context.MODE_PRIVATE).edit().putString("backend", b).apply()
     }
 
-    // The LiteRT-LM test engine (src/litert, merged only with -PcacheLiteRt=true): found by name so this source set compiles
-    // without it. In any other build the class is absent and this does nothing.
+    // The LiteRT-LM engine (src/litert, left out with -PcacheLiteRt=false): found by name so this source set compiles
+    // without it. In such a build the class is absent and this does nothing.
     private fun liteRtRegister(flutterEngine: FlutterEngine) {
         try {
             Class.forName("com.happylittlellc.cache.litert.LiteRtBridge")

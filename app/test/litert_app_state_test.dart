@@ -8,6 +8,8 @@ import 'package:cache/chat/local_llama_backend.dart';
 import 'package:cache/chat/model_name.dart';
 import 'package:cache/chat/prompt_read_ahead.dart' show LocalReadAhead;
 import 'package:cache/chat/tool_loop.dart';
+import 'package:cache/chat/tools_text.dart';
+import 'package:cache/litert/litert_flag.dart';
 import 'package:cache/litert/litert_runtime.dart';
 import 'package:cache/litert/litert_wiring.dart';
 import 'package:cache/litert/litertlm_header.dart';
@@ -145,8 +147,21 @@ void main() {
       expect(a.models.any((e) => e.fileName.endsWith('.vocab')), isFalse);
     });
 
-    test('the default of liteRtEnabled is the build flag (false in a normal build)', () {
-      expect(AppState(settingsDirOverride: dir, session: session).liteRtEnabled, isFalse);
+    test('the default of liteRtEnabled is the build flag on this platform: off on a Linux desktop', () {
+      expect(AppState(settingsDirOverride: dir, session: session).liteRtEnabled, Platform.isAndroid || Platform.isIOS);
+    });
+
+    test('LiteRT runs on Android and iOS only, and not in a build with it turned off', () {
+      bool on({bool build = true, bool web = false, bool android = false, bool ios = false}) =>
+          liteRtFor(build: build, web: web, android: android, ios: ios);
+      expect(on(android: true), isTrue);
+      expect(on(ios: true), isTrue);
+      expect(on(), isFalse, reason: 'Linux, macOS, Windows');
+      expect(on(web: true), isFalse);
+      expect(on(web: true, android: true), isFalse);
+      expect(on(build: false, android: true), isFalse);
+      expect(on(build: false, ios: true), isFalse);
+      expect(kLiteRtBuild, isTrue, reason: 'on by default');
     });
 
     test('isLiteRtModel goes by the extension, and names lose .litertlm', () {
@@ -353,7 +368,7 @@ void main() {
     });
 
     /// The requests of one question asked with [name] active, the model answering a native `search` call and then text.
-    Future<({String? family, List<Map<String, dynamic>> requests, FakeSearch search, String answered})> asked(String name, {required bool toolsText}) async {
+    Future<({String? family, List<Map<String, dynamic>> requests, FakeSearch search, String answered})> asked(String name, {bool? toolsText}) async {
       file(name);
       final a = await started();
       await a.activate(a.models.firstWhere((e) => e.fileName == name));
@@ -372,6 +387,40 @@ void main() {
       for (final request in got.requests) {
         expect(request.containsKey('tools'), isFalse);
         expect(systemOf(request), contains('\nTools:\n'));
+      }
+    });
+
+    test('by default a LiteRT model gets the text tools: signatures in the system prompt, no tools field, and the backend told so', () async {
+      final got = await asked('LFM2.5-2.6B.litertlm');
+      for (final request in got.requests) {
+        expect(request.containsKey('tools'), isFalse);
+        expect(systemOf(request), contains('\nTools:\n'));
+      }
+      final a = await started();
+      await a.activate(a.models.firstWhere((e) => e.fileName == 'LFM2.5-2.6B.litertlm'));
+      expect(liteRtTextTools(a), isTrue);
+      expect((chatBackendFor(a).backend! as LiteRtBackend).textTools, isTrue);
+    });
+
+    test('by default a GGUF model keeps the structured tools', () async {
+      final got = await asked('LFM2.5-2.6B-cache-r3-Q4_K_M.gguf');
+      for (final request in got.requests) {
+        expect(request['tools'], isA<List>());
+        expect(systemOf(request), isNot(contains('Tools:')));
+      }
+    });
+
+    test('CACHE_TOOLS_TEXT off turns the text tools off for a LiteRT model', () async {
+      expect(toolsTextFor(''), isTrue);
+      expect(toolsTextFor('true'), isTrue);
+      expect(toolsTextFor('lfm2'), isTrue);
+      expect(toolsTextFor('gemma4'), isTrue);
+      expect(toolsTextFor('false'), isFalse);
+      expect(toolsTextFor('0'), isFalse);
+      final got = await asked('LFM2.5-2.6B.litertlm', toolsText: toolsTextFor('false'));
+      for (final request in got.requests) {
+        expect(request['tools'], isA<List>());
+        expect(systemOf(request), isNot(contains('Tools:')));
       }
     });
 

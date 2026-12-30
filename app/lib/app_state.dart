@@ -108,7 +108,7 @@ class AppState extends ChangeNotifier {
         _bench = bench ?? readBenchOptions,
         _server = server ?? (plat.isWeb ? ServerModels() : null);
 
-  /// The LiteRT-LM engine is on (the test APK built with CACHE_LITERT; [kLiteRt] by default): `.litertlm` models are listed and
+  /// The LiteRT-LM engine is on ([kLiteRt] by default: Android and iOS): `.litertlm` models are listed and
   /// loaded by [liteRt]. Off, nothing of LiteRT runs and nothing about the models list changes.
   final bool liteRtEnabled;
 

@@ -22,10 +22,9 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 
 /**
- * The LiteRT-LM chat engine of the Cache test APK (never in the Play build: this source set is compiled only with
- * -PcacheLiteRt=true, which needs -PcacheTestApk=true). Dart renders the prompt and parses the output (app/lib/litert/); this only
- * prefills text, decodes it and streams the chunks back. MainActivity finds this class by name (reflection), so the main source
- * set compiles without it.
+ * The LiteRT-LM chat engine (this source set is compiled unless the build has -PcacheLiteRt=false). Dart renders the prompt and
+ * parses the output (app/lib/litert/); this only prefills text, decodes it and streams the chunks back. MainActivity finds this
+ * class by name (reflection), so the main source set compiles without it.
  *
  * Channels (the contract in app/lib/litert/litert_runtime.dart; every offset is a UTF-16 String index):
  * - MethodChannel "cache/litert": load, generate, warm, cancel, stop, unload.
