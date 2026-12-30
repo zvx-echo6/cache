@@ -36,11 +36,40 @@ const Map<String, dynamic> _kAnswerNow = {
 /// The nudge of the one retry after a capped request that gave no answer. With native tools only this trailing message differs
 /// from the capped request: the prompt start is identical, so the engine reuses its checkpoint, and `tool_choice` "none" still
 /// stops calls. With text tools nothing but wording stops a call while the tool signatures are in the system prompt, so the retry
-/// leaves them out (see the loop).
+/// sends a flattened request instead ([_flattened]).
 const Map<String, dynamic> _kAnswerPlain = {
   'role': 'user',
   'content': 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.',
 };
+
+/// The request to answer at the end of the flattened retry's last message ([_flattened]).
+const String _kAnswerFromSources =
+    'Answer the question now in plain text, using only the sources above, and cite them by their numbers in square brackets, like [1]. '
+    'No tools are available: do not call any tool.';
+
+/// The most calls the one-time read allowance runs after the cap.
+const int _kAllowedReads = 2;
+
+/// The messages of the flattened retry (text tools only), with no call or result turn in them: a model that sees earlier call
+/// turns goes on calling. The earlier questions and answers of [messages] stay as they are; one last user message holds this
+/// turn's tool results as the tools wrote them (with their [n] numbers), then this turn's question and the request to answer.
+List<Map<String, dynamic>> _flattened(List<Map<String, dynamic>> messages) {
+  final at = messages.lastIndexWhere((m) => m['role'] == 'user');
+  return [
+    for (var i = 0; i < messages.length; i++)
+      if (i != at && messages[i]['role'] != 'tool' && messages[i]['tool_calls'] == null) messages[i],
+    {
+      'role': 'user',
+      'content': [
+        'Sources:',
+        for (final m in messages.skip(at + 1))
+          if (m['role'] == 'tool') '${m['content']}',
+        if (at >= 0) 'Question: ${messages[at]['content']}',
+        _kAnswerFromSources,
+      ].join('\n\n'),
+    },
+  ];
+}
 
 enum TurnPhase {
   /// The search core is still starting; the question waits for it (it is never answered without the core's tools).
@@ -517,8 +546,21 @@ class ToolLoop {
     // The calls this turn has run ([_callKey]).
     final ran = <String>{};
     final cautions = <String>{};
+    // For the one-time read allowance after the cap: the result numbers this turn's searches gave, the ones already read, and
+    // whether the allowance was used.
+    final offered = <int>{};
+    final read = <int>{};
+    var readAllowed = false;
     Future<void> addResult(ToolCall call) async {
+      final before = _results.keys.toSet();
+      final n = _readNumber(call);
+      if (n != null) read.add(n);
       final caution = await _addResult(call);
+      if (call.name == 'search') {
+        offered
+          ..addAll(_results.keys.toSet().difference(before))
+          ..addAll(_callIds);
+      }
       if (caution != null) cautions.add(caution);
     }
 
@@ -557,12 +599,16 @@ class ToolLoop {
         final capped = rounds >= kMaxToolRounds || finalAnswer;
         // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with a
         // firmer nudge. With native tools it has the same shape (same system prompt, tools and `tool_choice`), so the prompt
-        // start is identical and the engine reuses its checkpoint. With text tools it goes without the tool signatures: there is
-        // no `tool_choice` to stop calls, and a model that ignores the nudge calls again as long as it sees them. The engine then
-        // reads the prompt again from the system prompt on; that cost is accepted, as this is the failure path only.
-        final toolsInPrompt = _schemas.isNotEmpty && !(retried && _textTools);
-        final request = _request(compactForModel(_messages), toolsInPrompt,
-            prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
+        // start is identical and the engine reuses its checkpoint. With text tools it is flattened ([_flattened]) and goes
+        // without the tool signatures: there is no `tool_choice` to stop calls, and a model that ignores the nudge calls again
+        // as long as it sees signatures or call turns. The engine then reads the prompt again from the system prompt on; that
+        // cost is accepted, as this is the failure path only.
+        final flatten = retried && _textTools;
+        final toolsInPrompt = _schemas.isNotEmpty && !flatten;
+        final request = flatten
+            ? _request(_flattened(_messages), false, prompt: prompt)
+            : _request(compactForModel(_messages), toolsInPrompt,
+                prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
         // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
         // (the retry too), which leaves the chat's earlier checkpoint in place.
         if (capped) request['cache_side_request'] = true;
@@ -573,7 +619,7 @@ class ToolLoop {
         logInfo('Ask round $requestNumber starts: messages=${(request['messages'] as List).length}, '
             'system_chars=${prompt.length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
             'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none' || (capped && _textTools)}, '
-            'tools_in_prompt=$toolsInPrompt');
+            'tools_in_prompt=$toolsInPrompt, flattened=$flatten');
         PartialMessage? last;
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {
@@ -614,14 +660,25 @@ class ToolLoop {
 
         // The cap is enforced here too, not only by tool_choice "none": a tool call the capped request returns anyway is
         // ignored. Its text, if any, is the answer; with none, the retry below goes out (the capped request
-        // is not re-sent: the identical request gives the same output).
-        if (last.hasToolCalls && !_stopped && !capped) {
-          // Nothing but calls this turn has run already: the same calls give the same results, so straight to the answer.
-          if (last.toolCalls.every((c) => ran.contains(_callKey(c)))) {
-            finalAnswer = true;
-            continue;
+        // is not re-sent: the identical request gives the same output). One exception, once per turn: a capped request with no
+        // text that only asks to read results this turn's searches offered and nothing has read gets those reads, and then
+        // goes out again.
+        var wanted = const <ToolCall>[];
+        if (last.hasToolCalls && !_stopped) {
+          if (!capped) {
+            // Nothing but calls this turn has run already: the same calls give the same results, so straight to the answer.
+            if (last.toolCalls.every((c) => ran.contains(_callKey(c)))) {
+              finalAnswer = true;
+              continue;
+            }
+            wanted = last.toolCalls;
+          } else if (!retried && !readAllowed && _clean(last.content).trim().isEmpty) {
+            wanted = _allowedReads(last.toolCalls, offered, read);
+            readAllowed = wanted.isNotEmpty;
           }
-          final calls = [for (final c in last.toolCalls) _numbered(c.name, c.arguments)];
+        }
+        if (wanted.isNotEmpty) {
+          final calls = [for (final c in wanted) _numbered(c.name, c.arguments)];
           _messages.add({...last.toMessage(), 'tool_calls': [for (final c in calls) c.toJson()]});
           yield TurnUpdate(phase: TurnPhase.searching, activeTool: calls.first.name, completedToolText: _clean(last.content).trim());
           for (final call in calls) {
@@ -669,6 +726,25 @@ class ToolLoop {
     }
   }
 
+  /// The result number a `read` call asks for; null for any other call.
+  int? _readNumber(ToolCall call) {
+    if (call.name != 'read') return null;
+    final n = call.argumentsMap['n'];
+    return n is num ? n.toInt() : null;
+  }
+
+  /// The calls the one-time allowance after the cap runs: none unless every one of [calls] is a `read` of a number in [offered]
+  /// and not in [read]; else one call for each of the first [_kAllowedReads] different numbers.
+  List<ToolCall> _allowedReads(List<ToolCall> calls, Set<int> offered, Set<int> read) {
+    final wanted = <int, ToolCall>{};
+    for (final c in calls) {
+      final n = _readNumber(c);
+      if (n == null || !offered.contains(n) || read.contains(n)) return const [];
+      wanted.putIfAbsent(n, () => c);
+    }
+    return wanted.values.take(_kAllowedReads).toList();
+  }
+
   /// A call's name and arguments as one text, the same for the same arguments in any key order.
   String _callKey(ToolCall call) {
     Object? sorted(Object? v) => switch (v) {
@@ -685,6 +761,9 @@ class ToolLoop {
   /// What the last call gave, for its step's line to open (app side only): its new results and the routes it planned.
   List<SourceResult> _callResults = const [];
   List<NavigationAction> _callRoutes = const [];
+
+  /// The numbers the host gave for the last call.
+  List<int> _callIds = const [];
 
   ToolStep _finished(ToolStep step) => finishedToolStep(step, results: _callResults, routes: _callRoutes);
 
@@ -724,6 +803,7 @@ class ToolLoop {
   Future<String> _runCallInner(ToolCall call, DiagnosticSpan? span) async {
     _callResults = const [];
     _callRoutes = const [];
+    _callIds = const [];
     final host = this.host;
     if (host != null) {
       try {
@@ -733,6 +813,7 @@ class ToolLoop {
         for (final id in r.ids) {
           _results.putIfAbsent(id.n, () => NumberedResult(id.n, SourceResult(title: id.title, snippet: '', address: id.address, link: id.link, time: id.time, pdfPage: id.pdfPage, quote: id.quote, timeEnd: id.timeEnd, lang: id.lang)));
         }
+        _callIds = [for (final id in r.ids) id.n];
         _callResults = [for (final id in r.ids) _results[id.n]!.result];
         _callRoutes = r.navigationActions;
         if (r.navigationActions.isNotEmpty) onNavigationActions?.call(r.navigationActions);

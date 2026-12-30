@@ -10,7 +10,8 @@ const bool kLiteRtDebugLog = bool.fromEnvironment('CACHE_LITERT_DEBUG_LOG');
 /// start with [prefix]; filter with `adb logcat -s flutter | grep LITERT_DEBUG`.
 ///
 /// Every line is `LITERT_DEBUG id=<id> <label> <n>/<total>: <text>`. The text is cut into pieces of at most [kPieceBytes] raw
-/// UTF-8 bytes (so a piece stays under 3,000 bytes even when every character is escaped) and escaped so a piece is one line:
+/// UTF-8 bytes (so a line stays under 1,000 bytes even when every character is escaped: the system log cuts long lines) and
+/// escaped so a piece is one line:
 /// `\` is `\\`, newline `\n`, carriage return `\r`, tab `\t`. Join the pieces of one label in order, then unescape.
 class LiteRtDebugLog {
   LiteRtDebugLog({this.enabled = kLiteRtDebugLog, void Function(String)? log}) : _log = log ?? ((s) => debugPrint(s));
@@ -18,7 +19,7 @@ class LiteRtDebugLog {
   static const String prefix = 'LITERT_DEBUG';
 
   /// Raw bytes per piece; escaping at most doubles them, and the line head is under 100 bytes.
-  static const int kPieceBytes = 1400;
+  static const int kPieceBytes = 450;
 
   final bool enabled;
   final void Function(String) _log;

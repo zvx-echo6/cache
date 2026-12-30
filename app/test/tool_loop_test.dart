@@ -535,16 +535,87 @@ void main() {
       });
     });
 
+    group('the one-time read allowance after the cap', () {
+      PartialMessage reads(List<String> arguments) => PartialMessage(
+            isFinal: true,
+            toolCalls: [for (final a in arguments) ToolCall(id: 'c2', name: 'read', arguments: a)],
+          );
+      PartialMessage read(int n) => reads(['{"n":$n}']);
+      // Three rounds of one search each: results 1, 2 and 3 are offered.
+      final rounds = <PartialMessage Function(Map<String, dynamic>)>[(_) => toolCall('a'), (_) => toolCall('b'), (_) => toolCall('c')];
+      Future<(FakeBackend, FakeRead, ToolLoop, List<TurnUpdate>)> run(List<PartialMessage> after,
+          {List<PartialMessage Function(Map<String, dynamic>)>? before}) async {
+        final backend = FakeBackend([...before ?? rounds, for (final m in after) (_) => m]);
+        final reader = FakeRead();
+        final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]]), reader]);
+        final updates = await loop.ask('q').toList();
+        return (backend, reader, loop, updates);
+      }
+
+      test('an offered, unread result is read and the capped request is sent once more', () async {
+        final (backend, reader, loop, updates) = await run([read(2), answer('From the page [2].')]);
+        expect(reader.calls, 1);
+        expect(backend.requests, hasLength(5));
+        final capped = backend.requests[3], again = backend.requests[4];
+        expect(again['tool_choice'], 'none');
+        expect(jsonEncode(again['tools']), jsonEncode(capped['tools']));
+        expect(again['cache_side_request'], isTrue);
+        expect((again['messages'] as List).first, (capped['messages'] as List).first);
+        expect((again['messages'] as List).last, (capped['messages'] as List).last);
+        expect(updates.any((u) => u.finishedStep?.tool == 'read'), isTrue);
+        expect(updates.last.text, 'From the page [2].');
+        expect(loop.messages.where((m) => m['role'] == 'tool'), hasLength(4));
+      });
+
+      test('a second read request gets no allowance', () async {
+        final (backend, reader, _, updates) = await run([read(1), read(2), answer('Done.')]);
+        expect(reader.calls, 1);
+        expect(backend.requests, hasLength(6));
+        expectSameShape(backend.requests[4], backend.requests[5]);
+        expect(updates.last.text, 'Done.');
+      });
+
+      test('at most two reads are run', () async {
+        final (backend, reader, _, _) = await run([reads(['{"n":1}', '{"n":2}', '{"n":3}']), answer('Done.')]);
+        expect(reader.calls, 2);
+        expect(backend.requests, hasLength(5));
+      });
+
+      test('a search from the capped request gets none', () async {
+        final (backend, reader, _, _) = await run([toolCall('d'), answer('Done.')]);
+        expect(reader.calls, 0);
+        expect(backend.requests, hasLength(5));
+        expectSameShape(backend.requests[3], backend.requests[4]);
+      });
+
+      test('a read of a number this turn did not offer gets none', () async {
+        final (backend, reader, _, _) = await run([read(9), answer('Done.')]);
+        expect(reader.calls, 0);
+        expect(backend.requests, hasLength(5));
+        expectSameShape(backend.requests[3], backend.requests[4]);
+      });
+
+      test('a read of a result already read gets none', () async {
+        final (backend, reader, _, _) = await run([reads(['{"n":1,"part":2}']), answer('Done.')],
+            before: [(_) => toolCall('a'), (_) => read(1), (_) => toolCall('b')]);
+        expect(reader.calls, 1);
+        expect(backend.requests, hasLength(5));
+        expectSameShape(backend.requests[3], backend.requests[4]);
+      });
+    });
+
     group('with text tools after the cap', () {
       PartialMessage call(String q) => answer('<|tool_call_start|>[search(query="$q")]<|tool_call_end|>');
-      const plain = 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.';
+      const fromSources = 'Answer the question now in plain text, using only the sources above, and cite them by their numbers in square '
+          'brackets, like [1]. No tools are available: do not call any tool.';
       String system(Map<String, dynamic> request) => ((request['messages'] as List).first as Map)['content'] as String;
       ToolLoop textLoop(FakeBackend backend, FakeSearch search) =>
           ToolLoop(backend: backend, tools: [search], toolsText: true, toolFamily: 'lfm2');
 
-      test('the capped request keeps the tool signatures; the retry leaves them out, with the plain nudge, as a side request', () async {
+      test('the capped request keeps the tool signatures; the retry is flattened, with none, as a side request', () async {
         final backend = FakeBackend([(_) => call('a'), (_) => call('b'), (_) => call('c'), (_) => call('d'), (_) => answer('Final [1].')]);
-        final updates = await textLoop(backend, FakeSearch([[r('T', 'S')]])).ask('q').toList();
+        final search = FakeSearch([[r('T', 'S')], [r('U', 'V')], [r('W', 'X')]]);
+        final updates = await textLoop(backend, search).ask('how, then?').toList();
         expect(backend.requests, hasLength(5));
         final first = backend.requests[0], capped = backend.requests[3], retry = backend.requests[4];
         expect(system(first), startsWith(kSystemPrompt));
@@ -554,11 +625,53 @@ void main() {
         expect(retry.containsKey('tools'), isFalse);
         expect(retry.containsKey('tool_choice'), isFalse);
         expect(retry['cache_side_request'], isTrue);
-        expect((retry['messages'] as List).last, {'role': 'user', 'content': plain});
-        // The earlier calls and results are as they were.
-        final before = capped['messages'] as List, after = retry['messages'] as List;
-        expect(jsonEncode(after.sublist(1, after.length - 1)), jsonEncode(before.sublist(1, before.length - 1)));
+        // The system prompt and one user message: the results as the tools wrote them, the question, the request.
+        final after = retry['messages'] as List;
+        expect(after, hasLength(2));
+        expect(after.last, {
+          'role': 'user',
+          'content': 'Sources:\n\n[1] T — S\n\n[2] U — V\n\n[3] W — X\n\nQuestion: how, then?\n\n$fromSources',
+        });
         expect(updates.last.text, 'Final [1].');
+      });
+
+      test('the flattened retry keeps earlier answers and drops every call and result turn', () async {
+        final backend = FakeBackend([
+          (_) => call('a'),
+          (_) => answer('First [1].'),
+          (_) => call('b'),
+          (_) => call('c'),
+          (_) => call('d'),
+          (_) => call('e'),
+          (_) => answer('Second [2].'),
+        ]);
+        final loop = textLoop(backend, FakeSearch([[r('T', 'S')], [r('U', 'V')], [r('W', 'X')], [r('Y', 'Z')]]));
+        await loop.ask('one?').toList();
+        await loop.ask('two?').toList();
+        expect(backend.requests, hasLength(7));
+        final after = backend.requests.last['messages'] as List;
+        expect([for (final m in after) (m as Map)['role']], ['system', 'user', 'assistant', 'user']);
+        expect(after.any((m) => (m as Map).containsKey('tool_calls')), isFalse);
+        expect(system(backend.requests.last), kSystemPrompt);
+        expect((after[1] as Map)['content'], 'one?');
+        expect((after[2] as Map)['content'], 'First [1].');
+        expect((after[3] as Map)['content'], 'Sources:\n\n[2] U — V\n\n[3] W — X\n\n[4] Y — Z\n\nQuestion: two?\n\n$fromSources');
+        expect(backend.requests.last['cache_side_request'], isTrue);
+        // The conversation itself keeps every turn.
+        expect(loop.messages.where((m) => m['role'] == 'tool'), hasLength(4));
+      });
+
+      test('the capped request asking to read an offered result gets the read, then goes out again', () async {
+        PartialMessage readCall(int n) => answer('<|tool_call_start|>[read(n=$n)]<|tool_call_end|>');
+        final backend = FakeBackend([(_) => call('a'), (_) => call('b'), (_) => call('c'), (_) => readCall(2), (_) => answer('Final [2].')]);
+        final reader = FakeRead();
+        final loop = ToolLoop(backend: backend, tools: [FakeSearch([[r('T', 'S')]]), reader], toolsText: true, toolFamily: 'lfm2');
+        final updates = await loop.ask('q').toList();
+        expect(reader.calls, 1);
+        expect(backend.requests, hasLength(5));
+        expect(system(backend.requests[4]), system(backend.requests[3]));
+        expect((backend.requests[4]['messages'] as List).last, (backend.requests[3]['messages'] as List).last);
+        expect(updates.last.text, 'Final [2].');
       });
 
       test('a retry that returns a call again runs no tool and ends with no answer', () async {

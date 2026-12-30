@@ -73,11 +73,17 @@ void main() {
     expect(kLiteRtDebugLog, isFalse);
   });
 
-  test('the helper cuts a long multi-byte prompt into pieces under 3000 bytes that rejoin exactly', () {
+  test('the helper cuts a long multi-byte prompt into pieces of at most 450 bytes that rejoin exactly', () {
     final lines = <String>[];
     final prompt = List.generate(900, (i) => 'line $i \u00e9\u20ac\u{1F600} \\ \t\n').join();
     LiteRtDebugLog(enabled: true, log: lines.add).request(id: 7, prompt: prompt, split: 5, maxTokens: 2048, temperature: 0.3, fedCloseThink: true);
-    expect(lines.every((l) => utf8.encode(l).length < 3000 && !l.contains('\n')), isTrue);
+    expect(lines.every((l) => utf8.encode(l).length < 1000 && !l.contains('\n')), isTrue);
+    for (final l in lines.skip(1)) {
+      final piece = unescape(l.substring(l.indexOf(': ') + 2));
+      expect(utf8.encode(piece).length, lessThanOrEqualTo(450));
+      // No character is split: a lone half of a surrogate pair would be replaced on the way through UTF-8.
+      expect(utf8.decode(utf8.encode(piece)), piece);
+    }
     expect(lines.where((l) => l.contains(' prompt ')).length, greaterThan(1));
     expect(joined(lines, 7, 'prompt'), prompt);
     expect(lines.first, contains('promptChars=${prompt.length} split=5 maxTokens=2048 temperature=0.3 fedCloseThink=true'));
