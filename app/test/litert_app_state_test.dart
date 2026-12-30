@@ -7,6 +7,7 @@ import 'package:cache/app_state.dart';
 import 'package:cache/chat/local_llama_backend.dart';
 import 'package:cache/chat/model_name.dart';
 import 'package:cache/chat/prompt_read_ahead.dart' show LocalReadAhead;
+import 'package:cache/chat/tool_loop.dart';
 import 'package:cache/litert/litert_runtime.dart';
 import 'package:cache/litert/litert_wiring.dart';
 import 'package:cache/litert/litertlm_header.dart';
@@ -17,6 +18,8 @@ import 'package:cache/platform/memory_need.dart';
 import 'package:cache_llama/cache_llama.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'tool_loop_test.dart' show FakeBackend, FakeSearch, answer, r, toolCall;
 
 const _info = ModelInfo(description: 'Gemma 4 E2B', nCtx: 8192, chatFormat: 'gemma', supportsTools: true);
 const _mb = 1 << 20;
@@ -347,6 +350,52 @@ void main() {
       expect(c.backend, isA<LiteRtBackend>());
       expect(c.queuePosition, isNull);
       expect(activeModelIsLiteRt(a), isTrue);
+    });
+
+    /// The requests of one question asked with [name] active, the model answering a native `search` call and then text.
+    Future<({String? family, List<Map<String, dynamic>> requests, FakeSearch search, String answered})> asked(String name, {required bool toolsText}) async {
+      file(name);
+      final a = await started();
+      await a.activate(a.models.firstWhere((e) => e.fileName == name));
+      final backend = FakeBackend([(_) => toolCall('water'), (_) => answer('Boil it [1].')]);
+      final search = FakeSearch([[r('T', 'S')]]);
+      final loop = ToolLoop(backend: backend, tools: [search], toolsText: toolsText, toolFamily: chatToolFamilyFor(a));
+      final updates = await loop.ask('water?').toList();
+      return (family: chatToolFamilyFor(a), requests: backend.requests, search: search, answered: updates.last.text);
+    }
+
+    String systemOf(Map<String, dynamic> request) => ((request['messages'] as List).first as Map)['content'] as String;
+
+    test('text tools requested, active LFM .litertlm: family lfm2, tool signatures in the system prompt, no tools field', () async {
+      final got = await asked('LFM2.5-2.6B.litertlm', toolsText: true);
+      expect(got.family, 'lfm2');
+      for (final request in got.requests) {
+        expect(request.containsKey('tools'), isFalse);
+        expect(systemOf(request), contains('\nTools:\n'));
+      }
+    });
+
+    test('text tools requested, active LFM r3 .gguf: structured tools and no signatures, as without the switch', () async {
+      const name = 'LFM2.5-2.6B-cache-r3-Q4_K_M.gguf';
+      final got = await asked(name, toolsText: true);
+      final plain = await asked(name, toolsText: false);
+      expect(got.requests.length, plain.requests.length);
+      for (var i = 0; i < got.requests.length; i++) {
+        expect(got.requests[i]['tools'], isA<List>());
+        expect(got.requests[i]['tools'], plain.requests[i]['tools']);
+        expect(systemOf(got.requests[i]), isNot(contains('Tools:')));
+        expect(systemOf(got.requests[i]), systemOf(plain.requests[i]));
+      }
+    });
+
+    test('text tools requested, active Gemma .gguf: structured tools, and the native tool call is run as before', () async {
+      final got = await asked('gemma-4-E2B-it-Q4_K_M.gguf', toolsText: true);
+      for (final request in got.requests) {
+        expect(request['tools'], isA<List>());
+        expect(systemOf(request), isNot(contains('Tools:')));
+      }
+      expect(got.search.calls, 1);
+      expect(got.answered, 'Boil it [1].');
     });
 
     test('the read ahead engine follows the active model', () async {
