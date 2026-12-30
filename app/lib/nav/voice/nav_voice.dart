@@ -11,6 +11,7 @@ import 'piper_speaker.dart';
 import 'prompt_ahead.dart';
 import 'voice_engine.dart';
 import 'voice_fetcher.dart';
+import 'word_list.dart';
 import 'voice_manager.dart';
 
 /// Connects the installed directions voice to route previews and guidance playback.
@@ -46,6 +47,7 @@ class NavVoice {
       player: newPcmPlayer(),
       voice: () => manager.prepared,
       log: logInfo,
+      wordCheck: bundledWordCheck,
     );
     if (!kokoro) return NavVoice(speaker: joe, manager: manager, piper: joe);
     final kokoroManager = KokoroVoiceManager(

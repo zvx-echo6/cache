@@ -25,6 +25,8 @@ flutter:
   assets:
     - assets/espeak-ng-data/manifest.json
     - assets/kokoro/nav-lexicon.txt
+    - assets/kokoro/lexicon-us-en.txt
+    - assets/kokoro/LICENSE
   plugin:
     platforms:
       android:

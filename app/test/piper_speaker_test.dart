@@ -115,6 +115,26 @@ void main() {
     expect(idles, 1);
   });
 
+  test('Joe spells a short all-capital name that is not a word of the bundled lexicon; a word typed in capitals stays', () async {
+    PiperSpeaker withCheck(Future<bool Function(String)?> Function() check) =>
+        PiperSpeaker(fallback: phone, engine: engine, player: player, voice: () => ready, log: logs.add, clock: () => now, openingWait: Duration.zero, wordCheck: check)
+          ..onIdle = () => idles++;
+    // A lexicon that cannot be read gives no check: the token goes to the engine as it is.
+    var s = withCheck(() async => null);
+    await s.beginGuidance();
+    await s.speak('Turn left to ISR on US 95.');
+    await s.settled;
+    expect(engine.spoken, ['Turn left to ISR on U.S. 95.']);
+    // With the lexicon: ISR is letters, HOME is a word.
+    engine.spoken.clear();
+    s = withCheck(() async => (w) => const {'turn', 'left', 'to', 'on', 'home'}.contains(w));
+    await s.beginGuidance();
+    await s.speak('Turn left to ISR on US 95.');
+    await s.speak('Turn left to HOME.');
+    await s.settled;
+    expect(engine.spoken, ['Turn left to I.S.R. on U.S. 95.', 'Turn left to HOME.']);
+  });
+
   test('a timed offer that expires during synthesis is dropped before playback', () async {
     final s = make();
     await s.beginGuidance();

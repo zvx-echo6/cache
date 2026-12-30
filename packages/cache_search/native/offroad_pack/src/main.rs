@@ -1020,7 +1020,7 @@ fn directions_cmd(a: &Args) -> Result<(), String> {
     if let Some(m) = a.opt("max-cells") {
         opts.max_cells = m.parse().map_err(|_| "bad --max-cells")?;
     }
-    let env = Env { pack: &pack, elevation: &elev, valhalla: &*v, options: opts, namer: None, version: "cache_offroad".into() };
+    let env = Env { pack: &pack, elevation: &elev, valhalla: &*v, options: opts, namer: None, version: "cache_offroad".into(), track_grade: false };
     let t = Instant::now();
     let d = env.directions(&req);
     eprintln!("directions ok={} steps={} in {} ms", d.ok, d.steps.len(), t.elapsed().as_millis());

@@ -204,6 +204,7 @@ import 'video/caption_search.dart' show CoreCaptionSearch;
 import 'video/video_state.dart';
 import 'screens/settings/about_pages.dart' show kCreditsAsset;
 import 'browse/reader_resources.dart' show kFakeIndexedDbLicenseAsset;
+import 'nav/voice/word_list.dart' show kBundledLexiconLicenceAsset;
 import 'browse/browse_screen.dart';
 import 'regions/ui/regions_screen.dart';
 import 'screens/models_screen.dart';
@@ -232,6 +233,10 @@ void main() {
   // fake-indexeddb (inside every ZIM page the readers show) is Apache-2.0: its licence text, kept at third_party/fake-indexeddb/LICENSE.
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(['fake-indexeddb'], await rootBundle.loadString(kFakeIndexedDbLicenseAsset));
+  });
+  // The Kokoro US English lexicon bundled with the app (Apache-2.0, csukuangfj/kokoro-multi-lang-v1_0): its licence text.
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(['Kokoro US English lexicon (lexicon-us-en.txt)'], await rootBundle.loadString(kBundledLexiconLicenceAsset));
   });
   // Background updates of weather, alerts and fires (scheduled once something is switched on; see scheduleBackgroundUpdates).
   if (plat.isAndroid || plat.isIOS) backgroundReady = Workmanager().initialize(cacheBackgroundDispatcher);
