@@ -1113,6 +1113,9 @@ class _CacheAppState extends State<CacheApp> {
 
   bool _modelRunning = false;
 
+  /// An Ask turn in progress holds the search model (no idle release in the middle of it).
+  void _onChatForSearchModel() => searchModel.holdForTurn(chat.busy);
+
   /// The model loading or writing an answer holds the index work: the scheduler stops what runs, so its memory is back first.
   /// The memory is logged as the model starts, to see what each takes.
   void _onChatForIndexing() {
@@ -1731,6 +1734,8 @@ class _CacheAppState extends State<CacheApp> {
     coreIndexShared = coreIndexCalls;
     // The model generating an answer pauses background index work; the speed setting applies at once.
     chat.addListener(_onChatForIndexing);
+    // The search model is not let go in the middle of an Ask turn; its idle time starts again when the turn ends.
+    chat.addListener(_onChatForSearchModel);
     app.addListener(_onChatForIndexing);
     settings.addListener(_onSettingsForIndexing);
     // iOS says when the thermal state changes: read it at once.
@@ -2296,6 +2301,7 @@ class _CacheAppState extends State<CacheApp> {
     }
     video.removeListener(_kickIndexing);
     chat.removeListener(_onChatForIndexing);
+    chat.removeListener(_onChatForSearchModel);
     app.removeListener(_onChatForIndexing);
     settings.removeListener(_onSettingsForIndexing);
     settings.removeListener(_onSharingForBackground);

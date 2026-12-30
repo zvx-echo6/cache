@@ -71,15 +71,15 @@ void main() {
   });
   tearDown(() => dir.deleteSync(recursive: true));
 
-  test('in front with room for the file and 512 MiB: the model loads ahead of use and is held without an idle release', () async {
+  test('in front with room for the file and 512 MiB: the model loads ahead of use and idles out like a load on use', () async {
     await start();
     await sm.warmLoad();
     expect(made, hasLength(1));
     expect(made.single.warms, 1);
-    expect(made.single.keepLoaded, isTrue, reason: 'keepLoaded is what switches the embedder\'s idle release off');
+    expect(made.single.keepLoaded, isFalse, reason: 'no hold outside an Ask turn: the idle release applies');
     expect(sm.isWarm, isTrue);
     await sm.embedder.embed('water');
-    expect(made.single.keepLoaded, isTrue, reason: 'a search does not bring the idle release back');
+    expect(made.single.keepLoaded, isFalse);
     expect(made.single.frees, 0);
   });
 
@@ -134,7 +134,7 @@ void main() {
     sm.onLifecycle(AppLifecycleState.resumed);
     await sm.warmLoad();
     expect(made.single.warms, 2);
-    expect(made.single.keepLoaded, isTrue);
+    expect(made.single.keepLoaded, isFalse);
     expect(sm.isWarm, isTrue);
   });
 
@@ -150,14 +150,14 @@ void main() {
     expect(sm.isWarm, isFalse);
   });
 
-  test('Ask or a search box opened: the app\'s search model loads and is held', () async {
+  test('Ask or a search box opened: the app\'s search model loads', () async {
     await start();
     SearchModel.shared = sm;
     addTearDown(() => SearchModel.shared = null);
     SearchModel.aboutToSearch();
     await pumpEventQueue();
     expect(made.single.warms, 1);
-    expect(made.single.keepLoaded, isTrue);
+    expect(made.single.keepLoaded, isFalse);
     expect(sm.isWarm, isTrue);
   });
 
@@ -183,6 +183,34 @@ void main() {
     expect(made.single.embeds, 1);
     expect(made.single.warms, 1, reason: 'no reload on its own after a trim');
     expect(made.single.keepLoaded, isFalse);
+  });
+
+  test('an Ask turn holds the model, warm or loaded on use, until the turn ends', () async {
+    await start();
+    await sm.warmLoad();
+    sm.holdForTurn(true);
+    expect(made.single.keepLoaded, isTrue);
+    sm.holdForTurn(false);
+    expect(made.single.keepLoaded, isFalse);
+  });
+
+  test('a model first loaded during an Ask turn is held', () async {
+    await start();
+    sm.holdForTurn(true);
+    await sm.embedder.embed('water');
+    expect(made.single.keepLoaded, isTrue);
+    sm.holdForTurn(false);
+    expect(made.single.keepLoaded, isFalse);
+  });
+
+  test('after the idle release it is no longer warm, and the next ask for it loads it again', () async {
+    await start();
+    await sm.warmLoad();
+    made.single.onIdleRelease!();
+    expect(sm.isWarm, isFalse);
+    await sm.warmLoad();
+    expect(made.single.warms, 2);
+    expect(sm.isWarm, isTrue);
   });
 
   test('an iOS memory warning lets it go', () async {

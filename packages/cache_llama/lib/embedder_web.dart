@@ -19,6 +19,9 @@ class CacheEmbedder {
   /// The server keeps the model: nothing here to hold.
   bool keepLoaded = false;
 
+  /// The phone's idle release; never called here.
+  void Function()? onIdleRelease;
+
   /// Timing lines for the log. The browser build embeds on the server, so nothing here calls it; the member exists so
   /// shared code that sets it compiles for the browser too.
   void Function(String line)? onTiming;

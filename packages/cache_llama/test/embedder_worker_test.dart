@@ -105,4 +105,51 @@ void main() {
     expect(await e.embed('fire').timeout(limit), [1.0, 0.0]);
     await e.dispose();
   });
+
+  // Idle release, with a short idle time in place of the app's two minutes.
+  const idle = Duration(seconds: 1);
+  Future<void> wait(int ms) => Future<void>.delayed(Duration(milliseconds: ms));
+
+  (CacheEmbedder, List<int>) idling() {
+    final released = <int>[];
+    final e = CacheEmbedder(modelPath: '/none/model.gguf', idleFor: idle)..workerEntry = _works;
+    e.onIdleRelease = () => released.add(1);
+    return (e, released);
+  }
+
+  test('a model loaded ahead of use is let go after the idle time', () async {
+    final (e, released) = idling();
+    await e.warm().timeout(limit);
+    await wait(500);
+    expect(released, isEmpty);
+    await wait(1000);
+    expect(released, hasLength(1));
+    await e.dispose();
+  });
+
+  test('held: not let go; the idle time starts again when the hold ends', () async {
+    final (e, released) = idling();
+    await e.warm().timeout(limit);
+    e.keepLoaded = true;
+    await wait(1500);
+    expect(released, isEmpty);
+    e.keepLoaded = false;
+    await wait(500);
+    expect(released, isEmpty, reason: 'the full idle time runs from the end of the hold');
+    await wait(1000);
+    expect(released, hasLength(1));
+    await e.dispose();
+  });
+
+  test('an embed restarts the idle time', () async {
+    final (e, released) = idling();
+    await e.warm().timeout(limit);
+    await wait(600);
+    await e.embed('water').timeout(limit);
+    await wait(600);
+    expect(released, isEmpty);
+    await wait(900);
+    expect(released, hasLength(1));
+    await e.dispose();
+  });
 }
