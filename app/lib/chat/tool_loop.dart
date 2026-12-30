@@ -181,6 +181,90 @@ List<Map<String, dynamic>> compactForModel(List<Map<String, dynamic>> messages, 
   return [for (var i = 0; i < messages.length; i++) sent(i, boundary)];
 }
 
+/// [call] as the progress line shows it, live or rebuilt from storage. A `read` carries the title and the source of the earlier
+/// result it opens ([title] and [source] by its number; null when not known).
+ToolStep toolStepOf(ToolCall call, {required String? Function(int n) title, required SourceResult? Function(int n) source}) {
+  final args = call.argumentsMap;
+  if (call.name != 'read') return ToolStep(call.name, args);
+  final n = args['n'];
+  if (n is! num) return ToolStep(call.name, args);
+  return ToolStep(call.name, args, title(n.toInt()), source(n.toInt()));
+}
+
+/// [step] as it finished: a `navigate` step keeps the routes it planned and an `act` step its first result.
+ToolStep finishedToolStep(ToolStep step, {List<SourceResult> results = const [], List<NavigationAction> routes = const []}) =>
+    switch (step.tool) {
+      'navigate' => step.withResult(routes: routes),
+      'act' => step.withResult(source: results.firstOrNull),
+      _ => step,
+    };
+
+/// Rebuilds the steps of a reopened chat's answers from its stored transcript: the calls the model made that have a stored
+/// result. Feed the messages in order with [add]; [take] gives the steps since the last [take] or [clear]. What storage does not
+/// hold is left out of the step: a source is known only when an answer of this conversation cited it ([cited], by number), and a
+/// title otherwise comes from the numbered line of an earlier result. A call that cannot be read is skipped.
+class StoredSteps {
+  StoredSteps(this.cited);
+
+  final Map<int, SourceResult> cited;
+  final Map<int, String> _titles = {};
+  final Map<String, ToolCall> _open = {};
+  final List<(ToolStep, String)> _done = [];
+
+  void add(Map<String, dynamic> message) {
+    final calls = message['tool_calls'];
+    if (calls is List) {
+      _open.clear();
+      for (final c in calls) {
+        if (c is! Map) continue;
+        final id = c['id'], f = c['function'];
+        if (id is! String || f is! Map) continue;
+        final name = f['name'], arguments = f['arguments'];
+        if (name is! String || name.isEmpty || arguments is! String) continue;
+        _open[id] = ToolCall(id: id, name: name, arguments: arguments);
+      }
+      return;
+    }
+    if (message['role'] != 'tool') return;
+    final content = message['content'];
+    if (content is! String) return;
+    final call = _open.remove(message['tool_call_id']);
+    if (call != null) {
+      try {
+        _done.add((toolStepOf(call, title: (n) => cited[n]?.title ?? _titles[n], source: (n) => cited[n]), content));
+      } catch (_) {
+        // A step is never a reason not to open a conversation.
+      }
+    }
+    for (final line in content.split('\n')) {
+      final match = _numberedResultLine.firstMatch(line);
+      final n = match == null ? null : int.tryParse(match.group(1)!);
+      if (n != null) _titles.putIfAbsent(n, () => match!.group(2)!);
+    }
+  }
+
+  void clear() {
+    _open.clear();
+    _done.clear();
+  }
+
+  /// [routes]: the ones stored with the answer. An `act` call's source is a cited result whose address is in its stored reply.
+  List<ToolStep> take(List<NavigationAction> routes) {
+    final navigations = _done.where((d) => d.$1.tool == 'navigate').length;
+    final numbers = cited.keys.toList()..sort();
+    final steps = [
+      for (final (step, content) in _done)
+        finishedToolStep(
+          step,
+          routes: navigations == 1 ? routes : [for (final r in routes) if (content.contains(r.address.substring(4))) r],
+          results: [for (final n in numbers) if (content.contains(jsonEncode(cited[n]!.address))) cited[n]!],
+        ),
+    ];
+    clear();
+    return steps;
+  }
+}
+
 /// Keep old routes in the stored conversation and filter their calls and replies from model history.
 Iterable<Map<String, dynamic>> _replayHistory(List<Map<String, dynamic>> history) sync* {
   bool isNavigationCall(dynamic call) {
@@ -595,26 +679,14 @@ class ToolLoop {
     return jsonEncode([call.name, sorted(call.argumentsMap)]);
   }
 
-  /// [call] as the progress line shows it. A `read` carries the title of the earlier result it opens (null when that number is not
-  /// one of this conversation's results).
-  ToolStep _stepOf(ToolCall call) {
-    final args = call.argumentsMap;
-    if (call.name != 'read') return ToolStep(call.name, args);
-    final n = args['n'];
-    final read = n is num ? _results[n.toInt()]?.result : null;
-    return ToolStep(call.name, args, read?.title, read);
-  }
+  ToolStep _stepOf(ToolCall call) =>
+      toolStepOf(call, title: (n) => _results[n]?.result.title, source: (n) => _results[n]?.result);
 
   /// What the last call gave, for its step's line to open (app side only): its new results and the routes it planned.
   List<SourceResult> _callResults = const [];
   List<NavigationAction> _callRoutes = const [];
 
-  /// [step] as it finished: a `navigate` step keeps the routes it planned and an `act` step its first result.
-  ToolStep _finished(ToolStep step) => switch (step.tool) {
-        'navigate' => step.withResult(routes: _callRoutes),
-        'act' => step.withResult(source: _callResults.firstOrNull),
-        _ => step,
-      };
+  ToolStep _finished(ToolStep step) => finishedToolStep(step, results: _callResults, routes: _callRoutes);
 
   /// Runs [call] and adds its tool message; an `act` call that needs a tap shows its confirm card.
   Future<String?> _addResult(ToolCall call) async {
