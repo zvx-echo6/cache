@@ -1,0 +1,18 @@
+name: cache_litert
+description: "Cache's LiteRT-LM chat engine on iPhone, for test builds made with CACHE_LITERT. Added to app/pubspec.yaml by ios-testflight.yml (input litert) only; no other build links it."
+version: 0.0.1
+publish_to: 'none'
+
+environment:
+  sdk: ^3.12.2
+  flutter: '>=3.3.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: CacheLiteRtPlugin

@@ -98,8 +98,9 @@ void main() {
   });
 
   test('iOS diagnostics distinguish app memory headroom from physical device capacity', () {
-    const reading = MemoryReading(avail: 2048 << 20, total: 8192 << 20, appScoped: true, footprint: 200 << 20, resident: 120 << 20, compressed: 40 << 20);
+    const reading = MemoryReading(avail: 2048 << 20, total: 8192 << 20, appScoped: true, footprint: 200 << 20, resident: 120 << 20, compressed: 40 << 20, peak: 300 << 20);
     expect(reading.toString(), contains('footprint 200 MB'));
+    expect(reading.toString(), contains('peak footprint 300 MB'));
     expect(reading.toString(), contains('RSS 120 MB'));
     expect(reading.toString(), contains('app room 2048 MB'));
     expect(reading.toString(), contains('device 8192 MB'));

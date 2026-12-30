@@ -53,6 +53,10 @@ on:
         description: "Round build for TestFlight Family only: a dotted build number such as 51.1 (empty = pubspec's build number)"
         type: string
         default: ''
+      litert:
+        description: LiteRT-LM test build (Family only; adds the on-device LiteRT engine and its debug log)
+        type: boolean
+        default: false
 
 concurrency:
   group: ios-testflight-${{ github.run_id }}
@@ -100,6 +104,15 @@ jobs:
         run: |
           if [[ "$CACHE_INTERNAL_ACCEPTANCE" == true && "$GROUP" != Family ]]; then
             echo "::error::Internal acceptance controls are restricted to Family builds."
+            exit 1
+          fi
+      - name: Validate LiteRT build scope
+        if: inputs.litert
+        env:
+          GROUP: ${{ inputs.group }}
+        run: |
+          if [[ "$GROUP" != Family ]]; then
+            echo "::error::LiteRT builds are test builds: they go to the Family group only."
             exit 1
           fi
       - name: Check signing and upload configuration
@@ -481,16 +494,29 @@ jobs:
         run: |
           git submodule update --init --depth 1 packages/cache_voice/third_party/espeak-ng
           packages/cache_voice/ios/build-native.sh "$RUNNER_TEMP/voice-build"
+      # A LiteRT build only: the plugin with the iPhone engine (its Swift package fetches the pinned LiteRT-LM xcframework and checks
+      # its checksum). Without this step nothing of it is in the app.
+      - name: Add the LiteRT plugin
+        if: inputs.litert
+        run: |
+          awk '{print} /^dependencies:$/{print "  cache_litert:"; print "    path: ../packages/cache_litert"}' app/pubspec.yaml > "$RUNNER_TEMP/pubspec.yaml"
+          cp "$RUNNER_TEMP/pubspec.yaml" app/pubspec.yaml
+          grep -q "path: ../packages/cache_litert" app/pubspec.yaml
       - name: Flutter packages and Pods
         working-directory: app
         env:
           CACHE_READER_RULES_FILE: ${{ runner.temp }}/reader-rules.json
+          LITERT: ${{ inputs.litert }}
         run: |
           flutter --version
           flutter pub get
           flutter test --no-pub test/core_config_test.dart test/nav_speaker_test.dart test/browse/zim_download_test.dart test/browse/storage_test.dart test/browse/reader_resources_test.dart test/video_player_screen_test.dart
           cmp ../packages/cache_search/ios/tests/offline-reader-rules.json "$RUNNER_TEMP/reader-rules.json"
-          flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.ios_build_number }} --dart-define=CACHE_INTERNAL_ACCEPTANCE="$CACHE_INTERNAL_ACCEPTANCE"
+          litert_defines=()
+          if [[ "$LITERT" == true ]]; then
+            litert_defines=(--dart-define=CACHE_LITERT=true --dart-define=CACHE_TOOLS_TEXT=true --dart-define=CACHE_LITERT_DEBUG_LOG=true)
+          fi
+          flutter build ios --config-only --release --build-name=${{ needs.plan.outputs.build_name }} --build-number=${{ needs.plan.outputs.ios_build_number }} --dart-define=CACHE_INTERNAL_ACCEPTANCE="$CACHE_INTERNAL_ACCEPTANCE" "${litert_defines[@]}"
           python3 ../packages/cache_search/ios/core_build_receipt.py verify --xcconfig ios/Flutter/Generated.xcconfig --mode "$(python3 ../packages/cache_search/ios/core_build_receipt.py mode)"
           cd ios && pod install
       - name: Signing certificate and profile
@@ -539,6 +565,19 @@ jobs:
         run: |
           EXPECTED_VERSION=${{ needs.plan.outputs.build_name }} EXPECTED_BUILD_NUMBER=${{ needs.plan.outputs.ios_build_number }} bash packages/cache_search/ios/check-app.sh \
             "$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app"
+      - name: Check the LiteRT engine is in the app
+        if: inputs.litert
+        run: |
+          app="$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app"
+          du -sk "$app"
+          if [[ -d "$app/Frameworks/CLiteRTLM.framework" ]]; then
+            du -sk "$app/Frameworks/CLiteRTLM.framework"
+          else
+            ls "$app/Frameworks" || true
+            xcrun nm -gU "$app/Runner" > "$RUNNER_TEMP/litert-symbols.txt"
+            grep -q _litert_lm_engine_create "$RUNNER_TEMP/litert-symbols.txt" \
+              || { echo "::error::The LiteRT engine is not in the app"; exit 1; }
+          fi
       - name: Export the .ipa
         run: |
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
