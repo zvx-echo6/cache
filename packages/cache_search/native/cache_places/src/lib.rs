@@ -130,7 +130,7 @@ pub(crate) fn resolve_center(ctx: &ToolCtx, packs: &PackSet, geo: &dyn Geocoder,
                 return Err(ToolError::new(ToolError::NOT_SET_UP, "no places data is installed, so a place name cannot be looked up"));
             }
             let bias = ctx.location.map(|l| (l.lat, l.lon));
-            let hit = geocoder::named_hit(geo, name, bias).ok_or_else(|| place_not_found(name))?;
+            let hit = geocoder::locate_hit(geo, name, bias).ok_or_else(|| place_not_found(name))?;
             Ok(Center {
                 lat: hit.lat, lon: hit.lon, label: hit.label,
                 origin_town: hit.address.strip_prefix("town:").map(str::to_owned),

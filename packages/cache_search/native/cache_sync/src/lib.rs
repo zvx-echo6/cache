@@ -6203,8 +6203,8 @@ impl SyncEngine {
                 self.rt.block_on(async {
                     let _one = inner.round.lock().await;
                     let worker = inner.clone();
-                    tokio::task::spawn_blocking(move || worker.record_local_group_delete(&id)).await??;
-                    Ok(json!({"ok":true}))
+                    let held = tokio::task::spawn_blocking(move || worker.record_local_group_delete(&id)).await??;
+                    Ok(if held { json!({"ok":true}) } else { json!({"ok":true, "held":false}) })
                 })
             }
             "group_recovery_list" => {

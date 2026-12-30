@@ -312,6 +312,8 @@ class ToolLoop {
     var promptTokens = 0, generatedTokens = 0;
     final prompt = _lastPrompt = systemPrompt?.call() ?? kSystemPrompt;
     var finalAnswer = false;
+    // Set once, when the capped request gave no answer: the one extra request then carries no tools at all.
+    var withoutTools = false;
     var searched = false;
     final cautions = <String>{};
     Future<void> addResult(ToolCall call) async {
@@ -351,7 +353,11 @@ class ToolLoop {
         // After kMaxToolRounds rounds the same tool schemas are still sent (a request without them renders a different prompt,
         // which the engine would read again from the tool schemas on), with tool calls switched off and the nudge.
         final capped = rounds >= kMaxToolRounds || finalAnswer;
-        final request = _request(_messages, _schemas.isNotEmpty, prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
+        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with the
+        // tools removed entirely (no `tools`, no `tool_choice`). It renders a different prompt start, so the engine reads the
+        // prompt again; that cost is accepted because this happens only on this failure path.
+        final request = _request(_messages, _schemas.isNotEmpty && !withoutTools,
+            prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
 
         final roundClock = Stopwatch()..start();
         final requestNumber = ++modelRequests;
@@ -417,8 +423,18 @@ class ToolLoop {
           continue;
         }
 
-        // The shared text/voice answer and its saved transcript both carry the calculator's required cautions.
-        final answer = withCautions(last.content);
+        // The capped request gave no answer: nothing, or only a tool-call marker (Gemma stops at the opening of a call when calls
+        // are off; LFM writes its marker as text). One more request, without the tools; if that gives nothing too, the empty
+        // answer below stands.
+        final noAnswer = _clean(last.content).trim().isEmpty;
+        if (capped && noAnswer && !withoutTools && !_stopped) {
+          withoutTools = true;
+          continue;
+        }
+
+        // The shared text/voice answer and its saved transcript both carry the calculator's required cautions. After the cap a reply with no
+        // text outside tool-call markers is saved as empty, so a raw marker never goes back to the model as history.
+        final answer = withCautions(capped && noAnswer ? '' : last.content);
         final check = checkCitations(stripToolCalls(answer), _results.keys.toSet());
         _messages.add({'role': 'assistant', 'content': answer});
         yield TurnUpdate(

@@ -834,9 +834,12 @@ fn nearby_exact_near_still_centres_there() {
 fn nearby_a_name_that_starts_a_places_name_is_still_accepted() {
     let (_d, ts, _) = setup("w4");
     let l = loc(43.615, -116.202);
-    let v = run(tool(&ts, "nearby"), Some(&l), json!({"category": "pharmacy", "near": "Cassia Reg"}));
+    // whole leading words (the 40 threshold); half a typed word ("Cassia Reg", 28) is no longer a name for `near`
+    let v = run(tool(&ts, "nearby"), Some(&l), json!({"category": "pharmacy", "near": "Cassia Regional"}));
     assert!(v["center"].as_str().unwrap().starts_with("Cassia Regional Hospital"), "{v}");
     assert_eq!(v["places"][0]["name"], "Walgreens");
+    let half = run(tool(&ts, "nearby"), Some(&l), json!({"category": "pharmacy", "near": "Cassia Reg"}));
+    assert_eq!(half["error"]["type"], "geocode_empty", "{half}");
 }
 
 #[test]
@@ -872,6 +875,8 @@ fn locate_accepts_a_good_distant_name_when_a_weak_nearby_hit_ranks_first() {
     let fix = loc(43.615, -116.202);
     let found = run(l, Some(&fix), json!({"place": "Sawtooth Wilderness"}));
     assert_eq!(found["place_name"], "Sawtooth Wilderness Preserve");
+    assert_eq!(found["match"], "partial", "{found}");
+    assert_eq!(found["match_note"], "closest match, not a place named 'Sawtooth Wilderness'");
     let from = run(l, Some(&fix), json!({"place": "Boise", "from": "Sawtooth Wilderness"}));
     assert_eq!(from["distance_note"], "straight-line from Sawtooth Wilderness Preserve");
 }
@@ -885,6 +890,7 @@ fn locate_weak_near_is_not_used_as_the_bias() {
     let twin = loc(42.56, -114.46);
     let plain = run(l, Some(&twin), json!({"place": "St. Luke's"}));
     assert!(plain["place_name"].as_str().unwrap().contains("Magic Valley"), "{plain}");
+    assert_eq!(plain["match"], "partial", "{plain}");
     let weak = run(l, Some(&twin), json!({"place": "St. Luke's", "near": "Alphonsus location"}));
     assert_eq!(weak["place_name"], plain["place_name"]);
 }
@@ -940,4 +946,111 @@ fn review_radio_statuses_distinguish_direct_and_fresnel() {
     let radio = &reply["line_of_sight"];
     assert_eq!(radio["direct_path_status"], "clear_at_sampled_points", "{radio}");
     assert_eq!(radio["fresnel_60"]["fresnel_clearance_status"], "blocked", "{radio}");
+}
+
+// ---- locate names a place only when the query is its name (Ask answer key, 2026-12-27) ----
+
+#[test]
+fn locate_says_not_found_for_a_place_that_only_contains_the_name() {
+    let (_d, ts, path) = setup("weak-name");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    for (id, name) in [(1101, "Boise-Winnemucca Stages"), (1102, "West Yellowstone/Mountainside KOA")] {
+        db.execute(
+            "INSERT INTO places(id, name, locality, state, lat, lon, source, source_id)
+             VALUES (?1, ?2, 'Garden City', 'ID', 43.62, -116.24, 'osm', ?3)",
+            rusqlite::params![id, name, format!("osm:n{id}")],
+        ).unwrap();
+        db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+    }
+    drop(db);
+    let cfg = PlacesCfg { packs: vec![path], merged_dir: None, elevation_pmtiles: None };
+    let (_, source) = cache_places::tools_and_source(&cfg);
+    let locate = tool(&ts, "locate");
+    // the name is inside (or starts) a longer name of another place: not found, for the Ask tool
+    for name in ["Winnemucca", "winnemucca", "Stages"] {
+        let v = run(locate, None, json!({"place": name}));
+        assert_eq!(v["error"]["type"], "geocode_empty", "{name}: {v}");
+    }
+    // `from` goes the same way
+    let v = run(locate, None, json!({"place": "Boise", "from": "Winnemucca"}));
+    assert_eq!(v["error"]["type"], "geocode_empty", "{v}");
+    // the whole name is found
+    let v = run(locate, None, json!({"place": "Boise-Winnemucca Stages"}));
+    assert!(v["place_name"].as_str().unwrap().contains("Winnemucca Stages"), "{v}");
+    // the map's search box is not changed: it still lists the partial name
+    let g = PackGeocoder::new(Arc::new(PackSet::new(vec![PathBuf::from(&cfg.packs[0])], None)));
+    assert!(g.forward("Winnemucca", None, 5).iter().any(|h| h.name == "Boise-Winnemucca Stages"));
+    drop(source);
+}
+
+#[test]
+fn locate_still_finds_an_exact_name_and_a_one_letter_slip() {
+    let (_d, ts, _) = setup("strong-name");
+    let locate = tool(&ts, "locate");
+    for (name, want) in [("Rupert", "Rupert, ID"), ("rupert id", "Rupert, ID"), ("Bosie", "Boise, ID"), ("Burly", "Burley, ID"), ("Twin Fals", "Twin Falls, ID")] {
+        let v = run(locate, None, json!({"place": name}));
+        assert_eq!(v["place_name"], want, "{name}: {v}");
+    }
+    let v = run(locate, None, json!({"place": "Stanley Lake"}));
+    assert!(v["place_name"].as_str().unwrap().starts_with("Stanley Lake"), "{v}");
+}
+
+#[test]
+fn locate_with_a_state_that_does_not_match_is_not_found() {
+    let (_d, ts, _) = setup("state-name");
+    let locate = tool(&ts, "locate");
+    // Rupert is in Idaho only; North Dakota is a state the pack knows, Oregon is not
+    for name in ["Rupert, North Dakota", "Rupert ND", "Rupert, Oregon", "Rupert, OR", "Lakeview, Oregon", "Silver City, NM"] {
+        let v = run(locate, None, json!({"place": name}));
+        assert_eq!(v["error"]["type"], "geocode_empty", "{name}: {v}");
+    }
+    // a same-name town in the other state is the one asked for
+    let v = run(locate, None, json!({"place": "Stanley, North Dakota"}));
+    assert_eq!(v["place_name"], "Stanley, ND", "{v}");
+    let v = run(locate, None, json!({"place": "Stanley, Idaho"}));
+    assert_eq!(v["place_name"], "Stanley, ID", "{v}");
+}
+
+// ---- a partial match is labelled, an exact one is not (Matt, 2026-12-27) ----
+
+fn add_place(path: &str, id: i64, name: &str, kind_id: &str, lat: f64, lon: f64) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.execute(
+        "INSERT INTO places(id, name, kind_id, lat, lon, locality, state, source, source_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'Island Park', 'ID', 'osm', ?6)",
+        rusqlite::params![id, name, kind_id, lat, lon, format!("osm:n{id}")],
+    ).unwrap();
+    db.execute("INSERT INTO places_fts(rowid, name) VALUES (?1, ?2)", rusqlite::params![id, name]).unwrap();
+}
+
+#[test]
+fn locate_labels_a_partial_match_with_its_kind_and_leaves_an_exact_one_alone() {
+    let (_d, ts, path) = setup("partial-label");
+    add_place(&path, 1201, "West Yellowstone/Mountainside KOA", "campground", 44.42, -111.37);
+    let locate = tool(&ts, "locate");
+    let v = run(locate, None, json!({"place": "West Yellowstone"}));
+    assert_eq!(v["place_name"], "West Yellowstone/Mountainside KOA (Island Park, ID)", "{v}");
+    assert_eq!(v["match"], "partial", "{v}");
+    assert_eq!(v["match_note"], "closest match, not a place named 'West Yellowstone'");
+    assert_eq!(v["kind"], "campground", "{v}");
+    assert!(v["kind_label"].is_string(), "{v}");
+    // the whole name, a town, and a town with a typing slip carry no marker
+    for name in ["West Yellowstone/Mountainside KOA", "Rupert", "Bosie"] {
+        let v = run(locate, None, json!({"place": name}));
+        assert!(v["place_name"].is_string(), "{name}: {v}");
+        assert!(v.get("match").is_none() && v.get("match_note").is_none(), "{name}: {v}");
+    }
+}
+
+#[test]
+fn nearby_near_uses_the_same_name_threshold() {
+    let (_d, ts, path) = setup("near-threshold");
+    add_place(&path, 1301, "Boise-Winnemucca Stages", "bus_station", 43.62, -116.24);
+    let n = tool(&ts, "nearby");
+    // the name only sits inside another place's name: not found, not a trip to Garden City
+    let v = run(n, None, json!({"category": "pharmacy", "near": "Winnemucca"}));
+    assert_eq!(v["error"]["type"], "geocode_empty", "{v}");
+    // an exact town still centres the search
+    let v = run(n, None, json!({"category": "pharmacy", "near": "Burley, Idaho"}));
+    assert!(v.get("error").is_none(), "{v}");
 }
