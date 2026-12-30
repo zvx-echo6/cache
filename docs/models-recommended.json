@@ -3,7 +3,7 @@
   "updated": "2026-12-30",
   "models": [
     {
-      "name": "LFM2.5 2.6B · tuned for Cache",
+      "name": "LFM2.5 2.6B · tuned for Cache · LiteRT (faster)",
       "url": "https://data.cached.info/models/cache-1.5/lfm2.5-2.6b-cache-r3-tied-c8k-pf128-zfix.litertlm",
       "file": "lfm2.5-2.6b-cache-r3-tied-c8k-pf128-zfix.litertlm",
       "size": 1641201664,
@@ -24,7 +24,7 @@
       }
     },
     {
-      "name": "LFM2.5 2.6B · tuned for Cache",
+      "name": "LFM2.5 2.6B · tuned for Cache · GGUF (older builds)",
       "url": "https://data.cached.info/models/cache-1.5/LFM2.5-2.6B-cache-r3-Q4_K_M.gguf",
       "file": "LFM2.5-2.6B-cache-r3-Q4_K_M.gguf",
       "size": 1674454784,
@@ -41,7 +41,7 @@
       }
     },
     {
-      "name": "LFM2.5 2.6B uncensored · tuned for Cache",
+      "name": "LFM2.5 2.6B · uncensored · GGUF",
       "url": "https://data.cached.info/models/cache-1.5/LFM2.5-2.6B-uncensored-cache-r3-Q4_K_M.gguf",
       "file": "LFM2.5-2.6B-uncensored-cache-r3-Q4_K_M.gguf",
       "size": 1674454784,
