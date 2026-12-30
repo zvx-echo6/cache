@@ -117,6 +117,7 @@ class SearchResponse {
     this.vectorSources = const [],
     this.keywordOnlySources = const [],
     this.meaningTimedOut = const [],
+    this.reserveCandidates = const [],
   });
 
   factory SearchResponse.fromJson(Map<String, dynamic> j) => SearchResponse(
@@ -125,6 +126,10 @@ class SearchResponse {
         vectorSources: ((j['vector_sources'] as List?) ?? const []).cast<String>(),
         keywordOnlySources: ((j['keyword_only_sources'] as List?) ?? const []).cast<String>(),
         meaningTimedOut: ((j['meaning_timed_out'] as List?) ?? const []).cast<String>(),
+        reserveCandidates: [
+          for (final c in (j['reserve_candidates'] as List? ?? const []))
+            (address: (c as Map)['address'] as String, text: c['text'] as String),
+        ],
       );
 
   final List<SearchHit> results;
@@ -135,6 +140,9 @@ class SearchResponse {
   /// Libraries whose meaning search passed its time limit (the search's meaningLimit): searched by their keywords only this time.
   final List<String> meaningTimedOut;
 
+  /// Of a `keywordOnly` search: the keyword-only hits and the text of each to embed ([QueryVector.keywordCosines]).
+  final List<({String address, String text})> reserveCandidates;
+
   /// The response as [SearchResponse.fromJson] reads it (what the worker sends to the app).
   Map<String, dynamic> toJson() => {
         'results': [for (final h in results) h.toJson()],
@@ -142,17 +150,22 @@ class SearchResponse {
         'vector_sources': vectorSources,
         'keyword_only_sources': keywordOnlySources,
         'meaning_timed_out': meaningTimedOut,
+        'reserve_candidates': [for (final c in reserveCandidates) {'address': c.address, 'text': c.text}],
       };
 }
 
 /// A query embedding made by the caller; the core uses it only for libraries embedded with [model].
 class QueryVector {
-  const QueryVector(this.model, this.vector);
+  const QueryVector(this.model, this.vector, {this.keywordCosines});
 
   final String model;
   final List<double> vector;
 
-  Map<String, dynamic> toJson() => {'model': model, 'vector': vector};
+  /// For keyword-only hits (by address), the cosine of the query to the hit's text: the core reserves result positions only
+  /// for hits close enough in meaning.
+  final Map<String, double>? keywordCosines;
+
+  Map<String, dynamic> toJson() => {'model': model, 'vector': vector, 'keyword_cosines': ?keywordCosines};
 }
 
 /// What cs_read returns. [author], [page], [pageLabel] and [sourceType] are only set for libraries and PDF pages.

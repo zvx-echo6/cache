@@ -1831,6 +1831,11 @@ fn hybrid(h: *mut Handle, q: &str, k: usize, offset: usize) -> Value {
 }
 
 /// The library of each result, in order.
+/// A query embedder for the handle: every text gets `vector`, so every keyword-only candidate is as close to the query
+/// (`cluster_vec(1)`) as `vector` is.
+fn embed_with(h: *mut Handle, vector: Vec<f32>) {
+    unsafe { (*h).set_query_embedder(Box::new(move |_: &str| Some((MODEL.to_string(), vector.clone())))) };
+}
 fn libs_of(a: &[String]) -> String {
     a.iter().map(|x| if x.starts_with("lib:k/") { 'k' } else { 't' }).collect()
 }
@@ -1842,8 +1847,26 @@ fn fused_addrs(r: &Value) -> Vec<String> {
 #[test]
 fn keyword_only_hits_take_reserved_positions_and_pages_continue_the_pattern() {
     let (_tmp, h) = mixed_fixture("keyword-only-slots");
+    // no embedder for the candidates: no position is reserved
+    let unchecked = hybrid(h, "ceramic filter", 5, 0);
+    assert_eq!(libs_of(&addrs(&unchecked)), "ttttt", "{unchecked}");
+    // candidates far from the query in meaning take none either
+    embed_with(h, cluster_vec(1).iter().map(|x| -x).collect());
+    assert_eq!(libs_of(&addrs(&hybrid(h, "ceramic filter", 5, 0))), "ttttt");
+    embed_with(h, cluster_vec(1));
     let first = hybrid(h, "ceramic filter", 5, 0);
     assert_eq!(first["keyword_only_sources"], json!(["k"]));
+    assert_eq!(first["reserve"]["candidates"].as_array().unwrap().len(), 3, "{first}");
+    // an app sends the cosines itself (the two steps)
+    let probe = take(unsafe { cs_search(h, cstr("ceramic filter").as_ptr(), cstr(&json!({"keyword_only":true,"query_vector":{"model":MODEL,"vector":cluster_vec(1)}}).to_string()).as_ptr()) });
+    let probe: Value = serde_json::from_str(&probe.expect("probe")).unwrap();
+    let cosines: serde_json::Map<String, Value> = probe["reserve_candidates"].as_array().unwrap().iter().map(|c| (c["address"].as_str().unwrap().to_string(), json!(0.9))).collect();
+    assert_eq!(cosines.len(), 3, "{probe}");
+    assert!(cosines.keys().all(|a| a.starts_with("lib:k/")), "{probe}");
+    assert!(probe["reserve_candidates"][0]["text"].as_str().unwrap().contains("Almanac"), "{probe}");
+    let opts = json!({"k":5,"query_vector":{"model":MODEL,"vector":cluster_vec(1),"keyword_cosines":cosines}});
+    let sent = take(unsafe { cs_search(h, cstr("ceramic filter").as_ptr(), cstr(&opts.to_string()).as_ptr()) });
+    assert_eq!(libs_of(&addrs(&serde_json::from_str(&sent.expect("search result")).unwrap())), "ttktk");
     // the fusion alone puts every passage found by both lists first
     assert_eq!(libs_of(&fused_addrs(&first)[..5]), "ttttt");
     assert_eq!(libs_of(&addrs(&first)), "ttktk", "{first}");

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:cache_search/cache_search.dart';
 import 'package:cache_search/diagnostics.dart' show DiagnosticRecorderGetter;
@@ -1122,7 +1123,8 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     Duration? meaningLimit,
   }) async {
     final core = _core ?? (throw StateError(unavailable ?? 'Search is not ready yet'));
-    return core.search(query, k: k, offset: offset, sources: zimIds, queryVector: await _queryVector(query, zimIds), meaningLimit: meaningLimit);
+    final vector = await _checked(core, query, await _queryVector(query, zimIds), zimIds);
+    return core.search(query, k: k, offset: offset, sources: zimIds, queryVector: vector, meaningLimit: meaningLimit);
   }
 
   /// The embedding models the searchable sources in [ids] (every source when null) name, the search model first.
@@ -1158,8 +1160,57 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
     return null;
   }
 
+  /// How long the check of the keyword-only hits may take; past it no result position is reserved for them.
+  static const Duration kKeywordCheckLimit = Duration(seconds: 2);
+
+  /// [vector] with the cosine of the query to each keyword-only candidate (the core's `keywordOnly` search), each embedded
+  /// with the query's model: only a candidate close enough in meaning takes one of the reserved result positions. [vector]
+  /// as it is (no reserved position) when the check fails or takes longer than [kKeywordCheckLimit]; a search never fails
+  /// for it.
+  Future<QueryVector?> _checked(SearchCore core, String query, QueryVector? vector, List<String>? ids) async {
+    final e = embedding;
+    if (vector == null || e == null) return vector;
+    try {
+      final clock = Stopwatch()..start();
+      Duration left() {
+        final d = kKeywordCheckLimit - clock.elapsed;
+        return d > Duration.zero ? d : Duration.zero;
+      }
+
+      final probe = await core.search(query, sources: ids, queryVector: vector, keywordOnly: true).timeout(left());
+      final cosines = <String, double>{};
+      for (final c in probe.reserveCandidates) {
+        if (left() == Duration.zero) return vector;
+        final v = await e.vectorFor(vector.model, c.text).timeout(left());
+        if (v == null) return vector;
+        cosines[c.address] = _cosine(vector.vector, v.vector);
+      }
+      if (cosines.isEmpty) return vector;
+      logInfo('Search timing: keyword check ${cosines.length} candidates ${clock.elapsedMilliseconds} ms');
+      return QueryVector(vector.model, vector.vector, keywordCosines: cosines);
+    } catch (err) {
+      logError('Keyword candidate check', error: err);
+      return vector;
+    }
+  }
+
+  static double _cosine(List<double> a, List<double> b) {
+    if (a.length != b.length) return 0;
+    var dot = 0.0, aa = 0.0, bb = 0.0;
+    for (var i = 0; i < a.length; i++) {
+      dot += a[i] * b[i];
+      aa += a[i] * a[i];
+      bb += b[i] * b[i];
+    }
+    return aa > 0 && bb > 0 ? dot / math.sqrt(aa * bb) : 0;
+  }
+
   /// The query vector of the assistant's `search` tool, which searches every library (null: keywords only).
-  Future<QueryVector?> toolQueryVector(String query) => _queryVector(query, null);
+  Future<QueryVector?> toolQueryVector(String query) async {
+    final vector = await _queryVector(query, null);
+    final core = _core;
+    return core == null ? vector : _checked(core, query, vector, null);
+  }
 
   /// The model a library in [ids] (every source when null) needs for meaning search and that is not on this phone, or
   /// null when nothing is missing. The search model is named first.
@@ -1232,7 +1283,7 @@ class SourcesState extends ChangeNotifier implements SearchAccess {
             : 'The sources are still being indexed',
       );
     }
-    final r = await core.search(query, k: k, queryVector: await _queryVector(query, null));
+    final r = await core.search(query, k: k, queryVector: await _checked(core, query, await _queryVector(query, null), null));
     return [
       for (final h in r.results)
         SourceResult(title: h.title, snippet: h.snippet, address: h.address),

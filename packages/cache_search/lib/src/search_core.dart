@@ -78,7 +78,7 @@ class SearchCore {
         for (final r in await _call('rejected') as List) RejectedSnapshot.fromJson((r as Map).cast<String, dynamic>()),
       ];
 
-  Future<SearchResponse> search(String query, {int k = 5, int offset = 0, List<String>? sources, QueryVector? queryVector, Duration? meaningLimit}) async =>
+  Future<SearchResponse> search(String query, {int k = 5, int offset = 0, List<String>? sources, QueryVector? queryVector, Duration? meaningLimit, bool keywordOnly = false}) async =>
       SearchResponse.fromJson(((await _call('search', {
         'query': query,
         'k': k,
@@ -86,6 +86,7 @@ class SearchCore {
         'sources': sources,
         'queryVector': queryVector?.toJson(),
         'meaningMs': ?meaningLimit?.inMilliseconds,
+        if (keywordOnly) 'keywordOnly': true,
       })) as Map)
           .cast<String, dynamic>());
 

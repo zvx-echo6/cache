@@ -15,6 +15,7 @@ use crate::zimx::{clean_snippet, XHit};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 use tantivy::collector::{Count, TopDocs};
 use tantivy::query::Query;
 use tantivy::schema::{Field, IndexRecordOption, Value as _};
@@ -51,7 +52,7 @@ fn demote_guide<T>(order: Vec<T>, gate_score: Option<f32>, gate: f32, is_guide: 
 /// Reciprocal rank fusion constant.
 pub const RRF_K: f64 = 60.0;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Opts {
     #[serde(default = "five")]
     k: usize,
@@ -73,12 +74,22 @@ struct Opts {
     /// Debug only (a bench sets it; the Ask tool never does): add `explain`, the top 50 fused candidates with their scores.
     #[serde(default)]
     explain: bool,
+    /// The first step of the meaning check on keyword-only hits (see [`RESERVE_MIN_COSINE`]): only sources with no meaning
+    /// list for this `query_vector` are searched (the guide left out), the first [`RESERVE_POOL`] hits are returned, and
+    /// `reserve_candidates` gives each one's address and the text to embed. `k` and `offset` are ignored.
+    #[serde(default)]
+    keyword_only: bool,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct QueryVec {
     model: String,
     vector: Vec<f32>,
+    /// The second step of that check: for keyword-only candidates, the cosine of the query to the candidate's text, both
+    /// embedded with `model`. Only a candidate at or above [`RESERVE_MIN_COSINE`] takes a reserved position; without this
+    /// (and with no embedder on the handle) no position is reserved.
+    #[serde(default)]
+    keyword_cosines: Option<HashMap<String, f32>>,
 }
 
 /// A merged result before its fields are built: a ZIM hit (source, hit) or a library hit (library, hit).
@@ -289,6 +300,37 @@ fn rank_hybrid(lists: &[Vec<(String, f32)>], merged: &[Merged]) -> Vec<(String, 
 /// fusion's order.
 const KEYWORD_ONLY_SLOTS: [usize; 2] = [2, 4];
 const KEYWORD_ONLY_BLOCK: usize = 5;
+
+/// A keyword-only hit takes a reserved position only when its text (title and the start of its snippet) is at least this
+/// close in meaning to the query: the cosine of the two embeddings. Keyword scores cannot say this (every ZIM's best hit
+/// scores about 100%, on topic or not).
+pub const RESERVE_MIN_COSINE: f32 = 0.43;
+/// How many keyword-only candidates are checked for each search.
+const RESERVE_POOL: usize = 5;
+/// The characters of a candidate's snippet that are embedded with its title.
+const RESERVE_SNIPPET_CHARS: usize = 200;
+/// The time the handle's embedder gets for one search's candidates; past it no position is reserved.
+const RESERVE_EMBED_LIMIT: Duration = Duration::from_secs(10);
+
+/// The text of a keyword-only candidate that is embedded.
+fn reserve_text(title: &str, snippet: &str) -> String {
+    let start: String = snippet.chars().take(RESERVE_SNIPPET_CHARS).collect();
+    format!("{title}\n{start}").trim_end().to_string()
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> Option<f32> {
+    if a.len() != b.len() {
+        return None;
+    }
+    let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f32>();
+    let norm = (dot(a, a) * dot(b, b)).sqrt();
+    (norm > 0.0).then(|| dot(a, b) / norm)
+}
+
+/// Whether the keyword-only hit at `address` may take a reserved position.
+fn passes_reserve(cosines: Option<&HashMap<String, f32>>, address: &str) -> bool {
+    cosines.and_then(|c| c.get(address)).is_some_and(|c| *c >= RESERVE_MIN_COSINE)
+}
 
 /// The entries in the order they are offered for the result list: `main` is the fusion's order, `reserved` the
 /// keyword-only entries (indexes into `main`) in keyword order. Each entry is offered once.
@@ -696,11 +738,65 @@ impl Handle {
 
     pub fn search(&mut self, query: &str, options_json: Option<&str>) -> Result<String> {
         self.poll_opening();
-        self.last_cites.clear();
-        let opts: Opts = match options_json.map(str::trim) {
+        let mut opts: Opts = match options_json.map(str::trim) {
             None | Some("") | Some("null") => serde_json::from_str("{}")?,
             Some(s) => serde_json::from_str(s)?,
         };
+        // With an embedder on the handle (the command line, the server) both steps of the meaning check happen here; a host
+        // that embeds itself (the app) sends `keyword_cosines`.
+        let checked = self.check_keyword_only(query, &opts);
+        let report = checked.map(|(cosines, report)| {
+            if let Some(q) = opts.query_vector.as_mut() {
+                q.keyword_cosines = Some(cosines);
+            }
+            report
+        });
+        let explain = opts.explain;
+        let out = self.search_opts(query, opts)?;
+        let Some(report) = report.filter(|_| explain) else { return Ok(out) };
+        let mut v: Value = serde_json::from_str(&out)?;
+        v["reserve"] = report;
+        Ok(v.to_string())
+    }
+
+    /// The cosines of the keyword-only candidates to the query, made with the handle's embedder, and the report of it for
+    /// `explain`. None (no reserved position) when the search has no meaning list to fuse, the handle has no embedder of
+    /// the query vector's model, an embedding fails, or it takes longer than [`RESERVE_EMBED_LIMIT`].
+    fn check_keyword_only(&mut self, query: &str, opts: &Opts) -> Option<(HashMap<String, f32>, Value)> {
+        let q = opts.query_vector.as_ref().filter(|q| q.keyword_cosines.is_none() && !opts.keyword_only)?;
+        let fused = self.sources.iter().any(|s| matches!(s, Source::Library(l) if l.accepts_vector(&q.model, q.vector.len())));
+        if !fused || self.embedder.is_none() {
+            return None;
+        }
+        let started = Instant::now();
+        let probe = Opts { keyword_only: true, explain: false, ..opts.clone() };
+        let out: Value = serde_json::from_str(&self.search_opts(query, probe).ok()?).ok()?;
+        let probe_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let embed = self.embedder.as_ref()?;
+        let mut cosines = HashMap::new();
+        let mut rows = Vec::new();
+        for c in out["reserve_candidates"].as_array()? {
+            if started.elapsed() > RESERVE_EMBED_LIMIT {
+                return None;
+            }
+            let (address, text) = (c["address"].as_str()?, c["text"].as_str()?);
+            let (model, vector) = embed(text)?;
+            if model != q.model {
+                return None;
+            }
+            let score = cosine(&q.vector, &vector)?;
+            cosines.insert(address.to_string(), score);
+            rows.push(json!({"address": address, "text": text, "cosine": score}));
+        }
+        let report = json!({"ms": started.elapsed().as_secs_f64() * 1000.0, "probe_ms": probe_ms, "candidates": rows});
+        Some((cosines, report))
+    }
+
+    fn search_opts(&mut self, query: &str, mut opts: Opts) -> Result<String> {
+        self.last_cites.clear();
+        if opts.keyword_only {
+            (opts.k, opts.offset) = (RESERVE_POOL, 0);
+        }
         let candidates = self.candidates_per_list.max(1) as usize + opts.offset;
         let need = opts.offset + opts.k;
         let snippet_chars = self.snippet_chars as usize;
@@ -773,6 +869,12 @@ impl Handle {
                     continue;
                 }
             }
+            if opts.keyword_only
+                && (l.id().eq_ignore_ascii_case(GUIDE_LIBRARY_ID)
+                    || opts.query_vector.as_ref().is_some_and(|q| l.accepts_vector(&q.model, q.vector.len())))
+            {
+                continue;
+            }
             let used = match &opts.query_vector {
                 Some(q) if l.accepts_vector(&q.model, q.vector.len()) => {
                     match l.dense_search_within(&q.vector, need, candidates, snippet_chars, meaning_limit) {
@@ -801,6 +903,12 @@ impl Handle {
         for (src_i, s) in self.sources.iter_mut().enumerate() {
             let Source::Library(l) = s else { continue };
             if !want("library") {
+                continue;
+            }
+            if opts.keyword_only
+                && (l.id().eq_ignore_ascii_case(GUIDE_LIBRARY_ID)
+                    || opts.query_vector.as_ref().is_some_and(|q| l.accepts_vector(&q.model, q.vector.len())))
+            {
                 continue;
             }
             if let Some(f) = &filter {
@@ -959,7 +1067,14 @@ impl Handle {
                     .map(|(i, (a, s))| json!({"rank": i + 1, "address": a, "fused": s, "keyword_raw": kw_raw.get(a.as_str()), "dense_score": dense.get(a.as_str())}))
                     .collect();
             }
-            let kw_rank: HashMap<&str, usize> = merged.iter().enumerate().map(|(i, m)| (m.addr.as_str(), i)).collect();
+            // keyword rank of every hit the meaning check lets take a reserved position
+            let cosines = opts.query_vector.as_ref().and_then(|q| q.keyword_cosines.as_ref());
+            let kw_rank: HashMap<&str, usize> = merged
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| passes_reserve(cosines, &m.addr))
+                .map(|(i, m)| (m.addr.as_str(), i))
+                .collect();
             // The guide is left out: its keyword hits do not take reserved positions from the user's sources.
             let keyword_only_entry = |e: &Entry| match e {
                 Entry::Zim(..) | Entry::Pdf(..) | Entry::Kw(..) => true,
@@ -1273,6 +1388,15 @@ impl Handle {
         });
         if opts.explain {
             out["explain"] = Value::Array(explain_rows);
+        }
+        if opts.keyword_only {
+            let candidates: Vec<Value> = out["results"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| json!({"address": r["address"], "text": reserve_text(r["title"].as_str().unwrap_or(""), r["snippet"].as_str().unwrap_or(""))}))
+                .collect();
+            out["reserve_candidates"] = Value::Array(candidates);
         }
         Ok(out.to_string())
     }
@@ -1621,6 +1745,24 @@ mod tests {
         assert_eq!(offered(vec![(Some(0), "z1"), (None, "a"), (None, "b"), (None, "c"), (Some(1), "z2")]), ["z1", "a", "z2", "b", "c"]);
         // none: the fusion's order
         assert_eq!(offered(vec![(None, "a"), (None, "b"), (None, "c"), (None, "d")]), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn only_a_candidate_close_in_meaning_may_take_a_reserved_position() {
+        let cosines: HashMap<String, f32> = [("on".to_string(), RESERVE_MIN_COSINE), ("off".to_string(), RESERVE_MIN_COSINE - 0.01)].into();
+        assert!(passes_reserve(Some(&cosines), "on"));
+        assert!(!passes_reserve(Some(&cosines), "off"));
+        assert!(!passes_reserve(Some(&cosines), "not checked"));
+        assert!(!passes_reserve(None, "on"));
+    }
+
+    #[test]
+    fn the_embedded_text_is_the_title_and_the_start_of_the_snippet() {
+        assert_eq!(reserve_text("T", ""), "T");
+        let long = "é".repeat(RESERVE_SNIPPET_CHARS + 5);
+        assert_eq!(reserve_text("T", &long), format!("T\n{}", "é".repeat(RESERVE_SNIPPET_CHARS)));
+        assert!((cosine(&[1.0, 0.0], &[2.0, 0.0]).unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(cosine(&[1.0], &[1.0, 0.0]), None);
     }
 
     #[test]

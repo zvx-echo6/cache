@@ -227,11 +227,17 @@ void cs_close(cs_handle *h);
 /* options_json: {
  *   "k": 5, "offset": 0,                      paging for Browse "See all"
  *   "sources": ["<id>", ...] | null,          null = all sources
- *   "query_vector": {"model":"<embedding model id>","vector":[...]} | null
+ *   "query_vector": {"model":"<embedding model id>","vector":[...],"keyword_cosines"?:{"<address>":<cosine>}} | null
+ *   "keyword_only": false,                    the first step of the check below
  *   "kinds": ["zim","library","zim-pdf","captions","zim-captions","zim-epub"] | null   null = all kinds; else only these
  * }
  * The vector is used only for libraries whose settings embedding.model matches this model id; other sources
  * are keyword-only.
+ * A list fused from keyword and meaning search keeps its 3rd and 5th of every 5 positions for hits of keyword-only sources,
+ * but only for a hit that is close to the query in meaning. A host that embeds itself does it in two calls: (1) the same
+ * search with "keyword_only":true returns "reserve_candidates":[{"address","text"}]; (2) it embeds each "text" with the
+ * query's model and searches with "keyword_cosines" (each candidate's cosine to the query). Without "keyword_cosines" no
+ * position is reserved. A handle with a query embedder does both steps itself.
  * Caption and EPUB passages (see "Caption and EPUB indexes") take part like any other: the address is "cap:<host>/<video uuid>/
  * <piece>" (a saved video), "zimcap:<zim uuid>/<piece>" or "zimepub:<zim uuid>/<piece>"; the title the model sees is
  * "<video name>, at mm:ss" (h:mm:ss from an hour) for captions and "<book title>, <chapter heading>" for EPUBs (the chapter's file

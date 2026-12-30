@@ -64,13 +64,17 @@ class SearchEngine {
 
   /// [meaningLimit]: a time limit on each library's meaning search (cs_search's `meaning_ms`); a library over it is searched by
   /// keywords for this query and named in [SearchResponse.meaningTimedOut]. No limit when null.
-  SearchResponse search(String query, {int k = 5, int offset = 0, List<String>? sources, QueryVector? queryVector, Duration? meaningLimit}) {
+  ///
+  /// [keywordOnly]: only the sources with no meaning list are searched, and [SearchResponse.reserveCandidates] is filled (the
+  /// first step of the meaning check on keyword-only hits; see cs_search).
+  SearchResponse search(String query, {int k = 5, int offset = 0, List<String>? sources, QueryVector? queryVector, Duration? meaningLimit, bool keywordOnly = false}) {
     final options = {
       'k': k,
       'offset': offset,
       'sources': sources,
       'query_vector': queryVector?.toJson(),
       'meaning_ms': ?meaningLimit?.inMilliseconds,
+      if (keywordOnly) 'keyword_only': true,
     };
     return SearchResponse.fromJson(_object(_ok(native.search(_h, query, jsonEncode(options)))));
   }

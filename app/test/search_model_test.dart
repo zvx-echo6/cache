@@ -113,11 +113,20 @@ class _SearchNative implements CsNative {
   String? search(int handle, String query, String optionsJson) {
     final o = jsonDecode(optionsJson) as Map;
     final qv = o['query_vector'] as Map?;
+    final cosines = qv?['keyword_cosines'] as Map?;
     return jsonEncode({
       'results': [
-        {'address': 'zim://x/A/1', 'title': qv == null ? 'none' : qv['model'], 'snippet': '${(qv?['vector'] as List?)?.length ?? 0}'},
+        {
+          'address': 'zim://x/A/1',
+          'title': qv == null ? 'none' : '${qv['model']}${cosines == null ? '' : ' $cosines'}',
+          'snippet': '${(qv?['vector'] as List?)?.length ?? 0}',
+        },
       ],
       'total_estimate': 1,
+      if (o['keyword_only'] == true && paths.any((p) => p.contains('cand')))
+        'reserve_candidates': [
+          {'address': 'zim:x/A', 'text': 'A candidate'},
+        ],
     });
   }
 
@@ -137,6 +146,7 @@ class _Embedding implements LibraryEmbedding {
   _Embedding(this.present);
   final Set<String> present;
   final asked = <String>[];
+  String? failOn;
   @override
   String get defaultModel => kSearchModel.fileName;
   @override
@@ -144,6 +154,7 @@ class _Embedding implements LibraryEmbedding {
   @override
   Future<QueryVector?> vectorFor(String model, String text) async {
     asked.add('$model:$text');
+    if (failOn == text) throw StateError('no vector');
     return QueryVector(model, [1, 2, 3]);
   }
 }
@@ -315,6 +326,22 @@ void main() {
       expect((await s.searchIn('water', zimIds: ['lib-bge.zim'])).results.single.snippet, '3');
       expect(e.asked, ['bge-m3-Q8_0.gguf:water', 'bge-m3-Q8_0.gguf:water', 'bge-m3-Q8_0.gguf:water']);
       expect(s.missingModel(), isNull);
+    });
+
+    test('keyword-only candidates are embedded with the query model and their cosines go with the search', () async {
+      final e = _Embedding({'bge-m3-Q8_0.gguf'});
+      final s = await open(['lib-bge-cand.zim'], e);
+      expect((await s.searchIn('water')).results.single.title, 'bge-m3-Q8_0.gguf {zim:x/A: 1.0}');
+      expect((await s.search('water')).single.title, 'bge-m3-Q8_0.gguf {zim:x/A: 1.0}');
+      expect((await s.toolQueryVector('water'))!.keywordCosines, {'zim:x/A': 1.0});
+      expect(e.asked.take(2), ['bge-m3-Q8_0.gguf:water', 'bge-m3-Q8_0.gguf:A candidate']);
+    });
+
+    test('a candidate that cannot be embedded leaves the search without cosines', () async {
+      final e = _Embedding({'bge-m3-Q8_0.gguf'})..failOn = 'A candidate';
+      final s = await open(['lib-bge-cand.zim'], e);
+      expect((await s.searchIn('water')).results.single.title, 'bge-m3-Q8_0.gguf');
+      expect((await s.toolQueryVector('water'))!.keywordCosines, isNull);
     });
 
     test('without it the search runs on keywords and the missing model is named', () async {

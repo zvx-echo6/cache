@@ -120,8 +120,10 @@ class CoreDispatcher {
           sources: (a['sources'] as List?)?.cast<String>(),
           queryVector: a['queryVector'] == null
               ? null
-              : QueryVector((a['queryVector'] as Map)['model'] as String, [for (final x in (a['queryVector'] as Map)['vector'] as List) (x as num).toDouble()]),
+              : QueryVector((a['queryVector'] as Map)['model'] as String, [for (final x in (a['queryVector'] as Map)['vector'] as List) (x as num).toDouble()],
+                  keywordCosines: ((a['queryVector'] as Map)['keyword_cosines'] as Map?)?.map((k, v) => MapEntry(k as String, (v as num).toDouble()))),
           meaningLimit: a['meaningMs'] == null ? null : Duration(milliseconds: a['meaningMs'] as int),
+          keywordOnly: a['keywordOnly'] == true,
         );
         // One serialisation for both directions (SearchHit.toJson and fromJson), so no field of a hit is lost on the way.
         result = r.toJson();
