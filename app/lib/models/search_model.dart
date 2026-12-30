@@ -143,7 +143,10 @@ class SearchEmbedder {
   /// A new embedder for the model file, held if an Ask turn is in progress.
   CacheEmbedder _create(String path) => _make(path)
     ..keepLoaded = _inTurn
-    ..onIdleRelease = () => _warm = false;
+    ..onIdleRelease = () {
+      _warm = false;
+      logInfo('Search model: released (idle)');
+    };
 
   bool _inTurn = false;
 

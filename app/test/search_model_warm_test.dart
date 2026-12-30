@@ -4,6 +4,7 @@ import 'package:cache/app_state.dart';
 import 'package:cache/models/search_model.dart';
 import 'package:cache/platform/memory.dart';
 import 'package:cache_llama/cache_llama.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/widgets.dart' show AppLifecycleState;
 import 'package:flutter_test/flutter_test.dart';
 
@@ -211,6 +212,17 @@ void main() {
     await sm.warmLoad();
     expect(made.single.warms, 2);
     expect(sm.isWarm, isTrue);
+  });
+
+  test('the idle release is logged like the other releases', () async {
+    await start();
+    await sm.warmLoad();
+    final lines = <String>[];
+    final old = debugPrint;
+    debugPrint = (String? m, {int? wrapWidth}) => lines.add(m ?? '');
+    addTearDown(() => debugPrint = old);
+    made.single.onIdleRelease!();
+    expect(lines.where((l) => l.contains('Search model: released (idle)')), hasLength(1));
   });
 
   test('an iOS memory warning lets it go', () async {
