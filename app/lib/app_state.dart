@@ -9,6 +9,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 
 import 'internal_acceptance.dart';
+import 'litert/gpu_load_guard.dart';
 import 'litert/litert_flag.dart';
 import 'litert/litert_runtime.dart';
 import 'app_fs.dart';
@@ -128,9 +129,20 @@ class AppState extends ChangeNotifier {
   /// Shown in Ask after a GPU load failed and the CPU took over; null otherwise.
   String? liteRtNote;
 
-  /// The LiteRT backend of the next load: the adb extra (test APK) until the setting is changed, else the setting, else GPU
-  /// (on Android only in test and internal-acceptance builds; other Android builds use the CPU).
-  String get liteRtBackend {
+  GpuLoadGuard? _gpuGuard;
+
+  /// The last run's GPU load never returned: said once, in Ask.
+  bool _gpuCrashed = false;
+
+  static const String _gpuNote = 'GPU not available: using CPU';
+
+  /// The LiteRT backend of the next load ([_backendFor] the chosen model).
+  String get liteRtBackend => _backendFor(active?.fileName ?? resting?.fileName);
+
+  /// CPU for a model whose GPU load once took the app down ([GpuLoadGuard]); else the adb extra (test APK) until the setting is
+  /// changed, else the setting, else GPU (on Android only in test and internal-acceptance builds; other Android builds use the CPU).
+  String _backendFor(String? model) {
+    if (_gpuGuard?.cpuOnly(model) ?? false) return 'cpu';
     final extra = benchOptions.litertBackend;
     if (!_backendChosen && extra != null) return extra;
     return liteRtBackendSetting?.call() ?? (!_android || internalAcceptance || benchOptions.testApk ? 'gpu' : 'cpu');
@@ -139,6 +151,8 @@ class AppState extends ChangeNotifier {
   /// The backend setting changed: a loaded LiteRT model is let go, so the next question loads it on the new backend.
   Future<void> liteRtBackendChanged() async {
     _backendChosen = true;
+    _gpuCrashed = false;
+    _gpuGuard?.allow();
     liteRtNote = null;
     final a = active;
     if (a != null && isLiteRtModel(a.path)) await release();
@@ -355,6 +369,14 @@ class AppState extends ChangeNotifier {
     await fs.mkdir(AppRoot.support, '');
     _fs = fs;
     await _readSettings();
+    if (liteRtEnabled && !plat.isWeb) {
+      final guard = _gpuGuard = GpuLoadGuard(fs);
+      if (await guard.recover()) {
+        logInfo('LiteRT: GPU load did not finish last time; using CPU');
+        _gpuCrashed = true;
+        liteRtNote = _gpuNote;
+      }
+    }
     logInfo('App startup: preferences read ${clock.elapsedMilliseconds} ms');
     onPreferencesRead?.call();
 
@@ -741,15 +763,23 @@ class AppState extends ChangeNotifier {
             preferVocabTemplate: true,
             backend: backend,
           );
-      final want = liteRtBackend;
-      liteRtNote = null;
+      final model = path.split(RegExp(r'[\\/]')).last;
+      final want = _backendFor(model);
+      liteRtNote = _gpuCrashed && (_gpuGuard?.cpuOnly(model) ?? false) ? _gpuNote : null;
+      _gpuCrashed = false;
       try {
-        return await load(want);
+        if (want != 'gpu') return await load(want);
+        _gpuGuard?.begin(path);
+        try {
+          return await load(want);
+        } finally {
+          _gpuGuard?.end();
+        }
       } on LiteRtEngineLoadError catch (e) {
         if (want != 'gpu') rethrow;
         logInfo('LiteRT GPU load failed, using CPU: ${e.message}');
         final info = await load('cpu');
-        liteRtNote = 'GPU not available: using CPU';
+        liteRtNote = _gpuNote;
         return info;
       }
     }
@@ -855,7 +885,7 @@ class AppState extends ChangeNotifier {
   Future<MemoryNeed?> needOf(ModelEntry e) async {
     final nCtx = settingsFor?.call(e)?.nCtx ?? kContextTokens;
     // A .litertlm file has no GGUF header: an estimate from its size and the backend (the bench's choice, else cpu).
-    if (liteRtEnabled && isLiteRtModelPath(e.path)) return memoryNeedForLiteRt(e.size, gpu: liteRtBackend == 'gpu');
+    if (liteRtEnabled && isLiteRtModelPath(e.path)) return memoryNeedForLiteRt(e.size, gpu: _backendFor(e.fileName) == 'gpu');
     String? key;
     try {
       final st = File(e.path).statSync();
