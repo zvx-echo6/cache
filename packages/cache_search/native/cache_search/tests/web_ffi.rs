@@ -307,7 +307,7 @@ fn web_search_is_offered_only_with_a_key_and_online() {
     assert_eq!(f["parameters"]["required"], json!(["query"]));
     assert_eq!(f["parameters"]["additionalProperties"], false);
     assert!(f["parameters"]["properties"]["query"].get("maxLength").is_none());
-    assert!(f["description"].as_str().unwrap().starts_with("Search the web."));
+    assert!(f["description"].as_str().unwrap().starts_with("web_search(query) -> web results."));
 
     // a bad provider name or a bad online value is refused and changes nothing
     assert_eq!(c.set_web(Some("bing"), Some(KEY), 1), -1);
