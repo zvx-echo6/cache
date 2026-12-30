@@ -42,7 +42,7 @@ String expandRoadRefs(String text, {bool Function(String lowercaseWord)? isWord}
 /// A standalone NE, NW, SE or SW (a whole word: "4th St NE", "4th St, NE") is the compass point of an address and is said as the
 /// word, so no voice reads it as "nee" or as letters. (The app words a maneuver's own compass direction itself, in lowercase, from
 /// the core's field; this is for the text of a street name, in capitals as the map writes it.)
-final RegExp _compass = RegExp(r'(?<![A-Za-z0-9.])(?:NE|NW|SE|SW)(?![A-Za-z0-9.])');
+final RegExp _compass = RegExp(r'(?<![A-Za-z0-9.])(?:NE|NW|SE|SW)(?!\.?[A-Za-z0-9])');
 const Map<String, String> _compassWords = {'NE': 'Northeast', 'NW': 'Northwest', 'SE': 'Southeast', 'SW': 'Southwest'};
 
 /// A US state code (the 50 states and DC, except NE, which is read as the compass point above) right after a comma, as it ends an address-style place name ("Boise, ID", "Portland, OR"):
