@@ -92,8 +92,8 @@ void main() {
       final steps = reopened.messages.last.steps;
       expect(_shape(steps), _shape(live));
       expect(reopened.messages.first.steps, isEmpty);
-      // The read's source is stored only as a citation of an answer.
-      expect(steps[1].source?.address, answer.isEmpty ? isNull : live[1].source!.address);
+      // With no answer the found passages are stored as the citations, so the source is known there too.
+      expect(steps[1].source?.address, live[1].source!.address);
       chat.dispose();
       reopened.dispose();
     });

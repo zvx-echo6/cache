@@ -108,7 +108,7 @@ class TurnUpdate {
   /// Visible answer text so far (no tool-call or thinking syntax; unknown citation markers removed).
   final String text;
 
-  /// Only set when [phase] is done: the valid cited results.
+  /// Only set when [phase] is done: the valid cited results; with no [text], the safety net's passages ([passagesOf]).
   final List<NumberedResult> cited;
   final String? error;
 
@@ -139,6 +139,48 @@ class TurnUpdate {
 
 /// Whether the tool [name] searches or reads the person's sources (the library, ZIMs, documents): `search` and `read`.
 bool usesSources(String name) => name == 'search' || name == 'read';
+
+/// The safety net of a turn that ends with no answer text: the screen shows what the turn's searches and reads found.
+/// At most this many passages, each with at most this many characters of its text.
+const int kSafetyNetPassages = 5;
+const int kSafetyNetChars = 300;
+
+/// The passages in [content], the tool message of a `search` (`[n] title — snippet` lines) or a `read` ([readNumber]: its
+/// number; `[n] title`, then the text), by number. [titleOf] is the title of a number, so a title with a dash in it is not cut;
+/// null: the number is not a result of this conversation.
+Map<int, String> passagesOf(String content, {int? readNumber, required String? Function(int n) titleOf}) {
+  String short(String text) {
+    final runes = text.replaceAll(RegExp(r'\s+'), ' ').trim().runes;
+    return runes.length <= kSafetyNetChars ? String.fromCharCodes(runes) : '${String.fromCharCodes(runes.take(kSafetyNetChars)).trimRight()}…';
+  }
+
+  final lines = content.split('\n');
+  if (readNumber != null) {
+    if (!lines.first.startsWith('[$readNumber] ') || titleOf(readNumber) == null) return const {};
+    var from = 1;
+    while (from < lines.length && (lines[from].isEmpty || lines[from].startsWith('Author: ') || lines[from].startsWith('Page: '))) {
+      from++;
+    }
+    return {readNumber: short(lines.skip(from).where((l) => l != '[truncated]').join(' '))};
+  }
+  final found = <int, String>{};
+  for (final line in lines) {
+    final m = _numberedResultLine.firstMatch(line);
+    if (m == null) continue;
+    final n = int.tryParse(m.group(1)!);
+    final title = n == null ? null : titleOf(n);
+    if (title == null) continue;
+    var rest = line.substring('[${m.group(1)}] '.length);
+    if (title.isNotEmpty && rest.startsWith(title)) {
+      rest = rest.substring(title.length);
+    } else {
+      final dash = rest.indexOf(' — ');
+      rest = dash < 0 ? '' : rest.substring(dash);
+    }
+    found.putIfAbsent(n!, () => short(rest.startsWith(' — ') ? rest.substring(3) : rest));
+  }
+  return found;
+}
 
 /// Whether a stored turn's transcript ([turn]: its messages after the question) has a tool call that [usesSources]. A reopened
 /// chat labels its answers from it, as the live turn did.
@@ -568,11 +610,34 @@ class ToolLoop {
     final offered = <int>{};
     final read = <int>{};
     var readAllowed = false;
+    // For the safety net: the passages this turn's searches and reads gave, by number.
+    final searchPassages = <int, String>{};
+    final readPassages = <int, String>{};
+    // The passages shown for an answer with no text: the ones read first, then the rest of the search results, by number.
+    List<NumberedResult> safetyNet() {
+      final numbers = [
+        ...readPassages.keys.toList()..sort(),
+        ...searchPassages.keys.where((n) => !readPassages.containsKey(n)).toList()..sort(),
+      ];
+      return [
+        for (final n in numbers.take(kSafetyNetPassages))
+          if (_results[n]!.result case final r)
+            NumberedResult(n, SourceResult(title: r.title, snippet: readPassages[n] ?? searchPassages[n]!, address: r.address, link: r.link, time: r.time, pdfPage: r.pdfPage, quote: r.quote, timeEnd: r.timeEnd, lang: r.lang)),
+      ];
+    }
     Future<void> addResult(ToolCall call) async {
       final before = _results.keys.toSet();
       final n = _readNumber(call);
       if (n != null) read.add(n);
       final caution = await _addResult(call);
+      if (usesSources(call.name)) {
+        final content = _messages.lastWhere((m) => m['role'] == 'tool')['content'] as String;
+        final asked = call.name == 'read' ? n : null;
+        if (call.name == 'search' || asked != null) {
+          (asked == null ? searchPassages : readPassages)
+              .addAll(passagesOf(content, readNumber: asked, titleOf: (i) => _results[i]?.result.title));
+        }
+      }
       if (call.name == 'search') {
         offered
           ..addAll(_results.keys.toSet().difference(before))
@@ -737,7 +802,7 @@ class ToolLoop {
         yield TurnUpdate(
           phase: TurnPhase.done,
           text: check.text.trim(),
-          cited: [for (final n in check.kept) _results[n]!],
+          cited: check.text.trim().isEmpty && !_stopped ? safetyNet() : [for (final n in check.kept) _results[n]!],
           promptTokens: promptTokens,
           generatedTokens: generatedTokens,
           cutShort: last.cutByContext,

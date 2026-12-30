@@ -827,6 +827,9 @@ class _AskScreenState extends State<AskScreen> {
   }
 }
 
+/// The line above the passages of a turn that ended with no answer text.
+const String kNoAnswerPassagesLine = "The model didn't write an answer. Here is what your sources say:";
+
 /// A question asked before the model has loaded: shown as sent, with a quiet line that says when it will go.
 class _HeldBubble extends StatelessWidget {
   const _HeldBubble(this.text, this.model);
@@ -1056,10 +1059,9 @@ class _AssistantBlockState extends State<_AssistantBlock> {
               ),
             ),
           if (m.isDone && m.error == null && !m.chatFull && m.text.isEmpty && m.navigationActions.isEmpty && m.confirms.isEmpty)
-            Text(
-              'No answer was produced.',
-              style: TextStyle(fontSize: 15, color: k.secondary),
-            ),
+            m.sources.isNotEmpty
+                ? _passages(context, m)
+                : Text('No answer was produced.', style: TextStyle(fontSize: 15, color: k.secondary)),
         ],
       ),
     );
@@ -1151,57 +1153,74 @@ class _AssistantBlockState extends State<_AssistantBlock> {
             key: _listKey,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-          for (final s in m.sources)
-            Container(
-              margin: const EdgeInsets.only(top: 6),
-              decoration: BoxDecoration(
-                color: k.surface,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: _tapOf(s.result),
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '[${s.id}] ${s.result.title}',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w600,
-                          color: k.text,
-                        ),
-                      ),
-                      if (s.result.snippet.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 2),
-                          child: Text(
-                            s.result.snippet,
-                            style: TextStyle(fontSize: 14, color: k.secondary),
-                          ),
-                        ),
-                      // what opens in the reader says so (a page, a PDF page, an EPUB chapter)
-                      if (s.result.readerAddress != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 6),
-                          child: Text(
-                            'Open the article',
-                            style: TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: k.accent,
-                            ),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+          for (final s in m.sources) _sourceCard(k, s),
             ],
           ),
+      ],
+    );
+  }
+
+  /// One source: its number and title, its snippet, and a tap that opens it as its mark in an answer does.
+  Widget _sourceCard(CacheTokens k, NumberedResult s) {
+    return Container(
+      margin: const EdgeInsets.only(top: 6),
+      decoration: BoxDecoration(
+        color: k.surface,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: _tapOf(s.result),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '[${s.id}] ${s.result.title}',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: k.text,
+                ),
+              ),
+              if (s.result.snippet.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    s.result.snippet,
+                    style: TextStyle(fontSize: 14, color: k.secondary),
+                  ),
+                ),
+              // what opens in the reader says so (a page, a PDF page, an EPUB chapter)
+              if (s.result.readerAddress != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    'Open the article',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                      color: k.accent,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The safety net: the turn ended with no answer text, so what its searches and reads found is shown.
+  Widget _passages(BuildContext context, ChatMessage m) {
+    final k = context.t;
+    return Column(
+      key: const ValueKey('ask-passages'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(kNoAnswerPassagesLine, style: TextStyle(fontSize: 16, height: 1.35, color: k.text)),
+        for (final s in m.sources) _sourceCard(k, s),
       ],
     );
   }
