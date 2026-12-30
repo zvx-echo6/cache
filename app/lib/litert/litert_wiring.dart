@@ -67,3 +67,35 @@ ReadAheadEngine readAheadEngineFor(AppState app, {required ReadAheadEngine llama
 /// The text tools switch (CACHE_TOOLS_TEXT) is on and the active model's call syntax is known: the same condition the Ask loop uses
 /// to leave `tools` out of its requests, so the LiteRT backend hands the model's call text on for the loop's parser.
 bool liteRtTextTools(AppState app) => toolsTextOn && ToolFamily.ofArchitecture(toolFamilyFor(app) ?? forcedToolFamily) != null;
+
+/// Starts the prompt read ahead as soon as a LiteRT model is loaded (app start, a model change, a reload after the model was let go),
+/// without waiting for Ask to open. [check] is called whenever the app's model state changes.
+class LoadedReadAhead {
+  LoadedReadAhead({required this.generation, required this.loadedModel, required this.start});
+
+  /// [AppState.modelGeneration].
+  final int Function() generation;
+
+  /// The file name of the LiteRT model in memory now; null: none (or one is loading).
+  final String? Function() loadedModel;
+
+  /// Starts a read ([PromptReadAhead.start], which sits out a running question); [why] is for the log.
+  final void Function(String why) start;
+
+  int? _seen;
+  String? _model;
+
+  void check() {
+    final model = loadedModel();
+    final g = generation();
+    if (model == null || g == _seen) return;
+    final why = _model == null ? 'app start' : (_model == model ? 'model reload' : 'model change');
+    _seen = g;
+    _model = model;
+    start(why);
+  }
+}
+
+/// The LiteRT model in memory now ([LoadedReadAhead.loadedModel]).
+String? loadedLiteRtModel(AppState app) =>
+    app.loading == null && activeModelIsLiteRt(app) && app.liteRt.isLoaded ? app.active!.fileName : null;

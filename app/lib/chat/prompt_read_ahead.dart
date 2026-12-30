@@ -98,14 +98,15 @@ class PromptReadAhead {
 
   /// Ask is shown with the model loaded (after the model's wake): reads the prompt start ahead unless it is covered already, one
   /// read at most per opening. Returns when the read has ended (every outcome is logged, never thrown).
-  Future<void> start() async {
-    if (_current != null) {
+  Future<void> start([String? why]) async {
+    // A cancelled read on its way out does not stand in the way of the next one.
+    if (_current != null && !_current!.cancelled) {
       _skip('a read is already running');
       return;
     }
     final read = _current = _Read();
     try {
-      await _run(read);
+      await _run(read, why);
     } catch (e) {
       _skip('error: $e');
     } finally {
@@ -131,7 +132,7 @@ class PromptReadAhead {
     if (read.decoding) engine.cancelWarm();
   }
 
-  Future<void> _run(_Read read) async {
+  Future<void> _run(_Read read, String? why) async {
     if (!engine.isLoaded) return _skip('no model is loaded');
     if (engine.questionRunning) return _skip('a question is already running');
     if (await (isHot?.call() ?? Future.value(false))) return _skip('device hot');
@@ -173,7 +174,7 @@ class PromptReadAhead {
     }
     if (read.cancelled) return _skip(read.why);
 
-    logInfo('$label: started (${check.tokens} tokens)');
+    logInfo('$label: started ${why == null ? '' : '($why) '}(${check.tokens} tokens)');
     final clock = Stopwatch()..start();
     read.decoding = true;
     final WarmResult res;

@@ -65,6 +65,10 @@ concurrency:
 env:
   TEAM_ID: 7G87LQAK4J
   BUNDLE_ID: com.happylittle.cache
+  # LiteRT-LM v0.19.1's iOS Metal accelerator (the tag of Package.swift's engine), pinned.
+  LITERT_METAL_URL: https://media.githubusercontent.com/media/google-ai-edge/LiteRT-LM/v0.19.1/prebuilt/ios_arm64/libLiteRtMetalAccelerator.dylib
+  LITERT_METAL_SIZE: '8145344'
+  LITERT_METAL_SHA256: 09f9c245b6ad2e24e9e3ffcd34293ea7fe909d9d5921852532cdf0084d0e5c67
   FLUTTER_VERSION: 3.44.8
   IPHONEOS_DEPLOYMENT_TARGET: '16.3'
   # The Rust toolchain, pinned like tests.yml and native-libs.yml (not the runner image's own).
@@ -549,6 +553,33 @@ jobs:
             -archivePath "$RUNNER_TEMP/Runner.xcarchive" \
             CACHE_CARPLAY=YES \
             2>&1 | tee "$RUNNER_TEMP/archive.log" | tail -n 60
+      # The LiteRT-LM Metal accelerator is not in the xcframework: it is a Git LFS file of the same release tag. The App Store takes
+      # no loose dylib, so it goes in as LiteRtMetalAccelerator.framework (the name LiteRT looks for in a framework), signed like
+      # the other frameworks; the export signs the app again.
+      - name: Embed the LiteRT Metal accelerator
+        if: inputs.litert
+        run: |
+          app="$RUNNER_TEMP/Runner.xcarchive/Products/Applications/Runner.app"
+          lib="$RUNNER_TEMP/libLiteRtMetalAccelerator.dylib"
+          curl --fail --location --retry 3 --silent --show-error -o "$lib" "$LITERT_METAL_URL"
+          [[ $(stat -f %z "$lib") == "$LITERT_METAL_SIZE" ]] || { echo "::error::The Metal accelerator has the wrong size"; exit 1; }
+          echo "$LITERT_METAL_SHA256  $lib" | shasum -a 256 -c - || { echo "::error::The Metal accelerator has the wrong SHA-256"; exit 1; }
+          fw="$app/Frameworks/LiteRtMetalAccelerator.framework"
+          mkdir -p "$fw"
+          cp "$lib" "$fw/LiteRtMetalAccelerator"
+          install_name_tool -id @rpath/LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator "$fw/LiteRtMetalAccelerator"
+          plist="$fw/Info.plist"
+          for entry in "CFBundleDevelopmentRegion en" "CFBundleExecutable LiteRtMetalAccelerator" \
+              "CFBundleIdentifier $BUNDLE_ID.LiteRtMetalAccelerator" "CFBundleInfoDictionaryVersion 6.0" \
+              "CFBundleName LiteRtMetalAccelerator" "CFBundlePackageType FMWK" "CFBundleShortVersionString 0.19.1" \
+              "CFBundleVersion 1" "MinimumOSVersion 15.0"; do
+            /usr/libexec/PlistBuddy -c "Add :${entry%% *} string ${entry#* }" "$plist"
+          done
+          /usr/libexec/PlistBuddy -c 'Add :CFBundleSupportedPlatforms array' -c 'Add :CFBundleSupportedPlatforms:0 string iPhoneOS' "$plist"
+          identity=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=//p' | head -n 1)
+          codesign --force --timestamp=none --sign "$identity" "$fw"
+          codesign --force --timestamp=none --sign "$identity" --preserve-metadata=identifier,entitlements,flags "$app"
+          codesign --verify --strict --deep "$app"
       - name: Verify the signed archive
         run: |
           EXPECTED_VERSION=${{ needs.plan.outputs.build_name }} EXPECTED_BUILD_NUMBER=${{ needs.plan.outputs.ios_build_number }} bash packages/cache_search/ios/check-app.sh \
@@ -566,6 +597,8 @@ jobs:
             grep -q _litert_lm_engine_create "$RUNNER_TEMP/litert-symbols.txt" \
               || { echo "::error::The LiteRT engine is not in the app"; exit 1; }
           fi
+          test -s "$app/Frameworks/LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator" \
+            || { echo "::error::The LiteRT Metal accelerator is not in the app"; exit 1; }
       - name: Export the .ipa
         run: |
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST

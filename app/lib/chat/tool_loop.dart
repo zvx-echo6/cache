@@ -6,6 +6,7 @@ import 'package:cache_search/diagnostics.dart';
 import '../actions/confirm.dart';
 
 import 'chat_config.dart';
+import 'litert_test_options.dart';
 import 'citations.dart';
 import 'model_backend.dart';
 import 'progress_steps.dart';
@@ -335,6 +336,9 @@ class ToolLoop {
     required List<Tool> tools,
     this.systemPrompt,
     this.timeLine,
+    this.finalTry,
+    this.finalSystemPrompt,
+    this.backendName,
     this.enableThinking = kEnableThinking,
     this.numbering,
     this.host,
@@ -374,6 +378,15 @@ class ToolLoop {
   /// Builds the local time line of a new question, put at the start of its user message ([withTimeLine]); null: the question
   /// goes alone.
   final String Function()? timeLine;
+
+  /// The test-only choice for the final try; null: [FinalTry.flattened].
+  final FinalTry Function()? finalTry;
+
+  /// The system prompt of a final try that drops the tools; null: [buildNoToolsSystemPrompt].
+  final String Function()? finalSystemPrompt;
+
+  /// The engine's backend, for the log line.
+  final String Function()? backendName;
   final bool enableThinking;
   final Map<String, Tool> _tools;
 
@@ -605,10 +618,20 @@ class ToolLoop {
         // cost is accepted, as this is the failure path only.
         final flatten = retried && _textTools;
         final toolsInPrompt = _schemas.isNotEmpty && !flatten;
+        final mode = finalTry?.call() ?? FinalTry.flattened;
         final request = flatten
-            ? _request(_flattened(_messages), false, prompt: prompt)
+            ? _request(
+                mode.dropsTools
+                    ? [
+                        for (final m in _flattened(_messages))
+                          m['role'] == 'user' ? {...m, 'content': withoutToolTimeSentence('${m['content']}')} : m,
+                      ]
+                    : _flattened(_messages),
+                false,
+                prompt: mode.dropsTools ? (finalSystemPrompt?.call() ?? buildNoToolsSystemPrompt()) : prompt)
             : _request(compactForModel(_messages), toolsInPrompt,
                 prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
+        if (flatten && mode.closesThink) request[kCloseThinkKey] = true;
         // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
         // (the retry too), which leaves the chat's earlier checkpoint in place.
         if (capped) request['cache_side_request'] = true;
@@ -617,9 +640,9 @@ class ToolLoop {
         final requestNumber = ++modelRequests;
         int? firstTextMs;
         logInfo('Ask round $requestNumber starts: messages=${(request['messages'] as List).length}, '
-            'system_chars=${prompt.length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
+            'system_chars=${((request['messages'] as List).first as Map)['content'].toString().length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
             'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none' || (capped && _textTools)}, '
-            'tools_in_prompt=$toolsInPrompt, flattened=$flatten');
+            'tools_in_prompt=$toolsInPrompt, flattened=$flatten, backend=${backendName?.call() ?? 'unknown'}, final_try=${mode.logName}');
         PartialMessage? last;
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {

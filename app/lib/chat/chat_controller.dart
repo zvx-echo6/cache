@@ -15,6 +15,7 @@ import 'ask_focus.dart';
 import 'model_backend.dart';
 import 'navigation_action.dart';
 import 'progress_steps.dart';
+import 'litert_test_options.dart';
 import 'system_prompt.dart';
 import 'tool.dart';
 import 'tool_loop.dart';
@@ -100,6 +101,8 @@ class ChatController extends ChangeNotifier {
     this.newNumbering,
     this.newHost,
     this.locationKnown,
+    this.finalTry,
+    this.backendName,
     this.prepareTurn,
     this.numberingState,
     this.actions,
@@ -131,6 +134,10 @@ class ChatController extends ChangeNotifier {
 
   /// Whether the phone's location is known right now, for the system prompt.
   final bool Function()? locationKnown;
+
+  /// The test-only final try choice and the engine's backend for the log ([ToolLoop.finalTry], [ToolLoop.backendName]).
+  final FinalTry Function()? finalTry;
+  final String Function()? backendName;
 
   /// Waits for the search core: true once it is open, false when it could not start. A question asked before then shows
   /// "Starting…" and waits, so the model only ever gets the core's tools; if the core does not start, the answer is an error with
@@ -397,6 +404,9 @@ class ChatController extends ChangeNotifier {
       numbering: numbering,
       host: newHost?.call(numbering),
       systemPrompt: () => buildSystemPrompt(voice: _voice),
+      finalSystemPrompt: () => buildNoToolsSystemPrompt(voice: _voice),
+      finalTry: finalTry,
+      backendName: backendName,
       timeLine: () => buildTimeLine(
         now: DateTime.now().add(Duration(days: benchDateOffsetDays)),
         locationKnown: locationKnown?.call() ?? false,

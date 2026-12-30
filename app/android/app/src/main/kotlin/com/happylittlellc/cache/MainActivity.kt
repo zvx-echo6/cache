@@ -44,17 +44,15 @@ class MainActivity : FlutterActivity() {
     private var benchEmbedThreads: Int? = null  // cache_embed_threads: the search model's thread count (measurement)
     private var benchUbatch: Int? = null  // cache_ubatch: the chat context's n_ubatch (measurement)
 
-    // Test APK with LiteRT only (BuildConfig.TEST_APK and CACHE_LITERT): the intent extra cache_litert_backend (cpu or gpu) is
-    // the last explicit backend choice. It is kept in SharedPreferences (the file and key LiteRtBridge reads at load; default cpu)
-    // and answered through the cache/bench map. Any other value is ignored.
-    private fun liteRtBackend(): String =
-        getSharedPreferences("cache_litert", Context.MODE_PRIVATE).getString("backend", "cpu") ?: "cpu"
+    // Test APK with LiteRT only (BuildConfig.TEST_APK and CACHE_LITERT): the intent extra cache_litert_backend (cpu or gpu),
+    // answered through the cache/bench map for the run it was given in. Any other value is ignored.
+    private var benchLiteRtBackend: String? = null
 
     private fun readLiteRtBackend(i: Intent) {
         if (!BuildConfig.CACHE_LITERT || !i.hasExtra("cache_litert_backend")) return
         val b = i.getStringExtra("cache_litert_backend")
         if (b != "cpu" && b != "gpu") return
-        getSharedPreferences("cache_litert", Context.MODE_PRIVATE).edit().putString("backend", b).apply()
+        benchLiteRtBackend = b
     }
 
     // The LiteRT-LM engine (src/litert, left out with -PcacheLiteRt=false): found by name so this source set compiles
@@ -536,8 +534,8 @@ class MainActivity : FlutterActivity() {
                         if (BuildConfig.TEST_APK && ub != null) out["cache_ubatch"] = ub
                         val et = benchEmbedThreads
                         if (BuildConfig.TEST_APK && et != null) out["cache_embed_threads"] = et
-                        // LiteRT build only: the last explicit choice (default cpu), also when this launch gave no extra.
-                        if (BuildConfig.CACHE_LITERT) out["cache_litert_backend"] = liteRtBackend()
+                        val lb = benchLiteRtBackend
+                        if (BuildConfig.TEST_APK && lb != null) out["cache_litert_backend"] = lb
                         result.success(out)
                     }
                     else -> result.notImplemented()

@@ -1,7 +1,6 @@
 package com.happylittlellc.cache.litert
 
 import android.content.Context
-import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -43,13 +42,10 @@ import java.util.concurrent.Executors
  * prompt is read. A warm for a new chat (fresh) counts only the prefix itself as held, so it replaces the previous chat's
  * checkpoint. A warm with chat set reads the chat's compacted history after an answer; its entry is a chat one. A side question (generate with checkpoint false) reuses the checkpoint but does not take one.
  *
- * The backend (cpu or gpu) is the last explicit choice of the intent extra cache_litert_backend, kept in SharedPreferences by
- * MainActivity (test APK only); the default is cpu.
+ * The backend (cpu or gpu) comes with each load from Dart (AppState.liteRtBackend); without one it is cpu.
  */
 object LiteRtBridge {
     private const val TAG = "CacheLiteRt"
-    private const val PREFS = "cache_litert"
-    private const val KEY_BACKEND = "backend"
     private const val MAX_UNPINNED_CHECKPOINTS = 1
 
     // Gemma's recommended nucleus settings, used when a request gives only a temperature.
@@ -63,7 +59,6 @@ object LiteRtBridge {
     private var engine: Engine? = null
     private var backendName = "cpu"
     private val checkpoints = CheckpointCache<Session>(MAX_UNPINNED_CHECKPOINTS) { closeQuietly(it) }
-    private var prefs: SharedPreferences? = null
     private var registered: BinaryMessenger? = null
 
     // Request bookkeeping. lock guards the four fields below it.
@@ -80,7 +75,6 @@ object LiteRtBridge {
     fun register(context: Context, messenger: BinaryMessenger) {
         if (registered === messenger) return
         registered = messenger
-        prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         MethodChannel(messenger, "cache/litert").setMethodCallHandler { call, result ->
             when (call.method) {
                 "load" -> {
@@ -90,7 +84,7 @@ object LiteRtBridge {
                     } else {
                         val maxNum = call.argument<Int>("maxNumTokens") ?: 8192
                         val cacheDir = call.argument<String>("cacheDir")
-                        val backend = prefs?.getString(KEY_BACKEND, "cpu") ?: "cpu"
+                        val backend = call.argument<String>("backend") ?: "cpu"
                         worker.execute { load(path, backend, maxNum, cacheDir, result) }
                     }
                 }

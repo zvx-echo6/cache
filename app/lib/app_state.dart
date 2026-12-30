@@ -8,6 +8,7 @@ import 'platform/model_diagnostic_observer.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
 
+import 'internal_acceptance.dart';
 import 'litert/litert_flag.dart';
 import 'litert/litert_runtime.dart';
 import 'app_fs.dart';
@@ -101,7 +102,10 @@ class AppState extends ChangeNotifier {
     ServerModels? server,
     bool? liteRtEnabled,
     LiteRtRuntime? liteRt,
+    bool? android,
+    this.internalAcceptance = internalAcceptanceEnabled,
   })  : liteRtEnabled = liteRtEnabled ?? kLiteRt,
+        _android = android ?? (!plat.isWeb && Platform.isAndroid),
         _liteRt = liteRt, // ignore: prefer_initializing_formals
         memory = memory ?? readMemory,
         session = session ?? LlamaSession(observe: diagnostics == null ? null : modelDiagnosticObservations(diagnostics)),
@@ -111,6 +115,35 @@ class AppState extends ChangeNotifier {
   /// The LiteRT-LM engine is on ([kLiteRt] by default: Android and iOS): `.litertlm` models are listed and
   /// loaded by [liteRt]. Off, nothing of LiteRT runs and nothing about the models list changes.
   final bool liteRtEnabled;
+
+  final bool _android;
+  final bool internalAcceptance;
+
+  /// The test options' backend choice ([AppSettings.liteRtBackendChoice]); null: none.
+  String? Function()? liteRtBackendSetting;
+
+  /// The person changed the backend in this run: their choice then wins over the adb launch extra.
+  bool _backendChosen = false;
+
+  /// Shown in Ask after a GPU load failed and the CPU took over; null otherwise.
+  String? liteRtNote;
+
+  /// The LiteRT backend of the next load: the adb extra (test APK) until the setting is changed, else the setting, else GPU
+  /// (on Android only in test and internal-acceptance builds; other Android builds use the CPU).
+  String get liteRtBackend {
+    final extra = benchOptions.litertBackend;
+    if (!_backendChosen && extra != null) return extra;
+    return liteRtBackendSetting?.call() ?? (!_android || internalAcceptance || benchOptions.testApk ? 'gpu' : 'cpu');
+  }
+
+  /// The backend setting changed: a loaded LiteRT model is let go, so the next question loads it on the new backend.
+  Future<void> liteRtBackendChanged() async {
+    _backendChosen = true;
+    liteRtNote = null;
+    final a = active;
+    if (a != null && isLiteRtModel(a.path)) await release();
+    notifyListeners();
+  }
 
   LiteRtRuntime? _liteRt;
 
@@ -698,15 +731,27 @@ class AppState extends ChangeNotifier {
     if (liteRtEnabled && isLiteRtModelPath(path)) {
       // One engine at a time: llama.cpp lets go of its model before the LiteRT engine loads one.
       await session.unload();
-      return liteRt.load(
-        path,
-        nCtx: nCtx,
-        cacheDir: await liteRtCacheDir(),
-        extraGgufs: [for (final m in models) if (!isLiteRtModelPath(m.path)) m.path],
-        // The Ask build uses the vocabulary sidecar's template so the prompt bytes match the llama.cpp path.
-        preferVocabTemplate: true,
-        backend: benchOptions.litertBackend,
-      );
+      final cacheDir = await liteRtCacheDir();
+      Future<ModelInfo> load(String backend) => liteRt.load(
+            path,
+            nCtx: nCtx,
+            cacheDir: cacheDir,
+            extraGgufs: [for (final m in models) if (!isLiteRtModelPath(m.path)) m.path],
+            // The Ask build uses the vocabulary sidecar's template so the prompt bytes match the llama.cpp path.
+            preferVocabTemplate: true,
+            backend: backend,
+          );
+      final want = liteRtBackend;
+      liteRtNote = null;
+      try {
+        return await load(want);
+      } on StateError catch (e) {
+        if (want != 'gpu') rethrow;
+        logInfo('LiteRT GPU load failed, using CPU: ${e.message}');
+        final info = await load('cpu');
+        liteRtNote = 'GPU not available: using CPU';
+        return info;
+      }
     }
     await _unloadLiteRt();
     return session.load(path, nCtx: nCtx, repackWeights: kRepackChatWeightsForMeasurement, prefixDir: prefixDir, prereadMbps: benchOptions.prereadMbps, nUbatch: benchOptions.ubatch);
@@ -809,7 +854,7 @@ class AppState extends ChangeNotifier {
   Future<MemoryNeed?> needOf(ModelEntry e) async {
     final nCtx = settingsFor?.call(e)?.nCtx ?? kContextTokens;
     // A .litertlm file has no GGUF header: an estimate from its size and the backend (the bench's choice, else cpu).
-    if (liteRtEnabled && isLiteRtModelPath(e.path)) return memoryNeedForLiteRt(e.size, gpu: benchOptions.litertBackend == 'gpu');
+    if (liteRtEnabled && isLiteRtModelPath(e.path)) return memoryNeedForLiteRt(e.size, gpu: liteRtBackend == 'gpu');
     String? key;
     try {
       final st = File(e.path).statSync();

@@ -12,6 +12,7 @@ import '../history_drawer.dart';
 import '../models_screen.dart';
 import 'deps.dart';
 import 'api_keys_page.dart';
+import 'litert_test_options.dart';
 import 'widgets.dart';
 
 /// Settings > Assistant: the model, the web search service and its switch, and the saved conversations.
@@ -121,6 +122,7 @@ class AssistantPage extends StatelessWidget {
             ),
             const NoteText('Keys are added in Settings > Advanced > API keys.'),
             SettingsGroup(label: 'Location', rows: [UseMyLocationRow(location: deps.location)]),
+            LiteRtTestOptions(settings: deps.hub.settings, app: app, chat: deps.chat),
             SettingsGroup(
               label: 'Conversations',
               rows: [

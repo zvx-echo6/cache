@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:cache_llama/cache_llama.dart';
 import 'package:flutter/services.dart';
 
+import '../chat/litert_test_options.dart';
 import '../chat/model_backend.dart';
 import '../chat/prompt_read_ahead.dart';
 import 'litert_debug_log.dart';
@@ -85,6 +86,9 @@ class LiteRtRuntime {
   _Warm? _warm;
 
   bool get isLoaded => _tmpl != null;
+
+  /// The backend the bridge said it loaded with ('cpu' or 'gpu').
+  String get backend => _backend;
 
   /// A generation is running (or about to).
   bool get isGenerating => _gen != null;
@@ -222,6 +226,8 @@ class LiteRtRuntime {
     // it sees the close, so it is told the model's output follows it.
     final fedClose = rendered.prompt.trimRight().endsWith('<think>');
     if (fedClose) tmpl.feed('</think>');
+    // The test-only final try: the closing marker goes into the prompt too, so the model starts in answer text.
+    final prompt = fedClose && request[kCloseThinkKey] == true ? '${rendered.prompt}</think>' : rendered.prompt;
     final id = gen.id;
     final max = request['max_tokens'];
     final temp = request['temperature'];
@@ -258,13 +264,13 @@ class LiteRtRuntime {
       }
       process(stripper == null ? chunk : stripper.add(chunk), ci);
     });
-    _dbg.request(id: id, prompt: rendered.prompt, split: _chars(rendered.prompt, rendered.split), maxTokens: max, temperature: temp, fedCloseThink: fedClose);
+    _dbg.request(id: id, prompt: prompt, split: _chars(prompt, rendered.split), maxTokens: max, temperature: temp, fedCloseThink: fedClose);
     try {
       try {
         await _channel.invokeMethod<void>('generate', {
           'id': id,
-          'prompt': rendered.prompt,
-          'split': _chars(rendered.prompt, rendered.split),
+          'prompt': prompt,
+          'split': _chars(prompt, rendered.split),
           'maxTokens': max is int && max > 0 ? max : null,
           'temperature': temp is num ? temp.toDouble() : null,
           'checkpoint': request['cache_side_request'] != true,
@@ -296,7 +302,7 @@ class LiteRtRuntime {
       final reusedChars = math.max(0, (ev['reusedChars'] as int?) ?? 0);
       final reused = reusedChars == 0
           ? 0
-          : math.min(rendered.promptTokens, tmpl.count(rendered.prompt.substring(0, math.min(reusedChars, rendered.prompt.length))));
+          : math.min(rendered.promptTokens, tmpl.count(prompt.substring(0, math.min(reusedChars, prompt.length))));
       final first = ev['firstTokenMs'] as int?;
       c.add(PartialMessage(
         content: fin.content,

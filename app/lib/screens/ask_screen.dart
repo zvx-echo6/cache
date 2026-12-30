@@ -513,6 +513,15 @@ class _AskScreenState extends State<AskScreen> {
           child: Column(
           children: [
             ListenableBuilder(listenable: widget.app, builder: (context, _) => _fixLine(context) ?? const SizedBox.shrink()),
+            ListenableBuilder(
+              listenable: widget.app,
+              builder: (context, _) => widget.app.liteRtNote == null
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                      child: Text(widget.app.liteRtNote!, key: const ValueKey('litert-note'), style: TextStyle(color: k.warning)),
+                    ),
+            ),
             Expanded(
               child: ListenableBuilder(
                 listenable: Listenable.merge([widget.chat, widget.app, ?widget.held]),

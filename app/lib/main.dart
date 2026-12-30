@@ -1274,6 +1274,8 @@ class _CacheAppState extends State<CacheApp> {
         : CoreToolHost(diagnostics: _diagnostics, core: sources.core!, numbering: numbering, queryVector: sources.toolQueryVector, runAction: actionRegistry.run, onWebSearch: webSearch.noteSearch),
     numberingState: CoreNumberingState(() => sources.core),
     locationKnown: () => chatLocation.turnKnown,
+    finalTry: () => settings.liteRtFinalTry,
+    backendName: () => activeModelIsLiteRt(app) ? app.liteRt.backend : 'llama',
     prepareTurn: chatLocation.prepare,
     actions: actionRegistry,
     actCore: actCore,
@@ -1293,6 +1295,12 @@ class _CacheAppState extends State<CacheApp> {
     },
     waitForFix: chatLocation.waitForFix,
     readsNewChat: () => activeModelIsLiteRt(app),
+  );
+  /// Reads the prompt start as soon as a LiteRT model is loaded, with Ask open or not.
+  late final LoadedReadAhead loadedReadAhead = LoadedReadAhead(
+    generation: () => app.modelGeneration,
+    loadedModel: () => loadedLiteRtModel(app),
+    start: (why) => unawaited(promptReadAhead.start(why)),
   );
   /// After an answer whose next question will find the history compacted, reads that history into the model's cache in the
   /// background (the same heat rule as [promptReadAhead]).
@@ -1670,6 +1678,7 @@ class _CacheAppState extends State<CacheApp> {
       nextManeuver: () => nav.guiding ? nav.progress?.next?.index : null,
       planRevision: () => nav.voiceNotesRevision,
     );
+    app.liteRtBackendSetting = () => settings.liteRtBackendChoice;
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
     _lifecycle = AppLifecycleListener(
@@ -2271,6 +2280,9 @@ class _CacheAppState extends State<CacheApp> {
         toolFamily: chatToolFamilyFor(app),
       );
     }
+    // After the chat has its backend (above). Not in the background: the read would keep the phone busy unseen.
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive) scheduleMicrotask(loadedReadAhead.check);
   }
 
   void _voiceElevation() {

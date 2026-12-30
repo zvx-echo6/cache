@@ -168,6 +168,7 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
     do {
       unload()
       let t0 = nowMs()
+      if backend == "gpu" { registerMetalAccelerator() }
       var settings: OpaquePointer?
       try check(litert_lm_engine_settings_create(path, backend, nil, nil, &settings), "engine settings")
       defer { litert_lm_engine_settings_delete(settings) }
@@ -186,6 +187,32 @@ final class LiteRtBridge: NSObject, FlutterStreamHandler {
       log.error("load failed: \(message, privacy: .public)")
       reply(result, FlutterError(code: "load_failed", message: message, details: nil))
     }
+  }
+
+  private var metalRegistered = false // worker
+
+  /// The Metal accelerator is its own binary, which the TestFlight build embeds as LiteRtMetalAccelerator.framework. The engine's
+  /// own search by name may not find it there, so it is loaded by its full path and handed to the engine's slot for a linked
+  /// accelerator (LiteRtStaticLinkedAcceleratorGpuDef, exported by CLiteRTLM). Failure is only logged: the GPU load then fails
+  /// or finds it itself, and Dart falls back to the CPU.
+  private func registerMetalAccelerator() {
+    if metalRegistered { return }
+    guard let frameworks = Bundle.main.privateFrameworksPath else { return }
+    let path = frameworks + "/LiteRtMetalAccelerator.framework/LiteRtMetalAccelerator"
+    guard let handle = dlopen(path, RTLD_NOW | RTLD_GLOBAL) else {
+      let why = dlerror().map { String(cString: $0) } ?? "unknown"
+      log.error("Metal accelerator not loaded: \(why, privacy: .public)")
+      return
+    }
+    let everywhere = UnsafeMutableRawPointer(bitPattern: -2) // RTLD_DEFAULT
+    guard let definition = dlsym(handle, "LiteRtAcceleratorImpl"),
+          let slot = dlsym(everywhere, "LiteRtStaticLinkedAcceleratorGpuDef") else {
+      log.error("Metal accelerator: symbol not found")
+      return
+    }
+    slot.assumingMemoryBound(to: UnsafeRawPointer?.self).pointee = UnsafeRawPointer(definition)
+    metalRegistered = true
+    note("Metal accelerator loaded")
   }
 
   /// Sessions go before their engine (the C API's ownership rule).
