@@ -671,6 +671,15 @@ void main() {
       expect(r.tokens, '<|turn>system\nSYS<turn|>\n'.length);
     });
 
+    test('a new chat\'s read says so to the engine; an ongoing chat\'s does not', () async {
+      await loaded();
+      bridge.onCall = (c) async => {'outcome': 'covered'};
+      await rt.warm({...warmRequest(), 'cache_fresh_chat': true}, checkOnly: true);
+      expect(bridge.args('warm')['fresh'], isTrue);
+      await rt.warm(warmRequest(), checkOnly: true);
+      expect(bridge.args('warm')['fresh'], isFalse);
+    });
+
     test('the sampler goes with it: the request\'s temperature', () async {
       await loaded();
       bridge.onCall = (c) async => {'outcome': 'covered'};

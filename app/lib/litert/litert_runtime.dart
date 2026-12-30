@@ -30,10 +30,12 @@ const int kLiteRtAnswerReserve = 512;
 ///   runs on the bridge's one worker thread, behind any warm in flight, and answers on the event channel. `split` is where the
 ///   last control token starts (0: none): the head before it is prefilled into a checkpoint, the tail is streamed.
 ///   `checkpoint` false (a side question; default true): an existing checkpoint is reused, the head is not kept as a new one.
-/// - `warm {id: int, prefix: String, temperature: double?, checkOnly: bool}` -> `{outcome: 'covered'|'read'|'stopped', tokens: int?}`
+/// - `warm {id: int, prefix: String, temperature: double?, checkOnly: bool, fresh: bool}` -> `{outcome: 'covered'|'read'|'stopped', tokens: int?}`
 ///   after the work is done (checkOnly: at once, in worker order). `prefix` is prefilled into the bridge's one checkpoint slot (later
 ///   question heads replace it). 'covered': the checkpoint holds it already, alone or extended. 'read': checkOnly says it still
 ///   has to be read, otherwise it was read. 'stopped': cancelled before it was whole.
+///   `fresh` (a chat with no messages yet, the request's `cache_fresh_chat`): only the prefix itself counts as held, so another
+///   chat's checkpoint is replaced.
 /// - `cancel {id: int}` -> null: ends that request alone (a running one stops and answers a done event; a queued one is dropped
 ///   and answers a done event with `cancelled: true`; a warm answers its method result 'stopped'). An unknown id is ignored.
 /// - `stop` -> null: ends everything running or queued, the warm included.
@@ -356,6 +358,7 @@ class LiteRtRuntime {
         'prefix': prefix,
         'temperature': temp is num ? temp.toDouble() : null,
         'checkOnly': checkOnly,
+        'fresh': request['cache_fresh_chat'] == true,
       });
       switch (r?['outcome']) {
         case 'covered':

@@ -68,6 +68,14 @@ void main() {
     expect(real.length, greaterThan(start.length));
   });
 
+  test('the read ahead request is marked new only while the chat has no messages', () async {
+    expect((await chat.warmRequest())!['cache_fresh_chat'], isTrue);
+    await chat.send('hello');
+    expect((await chat.warmRequest())!.containsKey('cache_fresh_chat'), isFalse);
+    chat.newChat();
+    expect((await chat.warmRequest())!['cache_fresh_chat'], isTrue);
+  });
+
   test('the read ahead request and the first question\'s request carry the same system prompt, tools and thinking switch', () async {
     final warm = (await chat.warmRequest())!;
     await chat.send('hello');

@@ -39,8 +39,12 @@ class CheckpointCache<T>(private val maxEntries: Int = 2, private val onEvict: (
         return found
     }
 
-    /** An entry of this sampler that already holds [prefix] (its text is the prefix or extends it), or null. */
-    fun covers(sampler: String, prefix: String): Entry<T>? = entries.firstOrNull { it.sampler == sampler && it.text.startsWith(prefix) }
+    /**
+     * An entry of this sampler that already holds [prefix] (its text is the prefix or extends it), or null. With [exact] (a new
+     * chat, which has no use for another chat's checkpoint) only an entry whose text is the prefix counts.
+     */
+    fun covers(sampler: String, prefix: String, exact: Boolean = false): Entry<T>? =
+        entries.firstOrNull { it.sampler == sampler && if (exact) it.text == prefix else it.text.startsWith(prefix) }
 
     /**
      * Keeps [handle]; evicts the least recently used entries beyond [maxEntries]. When an entry already holds the same text and

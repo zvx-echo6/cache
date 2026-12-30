@@ -98,6 +98,18 @@ class CheckpointCacheTest {
     }
 
     @Test
+    fun aNewChatsWarmDoesNotCountAnExtendingEntryAndReplacesIt() {
+        val c = cache(1)
+        c.put("sys+old chat", "s", "h1")
+        assertNotNull(c.covers("s", "sys"))
+        assertNull(c.covers("s", "sys", exact = true))
+        c.put("sys", "s", "hw", warm = true)
+        assertEquals(listOf("sys"), c.texts())
+        assertEquals(listOf("h1"), evicted)
+        assertNotNull(c.covers("s", "sys", exact = true))
+    }
+
+    @Test
     fun clearEvictsEverything() {
         val c = cache()
         c.put("p", "s", "hp", warm = true)

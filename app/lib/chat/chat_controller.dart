@@ -423,7 +423,9 @@ class ChatController extends ChangeNotifier {
     final loop = open ?? await _loopFor(null, backend);
     try {
       if (gone()) return null;
-      return await loop.warmRequest();
+      final request = await loop.warmRequest();
+      // A new chat has no use for the previous chat's checkpoint: the LiteRT read replaces it (read by the runtime's warm).
+      return messages.isEmpty ? {...request, 'cache_fresh_chat': true} : request;
     } finally {
       if (open == null) await loop.dispose();
     }
