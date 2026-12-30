@@ -36,10 +36,12 @@ import java.util.concurrent.Executors
  *
  * Prefix reuse ([CheckpointCache]): a checkpoint is a Session clone that holds exactly one text in its KV cache. A request clones
  * the longest checkpoint that starts its head, prefills the difference, checkpoints the head, then streams the tail from the clone
- * (the stream call cannot decode from empty input, so the tail is never empty). warm prefills a prefix into the pinned checkpoint.
- * Held: the pinned prompt-start checkpoint plus one chat checkpoint. Each held clone keeps its own copy of the KV cache once the
- * live session moves on, so fewer means less memory. With the leading </think> fixed, each round's head extends the previous one,
- * so one chat checkpoint keeps the reuse. A side question (generate with checkpoint false) reuses one but does not take one.
+ * (the stream call cannot decode from empty input, so the tail is never empty).
+ * Held: one checkpoint clone, because each held clone keeps its own copy of the KV cache once the live session moves on (about
+ * 0.27 GB at 8K, estimated). warm prefills the prompt-start prefix into that same slot, so the first question reuses the system
+ * prompt; after that each head replaces it. With the leading </think> fixed, each round's head extends the previous one, so one
+ * checkpoint keeps the reuse. A miss (a compaction crossing, a new conversation) has no fallback to the system prompt: the whole
+ * prompt is read. A side question (generate with checkpoint false) reuses the checkpoint but does not take one.
  *
  * The backend (cpu or gpu) is the last explicit choice of the intent extra cache_litert_backend, kept in SharedPreferences by
  * MainActivity (test APK only); the default is cpu.
@@ -340,7 +342,7 @@ object LiteRtBridge {
             } else {
                 val best = checkpoints.best(samplerKey, head)
                 reused = best?.text?.length ?: 0
-                checkpointKind = if (best == null) "none" else if (best.pinned) "pinned" else "chat"
+                checkpointKind = if (best == null) "none" else if (best.warm) "warm" else "chat"
                 session = best?.handle?.clone() ?: newSession(e, temperature)
                 setWorking(session)
                 checkCancelled()
@@ -478,7 +480,7 @@ object LiteRtBridge {
             session.runPrefill(listOf(InputData.Text(prefix.substring(reused))))
             checkCancelled()
             val tokens = lastPrefillTokens(session)?.let { it + (base?.tokens ?: 0) }
-            checkpoints.putPinned(prefix, samplerKey, session, tokens)
+            checkpoints.put(prefix, samplerKey, session, tokens, warm = true)
             kept = true
             val ms = SystemClock.elapsedRealtime() - t0
             Log.i(TAG, "warm backend=$backendName chars=${prefix.length} reusedChars=$reused evaluatedTokens=${tokens ?: "n/a"} ms=$ms")

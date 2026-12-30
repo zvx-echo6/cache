@@ -9,29 +9,29 @@ package com.happylittlellc.cache.litert
  * - An entry is (text, sampler key, handle). It can be reused only by a prompt head that starts with its text and has the same
  *   sampler key (the sampler is part of a session's state).
  * - [best] returns the longest such entry.
- * - One entry is pinned (the warm prefix). It is never evicted to make room; only a newer pinned entry replaces it, or [clear].
- * - The others are kept in at most [maxUnpinned] slots; the least recently used one is evicted first.
+ * - At most [maxEntries] are kept; the least recently used one is evicted first. There is no pinned entry: a warm prefix takes
+ *   a slot like any other and is replaced by later heads.
  * - Offsets are UTF-16 String indexes (Kotlin String lengths), as on the channel.
  */
-class CheckpointCache<T>(private val maxUnpinned: Int = 2, private val onEvict: (T) -> Unit) {
-    class Entry<T>(val text: String, val sampler: String, val handle: T, val pinned: Boolean, val tokens: Int?) {
+class CheckpointCache<T>(private val maxEntries: Int = 2, private val onEvict: (T) -> Unit) {
+    /** [warm]: the entry was put by a warm (only for the label in events and logs). */
+    class Entry<T>(val text: String, val sampler: String, val handle: T, val tokens: Int?, val warm: Boolean) {
         internal var lastUsed: Long = 0
     }
 
-    private var pinned: Entry<T>? = null
-    private val others = ArrayList<Entry<T>>()
+    private val entries = ArrayList<Entry<T>>()
     private var clock = 0L
 
-    /** Entries held, the pinned one included. */
-    val size: Int get() = others.size + (if (pinned != null) 1 else 0)
+    /** Entries held. */
+    val size: Int get() = entries.size
 
-    /** The texts held (pinned first), for logs and tests. */
-    fun texts(): List<String> = listOfNotNull(pinned?.text) + others.map { it.text }
+    /** The texts held, for logs and tests. */
+    fun texts(): List<String> = entries.map { it.text }
 
     /** The longest entry of this sampler whose text starts [head]; null when there is none. Marks it recently used. */
     fun best(sampler: String, head: String): Entry<T>? {
         var found: Entry<T>? = null
-        for (e in candidates()) {
+        for (e in entries) {
             if (e.sampler != sampler || e.text.length > head.length || !head.startsWith(e.text)) continue
             if (found == null || e.text.length > found.text.length) found = e
         }
@@ -39,50 +39,30 @@ class CheckpointCache<T>(private val maxUnpinned: Int = 2, private val onEvict: 
         return found
     }
 
-    /** The entry of this sampler that holds exactly [prefix] (a request starting with it needs no prefill of it), or null. */
-    fun covers(sampler: String, prefix: String): Entry<T>? = candidates().firstOrNull { it.sampler == sampler && it.text == prefix }
+    /** An entry of this sampler that already holds [prefix] (its text is the prefix or extends it), or null. */
+    fun covers(sampler: String, prefix: String): Entry<T>? = entries.firstOrNull { it.sampler == sampler && it.text.startsWith(prefix) }
 
     /**
-     * Keeps [handle] as the pinned entry, replacing (and evicting) the previous pinned one. An unpinned entry with the same
-     * text and sampler is evicted too, so the text is held once.
+     * Keeps [handle]; evicts the least recently used entries beyond [maxEntries]. When an entry already holds the same text and
+     * sampler, [handle] itself is evicted instead (the text is held once).
      */
-    fun putPinned(text: String, sampler: String, handle: T, tokens: Int? = null) {
-        val old = pinned
-        val dupe = others.firstOrNull { it.sampler == sampler && it.text == text }
-        if (dupe != null) {
-            others.remove(dupe)
-            onEvict(dupe.handle)
-        }
-        pinned = Entry(text, sampler, handle, true, tokens).also { it.lastUsed = ++clock }
-        if (old != null) onEvict(old.handle)
-    }
-
-    /**
-     * Keeps [handle] as an unpinned entry; evicts the least recently used unpinned ones beyond [maxUnpinned]. When the pinned or
-     * an unpinned entry already holds the same text and sampler, [handle] itself is evicted instead (the text is held once).
-     */
-    fun put(text: String, sampler: String, handle: T, tokens: Int? = null) {
-        if (candidates().any { it.sampler == sampler && it.text == text }) {
+    fun put(text: String, sampler: String, handle: T, tokens: Int? = null, warm: Boolean = false) {
+        if (entries.any { it.sampler == sampler && it.text == text }) {
             onEvict(handle)
             return
         }
-        others.add(Entry(text, sampler, handle, false, tokens).also { it.lastUsed = ++clock })
-        while (others.size > maxUnpinned) {
-            val victim = others.minByOrNull { it.lastUsed }!!
-            others.remove(victim)
+        entries.add(Entry(text, sampler, handle, tokens, warm).also { it.lastUsed = ++clock })
+        while (entries.size > maxEntries) {
+            val victim = entries.minByOrNull { it.lastUsed }!!
+            entries.remove(victim)
             onEvict(victim.handle)
         }
     }
 
-    /** Evicts everything, the pinned entry included. */
+    /** Evicts everything. */
     fun clear() {
-        val all = ArrayList<Entry<T>>()
-        pinned?.let { all.add(it) }
-        all.addAll(others)
-        pinned = null
-        others.clear()
+        val all = ArrayList(entries)
+        entries.clear()
         for (e in all) onEvict(e.handle)
     }
-
-    private fun candidates(): List<Entry<T>> = listOfNotNull(pinned) + others
 }

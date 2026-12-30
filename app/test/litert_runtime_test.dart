@@ -307,7 +307,7 @@ void main() {
       expect(prompt['messages'], hasLength(2));
       bridge.emit({'id': id, 'chunk': 'Hel'});
       bridge.emit({'id': id, 'chunk': 'lo'});
-      bridge.emit(doneEvent(id, reusedChars: 10, checkpoint: 'pinned'));
+      bridge.emit(doneEvent(id, reusedChars: 10, checkpoint: 'warm'));
       await run.done;
       expect(run.error, isNull);
       expect([for (final m in run.msgs) m.content], ['Hel', 'Hello', 'Hello']);
@@ -320,7 +320,7 @@ void main() {
       expect(f.startMs, 120);
       expect(f.firstTokenMs, 300);
       expect(f.totalMs, 900);
-      expect(f.prefixNote, 'LiteRT cpu reused 10 of $total tokens (checkpoint: pinned)');
+      expect(f.prefixNote, 'LiteRT cpu reused 10 of $total tokens (checkpoint: warm)');
       expect(f.cutByContext, isFalse);
     });
 
@@ -632,7 +632,7 @@ void main() {
     });
   });
 
-  group('warm (the pinned prefix)', () {
+  group('warm (the prompt start)', () {
     test('the prefix is the shared start of two probe renders, cut at the last control token inside it', () async {
       await loaded();
       bridge.onCall = (c) async => c.method == 'warm' ? {'outcome': 'read', 'tokens': 777} : null;
@@ -736,9 +736,9 @@ void main() {
       final r = await w;
       expect(r.joined, isTrue);
       expect(r.tokens, 40);
-      bridge.emit(doneEvent(bridge.lastGenId, reusedChars: 5, checkpoint: 'pinned'));
+      bridge.emit(doneEvent(bridge.lastGenId, reusedChars: 5, checkpoint: 'warm'));
       await q.done;
-      expect(q.msgs.last.prefixNote, contains('checkpoint: pinned'));
+      expect(q.msgs.last.prefixNote, contains('checkpoint: warm'));
       // the next read starts clean
       bridge.onCall = (c) async => {'outcome': 'covered'};
       expect((await rt.warm(warmRequest())).joined, isFalse);

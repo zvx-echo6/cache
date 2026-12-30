@@ -31,9 +31,9 @@ const int kLiteRtAnswerReserve = 512;
 ///   last control token starts (0: none): the head before it is prefilled into a checkpoint, the tail is streamed.
 ///   `checkpoint` false (a side question; default true): an existing checkpoint is reused, the head is not kept as a new one.
 /// - `warm {id: int, prefix: String, temperature: double?, checkOnly: bool}` -> `{outcome: 'covered'|'read'|'stopped', tokens: int?}`
-///   after the work is done (checkOnly: at once, in worker order). `prefix` is prefilled into the pinned checkpoint (never evicted;
-///   one per sampler). 'covered': a checkpoint holds it already. 'read': checkOnly says it still has to be read, otherwise it was
-///   read. 'stopped': cancelled before it was whole.
+///   after the work is done (checkOnly: at once, in worker order). `prefix` is prefilled into the bridge's one checkpoint slot (later
+///   question heads replace it). 'covered': the checkpoint holds it already, alone or extended. 'read': checkOnly says it still
+///   has to be read, otherwise it was read. 'stopped': cancelled before it was whole.
 /// - `cancel {id: int}` -> null: ends that request alone (a running one stops and answers a done event; a queued one is dropped
 ///   and answers a done event with `cancelled: true`; a warm answers its method result 'stopped'). An unknown id is ignored.
 /// - `stop` -> null: ends everything running or queued, the warm included.
@@ -41,7 +41,7 @@ const int kLiteRtAnswerReserve = 512;
 ///
 /// EventChannel `cache/litert/stream`, one map per event, each with the request's `id`:
 /// - `{id, chunk: String}`: text as the model writes it.
-/// - `{id, done: true, prefillMs: int, firstTokenMs: int (-1: none), totalMs: int, reusedChars: int, checkpoint: 'pinned'|'chat'|'none',
+/// - `{id, done: true, prefillMs: int, firstTokenMs: int (-1: none), totalMs: int, reusedChars: int, checkpoint: 'warm'|'chat'|'none',
 ///   chunks: int, cancelled: bool?, contextCut: bool?}`: the end (also after a cancel or the token cap).
 /// - `{id, error: String, code: String?}`: the end by failure; `code` 'context_full' when the model's token limit was reached.
 class LiteRtRuntime {
@@ -321,8 +321,9 @@ class LiteRtRuntime {
     return utf8.decode(Uint8List.sublistView(all, 0, math.min(bytes, all.length)), allowMalformed: true).length;
   }
 
-  /// Reads the start of the prompt that every question shares (the system prompt and the tool schemas) into the engine's pinned
-  /// checkpoint ahead of the first question ([request]: the app's warm request, no user message). [checkOnly]: only says whether a
+  /// Reads the start of the prompt that every question shares (the system prompt and the tool schemas) into the engine's
+  /// checkpoint slot ahead of the first question ([request]: the app's warm request, no user message). [checkOnly]: only says
+  /// whether a
   /// read is needed ([WarmOutcome.covered], or [WarmOutcome.read] with the tokens to read). It queues behind a running read in the
   /// engine; a question sent while it reads waits behind it and reuses it ([WarmResult.joined]). Never loads the model.
   Future<WarmResult> warm(Map<String, dynamic> request, {bool checkOnly = false}) async {
