@@ -753,6 +753,7 @@ class AppState extends ChangeNotifier {
         return info;
       }
     }
+    liteRtNote = null;
     await _unloadLiteRt();
     return session.load(path, nCtx: nCtx, repackWeights: kRepackChatWeightsForMeasurement, prefixDir: prefixDir, prereadMbps: benchOptions.prereadMbps, nUbatch: benchOptions.ubatch);
   }
