@@ -4,6 +4,7 @@ import 'dart:collection';
 import 'package:cache_voice/prepare.dart';
 
 import '../speaker.dart';
+import '../units.dart';
 import 'piece_builder.dart';
 import 'prompt_ahead.dart';
 import 'prompt_pieces.dart';
@@ -334,11 +335,19 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, Prepa
       if (b.isReady(parts[i])) {
         readyAtOnce++;
       } else {
-        // Why this piece was not ready: counts only, never the words.
+        // Why this piece was not ready: counts and distance wording only, never the words (they hold street names).
         final rank = b.wantedRank(parts[i]);
         final words = parts[i].trim().split(RegExp(r'\s+')).length;
+        final queued = b.isWanted(parts[i]) && rank != null;
+        String outside() {
+          String distance(String piece) => Fmt.spokenDistanceIn(piece) ?? 'none';
+          final nearest = b.nearestWanted(parts[i], n: 1);
+          return 'not in the prepared set of ${b.wantedCount} (its distance: ${distance(parts[i])}; '
+              'the nearest prepared one\'s: ${nearest.isEmpty ? 'none' : distance(nearest.first)})';
+        }
+
         missed.add('piece ${i + 1} of ${parts.length} ($words word${words == 1 ? '' : 's'}) was not ready: '
-            '${b.isWanted(parts[i]) && rank != null ? '${_ordinal(rank)} in the queue, not built yet' : 'not in the prepared set'}');
+            '${queued ? '${_ordinal(rank)} in the queue, not built yet' : outside()}');
       }
       final f = b.need(parts[i]);
       futures.add(f);
