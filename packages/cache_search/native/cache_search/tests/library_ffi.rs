@@ -1805,11 +1805,16 @@ fn mixed_fixture(name: &str) -> (TempDir, *mut Handle) {
         }))).collect());
         shard.flush().unwrap();
         drop(shard);
-        assert_eq!(build_index(&dir, &idx, 100)["state"], "done");
         let mut s = settings(default_leave_out(), true);
         s["library_id"] = json!(id);
         s["title"] = json!(title);
         s["embedding"]["model"] = json!(model);
+        // the index is built under this library's own id, or the open would not use it
+        let mut params = index_params(&dir, &idx, 100);
+        params["settings"] = s.clone();
+        let j = start_job(params);
+        assert_eq!(wait_not_running(j)["state"], "done");
+        unsafe { cs_job_free(j) };
         json!({"kind":"library","path":dir.to_str().unwrap(),"index_dir":idx.to_str().unwrap(),"settings":s})
     };
     let cfg = json!({"sources":[source("t", MODEL, "Manual", 12), source("k", "other.gguf", "Almanac", 3)]});
