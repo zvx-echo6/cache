@@ -37,6 +37,7 @@ import 'chat/ask_focus.dart';
 import 'chat/chat_controller.dart';
 import 'chat/chat_location.dart';
 import 'chat/prompt_read_ahead.dart';
+import 'litert/litert_flag.dart';
 import 'litert/litert_runtime.dart';
 import 'litert/litert_wiring.dart';
 import 'chat/system_prompt.dart' show isoWithOffset;
@@ -238,6 +239,10 @@ void main() {
   // The Kokoro US English lexicon bundled with the app (Apache-2.0, csukuangfj/kokoro-multi-lang-v1_0): its licence text.
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(['Kokoro US English lexicon (lexicon-us-en.txt)'], await rootBundle.loadString(kBundledLexiconLicenceAsset));
+  });
+  // LiteRT-LM, the .litertlm engine on Android and iPhone (Apache-2.0; not a pub package): its licence text.
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(['LiteRT-LM'], await rootBundle.loadString(kLiteRtLmLicenseAsset));
   });
   // Background updates of weather, alerts and fires (scheduled once something is switched on; see scheduleBackgroundUpdates).
   if (plat.isAndroid || plat.isIOS) backgroundReady = Workmanager().initialize(cacheBackgroundDispatcher);

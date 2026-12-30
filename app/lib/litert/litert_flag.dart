@@ -2,6 +2,9 @@ import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
+/// The licence text of LiteRT-LM v0.19.1 (Apache-2.0), shown under Open-source licenses.
+const String kLiteRtLmLicenseAsset = 'assets/litert/LiteRT-LM-LICENSE';
+
 /// The build's LiteRT switch: on unless built with `--dart-define=CACHE_LITERT=false`. An Android build turned off this way also takes
 /// the Gradle property `cacheLiteRt=false`, which leaves the engine out of the package.
 const bool kLiteRtBuild = bool.fromEnvironment('CACHE_LITERT', defaultValue: true);
