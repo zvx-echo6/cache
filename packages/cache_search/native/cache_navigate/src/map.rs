@@ -314,6 +314,24 @@ fn route_object(legs: &[impl std::borrow::Borrow<Directions>], ends: &[&MapEnd],
         "totals".into(),
         json!({"distance_m": round_py(total_m, 1), "duration_s": duration_s, "road_m": round_py(road_m, 1), "offroad_m": round_py(offroad_m, 1), "ascent_m": ascent, "descent_m": descent}),
     );
+    // A Drive route that goes on foot past the road end: how far, for the route preview's "N mi on foot" (the app words it in its units).
+    if mode == TravelMode::Drive {
+        let foot_m: f64 = segments.iter().filter(|s| s["travel"] == "foot").map(|s| s["distance_m"].as_f64().unwrap_or(0.0)).sum();
+        if foot_m > 0.0 {
+            o["totals"]["foot_m"] = json!(round_py(foot_m, 1));
+        }
+        // The unpaved road, and the track that may need 4WD or high clearance, of a Drive on tiles with track grade data, for the
+        // route note's "Includes N mi of unpaved road." and "Includes N mi of track that may need 4WD or high clearance." (the app
+        // words them in its units). Each total is given from UNPAVED_NOTE_MIN_M (100 m) up; without the track grade marker neither is.
+        let unpaved_m: f64 = legs.iter().map(|d| d.borrow().unpaved_km * 1000.0).sum();
+        if unpaved_m >= cache_offroad::directions::UNPAVED_NOTE_MIN_M {
+            o["totals"]["unpaved_m"] = json!(round_py(unpaved_m, 1));
+        }
+        let hov3_m: f64 = legs.iter().map(|d| d.borrow().hov3_km * 1000.0).sum();
+        if hov3_m >= cache_offroad::directions::UNPAVED_NOTE_MIN_M {
+            o["totals"]["hov3_m"] = json!(round_py(hov3_m, 1));
+        }
+    }
     o.insert("geometry".into(), json!(encode_polyline6(&pts)));
     o.insert("point_count".into(), json!(pts.len()));
     o.insert("segments".into(), Value::Array(segments));
@@ -1010,4 +1028,53 @@ pub(crate) fn tool_snapshot(d: &Directions, from: MapEnd, to: MapEnd, mode: Trav
     route.as_object_mut().expect("route object").insert("ok".into(), json!(true));
     route.as_object_mut().expect("route object").insert("alternatives".into(), json!([]));
     route
+}
+
+#[cfg(test)]
+mod foot_tests {
+    use super::*;
+    use cache_offroad::directions::EndInfo;
+
+    fn step(kind: &str, mode: Option<&str>, start: (f64, f64), end: (f64, f64), km: f64) -> Step {
+        Step {
+            index: 0, kind: kind.into(), type_: if kind == "road" { "continue".into() } else { "offroad".into() }, mode: mode.map(String::from),
+            street_names: vec![], streets: vec![], begin_streets: vec![], distance_m: None, distance_km: km, distance_mi: km * 0.621371,
+            duration_s: 60, bearing_deg: Some(90), cardinal: Some("E".into()), elev_gain_m: None, elev_loss_m: None, grade_class: None,
+            terrain: None, start, end, instruction: None, follow: None, lanes: vec![],
+        }
+    }
+
+    fn directions(mode: TravelMode, tail_mode: &str) -> Directions {
+        let pts = [(42.5, -113.8), (42.5, -113.79), (42.5, -113.78)];
+        let steps = vec![step("road", None, pts[0], pts[1], 0.82), step("offroad", Some(tail_mode), pts[1], pts[2], 0.82)];
+        let e = |p: (f64, f64)| EndInfo { lat: p.0, lon: p.1, snap_distance_m: 0, public_road: false };
+        Directions {
+            ok: true, route_id: "t".into(), mode, from: Some(e(pts[0])), to: Some(e(pts[2])), distance_km: 1.64, distance_mi: 1.02, duration_s: 120,
+            major_roads: vec![], steps, shape: encode_polyline6(&pts), routing: "offroad".into(), leg_params: (150.0, 60.0, 150.0),
+            warnings: vec![], errors: vec![], notes: vec![], data_gap: false, unpaved_km: 0.0, hov3_km: 0.0,
+        }
+    }
+
+    fn end(lat: f64, lon: f64) -> MapEnd {
+        MapEnd { id: None, name: None, lat, lon, osm_category: None, arrival: None }
+    }
+
+    #[test]
+    fn a_drive_with_a_foot_tail_reports_the_foot_distance_and_other_routes_do_not() {
+        let (a, b) = (end(42.5, -113.8), end(42.5, -113.78));
+        let drive = route_object(&[directions(TravelMode::Drive, "foot")], &[&a, &b], TravelMode::Drive, Boundary::Pragmatic, true);
+        let foot = drive["totals"]["foot_m"].as_f64().expect("foot_m on a drive with a foot tail");
+        assert!((foot - drive["totals"]["offroad_m"].as_f64().unwrap()).abs() < 1.0, "{foot}");
+        assert!(foot > 800.0, "{foot}");
+        // a road-only drive has none
+        let mut road = directions(TravelMode::Drive, "foot");
+        road.steps.truncate(1);
+        let road = route_object(&[road], &[&a, &b], TravelMode::Drive, Boundary::Pragmatic, true);
+        assert!(road["totals"].get("foot_m").is_none());
+        // a tail that is not on foot, and the other modes, say nothing
+        let moto = route_object(&[directions(TravelMode::Drive, "4w")], &[&a, &b], TravelMode::Drive, Boundary::Pragmatic, true);
+        assert!(moto["totals"].get("foot_m").is_none());
+        let bike = route_object(&[directions(TravelMode::Bike, "foot")], &[&a, &b], TravelMode::Bike, Boundary::Pragmatic, true);
+        assert!(bike["totals"].get("foot_m").is_none());
+    }
 }

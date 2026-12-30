@@ -4,6 +4,9 @@ import 'dart:collection';
 import 'package:cache_voice/prepare.dart';
 
 import '../speaker.dart';
+import 'piece_builder.dart';
+import 'prompt_ahead.dart';
+import 'prompt_pieces.dart';
 
 /// The navigation voice: Piper's Joe, made on the phone ([SpeechEngine]) and played with the navigation guidance usage
 /// ([PcmPlayer]). Same contract as [FlutterTtsSpeaker]: prompts queue and are said in order, [stop] empties the queue and stops what
@@ -18,7 +21,7 @@ import '../speaker.dart';
 /// preview closed without a start. It holds hundreds of MB while loaded.
 ///
 /// The first prompt of a guidance waits up to [openingWait] for a voice that is still loading; after that the phone's voice says it.
-class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
+class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker, PreparingSpeaker {
   PiperSpeaker({
     required this.fallback,
     required this.engine,
@@ -29,10 +32,25 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
     this.reloadEvery = const Duration(minutes: 1),
     this.previewHold = const Duration(minutes: 2),
     this.openingWait = const Duration(milliseconds: 1500),
-  }) : _clock = clock ?? DateTime.now {
+    bool prepareAhead = false,
+    int ahead = 4,
+  })  : _clock = clock ?? DateTime.now,
+        _ahead = AheadQueue(ahead: ahead) {
     final f = fallback;
     if (f is IdleSpeaker) f.onIdle = _fallbackIdle;
+    if (prepareAhead) {
+      pieces = PieceBuilder(build: (piece) => engine.synthesize(expandRoadRefs(piece)), canBuild: () => engine.isLoaded, log: log);
+    }
   }
+
+  /// Builds and keeps the audio of prompt pieces ahead of time (null for a voice that makes each prompt when it is said, as Joe
+  /// does). Prompts are split into pieces ([splitPrompt]); a prompt whose pieces are ready plays at once, and one that is not
+  /// plays its first piece as soon as it is built while the rest are built behind it.
+  PieceBuilder? pieces;
+  final AheadQueue _ahead;
+
+  /// Called when a prompt goes to the fallback voice because this voice cannot say it (not downloaded, not loaded, failed).
+  void Function(bool loading)? onFallback;
 
   /// The phone's own voice.
   final Speaker fallback;
@@ -151,15 +169,53 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
     await _unloadNow();
   }
 
+  @override
+  void planRoute(RoutePrompts route) {
+    _ahead.plan(route);
+    _refreshAhead();
+  }
+
+  /// The route's prompts worked out again (voice notes arrived): what is prepared follows them, from the same maneuver on.
+  void replanRoute(RoutePrompts route) {
+    _ahead.replan(route);
+    _refreshAhead();
+  }
+
+  @override
+  void advanceTo(int maneuverKey) {
+    _ahead.advance(maneuverKey);
+    _refreshAhead();
+  }
+
+  @override
+  void dropPlan() {
+    _ahead.clear();
+    pieces?.clear();
+  }
+
+  /// The pieces of the prompts wanted now, in the order they are needed, to be built behind whatever is being said.
+  void _refreshAhead() {
+    final b = pieces;
+    if (b == null) return;
+    final seen = <String>{};
+    b.want([
+      for (final prompt in _ahead.wanted)
+        for (final piece in splitPrompt(prompt))
+          if (seen.add(piece)) piece,
+    ]);
+  }
+
   Future<void> _unloadNow() async {
     _unloadTimer?.cancel();
     _unloadTimer = null;
     final loading = _loading;
     if (loading != null) await loading;
     if (_guiding || _routeShown) return;
+    pieces?.abort();
+    final wasLoaded = engine.isLoaded;
     try {
       await engine.unload();
-      log?.call('Voice: unloaded');
+      if (wasLoaded) log?.call('Voice: unloaded');
     } catch (e) {
       log?.call('Voice: unloading failed (${_why(e)})');
     }
@@ -177,6 +233,9 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
       _lastLoad = _clock();
       try {
         await engine.load(v);
+        // The first prompts of the route are built now, while the route is shown, so Start has nothing to wait for.
+        _refreshAhead();
+        pieces?.kick();
       } catch (e) {
         log?.call("Voice: the voice could not be loaded, the phone's voice speaks (${_why(e)})");
       } finally {
@@ -225,9 +284,17 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
     } else if (!engine.isLoaded) {
       reason = _loading != null ? 'the voice is still loading' : 'the voice is not loaded';
       if (_guiding) _maybeReload();
+    } else if (pieces != null) {
+      final r = await _sayPieces(text, live);
+      if (r.fallbackText == null) return r.played;
+      reason = r.why!;
+      if (_guiding) _maybeReload();
+      log?.call("Voice: the phone's voice says this prompt: $reason");
+      onFallback?.call(false);
+      return _viaFallback(r.fallbackText!, live, guarded: isCurrent != null);
     } else {
       try {
-        final audio = await engine.synthesize(text);
+        final audio = await engine.synthesize(expandRoadRefs(text));
         if (!live() || audio.isEmpty) return false;
         return await player.play(audio);
       } catch (e) {
@@ -237,8 +304,73 @@ class PiperSpeaker implements GuardedSpeaker, TrackedSpeaker, IdleSpeaker {
       }
     }
     log?.call("Voice: the phone's voice says this prompt: $reason");
+    onFallback?.call(_loading != null);
     return _viaFallback(text, live, guarded: isCurrent != null);
   }
+
+  /// Says [text] from its pieces: every piece is asked for in order (a ready one at once, the others built before any piece that is
+  /// only wanted ahead), the pieces that are ready play together, and the first plays as soon as it is there while the rest are
+  /// built behind it. When a piece cannot be built, what is left of the prompt goes to the fallback voice ([fallbackText]).
+  Future<({bool played, String? fallbackText, String? why})> _sayPieces(String text, bool Function() live) async {
+    final parts = splitPrompt(text);
+    if (parts.isEmpty) return (played: false, fallbackText: null, why: null);
+    final b = pieces!;
+    final sw = Stopwatch()..start();
+    final got = List<PcmAudio?>.filled(parts.length, null);
+    final futures = <Future<PcmAudio>>[];
+    var readyAtOnce = 0;
+    final missed = <String>[];
+    for (var i = 0; i < parts.length; i++) {
+      if (b.isReady(parts[i])) {
+        readyAtOnce++;
+      } else {
+        // Why this piece was not ready: counts only, never the words.
+        final rank = b.wantedRank(parts[i]);
+        final words = parts[i].trim().split(RegExp(r'\s+')).length;
+        missed.add('piece ${i + 1} of ${parts.length} ($words word${words == 1 ? '' : 's'}) was not ready: '
+            '${b.isWanted(parts[i]) && rank != null ? '${_ordinal(rank)} in the queue, not built yet' : 'not in the prepared set'}');
+      }
+      final f = b.need(parts[i]);
+      futures.add(f);
+      f.then<void>((a) => got[i] = a, onError: (Object _) {});
+    }
+    var i = 0, gaps = 0;
+    int? firstMs;
+    while (i < parts.length) {
+      final before = sw.elapsedMilliseconds;
+      try {
+        await futures[i];
+      } catch (e) {
+        if (!live()) return (played: false, fallbackText: null, why: null);
+        return (played: false, fallbackText: parts.sublist(i).join(' '), why: 'the voice failed on a prompt (${_why(e)})');
+      }
+      if (!live()) return (played: false, fallbackText: null, why: null);
+      if (i > 0 && sw.elapsedMilliseconds - before > 50) gaps++;
+      final chunk = <PcmAudio>[await futures[i]];
+      var j = i + 1;
+      while (j < parts.length && (got[j] ?? b.audio(parts[j])) != null) {
+        chunk.add((got[j] ?? b.audio(parts[j]))!);
+        j++;
+      }
+      firstMs ??= sw.elapsedMilliseconds;
+      final ok = await player.play(mergeAudio(chunk));
+      if (!ok || !live()) return (played: false, fallbackText: null, why: null);
+      i = j;
+    }
+    for (final m in missed) {
+      log?.call('Voice: $m');
+    }
+    log?.call('Voice: a prompt of ${parts.length} piece${parts.length == 1 ? '' : 's'} ($readyAtOnce ready when asked): first sound after '
+        '${firstMs}ms, $gaps wait${gaps == 1 ? '' : 's'} between pieces');
+    return (played: true, fallbackText: null, why: null);
+  }
+
+  static String _ordinal(int n) => switch (n) {
+        1 => '1st',
+        2 => '2nd',
+        3 => '3rd',
+        _ => '${n}th',
+      };
 
   /// A reload after a failure, at most once per [reloadEvery].
   void _maybeReload() {

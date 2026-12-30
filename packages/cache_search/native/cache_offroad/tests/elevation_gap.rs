@@ -67,7 +67,7 @@ impl ElevationSource for Hole<'_> {
 
 fn route(elev: &dyn ElevationSource, pack: &MemPack) -> Directions {
     let v = NoRoads;
-    let env = Env { pack, elevation: elev, valhalla: &v, options: Default::default(), namer: None, version: "t".into() };
+    let env = Env { pack, elevation: elev, valhalla: &v, options: Default::default(), namer: None, version: "t".into(), track_grade: false };
     env.directions(&DirectionsRequest::new(FROM, TO, TravelMode::OffroadFoot))
 }
 
@@ -122,7 +122,7 @@ fn a_failed_access_rules_query_is_missing_data_not_no_restrictions() {
     let (w, _) = world();
     let v = NoRoads;
     let broken = BrokenRules(&w);
-    let env = Env { pack: &broken, elevation: &w, valhalla: &v, options: Default::default(), namer: None, version: "t".into() };
+    let env = Env { pack: &broken, elevation: &w, valhalla: &v, options: Default::default(), namer: None, version: "t".into(), track_grade: false };
     let d = env.directions(&DirectionsRequest::new(FROM, TO, TravelMode::OffroadFoot));
     assert!(d.ok, "the route still comes back: {:?}", d.errors);
     assert!(d.data_gap);
@@ -163,7 +163,7 @@ fn a_pack_tile_the_pack_says_is_missing_in_the_corridor_is_missing_data() {
     let v = NoRoads;
     let rect = (mid.0 - 30, mid.1 - 30, mid.0 + 30, mid.1 + 30);
     let p = MissingPackTiles(&w, rect);
-    let env = Env { pack: &p, elevation: &w, valhalla: &v, options: Default::default(), namer: None, version: "t".into() };
+    let env = Env { pack: &p, elevation: &w, valhalla: &v, options: Default::default(), namer: None, version: "t".into(), track_grade: false };
     let d = env.directions(&DirectionsRequest::new(FROM, TO, TravelMode::OffroadFoot));
     assert!(d.ok, "{:?}", d.errors);
     assert!(d.data_gap);

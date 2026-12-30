@@ -81,6 +81,10 @@ pub struct RouteRequest {
     /// Explicit seed modes (foot is always added); override the category / spatial seeding when set.
     pub start_modes: Option<Vec<Mode>>,
     pub end_modes: Option<Vec<Mode>>,
+    /// Auto only: the modes a route may use at all (foot is always added). Mode changes into any other mode are left out of the
+    /// search, so a route seeded `[Vehicle]` to `[Foot]` cannot pass through 2w or 4w on the way. None = no limit (the faithful port).
+    /// Drive's tail past the road end sets it to vehicle and foot.
+    pub limit_modes: Option<Vec<Mode>>,
     /// (month, day) for seasonal MVUM checks; None = no seasonal check (what the reference server's API does).
     pub mvum_on_date: Option<(u32, u32)>,
     /// Record per-cell path detail (elevation, class, trail, step time) for directions.
@@ -90,7 +94,7 @@ pub struct RouteRequest {
 }
 impl RouteRequest {
     pub fn new(start: (f64, f64), end: (f64, f64), mode: RequestMode, boundary: Boundary) -> Self {
-        RouteRequest { start, end, mode, boundary, network_affinity: None, start_category: None, end_category: None, start_modes: None, end_modes: None, mvum_on_date: None, collect_detail: false, variant: Variant::Standard }
+        RouteRequest { start, end, mode, boundary, network_affinity: None, start_category: None, end_category: None, start_modes: None, end_modes: None, limit_modes: None, mvum_on_date: None, collect_detail: false, variant: Variant::Standard }
     }
 }
 
@@ -582,6 +586,10 @@ impl<'a> Router<'a> {
             Some(&trails), Some(&elevation), self.opts.transition_buffer_m).map_err(RouteError::Terrain)?;
         if let RequestMode::Single(_) = req.mode {
             tc.retain(|t| origin_set.contains(&t.2) && origin_set.contains(&t.3));
+        }
+        if let (RequestMode::Auto, Some(limit)) = (req.mode, &req.limit_modes) {
+            let allowed: BTreeSet<usize> = limit.iter().map(|m| m.idx()).chain([Mode::Foot.idx()]).collect();
+            tc.retain(|t| allowed.contains(&t.2) && allowed.contains(&t.3));
         }
         let ms_transitions = t2.elapsed().as_millis();
         let trans_rows: Vec<i64> = tc.iter().map(|t| t.0).collect();

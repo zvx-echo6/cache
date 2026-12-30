@@ -26,6 +26,7 @@ import 'nav_position.dart';
 import 'route_choices.dart';
 import 'saved_first.dart';
 import 'speaker.dart';
+import 'voice/prompt_ahead.dart' show RoutePrompts;
 import 'ui/lane_strip.dart' show lanesToShow;
 import 'voice_guidance/voice_callouts.dart' show hazardNotesFrom, rankRoadNote;
 import 'voice_guidance/voice_crests.dart';
@@ -656,6 +657,22 @@ class NavState extends ChangeNotifier {
 
   bool get available => backend.available;
   bool get guiding => phase == NavPhase.guiding;
+
+  /// Every prompt the route shown or followed may say, for the voice to have ready (null when there is no usable route).
+  RoutePrompts? promptPlan() {
+    final r = route;
+    if (r == null || !r.ok || r.maneuvers.isEmpty) return null;
+    // While guiding, the lines the voice layer adds (lane clause, "then ..." tail, landmark) come from the shared scheduler, asked
+    // read-only ([GuidanceEngine.dry]); before Start the notes are not here yet, so a scratch scheduler stands in (lanes and tails
+    // do not need them, and a stale landmark of an earlier route can never be prepared).
+    final v = guiding ? voice : VoiceScheduler();
+    return GuidanceEngine(fmt: fmt, mode: r.mode, destination: r.destinationName, voice: v, maneuvers: r.maneuvers, dry: true).promptsFor(r);
+  }
+
+  /// Counts the voice notes that have arrived for the route being followed: they come after Start and change the lines the voice
+  /// may say, so the voice prepares them again (see NavVoice).
+  int get voiceNotesRevision => _voiceNotesRevision;
+  int _voiceNotesRevision = 0;
 
   Fix? get fix => location.fix;
 
@@ -1857,7 +1874,11 @@ class NavState extends ChangeNotifier {
         travel: _voiceTravel(r.mode),
         hiddenPlaceIds: hidden.toList()..sort(),
       );
-      if (current()) voice.setNotes(notes);
+      if (current()) {
+        voice.setNotes(notes);
+        _voiceNotesRevision++;
+        notifyListeners();
+      }
     } catch (_) {
       // No notes is a plain route: the prompts are as they were.
     }

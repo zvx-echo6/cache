@@ -498,7 +498,7 @@ mod direction_tests {
             warnings: vec![],
             errors: vec![],
             notes: vec![],
-            data_gap: false,
+            data_gap: false, unpaved_km: 0.0, hov3_km: 0.0,
         }
     }
 
@@ -538,6 +538,16 @@ mod direction_tests {
         d.warnings = vec![gap("from", false), gap("to", true)];
         let r: Vec<Value> = warnings(&d, true, 100.0).iter().map(|w| w["reason"].clone()).collect();
         assert_eq!(r, [json!("not_downloaded"), json!("no_way_found")]);
+    }
+
+    #[test]
+    fn track_advisories_add_no_warning() {
+        // unpaved and 4WD-marked road are totals for the route note, never a warning and never a stop
+        let mut d = directions(1.0, 0.62, vec![], vec![]);
+        d.unpaved_km = 3.0;
+        d.hov3_km = 1.5;
+        assert!(warnings(&d, false, 100.0).is_empty());
+        assert!(warnings(&d, true, 100.0).is_empty());
     }
 
     #[test]
@@ -586,7 +596,7 @@ mod direction_tests {
             warnings: vec![],
             errors: vec![],
             notes: vec![],
-            data_gap: false,
+            data_gap: false, unpaved_km: 0.0, hov3_km: 0.0,
         };
         let w = warnings(&d, false, 150.0);
         assert_eq!(w.len(), 1, "{w:?}");
@@ -614,7 +624,7 @@ mod direction_tests {
             warnings: vec![],
             errors: vec![],
             notes: vec![],
-            data_gap: false,
+            data_gap: false, unpaved_km: 0.0, hov3_km: 0.0,
         };
         let from = Resolved::point("Boise".into(), 43.6150, -116.2023);
         let to = Resolved::point("Nampa".into(), 43.5407, -116.5635);

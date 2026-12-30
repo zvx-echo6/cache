@@ -13,7 +13,7 @@ use crate::offroad_legs::*;
 use crate::pack::PackSource;
 use crate::router::{Boundary, RequestMode, RouteError, RouteOptions, RouteRequest, Router};
 use crate::snap::{plan_end, route_planned_with, EndPlan};
-use crate::valhalla::{decode_polyline6, encode_polyline6, CostingOpts, Maneuver, RouteEnd, Valhalla, ValhallaError};
+use crate::valhalla::{decode_polyline6, encode_polyline6, CostingOpts, EndOptions, Maneuver, RouteEnd, Valhalla, ValhallaError};
 use serde_json::{json, Value};
 
 /// A road piece of a route: its steps, its points, its maneuvers and its length.
@@ -24,6 +24,10 @@ type RoadPiece = (Vec<Step>, Vec<(f64, f64)>, Vec<Maneuver>, f64);
 type OffroadPiece = (Vec<Step>, Vec<(f64, f64)>, f64, bool);
 
 pub const DEFAULT_OFFROAD_SNAP_M: f64 = 150.0;
+/// Drive, destination end: the trip is a plain road drive (no off-road tail) when a drivable road that is not a track lies within
+/// this many metres of the destination. Otherwise it drives to the road end and goes on foot (vehicle on roads, then foot only).
+/// One number for every destination: nothing about the kind of place is read.
+pub const DRIVE_END_ROAD_M: f64 = 150.0;
 pub const DEFAULT_MERGE_BEARING_DEG: f64 = 60.0;
 pub const DEFAULT_MIN_LEG_M: f64 = 150.0;
 /// Where the Valhalla tiles end, (S, W, N, E): the reference server's North America default.
@@ -248,6 +252,20 @@ pub struct Directions {
     pub notes: Vec<String>,
     /// Part of the off-road data the route needed was missing (see `router::RouteResult::data_gap`); the route went around it.
     pub data_gap: bool,
+    /// Drive on tiles with track grade data: km of the road route that are unpaved (compacted surface or worse).
+    pub unpaved_km: f64,
+    /// Drive on tiles with track grade data: km of the road route on edges the track grade Lua marked "may need 4WD or high
+    /// clearance" (`hov_type` HOV-3). An advisory only: the route is never cut or refused for it.
+    pub hov3_km: f64,
+}
+
+/// Unpaved road (and, separately, 4WD-marked track) below this many metres is not mentioned in the route note.
+pub const UNPAVED_NOTE_MIN_M: f64 = 100.0;
+
+/// What the road route of a Drive passes over: unpaved km and 4WD-marked km.
+struct CarCheck {
+    unpaved_km: f64,
+    hov3_km: f64,
 }
 
 impl DirectionsRequest {
@@ -420,6 +438,8 @@ pub struct Env<'a> {
     pub namer: Option<Namer<'a>>,
     /// Mixed into route_id (the reference server: the git sha).
     pub version: String,
+    /// The routing tiles carry the track grade marks (`track_grade: 1` in their current.json). Without it the Drive's unpaved and 4WD-track totals are not counted.
+    pub track_grade: bool,
 }
 
 pub struct Assembled {
@@ -436,8 +456,14 @@ impl Env<'_> {
         self.valhalla.route_with(&RouteEnd::at(frm), &RouteEnd::at(to), costing, opts).map_err(|e| valhalla_failure(&e, frm, to))
     }
 
-    fn run_offroad_router(&self, frm: (f64, f64), to: (f64, f64), req: &DirectionsRequest, from_cat: Option<&String>, to_cat: Option<&String>) -> Result<crate::router::RouteResult, RouteError> {
+    /// `drive_tail`: the tail past the road end of a Drive route: vehicle on roads, then foot only (no 2w, no 4w).
+    fn run_offroad_router(&self, frm: (f64, f64), to: (f64, f64), req: &DirectionsRequest, from_cat: Option<&String>, to_cat: Option<&String>, drive_tail: bool) -> Result<crate::router::RouteResult, RouteError> {
         let mut rr = RouteRequest::new(frm, to, req.mode.router_mode(), req.boundary);
+        if drive_tail && req.mode == TravelMode::Drive {
+            rr.start_modes = Some(vec![Mode::Vehicle]);
+            rr.end_modes = Some(vec![Mode::Foot]);
+            rr.limit_modes = Some(vec![Mode::Vehicle, Mode::Foot]);
+        }
         rr.collect_detail = true;
         rr.variant = req.mode.variant();
         rr.start_category = from_cat.cloned();
@@ -500,6 +526,38 @@ impl Env<'_> {
         Ok(Assembled { steps, shape, maneuvers, km: raw_m / 1000.0 })
     }
 
+    /// Drive: is there a drivable road that is not a track within [`DRIVE_END_ROAD_M`] of `p`? Reads every edge of the road
+    /// router (auto costing) within that radius and ignores `use` = track. When the router lists none (it cannot say, or there is
+    /// nothing within the radius) the distance of the route's own end, `road_end`, decides.
+    fn drive_end_on_road(&self, p: (f64, f64), road_end: (f64, f64)) -> bool {
+        let near = self.valhalla.candidates(p.0, p.1, "auto", &EndOptions { radius_m: Some(DRIVE_END_ROAD_M.ceil() as u32), ..Default::default() });
+        if near.is_empty() {
+            return haversine_m(p.0, p.1, road_end.0, road_end.1) <= DRIVE_END_ROAD_M;
+        }
+        near.iter().any(|c| c.distance_m <= DRIVE_END_ROAD_M && c.use_.as_deref() != Some("track"))
+    }
+
+    /// Drive on tiles with track grade data: walk the route's own edges (`trace_route`, edge_walk) and add up the unpaved km and the
+    /// km marked "may need 4WD or high clearance" (`hov_type` "HOV-3" from the track grade Lua). Advisories only; the route is never
+    /// changed. None when the edges cannot be read (no advisory is shown).
+    fn car_check(&self, trip: &crate::valhalla::Trip) -> Option<CarCheck> {
+        let trace = self.valhalla.trace_route(&trip.shape_encoded).ok()?;
+        if trace.edges.is_empty() {
+            return None;
+        }
+        let (mut unpaved_km, mut hov3_km) = (0.0, 0.0);
+        for e in &trace.edges {
+            let len = e.length_km.unwrap_or(0.0);
+            if e.may_need_4wd() {
+                hov3_km += len;
+            }
+            if e.unpaved == Some(true) {
+                unpaved_km += len;
+            }
+        }
+        Some(CarCheck { unpaved_km, hov3_km })
+    }
+
     fn offroad_error(e: &RouteError) -> DirectionsError {
         match e {
             RouteError::TooLong { .. } => DirectionsError::new("route_too_long", e.to_string()),
@@ -508,7 +566,7 @@ impl Env<'_> {
     }
 
     fn last_mile(&self, a: (f64, f64), b: (f64, f64), req: &DirectionsRequest, after_road: bool, from_cat: Option<&String>, to_cat: Option<&String>) -> ADirResult<OffroadPiece> {
-        let result = self.run_offroad_router(a, b, req, from_cat, to_cat).map_err(|e| Self::offroad_error(&e))?;
+        let result = self.run_offroad_router(a, b, req, from_cat, to_cat, after_road).map_err(|e| Self::offroad_error(&e))?;
         let mut pieces = req.mode.pieces(&result);
         if after_road {
             if let Some(p) = pieces.first_mut() {
@@ -528,12 +586,12 @@ impl Env<'_> {
         Directions {
             ok: false, route_id: rid.into(), mode: req.mode, from: None, to: None, distance_km: 0.0, distance_mi: 0.0,
             duration_s: 0, major_roads: vec![], steps: vec![], shape: String::new(), routing: String::new(),
-            leg_params: (req.offroad_snap_m, req.merge_bearing_deg, req.min_leg_m), warnings: vec![], errors: vec![e], notes: vec![], data_gap: false,
+            leg_params: (req.offroad_snap_m, req.merge_bearing_deg, req.min_leg_m), warnings: vec![], errors: vec![e], notes: vec![], data_gap: false, unpaved_km: 0.0, hov3_km: 0.0,
         }
     }
 
     fn offroad_response(&self, req: &DirectionsRequest, rid: &str) -> Directions {
-        let result = match self.run_offroad_router(req.from, req.to, req, req.from_category.as_ref(), req.to_category.as_ref()) {
+        let result = match self.run_offroad_router(req.from, req.to, req, req.from_category.as_ref(), req.to_category.as_ref(), false) {
             Ok(r) => r,
             Err(e) => return self.fail(req, rid, Self::offroad_error(&e)),
         };
@@ -566,6 +624,8 @@ impl Env<'_> {
             errors: vec![],
             notes: result.notes.clone(),
             data_gap: result.data_gap,
+            unpaved_km: 0.0,
+            hov3_km: 0.0,
         }
     }
 
@@ -634,6 +694,14 @@ impl Env<'_> {
         if trip.shape.is_empty() || trip.maneuvers.is_empty() {
             return self.fail(req, &rid, DirectionsError::new("no_route", "No route found"));
         }
+        // Drive on tiles with track grade data: count the unpaved road and the track that may need 4WD (advisories; the route is not changed).
+        let (mut unpaved_km, mut hov3_km) = (0.0, 0.0);
+        if req.mode == TravelMode::Drive && self.track_grade {
+            if let Some(chk) = self.car_check(&trip) {
+                unpaved_km = chk.unpaved_km;
+                hov3_km = chk.hov3_km;
+            }
+        }
         let shape = trip.shape.clone();
         let mut steps = build_steps(&trip.maneuvers, &shape);
         let mut km = trip.length_km;
@@ -649,7 +717,14 @@ impl Env<'_> {
         if req.offroad == OffroadChoice::Auto {
             let (mut lead, mut tail) = (None, None);
             for (end, p, road, public) in [("from", req.from, shape[0], public_road.0), ("to", req.to, *shape.last().unwrap(), public_road.1)] {
-                if public || haversine_m(p.0, p.1, road.0, road.1) <= req.offroad_snap_m {
+                // Drive's destination: a drivable non-track road within DRIVE_END_ROAD_M makes it a plain road drive. Every other end
+                // (the start, and the other modes) keeps the distance of the route's own road snap.
+                let on_road = if end == "to" && req.mode == TravelMode::Drive {
+                    self.drive_end_on_road(p, road)
+                } else {
+                    haversine_m(p.0, p.1, road.0, road.1) <= req.offroad_snap_m
+                };
+                if public || on_road {
                     continue;
                 }
                 let (a, b) = if end == "from" { (p, road) } else { (road, p) };
@@ -728,6 +803,8 @@ impl Env<'_> {
             errors: vec![],
             notes: vec![],
             data_gap,
+            unpaved_km,
+            hov3_km,
         }
     }
 }
