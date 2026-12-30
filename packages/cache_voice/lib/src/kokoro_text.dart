@@ -85,7 +85,7 @@ const List<(String, String)> _espeakToKokoro = [
 ];
 
 final RegExp _langSwitch = RegExp(r'\([^)]+\)');
-final RegExp _initialism = RegExp(r'^((?:[A-Za-z]\.){2,})([,;:!?"”)]*)$');
+final RegExp _initialism = RegExp(r'^((?:[A-Za-z]\.){2,})([,;:!?."”)]*)$');
 
 /// What a text became.
 class KokoroPhonemes {
@@ -130,7 +130,7 @@ class KokoroPhonemizer {
       current = StringBuffer();
     }
 
-    for (final chunk in expandRoadRefs(text).split(RegExp(r'\s+'))) {
+    for (final chunk in expandRoadRefs(text, isWord: lexicon.contains).split(RegExp(r'\s+'))) {
       if (chunk.isEmpty) continue;
       // An initialism ("U.S.") is its letters, said one by one; its dots are not the end of a sentence.
       final initialism = _initialism.firstMatch(chunk);
@@ -154,7 +154,7 @@ class KokoroPhonemizer {
         var ended = false;
         for (final r in (initialism[2] ?? '').split('')) {
           current.write(_known(r));
-          if ('!?'.contains(r)) ended = true;
+          if ('!?.'.contains(r)) ended = true;
         }
         if (ended) {
           closeSentence();
