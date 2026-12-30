@@ -387,7 +387,7 @@ fn analyzed(an: &mut TextAnalyzer, text: &str) -> Vec<String> {
 }
 
 /// The distinct words of the query, lowercased and split the way the indexes split text.
-fn query_words(query: &str) -> Vec<String> {
+pub(crate) fn query_words(query: &str) -> Vec<String> {
     let mut an = TextAnalyzer::builder(SimpleTokenizer::default()).filter(RemoveLongFilter::limit(40)).filter(LowerCaser).build();
     let mut out: Vec<String> = Vec::new();
     for w in analyzed(&mut an, query) {

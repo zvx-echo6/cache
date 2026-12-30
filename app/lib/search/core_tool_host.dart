@@ -14,7 +14,7 @@ import 'core_numbering.dart';
 /// through the core's dispatch (cs_tool). It numbers sources in the chat's [CoreNumbering] conversation, which
 /// is the one saved and restored with the chat; that numbering is freed by the loop, not here.
 class CoreToolHost implements ToolHost {
-  CoreToolHost({required this.core, required this.numbering, this.lookupRoute, this.queryVector, this.runAction, this.onWebSearch, this.diagnostics});
+  CoreToolHost({required this.core, required this.numbering, this.lookupRoute, this.queryVector, this.runAction, this.onWebSearch, this.diagnostics, this.snippetChars, this.maxChars});
 
   final SearchCore core;
   final DiagnosticRecorderGetter? diagnostics;
@@ -24,6 +24,11 @@ class CoreToolHost implements ToolHost {
   /// The query vector of a `search` call, made with the app's search model (null: the search runs on keywords). It goes
   /// to the core with the call as `query_vector`, which is not one of the arguments the model gives.
   final Future<QueryVector?> Function(String query)? queryVector;
+
+  /// Shorter tool results, host-only like the query vector: `snippet_chars` goes with a `search` call, `max_chars` with a
+  /// `read` call. Null: the core's own sizes.
+  final int? snippetChars;
+  final int? maxChars;
 
   /// Runs a read or open action the core handed back from an `act` call (host_run) and returns the contract's tool result
   /// (ActionRegistry.run: `{"ok":true,"status":"done",...,"result"}` or `{"ok":false,"status":"failed",...,"error"}`). Null: the
@@ -88,13 +93,16 @@ class CoreToolHost implements ToolHost {
   Future<HostToolResult> _call(String name, Map<String, dynamic> args, DateTime now, DiagnosticSpan? span) async {
     var outcome = DiagnosticOutcome.completedUnknown;
     try {
-      var sent = args;
+      // the result sizes are the host's alone: one a model wrote is dropped
+      var sent = name == 'search' || name == 'read' ? ({...args}..remove('snippet_chars')..remove('max_chars')) : args;
       final query = args['query'];
       final timing = Stopwatch()..start();
       if (name == 'search' && query is String && queryVector != null) {
         final v = await queryVector!(query);
-        if (v != null) sent = {...args, 'query_vector': v.toJson()};
+        if (v != null) sent = {...sent, 'query_vector': v.toJson()};
       }
+      if (name == 'search' && snippetChars != null) sent = {...sent, 'snippet_chars': snippetChars};
+      if (name == 'read' && maxChars != null) sent = {...sent, 'max_chars': maxChars};
       final embedMs = timing.elapsedMilliseconds;
       final conv = await numbering.conversation;
       final o = await conv.tool(name, sent, now: isoWithOffset(now));

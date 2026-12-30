@@ -562,3 +562,47 @@ fn golden_normal_search_and_read_text() {
     }
     assert_eq!(f.tool("search", r#"{"query":"qqqqnotthere"}"#), json!({"content":"No results found.","ids":[]}));
 }
+
+/// A library with one long document (id 20) whose query word sits in the middle.
+fn long_fx(name: &str) -> Fx {
+    let filler = "Ordinary filler words go on here for a while.\n\n".repeat(20);
+    let text = format!("{filler}The zyzzyva beetle lives in tropical America.\n\n{filler}");
+    Fx::with_docs(name, json!({"title":"title","text":"content"}), &[(20, "Long", &text)])
+}
+
+fn snippet_of(v: &Value) -> String {
+    v["content"].as_str().unwrap().split_once(" \u{2014} ").unwrap().1.to_string()
+}
+
+#[test]
+fn the_host_can_ask_search_for_shorter_snippets() {
+    let f = long_fx("short-snippet");
+    let full = snippet_of(&f.tool("search", r#"{"query":"zyzzyva"}"#));
+    assert!(full.chars().count() > 400, "{full}");
+    let short = snippet_of(&f.tool("search", r#"{"query":"zyzzyva","snippet_chars":120}"#));
+    // the window plus its two ellipses, still around the query word
+    assert!(short.chars().count() <= 122, "{short}");
+    assert!(short.contains("zyzzyva"), "{short}");
+    // not a positive number: today's size
+    for bad in [r#"{"query":"zyzzyva","snippet_chars":0}"#, r#"{"query":"zyzzyva","snippet_chars":null}"#] {
+        assert_eq!(snippet_of(&f.tool("search", bad)), full, "{bad}");
+    }
+    // the read size is not an argument of search
+    let v = f.tool("search", r#"{"query":"zyzzyva","max_chars":100}"#);
+    assert!(v["content"].as_str().unwrap().contains("bad_arguments"), "{v}");
+}
+
+#[test]
+fn the_host_can_ask_read_for_less_text() {
+    let f = long_fx("short-read");
+    f.tool("search", r#"{"query":"zyzzyva"}"#);
+    let full = f.tool("read", r#"{"n":1}"#)["content"].as_str().unwrap().to_string();
+    assert!(full.chars().count() > 1500, "{full}");
+    let short = f.tool("read", r#"{"n":1,"max_chars":200}"#)["content"].as_str().unwrap().to_string();
+    assert!(short.ends_with("\n[truncated]"), "{short}");
+    assert!(short.chars().count() <= 200 + "[1] Long\n\n[truncated]".len(), "{short}");
+    assert_eq!(f.tool("read", r#"{"n":1,"max_chars":0}"#)["content"].as_str().unwrap(), full);
+    // the snippet size is not an argument of read
+    let v = f.tool("read", r#"{"n":1,"snippet_chars":100}"#);
+    assert!(v["content"].as_str().unwrap().contains("bad_arguments"), "{v}");
+}

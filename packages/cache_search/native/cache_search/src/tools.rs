@@ -325,14 +325,23 @@ impl Handle {
             return Err(Error::bad_json("now is required"));
         }
         let mut args: Value = serde_json::from_str(args_json).map_err(|e| Error::bad_json(format!("args_json: {e}")))?;
-        // The host's query vector for built-in search (its own embedder made it): not an argument the model gives, so it
-        // is taken out before the arguments are checked against the schema.
-        let host_vector = match (Builtin::of(name), args.as_object_mut()) {
-            (Some(Builtin::Search), Some(o)) => o.remove("query_vector"),
-            _ => None,
-        };
+        // What the host adds to a built-in call: the query vector of `search` (its own embedder made it) and the optional
+        // text sizes (`snippet_chars` on `search`, `max_chars` on `read`). None is an argument the model gives, so they are
+        // taken out before the arguments are checked against the schema.
+        let (mut host_vector, mut host_chars) = (None, None);
+        if let (Some(builtin), Some(o)) = (Builtin::of(name), args.as_object_mut()) {
+            match builtin {
+                Builtin::Search => {
+                    host_vector = o.remove("query_vector");
+                    host_chars = o.remove("snippet_chars");
+                }
+                Builtin::Read => host_chars = o.remove("max_chars"),
+            }
+        }
+        // not a positive number: today's size
+        let host_chars = host_chars.and_then(|v| v.as_u64()).filter(|n| *n > 0).map(|n| n.min(i32::MAX as u64) as usize);
         let mut ids: Vec<Value> = Vec::new();
-        let result = self.run_tool(conv, name, &args, now, host_vector);
+        let result = self.run_tool(conv, name, &args, now, host_vector, host_chars);
         // Where search's library results open (link and time) goes into the conversation beside the numbering, before the
         // numbers are given, so the new ids carry it; the tool message never does.
         let cites = std::mem::take(&mut self.last_cites);
@@ -369,7 +378,7 @@ impl Handle {
     }
 
     /// Steps 1 to 3 of the dispatch: find the tool, validate the arguments, run it (a panic is `internal`).
-    fn run_tool(&mut self, conv: &mut Conversation, name: &str, args: &Value, now: &str, host_vector: Option<Value>) -> std::result::Result<ToolOutput, ToolError> {
+    fn run_tool(&mut self, conv: &mut Conversation, name: &str, args: &Value, now: &str, host_vector: Option<Value>, host_chars: Option<usize>) -> std::result::Result<ToolOutput, ToolError> {
         let builtin = Builtin::of(name);
         let index = self.tools.iter().position(|t| t.name() == name);
         let schema = match (builtin, index) {
@@ -394,8 +403,8 @@ impl Handle {
             validate_args(&schema, checked).map_err(bad_arguments)?;
         }
         let run = catch_unwind(AssertUnwindSafe(|| match (builtin, index) {
-            (Some(Builtin::Search), _) => self.run_search(args, host_vector),
-            (Some(Builtin::Read), _) => self.run_read(conv, args),
+            (Some(Builtin::Search), _) => self.run_search(args, host_vector, host_chars),
+            (Some(Builtin::Read), _) => self.run_read(conv, args, host_chars),
             (None, i) => {
                 // the installed places pack (if any) is the geocoder tools resolve names through
                 let source = self.ext.places.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -426,7 +435,7 @@ impl Handle {
     /// Built-in `search`: the top 5 as `[n] <title> — <snippet>` lines (the `[n]` is a reference piece) (the same title and snippet
     /// rules as `cs_format`; one line each, no ` — ` when the snippet is empty). The query vector is the host's
     /// (`query_vector` sent with the call), else the handle's embedder's; without either the search is keyword-only.
-    fn run_search(&mut self, args: &Value, host_vector: Option<Value>) -> std::result::Result<ToolOutput, ToolError> {
+    fn run_search(&mut self, args: &Value, host_vector: Option<Value>, snippet_chars: Option<usize>) -> std::result::Result<ToolOutput, ToolError> {
         let query = args["query"].as_str().unwrap_or("");
         let mut opts = json!({"k": SEARCH_K, "kinds": ASK_SEARCH_KINDS});
         if let Some(v) = host_vector.filter(|v| !v.is_null()) {
@@ -438,13 +447,18 @@ impl Handle {
         let v: Value = serde_json::from_str(&out).map_err(|e| ToolError::new(ToolError::INTERNAL, e.to_string()))?;
         let mut seen: Vec<&str> = Vec::new();
         let mut pieces: Vec<Piece> = Vec::new();
+        let words = crate::search::query_words(query);
         for r in v["results"].as_array().into_iter().flatten() {
             let Some(address) = r["address"].as_str() else { continue };
             if seen.contains(&address) {
                 continue;
             }
             seen.push(address);
-            let (title, snippet) = (one_line(r["title"].as_str().unwrap_or("")), one_line(r["snippet"].as_str().unwrap_or("")));
+            let (title, mut snippet) = (one_line(r["title"].as_str().unwrap_or("")), one_line(r["snippet"].as_str().unwrap_or("")));
+            // the host asked for shorter snippets: the part of this one that best matches the query (ranking is unchanged)
+            if let Some(n) = snippet_chars {
+                snippet = html::match_window_snippet(&snippet, &words, n);
+            }
             if !pieces.is_empty() {
                 pieces.push(Piece::text("\n"));
             }
@@ -459,26 +473,27 @@ impl Handle {
 
     /// Built-in `read`: `[n] <title>`, the text, and `[truncated]` on its own line when it was cut. It keeps the
     /// number it was asked for, so it writes `[n]` itself and no marker.
-    fn run_read(&mut self, conv: &Conversation, args: &Value) -> std::result::Result<ToolOutput, ToolError> {
+    fn run_read(&mut self, conv: &Conversation, args: &Value, max_chars: Option<usize>) -> std::result::Result<ToolOutput, ToolError> {
         let n = args["n"].as_u64().unwrap_or(0) as usize;
+        let max_chars = max_chars.map_or(READ_MAX_CHARS, |n| n as i32);
         let Some((address, _)) = conv.entry(n) else {
             return Err(ToolError::new(ToolError::NOT_FOUND, format!("no result [{n}] in this conversation")));
         };
         if let Some(url) = address.strip_prefix("web:") {
-            return Ok(self.read_web(conv, n, address, url));
+            return Ok(self.read_web(conv, n, address, url, max_chars));
         }
         let out = if let Some(title) = conv.wiki_title(address) {
             // S14: a place, town or route destination that showed a `wikipedia` title opens its article from the phone's
             // Wikipedia, read exactly as a Wikipedia search result is
-            self.read_wikipedia(title)?
+            self.read_wikipedia(title, max_chars)?
         } else if let Some(kind) = shown_kind(address) {
             return Err(bad_arguments(format!("[{n}] is {kind} result; everything about it is already shown above")));
         } else if address.starts_with("zimpdf:") {
             // a PDF result reads the page its citation opened
             let page = conv.cite_pdf_page(address);
-            self.read_pdf_cited(&address.clone(), READ_MAX_CHARS, page).map_err(tool_error)?
+            self.read_pdf_cited(&address.clone(), max_chars, page).map_err(tool_error)?
         } else {
-            self.read(&address.clone(), READ_MAX_CHARS).map_err(tool_error)?
+            self.read(&address.clone(), max_chars).map_err(tool_error)?
         };
         let v: Value = serde_json::from_str(&out).map_err(|e| ToolError::new(ToolError::INTERNAL, e.to_string()))?;
         let mut text = format!("[{n}] {}\n", one_line(v["title"].as_str().unwrap_or("")));
@@ -508,14 +523,14 @@ impl Handle {
     /// S14: the `read` result of the English Wikipedia article `title`, from the first installed Wikipedia ZIM that has it
     /// (the title with its spaces written as underscores is the article's path, as in Kiwix's Wikipedia ZIMs; redirects
     /// are followed). No Wikipedia ZIM: `not_set_up`; none of them has the article: `no_data`.
-    fn read_wikipedia(&mut self, title: &str) -> std::result::Result<String, ToolError> {
+    fn read_wikipedia(&mut self, title: &str, max_chars: i32) -> std::result::Result<String, ToolError> {
         let zims: Vec<String> = self.wikipedia_zims().iter().map(|z| z.id.clone()).collect();
         if zims.is_empty() {
             return Err(ToolError::new(ToolError::NOT_SET_UP, "Wikipedia is not installed on this phone; the place's summary above is all there is"));
         }
         let path = title.replace(' ', "_");
         for id in zims {
-            match self.read(&crate::zimsrc::format_address(&id, &path), READ_MAX_CHARS) {
+            match self.read(&crate::zimsrc::format_address(&id, &path), max_chars) {
                 Ok(out) => return Ok(out),
                 Err(e) if e.code == ErrorCode::NotFound => continue,
                 Err(e) => return Err(tool_error(e)),
@@ -529,7 +544,7 @@ impl Handle {
     /// snippet kept from the search, and `[full page did not load in time]` or `[full page not available]`; that is
     /// still a result, not an error. A page with under `LITTLE_TEXT_CHARS` of text gives the first line, the snippet,
     /// the text, and `[page had little readable text]`.
-    fn read_web(&mut self, conv: &Conversation, n: usize, address: &str, url: &str) -> ToolOutput {
+    fn read_web(&mut self, conv: &Conversation, n: usize, address: &str, url: &str, max_chars: i32) -> ToolOutput {
         let head = match conv.web_note(address) {
             Some(w) => format!("[{n}] {} (web, fetched {})", w.title, w.fetched),
             None => format!("[{n}] {}", conv.entry(n).map(|(_, t)| one_line(t)).unwrap_or_default()),
@@ -550,7 +565,7 @@ impl Handle {
                 s
             }
             Page::Text { text, capped } => {
-                let (cut, was_cut) = html::cut_at_paragraph(text.trim(), READ_MAX_CHARS as usize);
+                let (cut, was_cut) = html::cut_at_paragraph(text.trim(), max_chars as usize);
                 let mut s = format!("{head}\n{cut}");
                 if was_cut || capped {
                     s.push_str("\n[truncated]");
