@@ -226,6 +226,22 @@ void main() {
       expect(logs.join('\n'), isNot(contains('Elm')), reason: 'the log never has the words');
     });
 
+    test('a piece outside the prepared set is logged by its distance and the nearest prepared one, never by name', () async {
+      final s = make();
+      s.planRoute(plan);
+      await s.routeShown();
+      await built(s);
+      await s.beginGuidance();
+      await s.speak('In 500 feet, turn right onto Cedar Road.');
+      await s.settled;
+      final log = logs.join('\n');
+      expect(log, contains('not in the prepared set of ${s.pieces!.wantedCount} (its distance: 500 feet; '));
+      expect(log, contains("the nearest prepared one's: "));
+      for (final name in ['Cedar', 'Elm', 'Main', 'Home']) {
+        expect(log, isNot(contains(name)), reason: 'the log never has the words');
+      }
+    });
+
     test('a prompt of one piece is just built and played', () async {
       final s = make();
       await s.beginGuidance();

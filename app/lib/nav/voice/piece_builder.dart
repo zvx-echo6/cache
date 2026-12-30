@@ -52,8 +52,11 @@ class PieceBuilder {
   /// Whether [piece] is in the prepared set (the pieces wanted for later).
   bool isWanted(String piece) => _wanted.contains(piece);
 
+  /// How many different pieces are in the prepared set.
+  int get wantedCount => _wanted.toSet().length;
+
   /// The [n] prepared pieces closest in wording to [piece] (fewest single-character edits first), to see why it was not among
-  /// them. Only the text of prompts, which holds no coordinates.
+  /// them. The text holds street names: it is never logged whole.
   List<String> nearestWanted(String piece, {int n = 2}) {
     final scored = <(int, String)>[for (final p in _wanted.toSet()) (_edits(piece, p), p)]..sort((a, b) => a.$1.compareTo(b.$1));
     return [for (final s in scored.take(n)) s.$2];

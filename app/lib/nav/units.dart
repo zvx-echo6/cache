@@ -74,6 +74,13 @@ class Fmt {
     return '${r < 50 ? 50 : r} meters';
   }
 
+  /// The distance wording [spoken] makes, where [text] has one ("500 feet", "half a mile"), else null. It is the only part of a
+  /// prompt that may go into the log: it holds no names.
+  static String? spokenDistanceIn(String text) => _spokenForms.firstMatch(text)?.group(0);
+
+  static final RegExp _spokenForms = RegExp(
+      r'\b(?:three quarters of a mile|half a mile|a quarter mile|\d+(?:\.\d)? (?:miles|mile|kilometers|kilometer)|\d+ (?:feet|meters))\b');
+
   /// A duration as a person says it: "5 minutes", "1 hour 25 minutes".
   String spokenDuration(int seconds) {
     final mins = (seconds / 60).round();
