@@ -11,6 +11,7 @@ import 'package:cache/litert/litertlm_header.dart';
 import 'package:cache/platform/bench_options.dart';
 import 'package:cache/screens/settings/litert_test_options.dart';
 import 'package:cache/settings/app_settings.dart';
+import 'package:cache/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -153,6 +154,7 @@ void main() {
       for (final on in [false, true]) {
         final app = AppState(liteRtEnabled: true);
         await tester.pumpWidget(MaterialApp(
+          theme: buildTheme(CacheThemeId.values.first),
           home: Scaffold(
             body: SingleChildScrollView(
               child: LiteRtTestOptions(settings: AppSettings(testOptions: on), app: app, chat: ChatController(actCore: const ActCoreStandIn(), tools: const [])),
