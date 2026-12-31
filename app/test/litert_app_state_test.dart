@@ -402,6 +402,23 @@ void main() {
       expect((chatBackendFor(a).backend! as LiteRtBackend).textTools, isTrue);
     });
 
+    test('Gemma LiteRT sends structured tools and parses calls with the template', () async {
+      const name = 'gemma4-e2b-cache-r3-c8k-int8.litertlm';
+      final got = await asked(name);
+      expect(got.family, isNull);
+      expect(got.requests, hasLength(2));
+      for (final request in got.requests) {
+        expect(request['tools'], isA<List>());
+        expect(systemOf(request), isNot(contains('Tools:')));
+      }
+      expect(got.answered, 'Boil it [1].');
+
+      final a = await started();
+      await a.activate(a.models.firstWhere((e) => e.fileName == name));
+      expect(liteRtTextTools(a), isFalse);
+      expect((chatBackendFor(a).backend! as LiteRtBackend).textTools, isFalse);
+    });
+
     test('by default a GGUF model keeps the structured tools', () async {
       final got = await asked('LFM2.5-2.6B-cache-r3-Q4_K_M.gguf');
       for (final request in got.requests) {

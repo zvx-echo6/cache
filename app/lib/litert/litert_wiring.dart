@@ -30,8 +30,12 @@ String? toolFamilyFor(AppState app) {
   return a == null ? null : (architectureOf(a.path) ?? ggufArchitecture(a.path));
 }
 
-/// The family the chat is given: only a LiteRT model may use the text tools. A GGUF model keeps its structured `tools` field.
-String? chatToolFamilyFor(AppState app) => activeModelIsLiteRt(app) ? toolFamilyFor(app) : null;
+/// The family the chat uses for text tools. Gemma LiteRT uses the structured tool definitions rendered by its chat template.
+String? chatToolFamilyFor(AppState app) {
+  if (!activeModelIsLiteRt(app)) return null;
+  final family = toolFamilyFor(app);
+  return family == 'gemma4' ? null : family;
+}
 
 /// The prompt read ahead's engine: the LiteRT runtime's while the active model is a `.litertlm` file, else [llama] (the engine
 /// as it was). The choice is made at each call, so a model change takes effect at once.
@@ -66,7 +70,7 @@ ReadAheadEngine readAheadEngineFor(AppState app, {required ReadAheadEngine llama
 
 /// The text tools switch (CACHE_TOOLS_TEXT) is on and the active model's call syntax is known: the same condition the Ask loop uses
 /// to leave `tools` out of its requests, so the LiteRT backend hands the model's call text on for the loop's parser.
-bool liteRtTextTools(AppState app) => toolsTextOn && ToolFamily.ofArchitecture(toolFamilyFor(app) ?? forcedToolFamily) != null;
+bool liteRtTextTools(AppState app) => toolsTextOn && ToolFamily.ofArchitecture(chatToolFamilyFor(app) ?? forcedToolFamily) != null;
 
 /// Starts the prompt read ahead as soon as a LiteRT model is loaded (app start, a model change, a reload after the model was let go),
 /// without waiting for Ask to open. [check] is called whenever the app's model state changes.
