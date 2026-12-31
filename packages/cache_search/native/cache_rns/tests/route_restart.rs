@@ -1,6 +1,7 @@
-//! Routes kept between runs: B (a relay) learns C, stops and starts again with C silent; it still answers a new device's path request
-//! for C from the routes it kept. Only routes over interfaces that attach at launch come back, a damaged file never stops the start,
-//! and without a route directory nothing is written.
+//! Routes kept between runs: B learns C, stops and starts again with C silent; it still holds the route to C that it kept, for its own
+//! traffic. (Group-only links, step 4: B is a TCP hub, which never relays for others, so a new device's path request for C is no longer
+//! answered from B's routes: that part of the old test now asserts the opposite.) Only routes over interfaces that attach at launch
+//! come back, a damaged file never stops the start, and without a route directory nothing is written.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,7 +106,8 @@ async fn b_restarts_with_c_silent_and_still_answers_a_path_request_for_c() {
     let b2 = start(cfg(&kb2, vec![Iface::TcpListen("127.0.0.1:0".into()), Iface::Entry(entry(pc, true))], Some(dir.path().to_path_buf()))).await;
     let report = b2.route_restore();
     assert!(report.restored >= 1, "routes are restored: {report:?}");
-    assert!(a_asks_for_c(&b2, &kc, Duration::from_secs(15)).await, "B answers A's path request for C from the routes it kept");
+    assert!(b2.route_via(destination_for(&kc).unwrap()).await.is_some(), "B holds the route to C that it kept, for its own traffic");
+    assert!(!a_asks_for_c(&b2, &kc, Duration::from_secs(8)).await, "B is a hub: it does not answer A's path request for C from its routes");
     b2.stop();
 }
 
@@ -137,7 +139,7 @@ async fn a_route_over_an_entry_that_is_off_is_not_restored() {
     let report = b2.route_restore();
     assert_eq!(report.restored, 0, "nothing is restored over an entry that is off: {report:?}");
     assert!(report.filtered >= 1, "the row was filtered out: {report:?}");
-    assert!(!a_asks_for_c(&b2, &kc, Duration::from_secs(6)).await, "no route to C is kept, so no answer");
+    assert!(!b2.find_path_dest(destination_for(&kc).unwrap(), Duration::from_secs(6)).await, "no route to C is kept, so B has none");
     b2.stop();
 }
 

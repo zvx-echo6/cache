@@ -163,15 +163,15 @@ fn a_places_notebook_reaches_the_tools_exactly_like_an_imported_layer() {
     }
     // the declarations, byte for byte
     assert_eq!(serde_json::to_string(&a.schemas()).unwrap(), serde_json::to_string(&b.schemas()).unwrap());
-    // the layer categories as recorded: most recently used first, "<id> = <name>: points in the user's own map layer"
+    // the layer categories as recorded: most recently used first (ids only)
     let rec = g["declarations_with_layers"].as_array().unwrap().iter().find(|s| s["function"]["name"] == "nearby").unwrap().clone();
     let cat = |s: &Value| s["function"]["parameters"]["properties"]["category"].clone();
     let (ours, recorded) = (cat(&b.nearby()), cat(&rec));
     let tail = |e: &Value| e["enum"].as_array().unwrap().iter().filter(|x| x.as_str().unwrap().starts_with("layer_")).cloned().collect::<Vec<_>>();
     assert_eq!(tail(&ours), tail(&recorded));
     assert_eq!(tail(&ours), [json!("layer_ham_club"), json!("layer_magic_valley_meetup")]);
-    let layer_words = |e: &Value| e["description"].as_str().unwrap().split_once("; layer_").map(|(_, t)| t.to_string()).unwrap();
-    assert_eq!(layer_words(&ours), layer_words(&recorded));
+    // category ids only: no category descriptions are sent to the model
+    assert!(ours.get("description").is_none(), "{ours}");
     let o = b.schemas().into_iter().find(|s| s["function"]["name"] == "locate").unwrap();
     let properties = o["function"]["parameters"]["properties"].as_object().unwrap();
     assert_eq!(
@@ -602,8 +602,9 @@ fn repeater_rows_keep_their_recorded_key_order() {
         assert!(subsequence(&keys(p), &row), "{:?}", keys(p));
         assert_eq!(keys(p)[..7], row[..7]);
     }
-    // the recorded repeater category words
-    let rec = g["declarations_with_repeaters"][0]["function"]["parameters"]["properties"]["category"]["description"].as_str().unwrap().to_string();
-    let ours = h.nearby()["function"]["parameters"]["properties"]["category"]["description"].as_str().unwrap().to_string();
-    assert_eq!(ours.split_once("; repeater = ").unwrap().1, rec.split_once("; repeater = ").unwrap().1);
+    // the repeater category is an id only
+    // category ids only: no category descriptions are sent to the model
+    let ours = h.nearby()["function"]["parameters"]["properties"]["category"].clone();
+    assert!(ours.get("description").is_none(), "{ours}");
+    assert!(ours["enum"].as_array().unwrap().iter().any(|c| c == "repeater"));
 }

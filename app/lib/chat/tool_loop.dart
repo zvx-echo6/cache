@@ -6,13 +6,16 @@ import 'package:cache_search/diagnostics.dart';
 import '../actions/confirm.dart';
 
 import 'chat_config.dart';
+import 'litert_test_options.dart';
 import 'citations.dart';
 import 'model_backend.dart';
 import 'progress_steps.dart';
+import 'runaway_guard.dart';
 import 'navigation_action.dart';
 import 'system_prompt.dart';
 import 'tool.dart';
 import 'tool_call_text.dart';
+import 'tools_text.dart';
 import '../platform/app_log.dart';
 import '../platform/ask_diagnostics.dart';
 
@@ -31,6 +34,48 @@ const Map<String, dynamic> _kAnswerNow = {
   'role': 'user',
   'content': 'Answer now from the tool results above. No more tools are available.',
 };
+
+/// The nudge of the one retry after a capped request that gave no answer. With native tools only this trailing message differs
+/// from the capped request: the prompt start is identical, so the engine reuses its checkpoint, and `tool_choice` "none" still
+/// stops calls. With text tools nothing but wording stops a call while the tool signatures are in the system prompt, so the retry
+/// sends a flattened request instead ([_flattened]).
+const Map<String, dynamic> _kAnswerPlain = {
+  'role': 'user',
+  'content': 'Answer the question now in plain text, using only the tool results above. No tools are available: do not call any tool.',
+};
+
+/// The request to answer at the end of the flattened retry's last message ([_flattened]).
+const String _kAnswerFromSources =
+    'Answer the question now in plain text, using only the sources above, and cite them by their numbers in square brackets, like [1]. '
+    'No tools are available: do not call any tool.';
+
+/// [_kAnswerFromSources] for the final try that does not mention tools ([FinalTry.dropsTools]).
+const String _kAnswerFromSourcesPlain =
+    'Answer the question now in plain text, using only the sources above, and cite them by their numbers in square brackets, like [1].';
+
+/// The most calls the one-time read allowance runs after the cap.
+const int _kAllowedReads = 2;
+
+/// The messages of the flattened retry (text tools only), with no call or result turn in them: a model that sees earlier call
+/// turns goes on calling. The earlier questions and answers of [messages] stay as they are; one last user message holds this
+/// turn's tool results as the tools wrote them (with their [n] numbers), then this turn's question and the request to answer.
+List<Map<String, dynamic>> _flattened(List<Map<String, dynamic>> messages, {String closing = _kAnswerFromSources}) {
+  final at = messages.lastIndexWhere((m) => m['role'] == 'user');
+  return [
+    for (var i = 0; i < messages.length; i++)
+      if (i != at && messages[i]['role'] != 'tool' && messages[i]['tool_calls'] == null) messages[i],
+    {
+      'role': 'user',
+      'content': [
+        'Sources:',
+        for (final m in messages.skip(at + 1))
+          if (m['role'] == 'tool') '${m['content']}',
+        if (at >= 0) 'Question: ${messages[at]['content']}',
+        closing,
+      ].join('\n\n'),
+    },
+  ];
+}
 
 enum TurnPhase {
   /// The search core is still starting; the question waits for it (it is never answered without the core's tools).
@@ -64,7 +109,7 @@ class TurnUpdate {
   /// Visible answer text so far (no tool-call or thinking syntax; unknown citation markers removed).
   final String text;
 
-  /// Only set when [phase] is done: the valid cited results.
+  /// Only set when [phase] is done: the valid cited results; with no [text], the safety net's passages ([passagesOf]).
   final List<NumberedResult> cited;
   final String? error;
 
@@ -96,6 +141,48 @@ class TurnUpdate {
 /// Whether the tool [name] searches or reads the person's sources (the library, ZIMs, documents): `search` and `read`.
 bool usesSources(String name) => name == 'search' || name == 'read';
 
+/// The safety net of a turn that ends with no answer text: the screen shows what the turn's searches and reads found.
+/// At most this many passages, each with at most this many characters of its text.
+const int kSafetyNetPassages = 5;
+const int kSafetyNetChars = 300;
+
+/// The passages in [content], the tool message of a `search` (`[n] title — snippet` lines) or a `read` ([readNumber]: its
+/// number; `[n] title`, then the text), by number. [titleOf] is the title of a number, so a title with a dash in it is not cut;
+/// null: the number is not a result of this conversation.
+Map<int, String> passagesOf(String content, {int? readNumber, required String? Function(int n) titleOf}) {
+  String short(String text) {
+    final runes = text.replaceAll(RegExp(r'\s+'), ' ').trim().runes;
+    return runes.length <= kSafetyNetChars ? String.fromCharCodes(runes) : '${String.fromCharCodes(runes.take(kSafetyNetChars)).trimRight()}…';
+  }
+
+  final lines = content.split('\n');
+  if (readNumber != null) {
+    if (!lines.first.startsWith('[$readNumber] ') || titleOf(readNumber) == null) return const {};
+    var from = 1;
+    while (from < lines.length && (lines[from].isEmpty || lines[from].startsWith('Author: ') || lines[from].startsWith('Page: '))) {
+      from++;
+    }
+    return {readNumber: short(lines.skip(from).where((l) => l != '[truncated]').join(' '))};
+  }
+  final found = <int, String>{};
+  for (final line in lines) {
+    final m = _numberedResultLine.firstMatch(line);
+    if (m == null) continue;
+    final n = int.tryParse(m.group(1)!);
+    final title = n == null ? null : titleOf(n);
+    if (title == null) continue;
+    var rest = line.substring('[${m.group(1)}] '.length);
+    if (title.isNotEmpty && rest.startsWith(title)) {
+      rest = rest.substring(title.length);
+    } else {
+      final dash = rest.indexOf(' — ');
+      rest = dash < 0 ? '' : rest.substring(dash);
+    }
+    found.putIfAbsent(n!, () => short(rest.startsWith(' — ') ? rest.substring(3) : rest));
+  }
+  return found;
+}
+
 /// Whether a stored turn's transcript ([turn]: its messages after the question) has a tool call that [usesSources]. A reopened
 /// chat labels its answers from it, as the live turn did.
 bool turnUsedSources(Iterable<Map<String, dynamic>> turn) {
@@ -109,6 +196,150 @@ bool turnUsedSources(Iterable<Map<String, dynamic>> turn) {
     }
   }
   return false;
+}
+
+/// The line that ends a stub made by [compactForModel].
+const kEarlierResultStub = '(earlier result text not repeated)';
+
+final RegExp _numberedResultLine = RegExp(r'^\[(\d+)\] (.*?)(?: — .*)?$');
+
+/// The history size (characters, see [compactForModel]) above which older tool results are shortened. The 8,192-token
+/// context is about 31,000 characters at about 3.8 characters per token (LFM2.5 and Gemma tokenizers measured on Cache
+/// prompts). The system prompt plus the tool text is about 5,200 characters and is not in the history. About 7,000
+/// characters are kept free for the current turn (search and read results plus the answer).
+/// 31,000 - 5,200 - 7,000 is about 18,800, rounded down to 18,000.
+const int kCompactAtChars = 18000;
+
+/// What the model is sent: [messages], unchanged until the history is nearly full. Then the tool results of the older
+/// turns are shortened once and stay shortened; later turns stay complete until the next time [compactAtChars] is
+/// crossed. So the start of the prompt is the same from turn to turn and both engines can reuse it.
+///
+/// A turn starts at each user message. From the third turn on, when the history up to that turn's question (with the
+/// shortening already done) is larger than [compactAtChars] characters (contents plus the JSON of the tool calls), every
+/// turn before the previous one is shortened. This depends only on [messages], so it is the same on every call and after
+/// a restart. In a shortened turn the question, the tool calls and the answer stay, and each tool message keeps its
+/// tool_call_id but its content becomes a stub: for a search result the `[n] title` lines (title cut to 80 characters)
+/// and a last line [kEarlierResultStub]; for any other tool content that single line. The input is not changed.
+List<Map<String, dynamic>> compactForModel(List<Map<String, dynamic>> messages, {int compactAtChars = kCompactAtChars}) {
+  final users = [for (var i = 0; i < messages.length; i++) if (messages[i]['role'] == 'user') i];
+  if (users.length < 3) return messages;
+  String stub(Object? content) {
+    final lines = <String>[];
+    if (content is String) {
+      for (final line in content.split('\n')) {
+        final m = _numberedResultLine.firstMatch(line);
+        if (m == null) continue;
+        final title = m.group(2)!;
+        lines.add('[${m.group(1)}] ${title.length > 80 ? title.substring(0, 80) : title}');
+      }
+    }
+    return [...lines, kEarlierResultStub].join('\n');
+  }
+
+  Map<String, dynamic> sent(int i, int boundary) => i < boundary && messages[i]['role'] == 'tool'
+      ? {...messages[i], 'content': stub(messages[i]['content'])}
+      : messages[i];
+  int size(Map<String, dynamic> message) {
+    final content = message['content'];
+    final calls = message['tool_calls'];
+    return (content is String ? content.length : 0) + (calls == null ? 0 : jsonEncode(calls).length);
+  }
+
+  // The messages before this index are shortened. It only moves forward.
+  var boundary = 0;
+  for (var k = 2; k < users.length; k++) {
+    var total = 0;
+    for (var i = 0; i <= users[k]; i++) {
+      total += size(sent(i, boundary));
+    }
+    if (total > compactAtChars) boundary = users[k - 1];
+  }
+  if (boundary == 0) return messages;
+  return [for (var i = 0; i < messages.length; i++) sent(i, boundary)];
+}
+
+/// [call] as the progress line shows it, live or rebuilt from storage. A `read` carries the title and the source of the earlier
+/// result it opens ([title] and [source] by its number; null when not known).
+ToolStep toolStepOf(ToolCall call, {required String? Function(int n) title, required SourceResult? Function(int n) source}) {
+  final args = call.argumentsMap;
+  if (call.name != 'read') return ToolStep(call.name, args);
+  final n = args['n'];
+  if (n is! num) return ToolStep(call.name, args);
+  return ToolStep(call.name, args, title(n.toInt()), source(n.toInt()));
+}
+
+/// [step] as it finished: a `navigate` step keeps the routes it planned and an `act` step its first result.
+ToolStep finishedToolStep(ToolStep step, {List<SourceResult> results = const [], List<NavigationAction> routes = const []}) =>
+    switch (step.tool) {
+      'navigate' => step.withResult(routes: routes),
+      'act' => step.withResult(source: results.firstOrNull),
+      _ => step,
+    };
+
+/// Rebuilds the steps of a reopened chat's answers from its stored transcript: the calls the model made that have a stored
+/// result. Feed the messages in order with [add]; [take] gives the steps since the last [take] or [clear]. What storage does not
+/// hold is left out of the step: a source is known only when an answer of this conversation cited it ([cited], by number), and a
+/// title otherwise comes from the numbered line of an earlier result. A call that cannot be read is skipped.
+class StoredSteps {
+  StoredSteps(this.cited);
+
+  final Map<int, SourceResult> cited;
+  final Map<int, String> _titles = {};
+  final Map<String, ToolCall> _open = {};
+  final List<(ToolStep, String)> _done = [];
+
+  void add(Map<String, dynamic> message) {
+    final calls = message['tool_calls'];
+    if (calls is List) {
+      _open.clear();
+      for (final c in calls) {
+        if (c is! Map) continue;
+        final id = c['id'], f = c['function'];
+        if (id is! String || f is! Map) continue;
+        final name = f['name'], arguments = f['arguments'];
+        if (name is! String || name.isEmpty || arguments is! String) continue;
+        _open[id] = ToolCall(id: id, name: name, arguments: arguments);
+      }
+      return;
+    }
+    if (message['role'] != 'tool') return;
+    final content = message['content'];
+    if (content is! String) return;
+    final call = _open.remove(message['tool_call_id']);
+    if (call != null) {
+      try {
+        _done.add((toolStepOf(call, title: (n) => cited[n]?.title ?? _titles[n], source: (n) => cited[n]), content));
+      } catch (_) {
+        // A step is never a reason not to open a conversation.
+      }
+    }
+    for (final line in content.split('\n')) {
+      final match = _numberedResultLine.firstMatch(line);
+      final n = match == null ? null : int.tryParse(match.group(1)!);
+      if (n != null) _titles.putIfAbsent(n, () => match!.group(2)!);
+    }
+  }
+
+  void clear() {
+    _open.clear();
+    _done.clear();
+  }
+
+  /// [routes]: the ones stored with the answer. An `act` call's source is a cited result whose address is in its stored reply.
+  List<ToolStep> take(List<NavigationAction> routes) {
+    final navigations = _done.where((d) => d.$1.tool == 'navigate').length;
+    final numbers = cited.keys.toList()..sort();
+    final steps = [
+      for (final (step, content) in _done)
+        finishedToolStep(
+          step,
+          routes: navigations == 1 ? routes : [for (final r in routes) if (content.contains(r.address.substring(4))) r],
+          results: [for (final n in numbers) if (content.contains(jsonEncode(cited[n]!.address))) cited[n]!],
+        ),
+    ];
+    clear();
+    return steps;
+  }
 }
 
 /// Keep old routes in the stored conversation and filter their calls and replies from model history.
@@ -152,14 +383,22 @@ class ToolLoop {
     required List<Tool> tools,
     this.systemPrompt,
     this.timeLine,
+    this.finalTry,
+    this.finalSystemPrompt,
+    this.backendName,
     this.enableThinking = kEnableThinking,
     this.numbering,
     this.host,
     this.diagnostics,
+    bool? toolsText,
+    String? toolFamily,
     List<Map<String, dynamic>> history = const [],
     Iterable<NumberedResult> knownResults = const [],
   })
-      : _tools = {for (final t in tools) t.name: t} {
+      : _tools = {for (final t in tools) t.name: t},
+        _toolsTextRequested = toolsText ?? toolsTextOn,
+        _toolsTextExplicit = toolsText == true || kToolsText.isNotEmpty,
+        _toolFamily = ToolFamily.ofArchitecture(toolFamily ?? forcedToolFamily) {
     // A conversation reopened from storage: its transcript and the results already numbered in it.
     _messages.addAll(_replayHistory(history));
     for (final r in knownResults) {
@@ -186,8 +425,37 @@ class ToolLoop {
   /// Builds the local time line of a new question, put at the start of its user message ([withTimeLine]); null: the question
   /// goes alone.
   final String Function()? timeLine;
+
+  /// The test-only choice for the final try; null: [FinalTry.flattened].
+  final FinalTry Function()? finalTry;
+
+  /// The system prompt of a final try that drops the tools; null: [buildNoToolsSystemPrompt].
+  final String Function()? finalSystemPrompt;
+
+  /// The engine's backend, for the log line.
+  final String Function()? backendName;
   final bool enableThinking;
   final Map<String, Tool> _tools;
+
+  /// The text tools switch ([kToolsText]) asked for: the tools as signatures in the system prompt, the model's call text parsed here.
+  final bool _toolsTextRequested;
+
+  /// Asked for by the build's switch or the caller, not only by the default: then an unknown family is worth a log line.
+  final bool _toolsTextExplicit;
+  final ToolFamily? _toolFamily;
+  bool _toolsTextLogged = false;
+
+  /// The text tools are used: asked for, and the model family (its call syntax) is known. Asked for with an unknown family, the
+  /// structured `tools` path stays (and the loop says so in the log, once).
+  bool get _textTools {
+    if (!_toolsTextRequested) return false;
+    if (_toolFamily != null) return true;
+    if (_toolsTextExplicit && !_toolsTextLogged) {
+      _toolsTextLogged = true;
+      logInfo('Ask text tools requested, but the model family is not known: the structured tools field is used');
+    }
+    return false;
+  }
 
   /// Numbers the results in the search core. Null: the loop numbers them itself (tests).
   final ResultNumbering? numbering;
@@ -231,8 +499,12 @@ class ToolLoop {
   /// A request for the model made of this conversation plus [extra] (one more message that is not kept in
   /// it), for side questions such as a title. With [withTools] the request carries the same tool
   /// definitions as a normal turn, so the model's cached prompt start stays valid.
+  /// `cache_side_request` is read by the LiteRT runtime so the side question does not take a prefix checkpoint.
   Map<String, dynamic> requestWith(Map<String, dynamic> extra, {bool withTools = false}) =>
-      _request(_messages, withTools && _schemas.isNotEmpty, prompt: _prompt, extra: extra);
+      {
+        ..._request(compactForModel(_messages), withTools && _schemas.isNotEmpty, prompt: _prompt, extra: extra),
+        'cache_side_request': true,
+      };
 
   /// The system prompt and tool schemas of the last turn are reused, so a side question keeps the model's cached
   /// prompt start.
@@ -258,20 +530,36 @@ class ToolLoop {
     return _request(const [], _schemas.isNotEmpty, prompt: systemPrompt?.call() ?? kSystemPrompt);
   }
 
+  /// The request to read ahead after an answer when the next question's history will be compacted: the system prompt and the
+  /// history as [compactForModel] will send it then, with no new question. Null when the next request keeps the history as it
+  /// is (the engine's checkpoint of the last turn is still good). The next question is not known yet, so it is sized as an empty
+  /// one (its time line only): a crossing that only the question's own length causes is not predicted.
+  Future<Map<String, dynamic>?> compactedWarmRequest() async {
+    await _loadSchemas();
+    final now = compactForModel(_messages);
+    final next = compactForModel([..._messages, userMessage('')]).sublist(0, _messages.length);
+    var same = true;
+    for (var i = 0; i < next.length; i++) {
+      if (next[i]['content'] != now[i]['content']) same = false;
+    }
+    if (same) return null;
+    return _request(next, _schemas.isNotEmpty, prompt: systemPrompt?.call() ?? kSystemPrompt);
+  }
+
   /// [noToolCalls]: the tools stay in the request, so the rendered prompt start is the same as in the rounds before, but the
   /// model may not call them (`tool_choice` "none": no tool-call grammar, and the engine stops at a tool-call opening).
   Map<String, dynamic> _request(List<Map<String, dynamic>> messages, bool withTools,
           {required String prompt, Map<String, dynamic>? extra, bool noToolCalls = false}) =>
       {
         'messages': [
-          {'role': 'system', 'content': prompt},
+          {'role': 'system', 'content': withTools && _textTools && _schemas.isNotEmpty ? '$prompt\n${renderToolSignatures(_schemas)}' : prompt},
           ...messages,
           ?extra,
         ],
         'enable_thinking': enableThinking,
         'max_tokens': kMaxTokens,
-        if (withTools) 'tools': _schemas,
-        if (withTools && noToolCalls) 'tool_choice': 'none',
+        if (withTools && !_textTools) 'tools': _schemas,
+        if (withTools && !_textTools && noToolCalls) 'tool_choice': 'none',
       };
 
   /// Frees the numbering in the core. The loop is not used afterwards.
@@ -312,12 +600,50 @@ class ToolLoop {
     var promptTokens = 0, generatedTokens = 0;
     final prompt = _lastPrompt = systemPrompt?.call() ?? kSystemPrompt;
     var finalAnswer = false;
-    // Set once, when the capped request gave no answer: the one extra request then carries no tools at all.
-    var withoutTools = false;
+    // Set once, when the capped request gave no answer: the one extra request then ends with the firmer nudge.
+    var retried = false;
     var searched = false;
+    // The calls this turn has run ([_callKey]).
+    final ran = <String>{};
     final cautions = <String>{};
+    // For the one-time read allowance after the cap: the result numbers this turn's searches gave, the ones already read, and
+    // whether the allowance was used.
+    final offered = <int>{};
+    final read = <int>{};
+    var readAllowed = false;
+    // For the safety net: the passages this turn's searches and reads gave, by number.
+    final searchPassages = <int, String>{};
+    final readPassages = <int, String>{};
+    // The passages shown for an answer with no text: the ones read first, then the rest of the search results, by number.
+    List<NumberedResult> safetyNet() {
+      final numbers = [
+        ...readPassages.keys.toList()..sort(),
+        ...searchPassages.keys.where((n) => !readPassages.containsKey(n)).toList()..sort(),
+      ];
+      return [
+        for (final n in numbers.take(kSafetyNetPassages))
+          if (_results[n]!.result case final r)
+            NumberedResult(n, SourceResult(title: r.title, snippet: readPassages[n] ?? searchPassages[n]!, address: r.address, link: r.link, time: r.time, pdfPage: r.pdfPage, quote: r.quote, timeEnd: r.timeEnd, lang: r.lang)),
+      ];
+    }
     Future<void> addResult(ToolCall call) async {
+      final before = _results.keys.toSet();
+      final n = _readNumber(call);
+      if (n != null) read.add(n);
       final caution = await _addResult(call);
+      if (usesSources(call.name)) {
+        final content = _messages.lastWhere((m) => m['role'] == 'tool')['content'] as String;
+        final asked = call.name == 'read' ? n : null;
+        if (call.name == 'search' || asked != null) {
+          (asked == null ? searchPassages : readPassages)
+              .addAll(passagesOf(content, readNumber: asked, titleOf: (i) => _results[i]?.result.title));
+        }
+      }
+      if (call.name == 'search') {
+        offered
+          ..addAll(_results.keys.toSet().difference(before))
+          ..addAll(_callIds);
+      }
       if (caution != null) cautions.add(caution);
     }
 
@@ -334,6 +660,7 @@ class ToolLoop {
       if (seed != null) {
         if (usesSources(seed.name)) searched = true;
         final call = _numbered(seed.name, seed.arguments);
+        ran.add(_callKey(call));
         final step = _stepOf(call);
         yield TurnUpdate(phase: TurnPhase.searching, activeTool: seed.name, step: step);
         _messages.add({'role': 'assistant', 'content': null, 'tool_calls': [call.toJson()]});
@@ -353,23 +680,64 @@ class ToolLoop {
         // After kMaxToolRounds rounds the same tool schemas are still sent (a request without them renders a different prompt,
         // which the engine would read again from the tool schemas on), with tool calls switched off and the nudge.
         final capped = rounds >= kMaxToolRounds || finalAnswer;
-        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with the
-        // tools removed entirely (no `tools`, no `tool_choice`). It renders a different prompt start, so the engine reads the
-        // prompt again; that cost is accepted because this happens only on this failure path.
-        final request = _request(_messages, _schemas.isNotEmpty && !withoutTools,
-            prompt: prompt, extra: capped ? _kAnswerNow : null, noToolCalls: capped);
+        // If that capped request gives no answer (an empty text, or only a tool-call marker), one last request goes out with a
+        // firmer nudge. With native tools it has the same shape (same system prompt, tools and `tool_choice`), so the prompt
+        // start is identical and the engine reuses its checkpoint. With text tools it is flattened ([_flattened]) and goes
+        // without the tool signatures: there is no `tool_choice` to stop calls, and a model that ignores the nudge calls again
+        // as long as it sees signatures or call turns. The engine then reads the prompt again from the system prompt on; that
+        // cost is accepted, as this is the failure path only.
+        final flatten = retried && _textTools;
+        final toolsInPrompt = _schemas.isNotEmpty && !flatten;
+        final mode = finalTry?.call() ?? FinalTry.flattened;
+        final request = flatten
+            ? _request(
+                mode.dropsTools
+                    ? [
+                        for (final m in _flattened(_messages, closing: _kAnswerFromSourcesPlain))
+                          m['role'] == 'user' ? {...m, 'content': withoutToolTimeSentence('${m['content']}')} : m,
+                      ]
+                    : _flattened(_messages),
+                false,
+                prompt: mode.dropsTools ? (finalSystemPrompt?.call() ?? buildNoToolsSystemPrompt()) : prompt)
+            : _request(compactForModel(_messages), toolsInPrompt,
+                prompt: prompt, extra: retried ? _kAnswerPlain : capped ? _kAnswerNow : null, noToolCalls: capped);
+        if (flatten && mode.closesThink) request[kCloseThinkKey] = true;
+        // Text tools have no tool_choice: on the final try the engine also suppresses the tool-call tokens, when it can.
+        if (flatten) request[kBanCallsKey] = true;
+        final engine = backend;
+        final banned = flatten && engine is CallBanBackend ? engine.bannedTokenCount : 0;
+        // The capped request's extra message is never kept, so a checkpoint taken for it can't be reused: a side request
+        // (the retry too), which leaves the chat's earlier checkpoint in place.
+        if (capped) request['cache_side_request'] = true;
 
         final roundClock = Stopwatch()..start();
         final requestNumber = ++modelRequests;
         int? firstTextMs;
         logInfo('Ask round $requestNumber starts: messages=${(request['messages'] as List).length}, '
-            'system_chars=${prompt.length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
-            'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none'}');
+            'system_chars=${((request['messages'] as List).first as Map)['content'].toString().length}, tools_chars=${jsonEncode(request['tools'] ?? const []).length}, '
+            'thinking_requested=$enableThinking, tool_calls_off=${request['tool_choice'] == 'none' || (capped && _textTools)}, '
+            'tools_in_prompt=$toolsInPrompt, flattened=$flatten, banned_tokens=$banned, backend=${backendName?.call() ?? 'unknown'}, final_try=${mode.logName}');
         PartialMessage? last;
+        String? runaway; // the text kept when the reply was stopped as a loop
         final diagnostics = AskDiagnostics.start(requestNumber);
         try {
-          await for (final p in backend.generate(request)) {
+          final family = _textTools ? _toolFamily : null;
+          await for (final raw in backend.generate(request)) {
+            final p = family == null ? raw : withParsedToolCalls(raw, family);
+            if (runaway != null) {
+              // Stopped as a loop: only the end of the generation is still wanted, for its counts.
+              last = p;
+              if (p.isFinal) break;
+              continue;
+            }
             last = p;
+            runaway = cutRunaway(p.content);
+            if (runaway != null) {
+              if (!p.isFinal) backend.stop();
+              yield TurnUpdate(phase: TurnPhase.answering, text: _clean(runaway));
+              if (p.isFinal) break;
+              continue;
+            }
             if (p.isFinal) break;
             if (p.hasToolCalls) {
               yield TurnUpdate(phase: TurnPhase.searching, text: _clean(p.content), activeTool: p.toolCalls.first.name);
@@ -381,11 +749,36 @@ class ToolLoop {
               yield const TurnUpdate(phase: TurnPhase.thinking);
             }
           }
+        } on ContextFullException {
+          rethrow;
+        } catch (e) {
+          // The final try failed: the turn ends with no answer text, so what was found is shown (the safety net).
+          if (!flatten && runaway == null) rethrow;
+          logError('Ask: the generation failed: $e');
+          if (runaway == null) last = const PartialMessage(isFinal: true);
         } finally {
           diagnostics?.stop();
         }
+        if (runaway != null) {
+          // The turn ends normally with one copy of the repeated text; a looping reply's calls are not run.
+          last = PartialMessage(
+            content: runaway,
+            isFinal: true,
+            promptTokens: last!.promptTokens,
+            generatedTokens: last.generatedTokens,
+            reusedTokens: last.reusedTokens,
+            startMs: last.startMs,
+            firstTokenMs: last.firstTokenMs,
+            totalMs: last.totalMs,
+            prefixNote: last.prefixNote,
+          );
+          logInfo('Ask round $requestNumber stopped: runaway=repeat generated=${last.generatedTokens}');
+        }
         if (last == null || !last.isFinal) {
           throw StateError('The model stopped without an answer');
+        }
+        if (runaway == null && last.generatedTokens >= kMaxTokens - 8) {
+          logInfo('Ask round $requestNumber stopped: runaway=length generated=${last.generatedTokens}');
         }
         if (!last.hasToolCalls && _clean(last.content).trim().isNotEmpty) {
           firstTextMs ??= roundClock.elapsedMilliseconds;
@@ -401,21 +794,34 @@ class ToolLoop {
         promptTokens += last.promptTokens;
         generatedTokens += last.generatedTokens;
 
-        // The cap is enforced here too, not only by tool_choice "none": once kMaxToolRounds rounds have run, a tool call the
-        // model returns anyway is ignored. Its text, if any, is the answer; with none, one more request goes out to get one.
-        if (last.hasToolCalls && !_stopped && rounds >= kMaxToolRounds) {
-          if (last.content.trim().isEmpty && !finalAnswer) {
-            finalAnswer = true;
-            continue;
+        // The cap is enforced here too, not only by tool_choice "none": a tool call the capped request returns anyway is
+        // ignored. Its text, if any, is the answer; with none, the retry below goes out (the capped request
+        // is not re-sent: the identical request gives the same output). One exception, once per turn: a capped request with no
+        // text that only asks to read results this turn's searches offered and nothing has read gets those reads, and then
+        // goes out again.
+        var wanted = const <ToolCall>[];
+        if (last.hasToolCalls && !_stopped) {
+          if (!capped) {
+            // Nothing but calls this turn has run already: the same calls give the same results, so straight to the answer.
+            if (last.toolCalls.every((c) => ran.contains(_callKey(c)))) {
+              finalAnswer = true;
+              continue;
+            }
+            wanted = last.toolCalls;
+          } else if (!retried && !readAllowed && _clean(last.content).trim().isEmpty) {
+            wanted = _allowedReads(last.toolCalls, offered, read);
+            readAllowed = wanted.isNotEmpty;
           }
-        } else if (last.hasToolCalls && !_stopped) {
-          final calls = [for (final c in last.toolCalls) _numbered(c.name, c.arguments)];
+        }
+        if (wanted.isNotEmpty) {
+          final calls = [for (final c in wanted) _numbered(c.name, c.arguments)];
           _messages.add({...last.toMessage(), 'tool_calls': [for (final c in calls) c.toJson()]});
           yield TurnUpdate(phase: TurnPhase.searching, activeTool: calls.first.name, completedToolText: _clean(last.content).trim());
           for (final call in calls) {
             final step = _stepOf(call);
             yield TurnUpdate(phase: TurnPhase.searching, activeTool: call.name, step: step);
             if (usesSources(call.name)) searched = true;
+            ran.add(_callKey(call));
             await addResult(call);
             yield TurnUpdate(phase: TurnPhase.thinking, finishedStep: _finished(step));
           }
@@ -424,11 +830,11 @@ class ToolLoop {
         }
 
         // The capped request gave no answer: nothing, or only a tool-call marker (Gemma stops at the opening of a call when calls
-        // are off; LFM writes its marker as text). One more request, without the tools; if that gives nothing too, the empty
+        // are off; LFM writes its marker as text). One more request, with the firmer nudge; if that gives nothing too, the empty
         // answer below stands.
         final noAnswer = _clean(last.content).trim().isEmpty;
-        if (capped && noAnswer && !withoutTools && !_stopped) {
-          withoutTools = true;
+        if (capped && noAnswer && !retried && !_stopped) {
+          retried = true;
           continue;
         }
 
@@ -440,7 +846,7 @@ class ToolLoop {
         yield TurnUpdate(
           phase: TurnPhase.done,
           text: check.text.trim(),
-          cited: [for (final n in check.kept) _results[n]!],
+          cited: check.text.trim().isEmpty && !_stopped ? safetyNet() : [for (final n in check.kept) _results[n]!],
           promptTokens: promptTokens,
           generatedTokens: generatedTokens,
           cutShort: last.cutByContext,
@@ -456,26 +862,46 @@ class ToolLoop {
     }
   }
 
-  /// [call] as the progress line shows it. A `read` carries the title of the earlier result it opens (null when that number is not
-  /// one of this conversation's results).
-  ToolStep _stepOf(ToolCall call) {
-    final args = call.argumentsMap;
-    if (call.name != 'read') return ToolStep(call.name, args);
-    final n = args['n'];
-    final read = n is num ? _results[n.toInt()]?.result : null;
-    return ToolStep(call.name, args, read?.title, read);
+  /// The result number a `read` call asks for; null for any other call.
+  int? _readNumber(ToolCall call) {
+    if (call.name != 'read') return null;
+    final n = call.argumentsMap['n'];
+    return n is num ? n.toInt() : null;
   }
+
+  /// The calls the one-time allowance after the cap runs: none unless every one of [calls] is a `read` of a number in [offered]
+  /// and not in [read]; else one call for each of the first [_kAllowedReads] different numbers.
+  List<ToolCall> _allowedReads(List<ToolCall> calls, Set<int> offered, Set<int> read) {
+    final wanted = <int, ToolCall>{};
+    for (final c in calls) {
+      final n = _readNumber(c);
+      if (n == null || !offered.contains(n) || read.contains(n)) return const [];
+      wanted.putIfAbsent(n, () => c);
+    }
+    return wanted.values.take(_kAllowedReads).toList();
+  }
+
+  /// A call's name and arguments as one text, the same for the same arguments in any key order.
+  String _callKey(ToolCall call) {
+    Object? sorted(Object? v) => switch (v) {
+          Map() => {for (final k in v.keys.cast<String>().toList()..sort()) k: sorted(v[k])},
+          List() => [for (final x in v) sorted(x)],
+          _ => v,
+        };
+    return jsonEncode([call.name, sorted(call.argumentsMap)]);
+  }
+
+  ToolStep _stepOf(ToolCall call) =>
+      toolStepOf(call, title: (n) => _results[n]?.result.title, source: (n) => _results[n]?.result);
 
   /// What the last call gave, for its step's line to open (app side only): its new results and the routes it planned.
   List<SourceResult> _callResults = const [];
   List<NavigationAction> _callRoutes = const [];
 
-  /// [step] as it finished: a `navigate` step keeps the routes it planned and an `act` step its first result.
-  ToolStep _finished(ToolStep step) => switch (step.tool) {
-        'navigate' => step.withResult(routes: _callRoutes),
-        'act' => step.withResult(source: _callResults.firstOrNull),
-        _ => step,
-      };
+  /// The numbers the host gave for the last call.
+  List<int> _callIds = const [];
+
+  ToolStep _finished(ToolStep step) => finishedToolStep(step, results: _callResults, routes: _callRoutes);
 
   /// Runs [call] and adds its tool message; an `act` call that needs a tap shows its confirm card.
   Future<String?> _addResult(ToolCall call) async {
@@ -513,6 +939,7 @@ class ToolLoop {
   Future<String> _runCallInner(ToolCall call, DiagnosticSpan? span) async {
     _callResults = const [];
     _callRoutes = const [];
+    _callIds = const [];
     final host = this.host;
     if (host != null) {
       try {
@@ -522,6 +949,7 @@ class ToolLoop {
         for (final id in r.ids) {
           _results.putIfAbsent(id.n, () => NumberedResult(id.n, SourceResult(title: id.title, snippet: '', address: id.address, link: id.link, time: id.time, pdfPage: id.pdfPage, quote: id.quote, timeEnd: id.timeEnd, lang: id.lang)));
         }
+        _callIds = [for (final id in r.ids) id.n];
         _callResults = [for (final id in r.ids) _results[id.n]!.result];
         _callRoutes = r.navigationActions;
         if (r.navigationActions.isNotEmpty) onNavigationActions?.call(r.navigationActions);

@@ -447,6 +447,20 @@ common_chat_templates_inputs parse_chat_inputs(const common_json & req) {
     return in;
 }
 
+// tool_choice "none" with tools: the tokens that open a tool call (Gemma 4, Qwen-style, LFM2.5) end the generation.
+std::vector<llama_token> tool_open_stop_tokens(const llama_vocab * vocab, const common_chat_templates_inputs & in) {
+    std::vector<llama_token> out;
+    if (in.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && !in.tools.empty()) {
+        for (const char * open : { "<|tool_call>", "<tool_call>", "<|tool_call_start|>" }) {
+            auto t = common_tokenize(vocab, open, /*add_special*/ false, /*parse_special*/ true);
+            if (t.size() == 1 && (llama_vocab_get_attr(vocab, t[0]) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
+                out.push_back(t[0]);
+            }
+        }
+    }
+    return out;
+}
+
 // The stable prompt start exists only with a prefix folder, tools and a system message.
 bool probe_applies(const Handle * h, const common_chat_templates_inputs & in) {
     return !h->prefix_dir.empty() && !in.tools.empty() && !in.messages.empty() && in.messages[0].role == "system";
@@ -1242,14 +1256,7 @@ int cl_start_q(void * hp, const char * request_json, unsigned long long epoch, u
 
         auto req = common_json::parse(request_json);
         common_chat_templates_inputs in = parse_chat_inputs(req);
-        if (in.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && !in.tools.empty()) {
-            for (const char * open : { "<|tool_call>", "<tool_call>" }) {
-                auto t = common_tokenize(h->vocab, open, /*add_special*/ false, /*parse_special*/ true);
-                if (t.size() == 1 && (llama_vocab_get_attr(h->vocab, t[0]) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) {
-                    h->stop_tokens.push_back(t[0]);
-                }
-            }
-        }
+        h->stop_tokens = tool_open_stop_tokens(h->vocab, in);
 
         // The session wraps common_chat_templates_apply and keeps the parser for cl_finish.
         h->session = std::make_unique<common_chat_session>(h->tmpls.get(), h->vocab, in);
@@ -1556,6 +1563,172 @@ int cl_free_all(void) {
     }
     for (Handle * h : all) free_handle(h);
     return (int) all.size();
+}
+
+// ---------------- template and parser without a model ----------------
+// The prompt of a request is rendered and the generated text parsed here while another engine (LiteRT-LM) decodes. Only the
+// vocabulary is loaded from the GGUF. Same request parsing (parse_chat_inputs) and same session as cl_start.
+
+struct TmplHandle {
+    llama_model *                        model = nullptr;
+    const llama_vocab *                  vocab = nullptr;
+    common_chat_templates_ptr            tmpls;
+    std::unique_ptr<common_chat_session> session;
+    std::string                          generated;  // everything given to cl_tmpl_feed and cl_tmpl_finish so far
+};
+
+// Tool-call opening and closing markers of the families: Gemma 4, and LFM2.5 (pythonic calls).
+struct ToolMarkers { const char * open; const char * close; };
+const ToolMarkers kToolMarkers[] = {
+    { "<|tool_call>",       "<tool_call|>" },
+    { "<|tool_call_start|>", "<|tool_call_end|>" },
+};
+
+// If the last tool-call opening in the text has no closing after it, returns that family's closing to append, else "".
+// (An engine that stops at the closing token does not return its text.)
+std::string missing_tool_call_close(const std::string & text) {
+    size_t best = std::string::npos;
+    const ToolMarkers * which = nullptr;
+    for (const auto & m : kToolMarkers) {
+        const size_t o = text.rfind(m.open);
+        if (o != std::string::npos && (best == std::string::npos || o > best)) { best = o; which = &m; }
+    }
+    if (!which) return std::string();
+    return text.find(which->close, best) == std::string::npos ? std::string(which->close) : std::string();
+}
+
+void * cl_tmpl_load(const char * gguf_path, const char * template_override, char * err, int err_len) {
+    try {
+        llama_log_set(quiet_log, nullptr);
+#if defined(CL_BACKEND_DL)
+        if (std::string why = load_cpu_backend(); !why.empty()) {
+            set_err(err, err_len, why);
+            return nullptr;
+        }
+#endif
+        llama_backend_init();
+        auto h = std::make_unique<TmplHandle>();
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        h->model = llama_model_load_from_file(gguf_path, mp);
+        if (!h->model) {
+            set_err(err, err_len, std::string("cannot load the vocabulary of: ") + (gguf_path ? gguf_path : ""));
+            return nullptr;
+        }
+        h->vocab = llama_model_get_vocab(h->model);
+        h->tmpls = common_chat_templates_init(h->model, template_override ? template_override : "");
+        if (!h->tmpls) {
+            set_err(err, err_len, "no usable chat template");
+            llama_model_free(h->model);
+            return nullptr;
+        }
+        return h.release();
+    } catch (const std::exception & e) {
+        set_err(err, err_len, e.what());
+        return nullptr;
+    }
+}
+
+int cl_tmpl_render(void * hp, const char * request_json, char * out_json, int len) {
+    auto * h = (TmplHandle *) hp;
+    try {
+        h->session.reset();
+        h->generated.clear();
+        auto req = common_json::parse(request_json);
+        common_chat_templates_inputs in = parse_chat_inputs(req);
+        // The caller cuts the output at the first tool-call opening marker text (the markers of kToolMarkers).
+        const bool stop_on_open = in.tool_choice == COMMON_CHAT_TOOL_CHOICE_NONE && !in.tools.empty();
+        h->session = std::make_unique<common_chat_session>(h->tmpls.get(), h->vocab, in);
+        const std::string prompt = h->session->prompt().str();
+        // The rendered text may start with the BOS text; the engine adds its own.
+        std::string text = prompt;
+        const std::string bos = llama_vocab_bos(h->vocab) >= 0 ? common_token_to_piece(h->vocab, llama_vocab_bos(h->vocab), true) : "";
+        if (!bos.empty() && text.compare(0, bos.size(), bos) == 0) text.erase(0, bos.size());
+        auto tokens = common_tokenize(h->vocab, prompt, /*add_special*/ true, /*parse_special*/ true);
+        // Byte offsets in the text where control tokens start; split is where the last one starts (an engine that must stream the
+        // tail on its own prefills the head first). The pieces of the tokens must add up to the text exactly, or there are
+        // none (split 0).
+        std::vector<int> controls;
+        size_t split = 0;
+        {
+            auto toks = common_tokenize(h->vocab, text, /*add_special*/ false, /*parse_special*/ true);
+            std::string joined;
+            for (auto t : toks) {
+                if (llama_vocab_get_attr(h->vocab, t) & LLAMA_TOKEN_ATTR_CONTROL) controls.push_back((int) joined.size());
+                joined += common_token_to_piece(h->vocab, t, true);
+            }
+            if (controls.empty() || joined != text || (size_t) controls.back() >= text.size()) {
+                controls.clear();
+            } else {
+                split = (size_t) controls.back();
+            }
+        }
+        auto j = common_json::object();
+        j["prompt"]            = text;
+        j["split"]             = (int) split;
+        j["controls"]          = controls;
+        j["prompt_tokens"]     = (int) tokens.size();
+        j["stop_on_tool_open"] = stop_on_open;
+        return put(j.dump(), out_json, len);
+    } catch (const std::exception & e) {
+        auto j = common_json::object();
+        j["error"] = std::string(e.what());
+        return put(j.dump(), out_json, len);
+    }
+}
+
+int cl_tmpl_feed(void * hp, const char * chunk, char * out_json, int len) {
+    auto * h = (TmplHandle *) hp;
+    auto j = common_json::object();
+    j["role"] = std::string("assistant");
+    try {
+        if (!h->session) return -1;
+        const std::string c = chunk ? chunk : "";
+        h->generated += c;
+        msg_to_json(h->session->feed(common_chat_input(c)), j);
+    } catch (const std::exception & e) {
+        j["content"]     = std::string();
+        j["parse_error"] = std::string(e.what());
+    }
+    return put(j.dump(), out_json, len);
+}
+
+int cl_tmpl_finish(void * hp, const char * rest, char * out_json, int len) {
+    auto * h = (TmplHandle *) hp;
+    auto j = common_json::object();
+    j["role"] = std::string("assistant");
+    try {
+        if (!h->session) return -1;
+        std::string r = rest ? rest : "";
+        h->generated += r;
+        // A stop token ends the output without its text: a tool call stopped at its closing token lacks it.
+        const std::string close = missing_tool_call_close(h->generated);
+        r += close;
+        h->generated += close;
+        msg_to_json(h->session->finish(common_chat_input(r)), j);
+    } catch (const std::exception & e) {
+        j["content"]     = h->generated;
+        j["parse_error"] = std::string(e.what());
+    }
+    return put(j.dump(), out_json, len);
+}
+
+int cl_tmpl_count(void * hp, const char * text) {
+    auto * h = (TmplHandle *) hp;
+    try {
+        return (int) common_tokenize(h->vocab, text ? text : "", /*add_special*/ false, /*parse_special*/ true).size();
+    } catch (const std::exception &) {
+        return -1;
+    }
+}
+
+void cl_tmpl_free(void * hp) {
+    auto * h = (TmplHandle *) hp;
+    if (!h) return;
+    h->session.reset();
+    h->tmpls.reset();
+    if (h->model) llama_model_free(h->model);
+    delete h;
 }
 
 int cl_release_free_memory(char * out_json, int out_len) {

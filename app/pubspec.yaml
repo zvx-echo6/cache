@@ -43,6 +43,10 @@ dependencies:
     path: ../packages/cache_llama
   cache_search:
     path: ../packages/cache_search
+  # The LiteRT-LM chat engine on iPhone (its Swift package fetches the pinned LiteRT-LM xcframework). iOS only; Android's is in
+  # android/app.
+  cache_litert:
+    path: ../packages/cache_litert
   # Add PDF: reading scanned pages on the phone (Apple Vision on iPhone and iPad, ML Kit's bundled Latin model on Android).
   cache_ocr:
     path: ../packages/cache_ocr
@@ -177,6 +181,7 @@ flutter:
     # file at /zim-storage.js, and the phone readers put it inline in each page).
     - assets/reader/zim_storage.js
     - assets/reader/fake-indexeddb-LICENSE
+    - assets/litert/LiteRT-LM-LICENSE
     # The credits text (a copy of CREDITS.md at the repository root; a test keeps them equal).
     - assets/credits.md
     # The owner's "What's new" lines for each version (the sheet shown once after an update).

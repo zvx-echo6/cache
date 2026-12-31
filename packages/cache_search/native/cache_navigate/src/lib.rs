@@ -649,21 +649,21 @@ impl Tool for NavigateTool {
         }
         Some(json!({"type": "function", "function": {
             "name": "navigate",
-            "description": "Plan a route to a named place (to) or the nearest place of a type (to_type), using the offline maps on this phone. Omit from to start at the phone's current location. Returns matched places with their coordinates, distance, travel time, the direction from the start, traffic (null when there is no traffic data) and warnings for a brief summary. The app provides Open navigation for this exact route; Maps handles the map and turn-by-turn directions. Do not invent turns or navigation links. to_matched may include about and wikipedia; read the result's number to open the destination's article.",
+            "description": "navigate(mode, to?, to_type?, from?, near?, land_access?) -> offline route to a named place (to) or the nearest of a kind (to_type): matched places with coordinates, distance, travel time, direction, traffic (null if none), warnings. Omit from to start at the phone. The app gives Open navigation and Maps does turns; never invent turns or links. to_matched may have about, wikipedia (read its number).",
             "strict": true,
             "parameters": {"type": "object", "properties": {
                 "from": {"type": "string", "maxLength": 300,
-                         "description": "Starting place name, or \"lat,lon\" coordinates the person gave. Omit it when the person means where they are now."},
+                         "description": "Start name or \"lat,lon\". Omit for the phone."},
                 "to": {"type": "string", "minLength": 1, "maxLength": 300,
-                       "description": "Destination place name, for a named place. For \"nearest X\" give to_type instead."},
+                       "description": "Destination name. For nearest X use to_type."},
                 "to_type": {"type": "string", "enum": self.to_types(),
-                            "description": "Use this instead of to whenever the person asks for the nearest place of a kind. Finds the nearest one by travel time from the start. For a hospital in an emergency use emergency_room."},
+                            "description": "Instead of to: nearest place of this kind by travel time. Emergency hospital: emergency_room."},
                 "mode": {"type": "string", "enum": MODES,
-                         "description": "drive, walk and bike follow roads and paths. offroad_foot (on foot) and offroad_vehicle (4x4, ATV or dirt bike, on foot where no vehicle can go) go cross-country the whole way over trails, tracks and open ground, where off-road data is installed."},
+                         "description": "drive, walk, bike follow roads and paths. offroad_foot and offroad_vehicle (4x4, ATV, dirt bike) go cross-country over trails and open ground, where off-road data is installed."},
                 "near": {"type": "string", "minLength": 1, "maxLength": 200,
-                         "description": "Town and state the trip is in, e.g. \"Burley, Idaho\". Give it whenever the question names or implies one."},
+                         "description": "Town and state of the trip, e.g. \"Burley, Idaho\". Give it when known."},
                 "land_access": {"type": "string", "enum": ["strict", "pragmatic", "emergency"],
-                                "description": "Off-road legs only: how land the map data marks private or closed is treated. strict avoids it, pragmatic (the default) crosses it only when it saves a lot, emergency ignores it. This follows the map data's access rules and cannot guarantee access on the ground."}},
+                                "description": "Off-road only, for land marked private or closed: strict avoids it, pragmatic (default) crosses it only when it saves a lot, emergency ignores it. Map data only; access is not guaranteed."}},
                 "required": ["mode"], "additionalProperties": false}}}))
     }
 

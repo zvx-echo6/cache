@@ -11,8 +11,8 @@ import 'cache_llama_bindings.dart';
 
 /// Turns text into a vector with an embedding GGUF (cl_embed_load, cl_embed). The model loads on the first call, in its own
 /// background isolate, and is let go after [idleFor] without a call (it takes about 700 MB while loaded); the next call loads
-/// it again. [warm] loads it ahead of a call, and while [keepLoaded] is true there is no idle release (the app sets it while it
-/// holds the model warm in the foreground, and frees the model itself with [free]).
+/// it again. [warm] loads it ahead of a call and idles out the same way. While [keepLoaded] is true there is no idle release (the
+/// app sets it while an Ask turn is in progress); setting it false starts the idle time again.
 ///
 /// THE SETTINGS MATCH THE PACK BUILDER (cache_embed in the core): context 512, vectors normalised. The pooling comes from the
 /// model's own metadata. A query then gets the same vector here as `places_pack embed` gave the pack's texts.
@@ -27,8 +27,17 @@ class CacheEmbedder {
   /// Gets one line per embedding: `Embed: worker M ms, round trip R ms` (the app logs it). Null: not reported.
   void Function(String line)? onTiming;
 
-  /// True: the model is not let go after [idleFor] (only [free] or [dispose] let it go).
-  bool keepLoaded = false;
+  /// True: the model is not let go after [idleFor] (only [free] or [dispose] let it go). Back to false: [idleFor] starts again.
+  bool get keepLoaded => _keepLoaded;
+  bool _keepLoaded = false;
+  set keepLoaded(bool value) {
+    if (value == _keepLoaded) return;
+    _keepLoaded = value;
+    _armIdle();
+  }
+
+  /// Called when the idle time has run out and the model is being let go.
+  void Function()? onIdleRelease;
 
   /// The context length cl_embed_load is given.
   static const int nCtx = 512;
@@ -134,7 +143,11 @@ class CacheEmbedder {
 
   void _armIdle() {
     _idle?.cancel();
-    if (!keepLoaded && _ready != null) _idle = Timer(idleFor, free);
+    if (keepLoaded || _ready == null) return;
+    _idle = Timer(idleFor, () {
+      free();
+      onIdleRelease?.call();
+    });
   }
 
   /// Lets the model go (the next [embed] loads it again).

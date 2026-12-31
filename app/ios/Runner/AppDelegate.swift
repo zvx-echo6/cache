@@ -668,6 +668,8 @@ private func cacheMemoryReading() -> [String: Any] {
     answer["footprint"] = Int64(info.phys_footprint)
     answer["resident"] = Int64(info.resident_size)
     answer["compressed"] = Int64(info.compressed)
+    // The highest the footprint has been (iOS 13 and later; 0 where the system does not fill it).
+    if info.ledger_phys_footprint_peak > 0 { answer["peak"] = Int64(info.ledger_phys_footprint_peak) }
   }
   return answer
 }

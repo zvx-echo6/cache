@@ -6,6 +6,8 @@ import 'package:cache_search/cache_search.dart' show CacheSearchException;
 import 'package:flutter/foundation.dart';
 
 import '../app_fs.dart';
+import '../chat/litert_test_options.dart';
+import '../internal_acceptance.dart';
 import '../notebook/recovery_preferences.dart';
 import '../weather/alert_preferences.dart';
 import 'retention.dart';
@@ -25,7 +27,10 @@ const int kWeatherWatchFormat = 1;
 /// may use mobile data, and the web search switch. Saved in preferences.json beside the app's other
 /// settings and read back at start. (The key to a service is not here: keys live in secure storage.)
 class AppSettings extends ChangeNotifier {
-  AppSettings({this.settingsDirOverride, this.diagnostics});
+  AppSettings({this.settingsDirOverride, this.diagnostics, this.testOptions = internalAcceptanceEnabled});
+
+  /// The internal-acceptance build's test-only options are on. Off (every other build), they are neither shown nor read.
+  final bool testOptions;
 
   /// Test hook.
   final Directory? settingsDirOverride;
@@ -79,6 +84,27 @@ class AppSettings extends ChangeNotifier {
 
   DeletedItemRetention get deletedItemRetention => _deletedItemRetention;
   bool _preferencesReadable = false;
+
+  String? _liteRtBackend;
+  FinalTry _liteRtFinalTry = FinalTry.flattened;
+
+  /// The LiteRT backend chosen in the test options ('cpu' or 'gpu'); null: not chosen, or not a test build.
+  String? get liteRtBackendChoice => testOptions ? _liteRtBackend : null;
+
+  /// The LiteRT final try chosen in the test options; [FinalTry.flattened] outside test builds.
+  FinalTry get liteRtFinalTry => testOptions ? _liteRtFinalTry : FinalTry.flattened;
+
+  void setLiteRtBackend(String v) {
+    if (!testOptions || v == _liteRtBackend || (v != 'cpu' && v != 'gpu')) return;
+    _liteRtBackend = v;
+    _save();
+  }
+
+  void setLiteRtFinalTry(FinalTry v) {
+    if (!testOptions || v == _liteRtFinalTry) return;
+    _liteRtFinalTry = v;
+    _save();
+  }
 
   /// Confirm the write before exposing a new deletion policy to callers.
   Future<void> setDeletedItemRetention(DeletedItemRetention value) async {
@@ -170,7 +196,7 @@ class AppSettings extends ChangeNotifier {
   static const Set<String> _known = {
     'popUpFor', 'alertPopups', 'toldNoPopUps', 'quiet', 'mobileForDownloads', 'indexingSpeed', 'webSearchOn', 'liveSourcesOn', 'watchedPlaces',
     'weatherWatch', 'seenSavedPlaces', 'liveDefaultsSeen', 'catalogueUrl', 'extraCatalogues', 'carSeen', 'carVoiceCardDone', 'roadSources',
-    DeletedItemRetention.preferenceKey,
+    DeletedItemRetention.preferenceKey, 'liteRtBackend', 'liteRtFinalTry',
   };
 
   /// Each setting is read on its own: one that cannot be read keeps its default and the rest are still read (one bad value used
@@ -229,6 +255,8 @@ class AppSettings extends ChangeNotifier {
       each(() => _mobileForDownloads = j['mobileForDownloads'] == true);
       each(() => _indexingNormal = j['indexingSpeed'] == 'normal');
       each(() => _webSearchOn = j['webSearchOn'] == true);
+      each(() => _liteRtBackend = j['liteRtBackend'] == 'cpu' || j['liteRtBackend'] == 'gpu' ? j['liteRtBackend'] as String : null);
+      each(() => _liteRtFinalTry = FinalTry.byName(j['liteRtFinalTry']));
       each(() => _carSeen = j['carSeen'] == true);
       each(() => _carVoiceCardDone = j['carVoiceCardDone'] == true);
       _deletedItemRetention = DeletedItemRetention.read(j[DeletedItemRetention.preferenceKey]);
@@ -276,6 +304,8 @@ class AppSettings extends ChangeNotifier {
         'mobileForDownloads': _mobileForDownloads,
         'indexingSpeed': _indexingNormal ? 'normal' : 'gentle',
         'webSearchOn': _webSearchOn,
+        if (_liteRtBackend != null) 'liteRtBackend': _liteRtBackend,
+        if (_liteRtFinalTry != FinalTry.flattened) 'liteRtFinalTry': _liteRtFinalTry.logName,
         if (_carSeen) 'carSeen': true,
         if (_carVoiceCardDone) 'carVoiceCardDone': true,
         DeletedItemRetention.preferenceKey: (retention ?? _deletedItemRetention).days,

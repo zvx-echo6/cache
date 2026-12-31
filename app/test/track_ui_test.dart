@@ -1,4 +1,5 @@
 import 'package:cache/location/position_source.dart';
+import 'package:cache/maps/ui/map_widgets.dart';
 import 'package:cache/nav/units.dart';
 import 'package:cache/notebook/notebook_model.dart';
 import 'package:cache/theme.dart';
@@ -123,4 +124,152 @@ void main() {
     expect(recorder.saves, 1);
     semantics.dispose();
   });
+
+  testWidgets('the record button on the map draws its dot in the emergency red, in light and dark', (tester) async {
+    for (final id in [CacheThemeId.light, CacheThemeId.dark]) {
+      final theme = buildTheme(id);
+      await tester.pumpWidget(MaterialApp(theme: theme, home: Scaffold(body: Builder(builder: (context) => Column(children: [
+        MapButton(key: const ValueKey('rec'), icon: Icons.fiber_manual_record, iconColor: context.t.emergency, tooltip: 'Record track', onPressed: () {}),
+        MapButton(key: const ValueKey('other'), icon: Icons.layers_outlined, tooltip: 'Layers', onPressed: () {}),
+      ])))));
+      await tester.pumpAndSettle(); // the theme change animates
+      final k = theme.extension<CacheTokens>()!;
+      Color colour(String key) => tester.widget<Icon>(find.descendant(of: find.byKey(ValueKey(key)), matching: find.byType(Icon))).color!;
+      expect(colour('rec'), k.emergency);
+      expect(colour('other'), k.text, reason: 'the other map buttons are unchanged');
+    }
+    expect(buildTheme(CacheThemeId.light).extension<CacheTokens>()!.emergency, const Color(0xFFB3281E));
+    expect(buildTheme(CacheThemeId.dark).extension<CacheTokens>()!.emergency, const Color(0xFFFF7A6E));
+  });
+
+  Future<void> pumpStrip(WidgetTester tester, _Recorder recorder, {String? Function(String)? name}) =>
+    tester.pumpWidget(MaterialApp(theme: buildTheme(CacheThemeId.dark), home: Scaffold(
+      body: ListenableBuilder(listenable: recorder, builder: (_, _) => TrackStrip(recorder: recorder, fmt: fmt, notebookName: name)),
+    )));
+  NbEntry savedEntry() => NbEntry.fromJson({'id': 'saved', 'notebook_id': 'tracks-book', 'occurred_at': '2026-12-21T15:00:00-07:00'});
+
+  testWidgets('after Stop the strip names the notebook the track went to, renamed or not', (tester) async {
+    final recorder = _Recorder()..lastSaved = savedEntry();
+    addTearDown(recorder.dispose);
+    await pumpStrip(tester, recorder);
+    expect(find.text('Saved to Tracks'), findsOneWidget);
+    expect(find.text('Track saved'), findsNothing);
+    await pumpStrip(tester, recorder, name: (id) => id == 'tracks-book' ? 'Trail log' : null);
+    expect(find.text('Saved to Trail log'), findsOneWidget);
+    await pumpStrip(tester, recorder, name: (_) => null);
+    expect(find.text('Saved to Tracks'), findsOneWidget);
+  });
+
+  testWidgets('the strip repeats the location explanation only when the recorder asks for it', (tester) async {
+    final recorder = _Recorder()..summary = summary()..showScope = true;
+    addTearDown(recorder.dispose);
+    await pumpStrip(tester, recorder);
+    expect(find.text(trackLocationDisclosure), findsOneWidget);
+    recorder.showScope = false;
+    await pumpStrip(tester, recorder);
+    expect(find.text(trackLocationDisclosure), findsNothing);
+  });
+
+  group('starting a recording', () {
+    Future<_StartRig> rig({bool granted = false}) async => _StartRig(granted: granted);
+
+    test('the explanation dialog is the one time: the strip text is not also asked for', () async {
+      final r = await rig();
+      addTearDown(r.dispose);
+      await r.recorder.start(explain: () async => true);
+      expect(r.recorder.recording, isTrue);
+      expect(r.recorder.showScope, isFalse);
+      expect(r.recorder.problem, isNull);
+    });
+
+    test('with permission already given there is no dialog, and the strip carries the explanation once', () async {
+      final r = await rig(granted: true);
+      addTearDown(r.dispose);
+      var asked = 0;
+      await r.recorder.start(explain: () async { asked++; return true; });
+      expect(asked, 0);
+      expect(r.recorder.recording, isTrue);
+      expect(r.recorder.showScope, isTrue);
+    });
+
+    test('Not now says "Recording not started" and starts nothing', () async {
+      final r = await rig();
+      addTearDown(r.dispose);
+      await r.recorder.start(explain: () async => false);
+      expect(r.recorder.problem, 'Recording not started');
+      expect(r.recorder.summary, isNull);
+      expect(r.recorder.recording, isFalse);
+      expect(r.backend.started, 0);
+      expect(r.position.prompts, 0, reason: 'the system prompt is not shown after Not now');
+    });
+
+    test('the notice can be dismissed and a later start works', () async {
+      final r = await rig();
+      addTearDown(r.dispose);
+      await r.recorder.start(explain: () async => false);
+      r.recorder.dismissProblem();
+      expect(r.recorder.problem, isNull);
+      await r.recorder.start(explain: () async => true);
+      expect(r.recorder.recording, isTrue);
+      expect(r.recorder.problem, isNull);
+    });
+  });
+}
+
+class _TrackBackend extends FakeNotebookBackend {
+  int started = 0;
+  @override
+  Future<Map<String, dynamic>> call(String op, [Map<String, dynamic> args = const {}]) async {
+    switch (op) {
+      case 'track_recover':
+        return {};
+      case 'track_preferences':
+        return {'scope_seen': false, 'sampling': 'balanced'};
+      case 'track_start':
+        started++;
+        return {
+          'id': 'live', 'state': 'recording', 'started_local': args['started_local'], 'checkpoint_ms': args['checkpoint_ms'],
+          'active_ms': 0, 'epoch': 0, 'sampling': 'balanced', 'count': 0, 'lines': 0, 'timed': 0, 'metres': 0, 'partial': false,
+        };
+    }
+    return super.call(op, args);
+  }
+}
+
+class _Position implements PositionSource {
+  _Position(this.granted);
+  final bool granted;
+  int prompts = 0;
+  @override
+  Future<LocationPermissionState> permission() async => granted || prompts > 0 ? LocationPermissionState.granted : LocationPermissionState.notAsked;
+  @override
+  Future<LocationPermissionState> requestPermission() async {
+    prompts++;
+    return LocationPermissionState.granted;
+  }
+
+  @override
+  Future<bool> serviceEnabled() async => true;
+  @override
+  Future<Fix> current() => throw StateError('Recording must not await a first fix');
+  @override
+  Stream<Fix> stream() => const Stream.empty();
+  @override
+  Future<void> openAppSettings() async {}
+  @override
+  Future<void> openLocationSettings() async {}
+}
+
+class _StartRig {
+  _StartRig({required bool granted}) : position = _Position(granted) {
+    recorder = TrackRecorder(
+      backend: backend, position: position, stream: (_) => const Stream.empty(),
+      serviceChanges: () => const Stream.empty(), foreground: () => true, android: true, ios: false,
+      elapsedMs: () async => 0,
+    );
+  }
+  final backend = _TrackBackend();
+  final _Position position;
+  late final TrackRecorder recorder;
+  void dispose() => recorder.dispose();
 }

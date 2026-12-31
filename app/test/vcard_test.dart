@@ -33,6 +33,7 @@ void main() {
       ]);
       expect((c.map, c.def.sort, c.def.icon, c.count(1), c.count(3)), (false, NotebookSort.recent, 'contact', '1 contact', '3 contacts'));
       expect(c.description, isNotEmpty);
+      expect(c.def.visible.map((f) => f.format), ['tel', 'email', null, null]);
       expect(c.ref, 'templates/contacts@1');
     });
 
@@ -208,6 +209,28 @@ void main() {
       expect(p.title, e.title);
       expect(p.body, e.body);
       expect(p.values, e.values);
+    });
+
+    test('several phones and emails in an entry are written as their own TEL and EMAIL lines', () {
+      final c = vCardFromEntry(_entry(title: 'Cy', values: {'f1': '208-555-0100, 208-555-0101', 'f2': 'a@b.c, d@e.f', 'f4': '9 Elm, Twin Falls ID'}), _def());
+      expect(c.phones, ['208-555-0100', '208-555-0101']);
+      expect(c.emails, ['a@b.c', 'd@e.f']);
+      expect(c.addresses, ['9 Elm, Twin Falls ID']); // the commas of one address do not split it
+      final text = writeVCard(c);
+      expect(RegExp(r'^TEL:', multiLine: true).allMatches(text).length, 2);
+      expect(RegExp(r'^EMAIL:', multiLine: true).allMatches(text).length, 2);
+      expect(text, contains('TEL:208-555-0101'));
+      expect(text, contains('EMAIL:d@e.f'));
+    });
+
+    test('card with several phones and emails to entry to card keeps every value', () {
+      final def = _def();
+      const card = VCardData(name: 'Cy', phones: ['1', '2', '3'], emails: ['a@b.c', 'd@e.f'], addresses: ['9 Elm, Twin Falls ID']);
+      final p = entryPartsFromVCard(parseVCards(writeVCard(card)).single, def);
+      final again = parseVCards(writeVCard(vCardFromEntry(_entry(title: p.title, body: p.body, values: p.values), def))).single;
+      expect(again.phones, ['1', '2', '3']);
+      expect(again.emails, ['a@b.c', 'd@e.f']);
+      expect(again.addresses, ['9 Elm, Twin Falls ID']);
     });
 
     test('a definition without the fields maps only the title and note', () {

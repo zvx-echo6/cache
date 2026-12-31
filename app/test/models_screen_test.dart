@@ -81,9 +81,9 @@ void main() {
   });
 
   group('recommendations file', () {
-    test('the built-in copy is docs/models-recommended.json: Recommended (E2B tuned for Cache, stock E4B) and Experimental (the two uncensored, and the E2B Q6 tuned for Cache)', () {
-      final docs = File('../docs/models-recommended.json').readAsStringSync();
-      expect(File('assets/models/recommended.json').readAsStringSync(), docs,
+    test('a list of the old Gemma 1.0 shape (fixture) parses as Recommended (E2B tuned for Cache, stock E4B) and Experimental (the two uncensored, and the E2B Q6 tuned for Cache)', () {
+      final docs = File('test/fixtures/models-recommended-gemma-1.0.json').readAsStringSync();
+      expect(File('assets/models/recommended.json').readAsStringSync(), File('../docs/models-recommended.json').readAsStringSync(),
           reason: 'copy docs/models-recommended.json to app/assets/models/recommended.json when it changes');
       final r = parseRecommendations(docs)!;
       String where(ModelRecommendation m) => m.url != null ? '${m.url}' : '${m.repo}@${m.revision}/${m.file}';
@@ -124,7 +124,7 @@ void main() {
     });
 
     test('an entry may carry its own settings; the five listed carry none (the usual ones apply)', () {
-      final r = parseRecommendations(File('../docs/models-recommended.json').readAsStringSync())!;
+      final r = parseRecommendations(File('test/fixtures/models-recommended-gemma-1.0.json').readAsStringSync())!;
       expect(r.every((m) => m.settings.isEmpty && !m.settings.fetchFirst), isTrue);
       expect(r.first.settings.requestExtras, isEmpty, reason: 'requests go out exactly as today');
       final s = ModelSettings.fromJson({'temp': 1.0, 'top_k': 64, 'top_p': 0.95, 'min_p': 0.05, 'repeat_penalty': 1.0, 'n_ctx': 8192, 'max_tokens': 2048, 'stop': ['<x>'], 'fetch_first': true});
@@ -184,7 +184,7 @@ void main() {
 
   testWidgets('Experimental: "Not part of the standard set"; the uncensored entries carry the Uncensored tag, the E2B Q6 none', (tester) async {
     ModelDownloads.shared = _RecordingDownloads(app: app);
-    final docs = File('../docs/models-recommended.json').readAsStringSync();
+    final docs = File('test/fixtures/models-recommended-gemma-1.0.json').readAsStringSync();
     final recs = RecommendedModels(builtIn: () async => docs, fetch: () async => throw const SocketException('offline'));
     await show(tester, ModelsScreen(app: app, recommended: recs, memory: 8 * _gb));
     await tester.pumpAndSettle();
@@ -245,6 +245,21 @@ void main() {
     expect(find.text('Gemma 4 E2B · tuned for Cache'), findsOneWidget);
     expect(find.text('Tuned for Cache'), findsNothing);
     expect(find.text('Apache-2.0 (Gemma 4 E2B), fine-tuned by Cache'), findsOneWidget);
+  });
+
+  testWidgets('a resting model shows as chosen, an active one as Active', (tester) async {
+    File('${app.modelsDir!.path}/gemma-4-E2B-it-Q4_K_M.gguf').writeAsBytesSync(List.filled(2048, 1));
+    await tester.runAsync(app.init);
+    app.resting = app.models.single;
+    await show(tester, ModelsScreen(app: app, memory: 8 * _gb));
+    expect(find.textContaining('Chosen · loads when you ask'), findsOneWidget);
+    expect(find.textContaining('Tap to use'), findsNothing);
+    expect(find.textContaining('Active'), findsNothing);
+    app.resting = null;
+    app.active = app.models.single;
+    await show(tester, ModelsScreen(app: app, memory: 8 * _gb));
+    expect(find.textContaining('Active'), findsOneWidget);
+    expect(find.textContaining('Chosen · loads when you ask'), findsNothing);
   });
 
   testWidgets('the active model can be unloaded; Ask then says no model is loaded, with Load', (tester) async {

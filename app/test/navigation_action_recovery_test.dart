@@ -93,7 +93,7 @@ void main() {
       // The transcript keeps the question as the model read it: its time line, then the question.
       expect(reopened.transcript(id), hasLength(1));
       expect(reopened.transcript(id).single['role'], 'user');
-      expect(reopened.transcript(id).single['content'], matches(RegExp(r'^Local time: \d\d:\d\d\n\nNavigate$')));
+      expect(reopened.transcript(id).single['content'], matches(RegExp(r'^Local time: [^\n]+\n\nNavigate$')));
       expect(restored.exportMarkdown(id), isNot(contains(a.route!.geometry)));
       expect(restored.exportMarkdown(id), isNot(contains('Hôpital')));
       reopened.close();

@@ -9,10 +9,7 @@ void main() {
   test(
     'compact prompt keeps grounding, citations, context and response guidance',
     () {
-      final p = buildSystemPrompt(
-        now: DateTime(2026, 10, 26, 9, 5),
-        locationKnown: true,
-      );
+      final p = buildSystemPrompt();
       expect(p, contains('answer only from their results'));
       expect(p, contains('Search offline first'));
       expect(p, contains('current information is needed'));
@@ -22,84 +19,66 @@ void main() {
       expect(p, contains('data expired or was not downloaded'));
       expect(p, contains('small talk or feelings'));
       expect(p, contains('complete, practical answers'));
-      expect(p, contains("don't ask the person where they are"));
+      expect(p, isNot(contains('Current local date')));
+      expect(p, isNot(contains('current location')));
       expect(
         p,
         contains('Read a source only when its snippet is insufficient'),
       );
       expect(p, contains('answer directly without describing tool plans'));
-      expect(
-        p,
-        matches(
-          RegExp(
-            r'Current local date: Monday, 2026-10-26 \(UTC[+-]\d\d:\d\d\)\.',
-          ),
-        ),
-      );
     },
   );
 
-  test('date and location remain fresh after the reusable instructions', () {
-    final first = buildSystemPrompt(
-      now: DateTime(2026, 10, 26, 9, 5),
-      locationKnown: true,
-    );
-    final next = buildSystemPrompt(
-      now: DateTime(2026, 10, 27, 10, 6),
-      locationKnown: false,
-    );
-    final prefix = first.substring(0, first.indexOf('Current local date'));
-    expect(next.startsWith(prefix), isTrue);
-    expect(prefix.length, greaterThan(first.length * .75));
-    expect(next, contains('Tuesday, 2026-10-27 (UTC'));
-    expect(next, isNot(contains('10:06')));
-    expect(next, contains("The phone's current location is not known."));
-    expect(next, isNot(contains('Monday, 2026-10-26')));
-  });
-
-  test('the same day gives the same bytes at any time of day, so the prompt start is reused all day', () {
-    for (final loc in [true, false]) {
-      for (final voice in [false, true]) {
-        final morning = buildSystemPrompt(now: DateTime(2026, 10, 29, 6, 1), locationKnown: loc, voice: voice);
-        final evening = buildSystemPrompt(now: DateTime(2026, 10, 29, 23, 59), locationKnown: loc, voice: voice);
-        expect(evening, morning);
+  test('the system prompt is identical for any date and either location state: only the question line carries them', () {
+    // buildSystemPrompt takes neither a date nor a location, so the saved prompt start cannot depend on them.
+    for (final voice in [false, true]) {
+      expect(buildSystemPrompt(voice: voice), buildSystemPrompt(voice: voice));
+    }
+    final days = [DateTime(2026, 10, 26, 9, 5), DateTime(2026, 10, 27, 10, 6), DateTime(2027, 1, 1, 23, 59)];
+    final lines = <String>{};
+    for (final day in days) {
+      for (final loc in [true, false]) {
+        final line = buildTimeLine(now: day, locationKnown: loc);
+        lines.add(line);
+        expect(buildSystemPrompt(), isNot(contains(line)));
       }
     }
+    expect(lines, hasLength(6), reason: 'each date and location state gives its own question line');
   });
 
-  test('the time line', () {
-    expect(buildTimeLine(DateTime(2026, 10, 29, 9, 5)), 'Local time: 09:05');
-    expect(buildTimeLine(DateTime(2026, 10, 29, 14, 30)), parityText('time-line-1430.txt'));
-    expect(withTimeLine('Local time: 09:05', 'Q?'), 'Local time: 09:05\n\nQ?');
+  test('the time line carries the date, clock time, offset and location state', () {
+    final loc = buildTimeLine(now: DateTime(2026, 12, 27, 14, 20), locationKnown: true);
+    expect(
+      loc,
+      matches(RegExp(
+          r"^Local time: Sunday, 27 December 2026, 14:20 \(UTC[+-]\d\d:\d\d\)\. The phone's current location is known; "
+          r"the tools use it when you leave the place out, so don't ask the person where they are\.$")),
+    );
+    final noLoc = buildTimeLine(now: DateTime(2026, 10, 29, 9, 5), locationKnown: false);
+    expect(noLoc, matches(RegExp(r"^Local time: Thursday, 29 October 2026, 09:05 \(UTC[+-]\d\d:\d\d\)\. The phone's current location is not known\.$")));
+    expect(withTimeLine('Local time: X', 'Q?'), 'Local time: X\n\nQ?');
   });
 
-  test('frozen with the harness port (harness-askperf prompt_app.py system_date)', () {
-    String atFixtureOffset(String s) => s.replaceAll(RegExp(r'UTC[+-]\d\d:\d\d'), 'UTC-06:00');
-    final now = DateTime(2026, 10, 29, 14, 30);
-    expect(atFixtureOffset(buildSystemPrompt(now: now, locationKnown: true)), parityText('system-date-loc-text.txt'));
-    expect(atFixtureOffset(buildSystemPrompt(now: now, locationKnown: false, voice: true)), parityText('system-date-noloc-voice.txt'));
+  test('frozen with the harness port: the system prompt is the old one without its date and location lines', () {
+    // The fixtures keep the old full prompt; the stable prompt is its first five lines (the last two were the date and location).
+    List<String> head(String name) => parityText(name).split('\n').take(5).toList();
+    expect(buildSystemPrompt(), head('system-date-loc-text.txt').join('\n'));
+    expect(buildSystemPrompt(voice: true), [...head('system-date-noloc-voice.txt'), kVoiceLine].join('\n'));
   });
 
   test(
     'the prompt stays compact apart from the Maps handoff',
     () {
-      final now = DateTime(2026, 10, 29, 14, 30);
       for (final loc in [true, false]) {
         for (final voice in [false, true]) {
           final baseline = parityText(
             'system-${loc ? 'loc' : 'noloc'}-${voice ? 'voice' : 'text'}.txt',
           );
-          final compact = buildSystemPrompt(
-            now: now,
-            locationKnown: loc,
-            voice: voice,
-          );
+          final compact = buildSystemPrompt(voice: voice);
           const mapsHandoff = 'Never give directions, routes or travel times: name the place and cite it, '
               'and the person taps it to open it in Maps for directions. ';
           expect(compact, contains(mapsHandoff));
           expect(compact.replaceFirst(mapsHandoff, '').length, lessThan(baseline.length));
-          expect(compact, contains('2026-10-29 (UTC'));
-          expect(compact, isNot(contains('14:30')));
           expect(compact.contains(kVoiceLine), voice);
         }
       }
@@ -107,9 +86,8 @@ void main() {
   );
 
   test('the voice line is the last line, only in voice mode', () {
-    final now = DateTime(2026, 10, 29, 14, 30);
-    final text = buildSystemPrompt(now: now, locationKnown: true);
-    final voice = buildSystemPrompt(now: now, locationKnown: true, voice: true);
+    final text = buildSystemPrompt();
+    final voice = buildSystemPrompt(voice: true);
     expect(text, isNot(contains(kVoiceLine)));
     expect(voice, '$text\n$kVoiceLine');
     expect(

@@ -68,6 +68,14 @@ void main() {
     expect(real.length, greaterThan(start.length));
   });
 
+  test('the read ahead request is marked new only while the chat has no messages', () async {
+    expect((await chat.warmRequest())!['cache_fresh_chat'], isTrue);
+    await chat.send('hello');
+    expect((await chat.warmRequest())!.containsKey('cache_fresh_chat'), isFalse);
+    chat.newChat();
+    expect((await chat.warmRequest())!['cache_fresh_chat'], isTrue);
+  });
+
   test('the read ahead request and the first question\'s request carry the same system prompt, tools and thinking switch', () async {
     final warm = (await chat.warmRequest())!;
     await chat.send('hello');
@@ -335,7 +343,7 @@ void main() {
     };
     final first = ahead.start();
     await inRead.future;
-    known = true; // a location flicker changes the prompt
+    known = true; // a location flicker no longer changes the prompt start
     await ahead.start();
     await ahead.start();
     expect(native.readCalls, 1);
@@ -354,7 +362,7 @@ void main() {
   });
 
   group('the location wait', () {
-    test('a fix that arrives lets the read start, and the read says the location is known', () async {
+    test('a fix that arrives lets the read start, and the read starts, and the location is not in the prompt start', () async {
       final fix = Completer<FixWait>();
       Duration? asked;
       fixWait = (t) {
@@ -371,14 +379,14 @@ void main() {
       expect(kReadAheadFixWait, const Duration(seconds: 10));
       expect(readLog().first, contains('waited'));
       expect(readLog().first, contains('it arrived'));
-      expect(native.reads.single.join(' '), contains('is known'));
+      expect(native.reads.single.join(' '), isNot(contains('is known')), reason: 'the location rides on the question line, not the saved prompt start');
     });
 
-    test('no fix in time: it starts with the location not known', () async {
+    test('no fix in time: it starts, with the location not in the prompt start', () async {
       fixWait = (t) async => FixWait.timedOut;
       await ahead.start();
       expect(readLog().first, contains('none came'));
-      expect(native.reads.single.join(' '), contains('is not known'));
+      expect(native.reads.single.join(' '), isNot(contains('is not known')), reason: 'the location rides on the question line, not the saved prompt start');
     });
 
     test('location off or denied: it starts at once, with nothing logged about a wait', () async {

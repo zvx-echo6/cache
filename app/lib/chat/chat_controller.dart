@@ -15,6 +15,7 @@ import 'ask_focus.dart';
 import 'model_backend.dart';
 import 'navigation_action.dart';
 import 'progress_steps.dart';
+import 'litert_test_options.dart';
 import 'system_prompt.dart';
 import 'tool.dart';
 import 'tool_loop.dart';
@@ -56,7 +57,8 @@ class ChatMessage {
   String? activeTool;
 
   /// The tool call running now, and the ones that finished in this answer (the trail above the progress line). Kept with the
-  /// message while the app runs, like [toolNotes]; not stored and never sent to the model.
+  /// message while the app runs, like [toolNotes]; a reopened chat rebuilds the finished ones from its stored calls
+  /// ([StoredSteps]). Never sent to the model.
   ToolStep? activeStep;
   List<ToolStep> steps = const [];
   List<NumberedResult> sources = const [];
@@ -99,6 +101,8 @@ class ChatController extends ChangeNotifier {
     this.newNumbering,
     this.newHost,
     this.locationKnown,
+    this.finalTry,
+    this.backendName,
     this.prepareTurn,
     this.numberingState,
     this.actions,
@@ -131,6 +135,10 @@ class ChatController extends ChangeNotifier {
   /// Whether the phone's location is known right now, for the system prompt.
   final bool Function()? locationKnown;
 
+  /// The test-only final try choice and the engine's backend for the log ([ToolLoop.finalTry], [ToolLoop.backendName]).
+  final FinalTry Function()? finalTry;
+  final String Function()? backendName;
+
   /// Waits for the search core: true once it is open, false when it could not start. A question asked before then shows
   /// "Starting…" and waits, so the model only ever gets the core's tools; if the core does not start, the answer is an error with
   /// Try again. Null: nothing to wait for.
@@ -154,6 +162,9 @@ class ChatController extends ChangeNotifier {
   ConversationStore? _store;
   ToolLoop? _loop;
   ModelBackend? _backend;
+
+  /// The active model's architecture (`lfm2`, `gemma4`) for the text tools switch (CACHE_TOOLS_TEXT); null when unknown.
+  String? _toolFamily;
   String _modelName = '';
   int? _activeId;
   int _epoch = 0;
@@ -184,12 +195,14 @@ class ChatController extends ChangeNotifier {
   /// The model for the next answers. A different model keeps the open conversation: its transcript is
   /// sent to the new model, which rebuilds its context. [queuePosition] is where its generation waits on a server
   /// (LlamaSession.queuePosition); the answer being produced shows it while it waits.
-  void setBackend(ModelBackend? backend, {String modelName = '', Stream<int?>? queuePosition}) {
+  void setBackend(ModelBackend? backend, {String modelName = '', Stream<int?>? queuePosition, String? toolFamily}) {
     if (identical(backend, _backend)) return;
     _backend = backend;
+    _toolFamily = toolFamily;
     unawaited(_queueSub?.cancel());
     _queueSub = queuePosition?.listen(_onQueuePosition);
     _modelName = modelName;
+    onInterrupted?.call();
     _dropLoop();
     _turn = null;
     _preparing = false;
@@ -241,6 +254,7 @@ class ChatController extends ChangeNotifier {
   }
 
   void newChat() {
+    onInterrupted?.call();
     _dropLoop();
     _epoch++;
     _turn = null;
@@ -266,6 +280,12 @@ class ChatController extends ChangeNotifier {
     final inTranscript = [for (var i = 0; i < stored.length; i++) if (stored[i].inTranscript) i];
     final cards = cardsInTranscript([for (final i in inTranscript) stored[i].message]);
     final pending = <ConfirmCard>[];
+    // the answers' steps, rebuilt from the stored calls and results
+    final steps = StoredSteps({
+      for (final m in stored)
+        for (final c in m.citations)
+          c.n: SourceResult(title: c.title, snippet: c.snippet, address: c.address, link: c.link, time: c.time, pdfPage: c.pdfPage, quote: c.quote, timeEnd: c.timeEnd, lang: c.lang),
+    });
     // the transcript of the turn so far (after its question): whether it searched or read the sources
     final turn = <Map<String, dynamic>>[];
     for (var i = 0, t = 0; i < stored.length; i++) {
@@ -276,12 +296,15 @@ class ChatController extends ChangeNotifier {
       }
       if (m.role == 'user') {
         turn.clear();
+        steps.clear();
       } else if (m.inTranscript) {
         turn.add(m.message);
+        steps.add(m.message);
       }
       if (!m.shown) continue;
       final shown = ChatMessage.stored(m);
       if (!shown.isUser) shown.searchedSources = turnUsedSources(turn);
+      if (!shown.isUser) shown.steps = [for (final s in steps.take(shown.navigationActions)) _withActionTitle(s)!];
       if (!shown.isUser && pending.isNotEmpty) {
         shown.confirms = List.of(pending);
         pending.clear();
@@ -380,8 +403,15 @@ class ChatController extends ChangeNotifier {
       tools: tools,
       numbering: numbering,
       host: newHost?.call(numbering),
-      systemPrompt: () => buildSystemPrompt(now: DateTime.now().add(Duration(days: benchDateOffsetDays)), locationKnown: locationKnown?.call() ?? false, voice: _voice),
-      timeLine: () => buildTimeLine(DateTime.now()),
+      systemPrompt: () => buildSystemPrompt(voice: _voice),
+      finalSystemPrompt: () => buildNoToolsSystemPrompt(voice: _voice),
+      finalTry: finalTry,
+      backendName: backendName,
+      timeLine: () => buildTimeLine(
+        now: DateTime.now().add(Duration(days: benchDateOffsetDays)),
+        locationKnown: locationKnown?.call() ?? false,
+      ),
+      toolFamily: _toolFamily,
       history: history,
       knownResults: cited.values,
     );
@@ -415,10 +445,29 @@ class ChatController extends ChangeNotifier {
     final loop = open ?? await _loopFor(null, backend);
     try {
       if (gone()) return null;
-      return await loop.warmRequest();
+      final request = await loop.warmRequest();
+      // A new chat has no use for the previous chat's checkpoint: the LiteRT read replaces it (read by the runtime's warm).
+      return messages.isEmpty ? {...request, 'cache_fresh_chat': true} : request;
     } finally {
       if (open == null) await loop.dispose();
     }
+  }
+
+  /// Called when an answer has finished in the open chat (the app reads a compacted history ahead then).
+  void Function()? onAnswered;
+
+  /// Called when what [onAnswered] started is out of date: a question is sent, or the chat or model changes.
+  void Function()? onInterrupted;
+
+  /// The request for reading ahead the compacted history of the open chat ([ToolLoop.compactedWarmRequest]), or null when there is
+  /// nothing to read: no chat, a turn running, or a next request that keeps the history as it is.
+  Future<Map<String, dynamic>?> compactedWarmRequest({bool Function()? isCancelled}) async {
+    final loop = _loop;
+    if (loop == null || _backend == null || busy) return null;
+    final request = await loop.compactedWarmRequest();
+    if (request == null || busy || !identical(loop, _loop) || (isCancelled?.call() ?? false)) return null;
+    // The read replaces the chat's checkpoint in the LiteRT engine (read by the runtime's warm).
+    return {...request, 'cache_chat_checkpoint': true};
   }
 
   /// Asks the last question again in place of its failed answer (Try again).
@@ -438,6 +487,7 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     if (text.isEmpty || backend == null || !canSend) return;
     logContent('Ask: $text');
+    onInterrupted?.call();
     busy = true;
     final epoch = _epoch;
     final turn = _turn = Object();
@@ -560,6 +610,7 @@ class ChatController extends ChangeNotifier {
       if (epoch == _epoch) busy = false;
       notifyListeners();
     }
+    if (epoch == _epoch && identical(_loop, loop) && loop != null && reply.error == null && !reply.chatFull) onAnswered?.call();
     if (epoch == _epoch && identical(_loop, loop) && start == 1 && loop != null && convId != null && reply.error == null && reply.text.isNotEmpty) {
       _titleJob = _writeTitle(convId, generation, loop, backend);
     }
@@ -614,6 +665,7 @@ class ChatController extends ChangeNotifier {
     final backend = _backend;
     if (card.state != ConfirmState.open || !canSend || backend == null) return;
     card.state = ConfirmState.running;
+    onInterrupted?.call();
     busy = true;
     final epoch = _epoch;
     final turn = _turn = Object();
@@ -726,6 +778,7 @@ class ChatController extends ChangeNotifier {
       if (epoch == _epoch) busy = false;
       notifyListeners();
     }
+    if (epoch == _epoch && loop != null && identical(_loop, loop) && reply.error == null && !reply.chatFull) onAnswered?.call();
   }
 
   /// An `act` step with the title of the action it runs, from the installed definitions.

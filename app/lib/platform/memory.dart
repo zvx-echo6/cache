@@ -79,6 +79,7 @@ class MemoryReading {
     this.footprint,
     this.resident,
     this.compressed,
+    this.peak,
   });
 
   final int avail;
@@ -91,9 +92,11 @@ class MemoryReading {
   final int? footprint;
   final int? resident;
   final int? compressed;
+  final int? peak;
 
   String get diagnostics => [
     if (footprint != null) 'footprint ${mbOf(footprint!)} MB',
+    if (peak != null) 'peak footprint ${mbOf(peak!)} MB',
     if (resident != null) 'RSS ${mbOf(resident!)} MB',
     if (compressed != null) 'compressed ${mbOf(compressed!)} MB',
     '${appScoped ? 'app room' : 'available'} ${mbOf(avail)} MB',
@@ -124,6 +127,7 @@ MemoryReading? _readingOf(Object? m) {
     footprint: m['footprint'] is int ? m['footprint'] as int : null,
     resident: m['resident'] is int ? m['resident'] as int : null,
     compressed: m['compressed'] is int ? m['compressed'] as int : null,
+    peak: m['peak'] is int ? m['peak'] as int : null,
   );
 }
 

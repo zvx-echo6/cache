@@ -104,8 +104,36 @@ pub fn unregister(scope: u64, destination: &DestinationHash) {
     }
 }
 
+// cache: group-only-links (members across a hub). The destinations of this node's own sync devices and current group members, per
+// node scope. A packet for one of them that arrives on a TCP hub (an interface with no transport) may be relayed onto a member link,
+// and a member's packet or announce may be relayed out to the hub; anything else on a hub is never relayed.
+fn member_destinations() -> &'static Mutex<HashMap<u64, HashSet<[u8; 16]>>> {
+    static MEMBERS: OnceLock<Mutex<HashMap<u64, HashSet<[u8; 16]>>>> = OnceLock::new();
+    MEMBERS.get_or_init(Default::default)
+}
+
+/// cache: group-only-links. Replaces the destinations the node `scope` may relay for across a hub (empty clears them).
+pub fn set_member_destinations(scope: u64, destinations: &[DestinationHash]) {
+    if let Ok(mut m) = member_destinations().lock() {
+        if destinations.is_empty() {
+            m.remove(&scope);
+        } else {
+            m.insert(scope, destinations.iter().map(|d| key(scope, d).1).collect());
+        }
+    }
+}
+
+/// cache: group-only-links. Whether `destination` is one of the node's own devices or group members (the node this thread runs).
+pub(crate) fn is_member_destination(destination: &DestinationHash) -> bool {
+    let scope = current_scope();
+    member_destinations()
+        .lock()
+        .is_ok_and(|m| m.get(&scope).is_some_and(|set| set.contains(&key(scope, destination).1)))
+}
+
 /// Everything of the node `scope` is dropped (its node stopped or started again).
 pub fn clear_node(scope: u64) {
+    set_member_destinations(scope, &[]); // cache: group-only-links
     if let Ok(mut t) = tables().lock() {
         t.registered.retain(|k| k.0 != scope);
         t.heard.retain(|k, _| k.0 != scope);

@@ -29,7 +29,8 @@ symbols=$(nm -D --defined-only "$build/libcache_llama.so")
 # The embedder (cl_embed*) and the chat functions the server's /api/llm/* runs (cl_load ... cl_free, as llama_session_io.dart calls them).
 for s in cl_embed_load cl_embed_info cl_embed cl_embed_free \
          cl_configure cl_load cl_info cl_start cl_start_e cl_warm cl_stop_epoch \
-         cl_next cl_partial cl_finish cl_prompt_tokens cl_generated_tokens cl_reused_tokens cl_prefix_note cl_stop cl_free; do
+         cl_next cl_partial cl_finish cl_prompt_tokens cl_generated_tokens cl_reused_tokens cl_prefix_note cl_stop cl_free \
+         cl_tmpl_load cl_tmpl_render cl_tmpl_feed cl_tmpl_finish cl_tmpl_count cl_tmpl_free; do
   grep -q " T $s\$" <<< "$symbols" || { echo "libcache_llama.so has no $s" >&2; exit 1; }
 done
 echo "max glibc: $(objdump -T "$build/libcache_llama.so" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -V | tail -n 1)"

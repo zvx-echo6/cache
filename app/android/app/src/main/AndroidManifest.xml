@@ -105,6 +105,15 @@
                 <data android:mimeType="text/vcard"/>
                 <data android:mimeType="text/x-vcard"/>
             </intent-filter>
+            <!-- The share menu: Cache is offered for contacts (vCard) only, so no other type is listed here. MainActivity reads the
+                 shared card from EXTRA_STREAM (or the vCard text in EXTRA_TEXT) like an opened file. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="text/vcard"/>
+                <data android:mimeType="text/x-vcard"/>
+            </intent-filter>
             <!-- Files a sender gives no useful type (a generic binary type, or plain text for Markdown): by the file name. The host
                  element is what makes the path patterns count. -->
             <intent-filter>

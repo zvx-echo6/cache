@@ -129,7 +129,7 @@ class SearchEmbedder {
           span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
           return null;
         }
-        e = _embedder = _make(file.path);
+        e = _embedder = _create(file.path);
       }
       final result = (e.modelId, await e.embed(text));
       span?.end(DiagnosticOutcome.succeeded);
@@ -140,11 +140,27 @@ class SearchEmbedder {
     }
   }
 
-  /// True while the model is held warm ([warm] ran and [release] has not).
+  /// A new embedder for the model file, held if an Ask turn is in progress.
+  CacheEmbedder _create(String path) => _make(path)
+    ..keepLoaded = _inTurn
+    ..onIdleRelease = () {
+      _warm = false;
+      logInfo('Search model: released (idle)');
+    };
+
+  bool _inTurn = false;
+
+  /// An Ask turn started or ended: no idle release while it runs; the idle time starts again when it ends.
+  void holdForTurn(bool inTurn) {
+    _inTurn = inTurn;
+    _embedder?.keepLoaded = inTurn;
+  }
+
+  /// True while the model is loaded ahead of use ([warm] ran, and neither [release] nor the idle release has).
   bool get isWarm => _warm;
   bool _warm = false;
 
-  /// Loads the model now and holds it (no idle release) until [release]. False when there is no model file here (nothing was
+  /// Loads the model now, ahead of use; it idles out like a load on use. False when there is no model file here (nothing was
   /// loaded) or the browser holds the model on the server. A load that fails throws.
   Future<bool> warm({DiagnosticRecorderGetter? diagnostics}) async {
     final recorder = diagnosticRecorder(diagnostics ?? this.diagnostics);
@@ -162,9 +178,8 @@ class SearchEmbedder {
           span?.end(DiagnosticOutcome.skipped, reason: DiagnosticReason.unavailable);
           return false;
         }
-        e = _embedder ??= _make(file.path);
+        e = _embedder ??= _create(file.path);
       }
-      e.keepLoaded = true;
       _warm = true;
       await e.warm();
       span?.end(DiagnosticOutcome.succeeded);
@@ -363,14 +378,17 @@ class SearchModel extends ChangeNotifier implements LibraryEmbedding {
   /// Memory kept free on top of the model's file before it is loaded ahead of use.
   static const int warmMargin = 512 << 20;
 
-  /// True while the app is in front. Opening Cache or coming back to the front loads nothing: the model is loaded and held
-  /// warm (no idle release) by [warmLoad], which runs when the person opens Ask or a search box ([aboutToSearch]).
+  /// True while the app is in front. Opening Cache or coming back to the front loads nothing: the model is loaded ahead of use
+  /// (and idles out as after a search) by [warmLoad], which runs when the person opens Ask or a search box ([aboutToSearch]).
   bool _foreground = true;
   bool _warmWanted = false;
   Future<void>? _warmRun;
 
-  /// True while the model is loaded ahead of use and held.
+  /// True while the model is loaded ahead of use.
   bool get isWarm => embedder.isWarm;
+
+  /// Ask began or ended a turn: the search model is not let go in the middle of one.
+  void holdForTurn(bool inTurn) => embedder.holdForTurn(inTurn);
 
   /// The person opened Ask or put the cursor in a search box: the app's search model loads ahead of the search ([warmLoad]).
   static void aboutToSearch() => unawaited(shared?.warmLoad());

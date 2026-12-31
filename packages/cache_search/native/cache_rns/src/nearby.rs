@@ -316,6 +316,8 @@ struct Inner {
 
 /// The Nearby state of one node.
 pub struct Nearby {
+    /// cache: group-only-links. The Bluetooth Nearby marker: set while a page is open, cleared when it ends.
+    state: Arc<crate::NearbyState>,
     handle: PrnsNodeHandle,
     device: SecretKey,
     me: DestinationHash,
@@ -335,6 +337,7 @@ pub struct Nearby {
 impl Nearby {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        state: Arc<crate::NearbyState>, // cache: group-only-links
         handle: PrnsNodeHandle,
         device: SecretKey,
         me: DestinationHash,
@@ -345,6 +348,7 @@ impl Nearby {
         peers_dest: Arc<Mutex<Vec<DestinationHash>>>,
     ) -> Arc<Nearby> {
         Arc::new(Nearby {
+            state,
             handle,
             device,
             me,
@@ -453,6 +457,7 @@ impl Nearby {
             let mut i = self.inner.lock().unwrap();
             i.page = Some(Page { dest, opened_ms: now, next_announce_ms: now, mode, used: false });
             i.last = Last::Idle;
+            self.state.open(); // cache: group-only-links
             i.heard.clear();
         }
         let this = self.clone();
@@ -473,6 +478,9 @@ impl Nearby {
                 return;
             }
             let page = i.page.take();
+            if page.is_some() {
+                self.state.close(); // cache: group-only-links. The marker goes, so the advert, the dial rule and any stranger link end.
+            }
             i.heard.clear();
             let mut out = None;
             if let Some(why) = why {

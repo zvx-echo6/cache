@@ -104,6 +104,9 @@ impl LinuxSession {
         let preparing = state.clone();
         let host = node.handle.clone();
         let identity = super::identity(device);
+        // cache: group-only-links. A Linux device always enforces its circles: with none set it advertises nothing and links to no one,
+        // until the engine gives it circles ([`crate::RnsNode::set_circles`]).
+        let meet = node.meet_handle_enforcing(); // cache: group-only-links (the same call Android makes)
         let observer = node.connector_observer();
         #[cfg(feature = "internal-acceptance")]
         let fault = crate::internal_fault::FaultGate::new(crate::internal_fault::Kind::Bluetooth);
@@ -111,7 +114,7 @@ impl LinuxSession {
         let preparing_fault = fault.clone();
         let work = async move {
             let opened = tokio::time::timeout(OPEN_TIMEOUT, open(psm, identity)).await;
-            let backend = match opened {
+            let mut backend = match opened {
                 Ok(Ok(backend)) => backend,
                 failure => {
                     let error = match failure {
@@ -123,6 +126,7 @@ impl LinuxSession {
                     return;
                 }
             };
+            backend.set_meet_handle(meet.clone()); // cache: group-only-links
             let adapter = backend.status();
             let supervisor = BluetoothAuto::<_, { BluerBackend::MAX_PEERS }>::new(
                 backend, identity, Endpoint::BlueZ(BlueZHost::Linux),
@@ -132,6 +136,7 @@ impl LinuxSession {
             if state.closed { return; }
             let status = supervisor.status();
             status.set_connector_observer(observer);
+            status.set_meet_handle(meet); // cache: group-only-links
             #[cfg(feature = "internal-acceptance")]
             if let Some(gate) = preparing_fault {
                 status.set_data_filter(Arc::new(move |rx, n, accepted| {

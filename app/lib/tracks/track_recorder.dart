@@ -190,7 +190,18 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> start({Future<bool> Function()? explain}) => _action(() async {
     if (summary != null) return;
     problem = null;
-    if (!await _access(explain: explain) || !await _waitForForeground()) return;
+    // The location explanation is shown once: the dialog, when it was asked, is that one time.
+    var explained = false, declined = false;
+    final ask = explain == null ? null : () async {
+      explained = true;
+      final yes = await explain();
+      declined = !yes;
+      return yes;
+    };
+    if (!await _access(explain: ask) || !await _waitForForeground()) {
+      if (declined) problem = 'Recording not started';
+      return;
+    }
     final started = _now();
     final boot = await _elapsedMs();
     _update(await backend.call('track_start', {
@@ -202,7 +213,7 @@ class TrackRecorder extends ChangeNotifier with WidgetsBindingObserver {
     walking = false;
     if (summary!.recording) {
       if (!_scopeSeen) {
-        showScope = true;
+        showScope = !explained;
         _scopeSeen = true;
         // The recording checkpoint has already committed. A preference write
         // failure must leave the start usable.

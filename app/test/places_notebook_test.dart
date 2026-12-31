@@ -54,8 +54,12 @@ class _Rig {
         hereOnMap: () => hereShown,
         setHereOnMap: (on) => hereShown = on,
         directions: directions,
+        recordTrack: recordTrack,
       );
   bool hereShown = true;
+
+  /// The Tracks notebook's "Record a track" (null: the action is left out).
+  Future<void> Function(BuildContext context)? recordTrack;
 
   /// What the Directions button of a place asks (null: no button).
   bool Function(NbPlace place, String name)? directions;
@@ -117,6 +121,55 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('place-save')));
     await tester.pumpAndSettle();
     expect(r.store.entries.firstWhere((e) => e['id'] == entry.id)['title'], 'Creek loop');
+  });
+
+  group('the Tracks notebook starts recording', () {
+    Future<Notebook> tracksBook(_Rig r, {String name = 'Tracks'}) async {
+      await r.nb.start();
+      final book = await r.nb.saveNotebook(template: 'places', private: true, def: NotebookDef(name: name, fields: const []));
+      r.store.notebooks.firstWhere((n) => n['id'] == book.id)['tracks_book'] = true;
+      await r.nb.reload();
+      return book;
+    }
+
+    testWidgets('an empty Tracks notebook says what a track is and offers Record a track', (tester) async {
+      final r = _Rig();
+      var started = 0;
+      r.recordTrack = (_) async => started++;
+      final book = await tracksBook(r);
+      await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+      expect(find.text('A track is the path you walked, saved with its distance and time.'), findsOneWidget);
+      expect(find.byKey(const ValueKey('record-track-notebook')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('record-track-empty')));
+      await tester.pumpAndSettle();
+      expect(started, 1);
+    });
+
+    testWidgets('a Tracks notebook with tracks has the same action below the list', (tester) async {
+      final r = _Rig();
+      var started = 0;
+      r.recordTrack = (_) async => started++;
+      final book = await tracksBook(r);
+      final entry = await r.nb.saveEntry(notebookId: book.id, occurredAt: '2026-12-21T15:00:00-07:00', title: 'Creek walk', private: true);
+      r.store.entries.firstWhere((e) => e['id'] == entry.id)['track'] = {
+        'id': entry.id, 'state': 'finished', 'started_local': entry.occurredAt, 'checkpoint_ms': 1797890520000,
+        'active_ms': 120000, 'epoch': 0, 'sampling': 'balanced', 'count': 2, 'lines': 1, 'timed': 2, 'metres': 200,
+      };
+      await r.nb.reload();
+      await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+      expect(find.byKey(const ValueKey('record-track-empty')), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('record-track-notebook')));
+      await tester.pumpAndSettle();
+      expect(started, 1);
+    });
+
+    testWidgets('no recorder on this device: no action, and the empty state still explains', (tester) async {
+      final r = _Rig();
+      final book = await tracksBook(r);
+      await r.pump(tester, NotebookScreen(deps: r.deps, notebookId: book.id));
+      expect(find.text('A track is the path you walked, saved with its distance and time.'), findsOneWidget);
+      expect(find.text('Record a track'), findsNothing);
+    });
   });
 
   group('the Places notebook', () {

@@ -75,8 +75,18 @@ class _ModelsScreenState extends State<ModelsScreen> {
         for (final r in _recommended.models) {
           if (r.file == f.fileName) return r.name;
         }
-        return f.fileName.replaceFirst(RegExp(r'\.gguf$', caseSensitive: false), '');
+        return f.fileName.replaceFirst(RegExp(r'\.(gguf|litertlm)$', caseSensitive: false), '');
       };
+    }
+  }
+
+  /// Awaited, so a failure reaches the error line (app.loadError) and is never an uncaught async error.
+  Future<void> _choose(AppState app) async {
+    try {
+      await app.pickAndCopy();
+    } catch (e) {
+      app.loadError = 'Could not copy the file: $e';
+      await app.refreshModels();
     }
   }
 
@@ -106,11 +116,11 @@ class _ModelsScreenState extends State<ModelsScreen> {
                           style: TextStyle(fontSize: 13, color: k.secondary),
                         ),
                       ),
-                      for (final r in _recommended.models)
+                      for (final r in _recommended.offered)
                         if (r.section == RecommendationSection.recommended) _recommendedTile(context, downloads, r),
                       const SizedBox(height: 8),
                     ],
-                    if (downloads != null && _recommended.models.any((r) => r.section == RecommendationSection.experimental)) ...[
+                    if (downloads != null && _recommended.offered.any((r) => r.section == RecommendationSection.experimental)) ...[
                       const GroupLabel('Experimental'),
                       Padding(
                         padding: const EdgeInsets.fromLTRB(6, 0, 6, 8),
@@ -120,7 +130,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                           style: TextStyle(fontSize: 13, color: k.secondary),
                         ),
                       ),
-                      for (final r in _recommended.models)
+                      for (final r in _recommended.offered)
                         if (r.section == RecommendationSection.experimental) _recommendedTile(context, downloads, r),
                       const SizedBox(height: 8),
                     ],
@@ -139,7 +149,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
                           ),
                         OutlinedButton(
                           key: const ValueKey('choose-file'),
-                          onPressed: app.copyProgress != null ? null : () => app.pickAndCopy(),
+                          onPressed: app.copyProgress != null ? null : () => _choose(app),
                           child: const Text('Choose a file'),
                         ),
                       ],
@@ -259,6 +269,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
     final k = context.t;
     final isActive = app.active?.path == m.path;
     final isLoading = app.loading?.path == m.path;
+    final isResting = app.active == null && app.failed == null && app.resting?.path == m.path;
     final unsupported = app.isUnsupported(m);
     String status;
     Color statusColor;
@@ -267,6 +278,9 @@ class _ModelsScreenState extends State<ModelsScreen> {
       statusColor = k.secondary;
     } else if (isActive) {
       status = 'Active';
+      statusColor = k.ok;
+    } else if (isResting) {
+      status = 'Chosen · loads when you ask';
       statusColor = k.ok;
     } else if (unsupported) {
       status = 'Not supported: Cache needs a model that can use tools';
@@ -282,7 +296,7 @@ class _ModelsScreenState extends State<ModelsScreen> {
         borderRadius: BorderRadius.circular(16),
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
-          onTap: (unsupported || isActive || app.loading != null) ? null : () => app.activate(m),
+          onTap: (unsupported || isActive || app.loading != null) ? null : (isResting ? () => app.wake(force: true) : () => app.activate(m)),
           child: ConstrainedBox(
             constraints: const BoxConstraints(minHeight: 56),
             child: Padding(

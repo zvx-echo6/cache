@@ -36,8 +36,10 @@ import 'browse/web/local_files.dart' show createBrowserUploader, createRawUpload
 import 'chat/ask_focus.dart';
 import 'chat/chat_controller.dart';
 import 'chat/chat_location.dart';
-import 'chat/local_llama_backend.dart';
 import 'chat/prompt_read_ahead.dart';
+import 'litert/litert_flag.dart';
+import 'litert/litert_runtime.dart';
+import 'litert/litert_wiring.dart';
 import 'chat/system_prompt.dart' show isoWithOffset;
 import 'discover/discover_state.dart' show kDiscoverUrl;
 import 'history/conversation_store.dart';
@@ -66,6 +68,7 @@ import 'location/position_owner.dart';
 import 'location/position_source.dart';
 import 'tracks/track_elevation.dart';
 import 'tracks/track_recorder.dart';
+import 'tracks/track_strip.dart' show confirmTrackLocation;
 import 'tracks/pace_counter.dart';
 import 'tracks/pace_model.dart';
 import 'package:geolocator/geolocator.dart' show Geolocator;
@@ -236,6 +239,10 @@ void main() {
   // The Kokoro US English lexicon bundled with the app (Apache-2.0, csukuangfj/kokoro-multi-lang-v1_0): its licence text.
   LicenseRegistry.addLicense(() async* {
     yield LicenseEntryWithLineBreaks(['Kokoro US English lexicon (lexicon-us-en.txt)'], await rootBundle.loadString(kBundledLexiconLicenceAsset));
+  });
+  // LiteRT-LM, the .litertlm engine on Android and iPhone (Apache-2.0; not a pub package): its licence text.
+  LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks(['LiteRT-LM'], await rootBundle.loadString(kLiteRtLmLicenseAsset));
   });
   // Background updates of weather, alerts and fires (scheduled once something is switched on; see scheduleBackgroundUpdates).
   if (plat.isAndroid || plat.isIOS) backgroundReady = Workmanager().initialize(cacheBackgroundDispatcher);
@@ -1112,6 +1119,9 @@ class _CacheAppState extends State<CacheApp> {
 
   bool _modelRunning = false;
 
+  /// An Ask turn in progress holds the search model (no idle release in the middle of it).
+  void _onChatForSearchModel() => searchModel.holdForTurn(chat.busy);
+
   /// The model loading or writing an answer holds the index work: the scheduler stops what runs, so its memory is back first.
   /// The memory is logged as the model starts, to see what each takes.
   void _onChatForIndexing() {
@@ -1243,7 +1253,13 @@ class _CacheAppState extends State<CacheApp> {
   late final LayoutState layout = LayoutState();
   /// Held while Ask generates an answer: background work (sync, downloads, indexing) starts nothing new meanwhile (chat/ask_focus.dart).
   late final AskFocus askFocus = AskFocus();
-  late final ChatController chat = ChatController(
+  late final ChatController chat = _makeChat()
+    ..onAnswered = () {
+      // LiteRT only: its checkpoint cannot be rewound, so a compacted history is read ahead while the person reads.
+      if (activeModelIsLiteRt(app)) unawaited(compactionReadAhead.start());
+    }
+    ..onInterrupted = () => compactionReadAhead.cancel('the chat moved on');
+  ChatController _makeChat() => ChatController(
     diagnostics: _diagnostics,
     focus: askFocus,
     // No Dart tools: the model only ever gets the core's. A question asked while the core starts waits for it.
@@ -1258,6 +1274,8 @@ class _CacheAppState extends State<CacheApp> {
         : CoreToolHost(diagnostics: _diagnostics, core: sources.core!, numbering: numbering, queryVector: sources.toolQueryVector, runAction: actionRegistry.run, onWebSearch: webSearch.noteSearch),
     numberingState: CoreNumberingState(() => sources.core),
     locationKnown: () => chatLocation.turnKnown,
+    finalTry: () => settings.liteRtFinalTry,
+    backendName: () => activeModelIsLiteRt(app) ? app.liteRt.backend : 'llama',
     prepareTurn: chatLocation.prepare,
     actions: actionRegistry,
     actCore: actCore,
@@ -1265,13 +1283,35 @@ class _CacheAppState extends State<CacheApp> {
   /// Reads the chat prompt's start into the model's cache while Ask is shown (chat/prompt_read_ahead.dart). It reads what the chat
   /// would send, never loads the model, and sits out a hot device by the same heat signal as the index work.
   late final PromptReadAhead promptReadAhead = PromptReadAhead(
-    engine: LocalReadAhead(app.session, extras: () => app.activeSettings.requestExtras, busy: () => chat.busy),
+    engine: readAheadEngineFor(
+      app,
+      llama: LocalReadAhead(app.session, extras: () => app.activeSettings.requestExtras, busy: () => chat.busy),
+      busy: () => chat.busy,
+    ),
     request: (cancelled) => chat.warmRequest(isCancelled: cancelled),
     isHot: () async {
       await indexThrottle.read();
       return indexThrottle.hot;
     },
     waitForFix: chatLocation.waitForFix,
+    readsNewChat: () => activeModelIsLiteRt(app),
+  );
+  /// Reads the prompt start as soon as a LiteRT model is loaded, with Ask open or not.
+  late final LoadedReadAhead loadedReadAhead = LoadedReadAhead(
+    generation: () => app.modelGeneration,
+    loadedModel: () => loadedLiteRtModel(app),
+    start: (why) => unawaited(promptReadAhead.start(why)),
+  );
+  /// After an answer whose next question will find the history compacted, reads that history into the model's cache in the
+  /// background (the same heat rule as [promptReadAhead]).
+  late final PromptReadAhead compactionReadAhead = PromptReadAhead(
+    label: 'Compaction read ahead',
+    engine: LiteRtReadAhead(app.liteRt, extras: () => app.activeSettings.requestExtras, busy: () => chat.busy),
+    request: (cancelled) => chat.compactedWarmRequest(isCancelled: cancelled),
+    isHot: () async {
+      await indexThrottle.read();
+      return indexThrottle.hot;
+    },
   );
   // What the assistant can do through the act tool: each module's actions, handed back by the core for read and open (host_run) and
   // run by a tap on a confirm card for change. The chat installs a conversation's definitions in the core when it starts.
@@ -1486,6 +1526,11 @@ class _CacheAppState extends State<CacheApp> {
 
   late final PlaceNotebookDeps placeNotebookDeps = PlaceNotebookDeps(
     readTrack: tracks.readGeometry,
+    // The Tracks notebook's "Record a track": the map button's start (same location explanation), then Maps, where the strip shows.
+    recordTrack: plat.isAndroid || plat.isIOS ? (context) async {
+      await tracks.start(explain: () => confirmTrackLocation(context));
+      nav.requestMap();
+    } : null,
     watched: (id) => settings.watchedPlaces.contains(id),
     setWatched: settings.setWatched,
     alerts: placeAlerts,
@@ -1602,7 +1647,7 @@ class _CacheAppState extends State<CacheApp> {
       for (final r in RecommendedModels.shared.models) {
         if (r.file == f.fileName) return r.name;
       }
-      return f.fileName.replaceFirst(RegExp(r'\.gguf$', caseSensitive: false), '');
+      return f.fileName.replaceFirst(RegExp(r'\.(gguf|litertlm)$', caseSensitive: false), '');
     };
     // A model the recommended list names loads with the settings the list gives it (none today: the usual ones).
     app.settingsFor = (e) {
@@ -1633,6 +1678,7 @@ class _CacheAppState extends State<CacheApp> {
       nextManeuver: () => nav.guiding ? nav.progress?.next?.index : null,
       planRevision: () => nav.voiceNotesRevision,
     );
+    app.liteRtBackendSetting = () => settings.liteRtBackendChoice;
     app.addListener(_onApp);
     // Back on the screen: a weather update that is due runs now (iOS runs background tasks only when it chooses).
     _lifecycle = AppLifecycleListener(
@@ -1656,12 +1702,14 @@ class _CacheAppState extends State<CacheApp> {
       // search box does (SearchModel.aboutToSearch).
       onStateChange: (state) {
         searchModel.onLifecycle(state);
+        if (!plat.isWeb) app.liteRtLifecycle(front: state == AppLifecycleState.resumed);
         // The chat model is let go after a grace period in the back with no answer being written; back in front cancels it.
         switch (state) {
           case AppLifecycleState.hidden:
           case AppLifecycleState.paused:
             if (!plat.isWeb && _recoveryReady) recentlyDeleted.pause();
             promptReadAhead.toBackground();
+            compactionReadAhead.toBackground();
             _modelRelease.toBackground();
             // A join request or change that came while Cache was in front and was not answered: told in the notifications now.
             groupChangeNotices?.onBack();
@@ -1721,6 +1769,8 @@ class _CacheAppState extends State<CacheApp> {
     coreIndexShared = coreIndexCalls;
     // The model generating an answer pauses background index work; the speed setting applies at once.
     chat.addListener(_onChatForIndexing);
+    // The search model is not let go in the middle of an Ask turn; its idle time starts again when the turn ends.
+    chat.addListener(_onChatForSearchModel);
     app.addListener(_onChatForIndexing);
     settings.addListener(_onSettingsForIndexing);
     // iOS says when the thermal state changes: read it at once.
@@ -2077,6 +2127,7 @@ class _CacheAppState extends State<CacheApp> {
     logInfo('The car has left and the phone screen is not open: Cache goes to the back');
     searchModel.onLifecycle(AppLifecycleState.paused);
     promptReadAhead.toBackground();
+    compactionReadAhead.toBackground();
     _modelRelease.toBackground();
     _foregroundUpdates.back();
     indexing.setOpen(false);
@@ -2222,12 +2273,17 @@ class _CacheAppState extends State<CacheApp> {
     // The chat talks to whatever model is active. A different model carries on the open conversation.
     if (_backendGeneration != app.modelGeneration) {
       _backendGeneration = app.modelGeneration;
+      final choice = chatBackendFor(app);
       chat.setBackend(
-        app.active == null ? null : LocalLlamaBackend(app.session, extras: () => app.activeSettings.requestExtras),
+        choice.backend,
         modelName: app.active == null ? '' : app.displayName(app.active!),
-        queuePosition: app.active == null ? null : app.session.queuePosition,
+        queuePosition: choice.queuePosition,
+        toolFamily: chatToolFamilyFor(app),
       );
     }
+    // After the chat has its backend (above). Not in the background: the read would keep the phone busy unseen.
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state == null || state == AppLifecycleState.resumed || state == AppLifecycleState.inactive) scheduleMicrotask(loadedReadAhead.check);
   }
 
   void _voiceElevation() {
@@ -2284,6 +2340,7 @@ class _CacheAppState extends State<CacheApp> {
     }
     video.removeListener(_kickIndexing);
     chat.removeListener(_onChatForIndexing);
+    chat.removeListener(_onChatForSearchModel);
     app.removeListener(_onChatForIndexing);
     settings.removeListener(_onSettingsForIndexing);
     settings.removeListener(_onSharingForBackground);

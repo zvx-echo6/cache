@@ -1,5 +1,5 @@
 use crate::engine::node_egress::{
-    allows_announce_rebroadcast, fan_frame, fleet_announce_fan_target,
+    allows_announce_rebroadcast, allows_member_announce_to_hub, fan_frame, fleet_announce_fan_target, // cache: group-only-links
     fleet_fan_target_reaches_any_member,
 };
 use crate::engine::settlement::settle;
@@ -170,11 +170,19 @@ impl<S: StorageLayout> EngineState<S> {
                         }
                         None => {
                             descriptor.id.kind() != Some(InterfaceKind::LocalClient)
-                                && allows_announce_rebroadcast(
+                                && (allows_announce_rebroadcast(
                                     descriptor,
                                     source,
                                     source_descriptor,
                                 )
+                                    // cache: group-only-links. A member's announce also goes out on a TCP hub.
+                                    || allows_member_announce_to_hub(
+                                        interfaces,
+                                        descriptor,
+                                        source,
+                                        source_descriptor,
+                                        &entry.destination,
+                                    ))
                         }
                     };
                     if !eligible {

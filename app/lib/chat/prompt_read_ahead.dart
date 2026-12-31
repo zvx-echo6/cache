@@ -69,7 +69,12 @@ class PromptReadAhead {
     this.isHot,
     this.waitForFix,
     this.fixWait = kReadAheadFixWait,
+    this.readsNewChat,
+    this.label = 'Prompt read ahead',
   });
+
+  /// The name in the log lines.
+  final String label;
 
   final ReadAheadEngine engine;
 
@@ -83,6 +88,9 @@ class PromptReadAhead {
   final Future<FixWait> Function(Duration timeout)? waitForFix;
   final Duration fixWait;
 
+  /// The engine in use reads ahead again for a new chat (LiteRT, whose one checkpoint holds the previous chat); null: never.
+  final bool Function()? readsNewChat;
+
   _Read? _current;
 
   /// A read (or its preparation) is in flight.
@@ -90,14 +98,15 @@ class PromptReadAhead {
 
   /// Ask is shown with the model loaded (after the model's wake): reads the prompt start ahead unless it is covered already, one
   /// read at most per opening. Returns when the read has ended (every outcome is logged, never thrown).
-  Future<void> start() async {
-    if (_current != null) {
+  Future<void> start([String? why]) async {
+    // A cancelled read on its way out does not stand in the way of the next one.
+    if (_current != null && !_current!.cancelled) {
       _skip('a read is already running');
       return;
     }
     final read = _current = _Read();
     try {
-      await _run(read);
+      await _run(read, why);
     } catch (e) {
       _skip('error: $e');
     } finally {
@@ -105,20 +114,29 @@ class PromptReadAhead {
     }
   }
 
+  /// A new chat was started with Ask shown: read its prompt start ahead, where the engine needs that ([readsNewChat]).
+  Future<void> newChat() async {
+    if (readsNewChat?.call() ?? false) await start();
+  }
+
   /// Cache went to the background: a read in flight is given up (the native stop aborts the one decoding). The model's release
   /// after its grace period then applies as built.
-  void toBackground() {
+  void toBackground() => cancel('Cache went to the background');
+
+  /// Gives up the read in flight, if any ([why] is for the log).
+  void cancel(String why) {
     final read = _current;
     if (read == null) return;
     read.cancelled = true;
+    read.why = why;
     if (read.decoding) engine.cancelWarm();
   }
 
-  Future<void> _run(_Read read) async {
+  Future<void> _run(_Read read, String? why) async {
     if (!engine.isLoaded) return _skip('no model is loaded');
     if (engine.questionRunning) return _skip('a question is already running');
     if (await (isHot?.call() ?? Future.value(false))) return _skip('device hot');
-    if (read.cancelled) return _skip('Cache went to the background');
+    if (read.cancelled) return _skip(read.why);
 
     final wait = waitForFix;
     if (wait != null) {
@@ -132,12 +150,12 @@ class PromptReadAhead {
             : 'Prompt read ahead: waited $s s for the location fix, none came; reading with the location not known');
       }
     }
-    if (read.cancelled) return _skip('Cache went to the background');
+    if (read.cancelled) return _skip(read.why);
     if (!engine.isLoaded) return _skip('no model is loaded');
     if (engine.questionRunning) return _skip('a question is already running');
 
     final req = await request(() => read.cancelled);
-    if (read.cancelled) return _skip('Cache went to the background');
+    if (read.cancelled) return _skip(read.why);
     if (req == null) return _skip('no request to read');
     if (!engine.isLoaded) return _skip('no model is loaded');
 
@@ -154,9 +172,9 @@ class PromptReadAhead {
       case WarmOutcome.read:
         break;
     }
-    if (read.cancelled) return _skip('Cache went to the background');
+    if (read.cancelled) return _skip(read.why);
 
-    logInfo('Prompt read ahead: started (${check.tokens} tokens)');
+    logInfo('$label: started ${why == null ? '' : '($why) '}(${check.tokens} tokens)');
     final clock = Stopwatch()..start();
     read.decoding = true;
     final WarmResult res;
@@ -168,9 +186,9 @@ class PromptReadAhead {
     final s = (clock.elapsedMilliseconds / 100).round() / 10;
     switch (res.outcome) {
       case WarmOutcome.read:
-        logInfo('Prompt read ahead: done, ${res.tokens} tokens in $s s (a question joined: ${res.joined ? 'yes' : 'no'})');
+        logInfo('$label: done, ${res.tokens} tokens in $s s (a question joined: ${res.joined ? 'yes' : 'no'})');
       case WarmOutcome.covered:
-        logInfo('Prompt read ahead: done, 0 tokens in $s s (a question joined: ${res.joined ? 'yes' : 'no'})');
+        logInfo('$label: done, 0 tokens in $s s (a question joined: ${res.joined ? 'yes' : 'no'})');
       case WarmOutcome.stopped:
         _skip('stopped after ${res.tokens} of ${check.tokens} tokens');
       case WarmOutcome.failed:
@@ -180,11 +198,12 @@ class PromptReadAhead {
     }
   }
 
-  void _skip(String why) => logInfo('Prompt read ahead: skipped ($why)');
+  void _skip(String why) => logInfo('$label: skipped ($why)');
 }
 
 class _Read {
   bool cancelled = false;
+  String why = '';
 
   /// The engine is decoding (the native stop reaches it); before that there is nothing to stop.
   bool decoding = false;

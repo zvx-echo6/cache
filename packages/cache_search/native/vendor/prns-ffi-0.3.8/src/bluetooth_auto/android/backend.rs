@@ -74,6 +74,8 @@ impl BleBackend<{ AndroidBleBackend::MAX_PEERS }> for AndroidBleBackend {
                             &self.bridge.shared, pending.conn_id, pending.incarnation,
                         )),
                         address: pending.address,
+                        meet_code: pending.meet_code, // cache: group-only-links
+                        meet_nearby: pending.meet_nearby, // cache: group-only-links
                         peer_protocol: pending.peer_protocol,
                         peer_identity: pending.peer_identity,
                         control_in: pending.control_in,

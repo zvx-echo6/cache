@@ -277,6 +277,22 @@ class _ShellState extends State<Shell> {
     unawaited(widget.readAhead?.start());
   }
 
+  int _seenChatEpoch = 0;
+
+  /// A new chat was started with Ask shown: its prompt start is read ahead ([PromptReadAhead.newChat]). Looked at after the
+  /// caller's own work, so a new chat that asks or opens something at once reads nothing here.
+  void _onNewChat() {
+    final chat = widget.chat;
+    if (chat.chatEpoch == _seenChatEpoch) return;
+    _seenChatEpoch = chat.chatEpoch;
+    scheduleMicrotask(() {
+      final app = widget.app;
+      if (!mounted || _module != ModuleId.ask || app.active == null || app.loading != null) return;
+      if (chat.busy || chat.messages.isNotEmpty) return;
+      unawaited(widget.readAhead?.newChat());
+    });
+  }
+
   /// Ask is available: a chat model is on this device (AppState.askAvailable). Without one Cache is search only: Ask leaves the bar
   /// and the rail (its pin is kept and it takes its old place when a model comes), and every way into Ask is closed or explained.
   late bool _askOn = _askNow;
@@ -478,6 +494,8 @@ class _ShellState extends State<Shell> {
     _seenGeneration = widget.app.modelGeneration;
     widget.app.addListener(_onApp);
     widget.chat.addListener(_sendHeld);
+    _seenChatEpoch = widget.chat.chatEpoch;
+    widget.chat.addListener(_onNewChat);
     for (final l in _seedSources) {
       l?.addListener(_seedModules);
     }
@@ -774,6 +792,7 @@ class _ShellState extends State<Shell> {
     pagePushWatcher.removeListener(_onPagePushed);
     widget.app.removeListener(_onApp);
     widget.chat.removeListener(_sendHeld);
+    widget.chat.removeListener(_onNewChat);
     for (final l in _seedSources) {
       l?.removeListener(_seedModules);
     }

@@ -303,7 +303,10 @@ impl<S: StorageLayout> EngineState<S> {
                 body,
                 fire_on,
             } => {
-                if interfaces.is_egress_eligible(fire_on, Egress::Transport) {
+                // cache: group-only-links. A member's link request may also go out on a TCP hub.
+                if interfaces.is_egress_eligible(fire_on, Egress::Transport)
+                    || crate::routing::ingress::hub_may_carry_packet(interfaces, fire_on, &header)
+                {
                     let mut buf = [0u8; BROADCAST_MTU];
                     if let Ok(header_len) = header.write(&mut buf) {
                         let wire_bytes = header_len + body.len;
@@ -316,7 +319,10 @@ impl<S: StorageLayout> EngineState<S> {
                 }
             }
             IngestPacketOutcome::Forward(forward) => {
-                if interfaces.is_egress_eligible(forward.fire_on, Egress::Transport) {
+                // cache: group-only-links. A member's packet may also go out on a TCP hub.
+                if interfaces.is_egress_eligible(forward.fire_on, Egress::Transport)
+                    || crate::routing::ingress::hub_may_carry_packet(interfaces, forward.fire_on, &forward.header)
+                {
                     #[cfg(feature = "movable-frame-forwarding")]
                     sink(EngineReaction::Directive(Directive::ForwardFrame {
                         target: forward.fire_on,

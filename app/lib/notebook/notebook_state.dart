@@ -308,7 +308,46 @@ class NotebookState extends ChangeNotifier with NotebookRecovery implements Note
       return;
     }
     await reload();
+    if (_error == null) await giveContactsFormats();
     _started = _error == null;
+  }
+
+  /// One-time migration (2026-12-27): Contacts notebooks made before the "format" hint existed get `tel` on Phone and `email` on
+  /// Email. It is matched by the notebook's template (`contacts`) and by the fields' creation identity, never by label: the core
+  /// gives a new notebook's fields the ids f1, f2, f3, f4 in the template's order, so a notebook still holding exactly four visible
+  /// text fields with those ids in that order has Phone as f1 and Email as f2. Any other shape (a field added, hidden, retyped or
+  /// moved) is a custom definition and is left alone, and so is a field that already has a format. The change is an ordinary
+  /// definition save (it bumps the notebook's revision and syncs like any edit). It is idempotent: once the hints are there nothing
+  /// matches, so no done-flag is kept. Returns how many notebooks it changed.
+  Future<int> giveContactsFormats() async {
+    var changed = 0;
+    for (final book in List.of(_notebooks)) {
+      if (book.template != 'contacts') continue;
+      final fields = book.def.fields;
+      const ids = ['f1', 'f2', 'f3', 'f4'];
+      if (fields.length != ids.length) continue;
+      var original = true;
+      for (var i = 0; i < ids.length; i++) {
+        if (fields[i].fid != ids[i] || fields[i].type != FieldType.text || fields[i].hidden) original = false;
+      }
+      if (!original) continue;
+      final hints = {0: 'tel', 1: 'email'};
+      if ([for (final e in hints.entries) fields[e.key].format == null ? e : null].nonNulls.isEmpty) continue;
+      final next = [
+        for (var i = 0; i < fields.length; i++)
+          if (hints[i] != null && fields[i].format == null)
+            LogField(fid: fields[i].fid, label: fields[i].label, type: fields[i].type, format: hints[i])
+          else
+            fields[i],
+      ];
+      try {
+        await _change(() => backend.call('notebook_save', {'id': book.id, 'def': book.def.copyWith(fields: next).toJson()}));
+        changed++;
+      } catch (e) {
+        logError('Contacts notebook could not get its tap-to-call hints', error: e);
+      }
+    }
+    return changed;
   }
 
   @override
