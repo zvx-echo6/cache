@@ -24,16 +24,14 @@ class NavVoice {
     kokoro?.onFallback = _kokoroFellBack;
   }
 
-  /// The navigation voice for the app: on Android (when [kokoro]) Kokoro with Joe as its backup, on iPhone Joe, [phoneVoice] on every other platform.
-  /// [piper] is true where the voices run: Android and iPhone.
+  /// Android and iPhone use Kokoro with Joe as a backup. Other platforms use [phoneVoice].
   factory NavVoice.forApp({
     required Speaker phoneVoice,
-    required bool piper,
-    bool kokoro = false,
+    required bool mobile,
     required Future<Directory> Function() supportDir,
     required DataPolicy policy,
   }) {
-    if (!piper) return NavVoice(speaker: phoneVoice);
+    if (!mobile) return NavVoice(speaker: phoneVoice);
     final fetcher = NetVoiceFetcher();
     final manager = VoiceManager(
       supportDir: supportDir,
@@ -49,7 +47,6 @@ class NavVoice {
       log: logInfo,
       wordCheck: bundledWordCheck,
     );
-    if (!kokoro) return NavVoice(speaker: joe, manager: manager, piper: joe);
     final kokoroManager = KokoroVoiceManager(
       supportDir: supportDir,
       fetcher: fetcher,

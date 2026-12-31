@@ -6,6 +6,8 @@ import 'package:cache/nav/voice/nav_voice.dart';
 import 'package:cache/nav/voice/piper_speaker.dart';
 import 'package:cache/nav/voice/prompt_ahead.dart';
 import 'package:cache/nav/voice/voice_manager.dart';
+import 'package:cache/settings/app_settings.dart';
+import 'package:cache/settings/data_policy.dart';
 import 'package:cache_voice/prepare.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -123,6 +125,20 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 5));
     }
   }
+
+  test('the app uses Kokoro with Joe and the system voice as fallbacks on mobile', () {
+    v = NavVoice.forApp(
+      phoneVoice: phone,
+      mobile: true,
+      supportDir: () async => support,
+      policy: DataPolicy(settings: AppSettings(settingsDirOverride: support)),
+    );
+
+    expect(v.kokoroManager, isNotNull);
+    expect(v.speaker, same(v.kokoro));
+    expect(v.kokoro!.fallback, same(v.piper));
+    expect(v.piper!.fallback, same(phone));
+  });
 
   test('Kokoro downloaded: the preview loads Kokoro, not Joe, and builds the route\'s first prompts while the route is shown', () async {
     kokoroManager.becomeReady();
