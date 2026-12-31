@@ -342,30 +342,41 @@ class StoredSteps {
   }
 }
 
-/// Keep old routes in the stored conversation and filter their calls and replies from model history.
+/// The engine may finish a call before the argument object is complete. Only complete objects are safe to replay.
+bool _validToolArguments(Object? value) {
+  if (value is Map<String, dynamic>) return true;
+  if (value is! String) return false;
+  try {
+    return jsonDecode(value) is Map<String, dynamic>;
+  } on FormatException {
+    return false;
+  }
+}
+
+/// Keep old routes and malformed calls in the stored transcript; omit their calls and replies from model history.
 Iterable<Map<String, dynamic>> _replayHistory(List<Map<String, dynamic>> history) sync* {
-  bool isNavigationCall(dynamic call) {
+  bool omitCall(dynamic call) {
     final function = call is Map ? call['function'] : null;
-    return function is Map && function['name'] == 'navigate';
+    return function is! Map || function['name'] == 'navigate' || !_validToolArguments(function['arguments']);
   }
 
   final removedIds = <Object>{};
   for (final message in history) {
     final calls = message['tool_calls'];
     if (calls is! List) continue;
-    for (final call in calls.where(isNavigationCall)) {
-      final id = (call as Map)['id'];
+    for (final call in calls.where(omitCall)) {
+      final id = call is Map ? call['id'] : null;
       if (id != null) removedIds.add(id);
     }
   }
   for (final message in history) {
     if (message['role'] == 'tool' && removedIds.contains(message['tool_call_id'])) continue;
     final calls = message['tool_calls'];
-    if (calls is! List || !calls.any(isNavigationCall)) {
+    if (calls is! List || !calls.any(omitCall)) {
       yield message;
       continue;
     }
-    final remaining = calls.where((call) => !isNavigationCall(call)).toList();
+    final remaining = calls.where((call) => !omitCall(call)).toList();
     if (remaining.isNotEmpty) {
       yield {...message, 'tool_calls': remaining};
     } else if (message['content'] case final String text when text.trim().isNotEmpty) {
@@ -799,17 +810,27 @@ class ToolLoop {
         // is not re-sent: the identical request gives the same output). One exception, once per turn: a capped request with no
         // text that only asks to read results this turn's searches offered and nothing has read gets those reads, and then
         // goes out again.
+        final validCalls = [for (final call in last.toolCalls) if (_validToolArguments(call.arguments)) call];
+        final rejected = last.toolCalls.length - validCalls.length;
+        if (rejected > 0) logInfo('Ask round $requestNumber rejected $rejected tool call(s) with invalid JSON arguments');
+        final noAnswer = _clean(last.content).trim().isEmpty;
         var wanted = const <ToolCall>[];
-        if (last.hasToolCalls && !_stopped) {
+        if (!_stopped && !capped && validCalls.isEmpty && noAnswer &&
+            (rejected > 0 || (last.parseError != null && (readPassages.isNotEmpty || searchPassages.isNotEmpty)))) {
+          // Keep the valid results already in the conversation and move to the existing answer-only recovery.
+          finalAnswer = true;
+          continue;
+        }
+        if (validCalls.isNotEmpty && !_stopped) {
           if (!capped) {
             // Nothing but calls this turn has run already: the same calls give the same results, so straight to the answer.
-            if (last.toolCalls.every((c) => ran.contains(_callKey(c)))) {
+            if (validCalls.every((c) => ran.contains(_callKey(c)))) {
               finalAnswer = true;
               continue;
             }
-            wanted = last.toolCalls;
-          } else if (!retried && !readAllowed && _clean(last.content).trim().isEmpty) {
-            wanted = _allowedReads(last.toolCalls, offered, read);
+            wanted = validCalls;
+          } else if (!retried && !readAllowed && noAnswer) {
+            wanted = _allowedReads(validCalls, offered, read);
             readAllowed = wanted.isNotEmpty;
           }
         }
@@ -832,7 +853,6 @@ class ToolLoop {
         // The capped request gave no answer: nothing, or only a tool-call marker (Gemma stops at the opening of a call when calls
         // are off; LFM writes its marker as text). One more request, with the firmer nudge; if that gives nothing too, the empty
         // answer below stands.
-        final noAnswer = _clean(last.content).trim().isEmpty;
         if (capped && noAnswer && !retried && !_stopped) {
           retried = true;
           continue;

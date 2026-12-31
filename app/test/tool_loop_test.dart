@@ -475,6 +475,83 @@ void main() {
       expect(updates.last.text, 'Done.');
     });
 
+    group('malformed tool arguments', () {
+      const badArguments = '{"query":"truncated"';
+      const bad = ToolCall(id: 'bad', name: 'search', arguments: badArguments);
+
+      test('a bad call after a successful search is dropped and Ask answers from the results', () async {
+        final backend = FakeBackend([
+          (_) => toolCall('a'),
+          (_) => const PartialMessage(isFinal: true, toolCalls: [bad]),
+          (_) => answer('From the page [1].'),
+        ]);
+        final search = FakeSearch([[r('T', 'S')]]);
+        final loop = ToolLoop(backend: backend, tools: [search]);
+        final updates = await loop.ask('q').toList();
+        expect(search.calls, 1);
+        expect(backend.requests, hasLength(3));
+        expect(backend.requests[2]['tool_choice'], 'none');
+        expect(jsonEncode(backend.requests[2]), isNot(contains('truncated')));
+        expect(jsonEncode(loop.messages), isNot(contains('truncated')));
+        expect(updates.last.text, 'From the page [1].');
+        expect(updates.last.cited.map((r) => r.id), [1]);
+      });
+
+      test('a valid sibling in the same batch is still run', () async {
+        final backend = FakeBackend([
+          (_) => PartialMessage(isFinal: true, toolCalls: [bad, ...toolCall('a').toolCalls]),
+          (_) => answer('From the page [1].'),
+        ]);
+        final search = FakeSearch([[r('T', 'S')]]);
+        final loop = ToolLoop(backend: backend, tools: [search]);
+        final updates = await loop.ask('q').toList();
+        expect(search.calls, 1);
+        expect(backend.requests[1].containsKey('tool_choice'), isFalse);
+        expect(jsonEncode(loop.messages), isNot(contains('truncated')));
+        expect(updates.last.cited.map((r) => r.id), [1]);
+      });
+
+      test('another bad call on the recovery rounds falls back to the passages', () async {
+        final backend = FakeBackend([
+          (_) => toolCall('a'),
+          for (var i = 0; i < 3; i++) (_) => const PartialMessage(isFinal: true, toolCalls: [bad]),
+        ]);
+        final search = FakeSearch([[r('T', 'S')]]);
+        final loop = ToolLoop(backend: backend, tools: [search]);
+        final updates = await loop.ask('q').toList();
+        expect(backend.requests, hasLength(4));
+        expect(search.calls, 1);
+        expect(updates.last.error, isNull);
+        expect(updates.last.text, isEmpty);
+        expect(updates.last.cited.map((r) => r.id), [1]);
+        expect(updates.last.cited.single.result.snippet, contains('S'));
+      });
+
+      test('reopened history keeps good calls and removes old invalid calls and their replies', () async {
+        final backend = FakeBackend([(_) => answer('Done.')]);
+        final loop = ToolLoop(
+          backend: backend,
+          tools: [FakeSearch([[]])],
+          history: [
+            {'role': 'user', 'content': 'Earlier question'},
+            {
+              'role': 'assistant',
+              'content': 'I searched.',
+              'tool_calls': [bad.toJson(), toolCall('a').toolCalls.single.toJson()],
+            },
+            {'role': 'tool', 'tool_call_id': 'bad', 'content': 'Bad result.'},
+            {'role': 'tool', 'tool_call_id': 'c1', 'content': 'Good result.'},
+          ],
+        );
+        await loop.ask('New question').toList();
+        final request = jsonEncode(backend.requests.single);
+        expect(request, isNot(contains('truncated')));
+        expect(request, isNot(contains('Bad result.')));
+        expect(request, contains('Good result.'));
+        expect(request, contains('I searched.'));
+      });
+    });
+
     test('the same tool with other arguments still runs', () async {
       final backend = FakeBackend([(_) => toolCall('a'), (_) => toolCall('b'), (_) => answer('Done.')]);
       final search = FakeSearch([[r('T', 'S')]]);
