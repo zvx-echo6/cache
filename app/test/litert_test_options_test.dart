@@ -168,6 +168,24 @@ void main() {
         expect(find.text('Both of these'), on ? findsOneWidget : findsNothing);
       }
     });
+
+    testWidgets('a tap on the backend already shown as chosen is still taken', (tester) async {
+      final app = AppState(liteRtEnabled: true, android: false);
+      final settings = AppSettings(testOptions: true);
+      app.liteRtBackendSetting = () => settings.liteRtBackendChoice;
+      await tester.pumpWidget(MaterialApp(
+        theme: buildTheme(CacheThemeId.values.first),
+        home: Scaffold(
+          body: SingleChildScrollView(
+            child: LiteRtTestOptions(settings: settings, app: app, chat: ChatController(actCore: const ActCoreStandIn(), tools: const [])),
+          ),
+        ),
+      ));
+      expect(app.liteRtBackend, 'gpu');
+      await tester.tap(find.byKey(const ValueKey('litert-backend-gpu')));
+      await tester.pump();
+      expect(settings.liteRtBackendChoice, 'gpu');
+    });
   });
 
   group('the backend', () {
@@ -288,6 +306,29 @@ void main() {
       expect(loads, ['gpu']);
       expect(markerDuringLoad, [true]);
       expect(File('${dir.path}/${GpuLoadGuard.fileName}').readAsStringSync(), isNot(contains('gpu_load_pending')));
+    });
+
+    test('GPU chosen by hand after a pin: the next question loads on the GPU, and so does the next start', () async {
+      File('${dir.path}/${GpuLoadGuard.fileName}').writeAsStringSync('{"gpu_load_pending":"/old/place/a.litertlm"}');
+      final settings = AppSettings(settingsDirOverride: dir, testOptions: true);
+      await settings.init();
+      final a = await start()
+        ..liteRtBackendSetting = () => settings.liteRtBackendChoice;
+      await a.activate(a.models.single);
+      expect(loads, ['cpu']);
+      settings.setLiteRtBackend('gpu'); // the options row's two calls
+      await a.liteRtBackendChanged();
+      expect(a.active, isNull);
+      await a.wake(force: true); // the next question
+      expect(loads, ['cpu', 'gpu']);
+
+      final again = AppSettings(settingsDirOverride: dir, testOptions: true);
+      await again.init();
+      final b = await start()
+        ..liteRtBackendSetting = () => again.liteRtBackendChoice;
+      await b.activate(b.models.single);
+      expect(loads, ['cpu', 'gpu', 'gpu']);
+      expect(b.liteRtNote, isNull);
     });
 
     test('a GPU load interrupted by leaving the front tries the GPU again', () async {

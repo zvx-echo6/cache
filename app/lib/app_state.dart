@@ -141,11 +141,16 @@ class AppState extends ChangeNotifier {
 
   /// CPU for a model whose GPU load once took the app down ([GpuLoadGuard]); else the adb extra (test APK) until the setting is
   /// changed, else the setting, else GPU (on Android only in test and internal-acceptance builds; other Android builds use the CPU).
-  String _backendFor(String? model) {
-    if (_gpuGuard?.cpuOnly(model) ?? false) return 'cpu';
+  String _backendFor(String? model) => _backendDecision(model).$1;
+
+  /// The backend and what decided it, for the log.
+  (String, String) _backendDecision(String? model) {
+    if (_gpuGuard?.cpuOnly(model) ?? false) return ('cpu', 'guard');
     final extra = benchOptions.litertBackend;
-    if (!_backendChosen && extra != null) return extra;
-    return liteRtBackendSetting?.call() ?? (!_android || internalAcceptance || benchOptions.testApk ? 'gpu' : 'cpu');
+    if (!_backendChosen && extra != null) return (extra, 'adb');
+    final setting = liteRtBackendSetting?.call();
+    if (setting != null) return (setting, 'setting');
+    return (!_android || internalAcceptance || benchOptions.testApk ? 'gpu' : 'cpu', 'default');
   }
 
   /// Cache came to the front, or left it: a GPU load still going then does not count against the GPU ([GpuLoadGuard]).
@@ -769,7 +774,8 @@ class AppState extends ChangeNotifier {
             backend: backend,
           );
       final model = path.split(RegExp(r'[\\/]')).last;
-      final want = _backendFor(model);
+      final (want, decidedBy) = _backendDecision(model);
+      logInfo('LiteRT backend: $want ($decidedBy)');
       liteRtNote = _gpuCrashed && (_gpuGuard?.cpuOnly(model) ?? false) ? _gpuNote : null;
       _gpuCrashed = false;
       try {

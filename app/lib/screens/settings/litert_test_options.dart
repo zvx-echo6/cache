@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app_state.dart';
 import '../../chat/chat_controller.dart';
 import '../../chat/litert_test_options.dart';
+import '../../platform/app_log.dart';
 import '../../settings/app_settings.dart';
 import 'widgets.dart';
 
@@ -52,7 +53,9 @@ class LiteRtTestOptions extends StatelessWidget {
               label: 'LiteRT test options',
               rows: [
                 for (final (id, title, text) in _backends)
-                  row('litert-backend-$id', 'Backend: $title', text, backend == id, busy || backend == id ? null : () {
+                  // The chosen one can be tapped too: it lifts the crash guard's pin and lets the loaded engine go.
+                  row('litert-backend-$id', 'Backend: $title', text, backend == id, busy ? null : () {
+                    logInfo('LiteRT backend switch: $id');
                     settings.setLiteRtBackend(id);
                     app.liteRtBackendChanged();
                   }),
